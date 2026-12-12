@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 try:
     import tomllib
@@ -21,16 +21,20 @@ REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 CACHE = Path("target/cooldown")
 
 
-def approvals():
+def approvals(today):
     data = tomllib.loads(Path("cooldown-allow.toml").read_text())
     allowed = set()
     for entry in data.get("allow", []):
         for field in ("crate", "version", "reason", "approver"):
             if not isinstance(entry[field], str) or not entry[field].strip():
                 raise ValueError(f"invalid {field} in cooldown-allow.toml")
-        if entry["approver"] != "Ryan":
+        if not re.fullmatch(r"Ryan [0-9]{4}-[0-9]{2}-[0-9]{2}", entry["approver"]):
             raise ValueError("cooldown exceptions require Ryan's approval")
-        allowed.add((entry["crate"], entry["version"]))
+        approved = date.fromisoformat(entry["approver"][5:])
+        if type(entry["expires"]) is not date:
+            raise ValueError("expires must be a TOML date (YYYY-MM-DD)")
+        if approved <= today <= entry["expires"]:
+            allowed.add((entry["crate"], entry["version"]))
     return allowed
 
 
@@ -72,8 +76,9 @@ def check():
     days = int(os.getenv("COOLDOWN_DAYS", "7"))
     if days < 0:
         raise ValueError("COOLDOWN_DAYS must be nonnegative")
-    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-    allowed = approvals()
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=days)
+    allowed = approvals(now.date())
     packages = tomllib.loads(Path("Cargo.lock").read_text())["package"]
     failed = False
     for package in packages:

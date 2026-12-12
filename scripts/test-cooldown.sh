@@ -33,8 +33,19 @@ cat > cooldown-allow.toml <<'TOML'
 crate = "fake"
 version = "1.0.0"
 reason = "test fixture"
-approver = "Ryan"
+approver = "Ryan 2000-01-01"
+expires = 2000-01-02
 TOML
+# Only the expired version is young, so it must cause the nonzero exit.
+mv target/cooldown/fake/1.0.1 recent
+echo '2000-01-01T00:00:00Z' > target/cooldown/fake/1.0.1
+expect_rejection 1.0.0
+mv recent target/cooldown/fake/1.0.1
+
+# An approval remains effective through its UTC expiry date.
+sed '/^expires =/d' cooldown-allow.toml > active
+date -u '+expires = %Y-%m-%d' >> active
+mv active cooldown-allow.toml
 expect_rejection 1.0.1
 if grep -Fq 'too young: fake 1.0.0' log; then exit 1; fi
 echo '2000-01-01T00:00:00Z' > target/cooldown/fake/1.0.1
