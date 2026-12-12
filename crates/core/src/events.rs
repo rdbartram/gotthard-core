@@ -52,6 +52,12 @@ pub enum SecurityEvent {
 /// Receives security events. Implementations must not block.
 pub trait SecurityEventSink {
     fn emit(&mut self, e: SecurityEvent);
+
+    /// Whether this sink consumes events. If `false`, the core skips the
+    /// bookkeeping that produces them.
+    fn wants_events(&self) -> bool {
+        true
+    }
 }
 
 /// Collects events in order; for tests and simple callers.
@@ -69,4 +75,8 @@ pub(crate) struct NoopSink;
 
 impl SecurityEventSink for NoopSink {
     fn emit(&mut self, _: SecurityEvent) {}
+
+    fn wants_events(&self) -> bool {
+        false
+    }
 }

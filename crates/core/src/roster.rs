@@ -210,6 +210,7 @@ pub enum RosterChange {
 struct Snapshot {
     pairs: BTreeSet<(DeviceId, Vec<u8>)>,
     pending: Option<([u8; 32], SignerKind)>,
+    history_len: usize,
 }
 
 #[derive(Clone)]
@@ -276,9 +277,14 @@ impl RosterView {
         view.effective(now);
         // Buffer so a chain that fails later reports nothing.
         let mut buffered = VecSink::default();
+        let step: &mut dyn SecurityEventSink = if sink.wants_events() {
+            &mut buffered
+        } else {
+            &mut NoopSink
+        };
         for item in rest {
             if let RosterChange::PendingRecovery { effective_at } =
-                view.apply_with_events(item.clone(), now, crypto, &mut buffered)?
+                view.apply_with_events(item.clone(), now, crypto, step)?
             {
                 return Err(CoreError::RecoveryNotYetEffective { at: effective_at });
             }
@@ -419,6 +425,9 @@ impl RosterView {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<RosterChange, CoreError> {
+        if !sink.wants_events() {
+            return self.apply_inner(next, now, crypto);
+        }
         let before = self.snapshot(crypto);
         let candidate = next.clone();
         let result = self.apply_inner(next, now, crypto);
@@ -465,6 +474,9 @@ impl RosterView {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> &DeviceRoster {
+        if !sink.wants_events() {
+            return self.effective(now);
+        }
         let before = self.snapshot(crypto);
         self.effective(now);
         self.emit_transitions(&before, now, crypto, sink);
@@ -511,7 +523,11 @@ impl RosterView {
         let pending = self
             .pending_hash(crypto)
             .zip(self.pending.as_ref().map(|p| p.signed.signer_kind));
-        Snapshot { pairs, pending }
+        Snapshot {
+            pairs,
+            pending,
+            history_len: self.history.len(),
+        }
     }
 
     fn emit_transitions(
@@ -523,7 +539,16 @@ impl RosterView {
     ) {
         let account = self.current.roster.account;
         if let Some((hash, SignerKind::Recovery)) = before.pending {
-            if self.current.hash(crypto).ok() == Some(hash) {
+            // The proposal was installed in this call if it is now current, or if a
+            // child applied in the same call already pushed it into history.
+            let installed = self
+                .history
+                .get(before.history_len..)
+                .unwrap_or_default()
+                .iter()
+                .chain(std::iter::once(&self.current))
+                .any(|r| r.hash(crypto).ok() == Some(hash));
+            if installed {
                 sink.emit(SecurityEvent::RecoveryCompleted { account });
             }
         }

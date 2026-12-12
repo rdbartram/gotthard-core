@@ -1,5 +1,6 @@
 use gotthard_core::{
-    device::Device, roster::*, AccountId, CoreError, SecurityEvent, VecSink, PROTOCOL_VERSION,
+    device::Device, roster::*, AccountId, CoreError, SecurityEvent, SecurityEventSink, VecSink,
+    PROTOCOL_VERSION,
 };
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::OpenMlsProvider;
@@ -425,4 +426,68 @@ fn failed_chain_reports_nothing() {
         Err(CoreError::RecoveryNotYetEffective { .. })
     ));
     assert!(sink.0.is_empty());
+}
+
+/// Applies, at R1's deadline, a harmless device-signed child of R1 and returns the events.
+fn child_at_deadline(f: &Setup, r1: SignedRoster) -> Vec<SecurityEvent> {
+    let mut v = f.view();
+    v.apply(r1.clone(), T, f.p.crypto()).unwrap();
+    let at = T + RECOVERY_DELAY_SECS;
+    let mut n = r1.roster.clone();
+    n.version = 2;
+    n.prev = r1.hash(f.p.crypto()).unwrap();
+    n.devices[0].added_at = T + 5;
+    let mut sink = VecSink::default();
+    assert_eq!(
+        v.apply_with_events(device(n, &f.a), at, f.p.crypto(), &mut sink),
+        Ok(RosterChange::Applied)
+    );
+    sink.0
+}
+
+#[test]
+fn recovery_completed_when_child_applies_in_the_same_call() {
+    let f = Setup::new();
+    let events = child_at_deadline(&f, f.recovery());
+    assert_eq!(
+        events.first(),
+        Some(&SecurityEvent::RecoveryCompleted { account: f.account })
+    );
+    assert!(events.contains(&SecurityEvent::DeviceAdded {
+        account: f.account,
+        device: f.c.id,
+    }));
+}
+
+#[test]
+fn remove_only_recovery_completed_when_child_applies_in_the_same_call() {
+    let f = Setup::new();
+    let mut n = f.next();
+    n.devices.retain(|d| d.device != f.b.id);
+    let r1 = n.sign(f.r.signer(), SignerKind::Recovery).unwrap();
+    assert_eq!(
+        child_at_deadline(&f, r1),
+        vec![SecurityEvent::RecoveryCompleted { account: f.account }]
+    );
+}
+
+struct Refusing;
+impl SecurityEventSink for Refusing {
+    fn emit(&mut self, e: SecurityEvent) {
+        panic!("emit called on a sink that wants no events: {e:?}");
+    }
+    fn wants_events(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn sink_that_wants_no_events_is_never_called() {
+    let f = Setup::new();
+    let mut v = f.view();
+    v.apply_with_events(f.recovery(), T, f.p.crypto(), &mut Refusing)
+        .unwrap();
+    v.effective_with_events(T + RECOVERY_DELAY_SECS, f.p.crypto(), &mut Refusing);
+    let chain = [f.g.clone(), device(f.add(), &f.a)];
+    RosterView::from_chain_with_events(&chain, T, f.p.crypto(), &mut Refusing).unwrap();
 }
