@@ -118,7 +118,7 @@ fn roster_fork_rejected() {
         v.apply(device(f.next(), &f.b), T, f.p.crypto()),
         Err(CoreError::RosterFork)
     );
-    assert!(!v.contains_key(f.c.public_key(), T));
+    assert!(v.contains_key(f.c.public_key(), T));
 }
 
 #[test]
@@ -310,25 +310,21 @@ fn device_seal_rotation_and_removing_all_peers_are_delayed() {
 }
 
 #[test]
-fn sensitive_veto_replaces_pending_but_cannot_skip_its_own_delay() {
+fn sensitive_change_cannot_cancel_a_recovery() {
     let f = Setup::new();
     let mut v = f.view();
-    v.apply(f.recovery(), T, f.p.crypto()).unwrap();
+    let first = f.recovery();
+    v.apply(first.clone(), T, f.p.crypto()).unwrap();
     assert_eq!(
         v.apply(f.sensitive(), T + 100, f.p.crypto()),
-        Ok(RosterChange::RecoveryCancelled)
+        Err(CoreError::RosterFork)
     );
-    assert!(matches!(
-        v.apply(f.recovery(), T + 101, f.p.crypto()),
-        Err(CoreError::RosterRollback { .. })
-    ));
-    assert_eq!(v.pending().unwrap().1, T + 100 + 259200);
-    assert_eq!(v.effective(T + 259200).version, 0);
-    assert_eq!(v.effective(T + 259300), &f.sensitive().roster);
+    assert_eq!(v.pending(), Some((&first, T + RECOVERY_DELAY_SECS)));
+    assert_eq!(v.effective(T + RECOVERY_DELAY_SECS), &first.roster);
 }
 
 #[test]
-fn only_valid_fork_freezes_and_device_successor_selects_branch() {
+fn competing_tip_cannot_displace_the_effective_chain() {
     let f = Setup::new();
     let mut v = f.view();
     let one = device(f.add(), &f.a);
@@ -336,10 +332,7 @@ fn only_valid_fork_freezes_and_device_successor_selects_branch() {
     let other = device(f.next(), &f.b);
     let mut forged = other.clone();
     forged.signature[0] ^= 1;
-    assert_eq!(
-        v.apply(forged, T, f.p.crypto()),
-        Err(CoreError::RosterBadSignature)
-    );
+    assert_eq!(v.apply(forged, T, f.p.crypto()), Err(CoreError::RosterFork));
     assert!(v.contains_key(f.c.public_key(), T));
     assert_eq!(v.apply(other, T, f.p.crypto()), Err(CoreError::RosterFork));
     let two = DeviceRoster {
@@ -426,7 +419,7 @@ fn same_device_cannot_veto_and_bad_signatures_leave_pending_intact() {
         view.apply(device(f.next(), &f.a), T + 30, f.p.crypto()),
         Err(CoreError::RosterFork)
     );
-    assert_eq!(view.effective(T + 259200).version, 0);
+    assert_eq!(view.effective(T + 259200), &f.sensitive().roster);
 }
 
 #[test]
@@ -465,7 +458,9 @@ fn accepts_provider_hybrid_public_key_and_rejects_truncation() {
 fn delay_overflow_cannot_grant_early_access() {
     let f = Setup::new();
     let mut v = f.view();
-    assert!(v.apply(f.recovery(), u64::MAX - 1, f.p.crypto()).is_err());
+    assert!(
+        matches!(v.apply(f.recovery(), u64::MAX - 1, f.p.crypto()),Err(CoreError::Mls(message)) if message.contains("overflow"))
+    );
     assert!(!v.contains_key(f.c.public_key(), u64::MAX));
 }
 
@@ -488,4 +483,171 @@ fn role_confusion_and_duplicate_device_identifiers_are_rejected() {
         assert!(v.apply(device(n, &f.a), T, f.p.crypto()).is_err());
     }
     assert_eq!(v.effective(T), &f.g.roster);
+}
+
+fn successor(f: &Setup, parent: &SignedRoster) -> DeviceRoster {
+    DeviceRoster {
+        version: parent.roster.version + 1,
+        prev: parent.hash(f.p.crypto()).unwrap(),
+        ..parent.roster.clone()
+    }
+}
+
+#[test]
+fn double_recovery_cannot_block_device_cancel() {
+    let f = Setup::new();
+    let mut v = f.view();
+    let mut n = f.next();
+    n.devices = vec![entry(&f.c)];
+    let r1 = n.clone().sign(f.r.signer(), SignerKind::Recovery).unwrap();
+    n.devices[0].added_at += 1;
+    let r2 = n.sign(f.r.signer(), SignerKind::Recovery).unwrap();
+    v.apply(r1.clone(), T, f.p.crypto()).unwrap();
+    assert_eq!(v.apply(r2, T + 1, f.p.crypto()), Err(CoreError::RosterFork));
+    assert_eq!(
+        v.apply(device(f.next(), &f.b), T + 10, f.p.crypto()),
+        Ok(RosterChange::RecoveryCancelled)
+    );
+    let end = T + RECOVERY_DELAY_SECS;
+    assert_eq!(
+        v.apply(device(successor(&f, &r1), &f.c), end, f.p.crypto()),
+        Err(CoreError::RosterFork)
+    );
+    assert!(v.contains_key(f.b.public_key(), end));
+    assert!(!v.contains_key(f.c.public_key(), end));
+    assert!(v.pending().is_none());
+}
+
+#[test]
+fn second_sensitive_device_change_cannot_block_other_device_cancel() {
+    let f = Setup::new();
+    let mut v = f.view();
+    let first = f.sensitive();
+    v.apply(first.clone(), T, f.p.crypto()).unwrap();
+    let mut other = f.add();
+    other.recovery_seal_key[0] ^= 1;
+    for signer in [&f.a, &f.b] {
+        assert_eq!(
+            v.apply(device(other.clone(), signer), T + 20, f.p.crypto()),
+            Err(CoreError::RosterFork)
+        );
+        assert_eq!(v.pending(), Some((&first, T + RECOVERY_DELAY_SECS)));
+    }
+    assert_eq!(
+        v.apply(device(f.next(), &f.b), T + 30, f.p.crypto()),
+        Ok(RosterChange::RecoveryCancelled)
+    );
+    assert_eq!(
+        v.apply(first, T + 31, f.p.crypto()),
+        Err(CoreError::RosterFork)
+    );
+    assert_eq!(v.effective(T + RECOVERY_DELAY_SECS), &f.next());
+}
+
+#[test]
+fn removed_device_cannot_revert_removal() {
+    let f = Setup::new();
+    let mut v = f.view();
+    let one = device(f.add(), &f.a);
+    v.apply(one.clone(), T, f.p.crypto()).unwrap();
+    // C is now mature so removing B is an ordinary update under R4.
+    let now = T + NEW_DEVICE_COOL_OFF_SECS;
+    let mut n = successor(&f, &one);
+    n.devices.retain(|d| d.device != f.b.id);
+    let two = device(n, &f.a);
+    assert_eq!(
+        v.apply(two.clone(), now, f.p.crypto()),
+        Ok(RosterChange::Applied)
+    );
+    assert!(!v.contains_key(f.b.public_key(), now));
+    let mut rival = successor(&f, &one);
+    rival.devices[0].added_at += 1;
+    let b2 = device(rival, &f.b);
+    assert_eq!(
+        v.apply(b2.clone(), now + 1, f.p.crypto()),
+        Err(CoreError::RosterFork)
+    );
+    assert!(!v.contains_key(f.b.public_key(), now + 1));
+    assert_eq!(
+        v.apply(device(successor(&f, &b2), &f.b), now + 2, f.p.crypto()),
+        Err(CoreError::RosterFork)
+    );
+    assert_eq!(v.effective(now + 2), &two.roster);
+    assert!(!v.contains_key(f.b.public_key(), now + 2));
+}
+
+#[test]
+fn adding_fresh_peer_cannot_hide_removal_of_last_mature_peer() {
+    let f = Setup::new();
+    let mut v = f.view();
+    v.effective(T);
+    let now = T + NEW_DEVICE_COOL_OFF_SECS;
+    let one = device(f.add(), &f.a);
+    v.apply(one.clone(), now, f.p.crypto()).unwrap();
+    assert!(v.in_cool_off(f.c.id, now));
+    assert!(!v.in_cool_off(f.b.id, now));
+    let mut n = successor(&f, &one);
+    n.devices.retain(|d| d.device != f.b.id);
+    assert_eq!(
+        v.apply(device(n, &f.a), now, f.p.crypto()),
+        Ok(RosterChange::PendingRecovery {
+            effective_at: now + RECOVERY_DELAY_SECS
+        })
+    );
+    assert!(v.contains_key(f.b.public_key(), now));
+    assert_eq!(
+        v.apply(device(successor(&f, &one), &f.b), now + 1, f.p.crypto()),
+        Ok(RosterChange::RecoveryCancelled)
+    );
+}
+
+#[test]
+fn skipped_version_takes_precedence_over_wrong_hash() {
+    let f = Setup::new();
+    let mut n = f.next();
+    n.version = 2;
+    n.prev = [0; 32];
+    assert_eq!(
+        f.view().apply(device(n, &f.a), T, f.p.crypto()),
+        Err(CoreError::RosterChainMissing)
+    );
+}
+
+#[test]
+fn future_addition_time_cannot_extend_cool_off_indefinitely() {
+    let f = Setup::new();
+    let mut n = f.add();
+    n.devices.last_mut().unwrap().added_at = u64::MAX;
+    let mut v = f.view();
+    v.apply(device(n, &f.a), T, f.p.crypto()).unwrap();
+    assert!(!v.in_cool_off(f.c.id, T + NEW_DEVICE_COOL_OFF_SECS));
+}
+
+#[test]
+fn replay_cannot_use_a_pending_step_as_an_effective_parent() {
+    let f = Setup::new();
+    let pending = f.recovery();
+    let child = device(successor(&f, &pending), &f.c);
+    for tail in [vec![], vec![child], vec![device(f.next(), &f.b)]] {
+        let mut chain = vec![f.g.clone(), pending.clone()];
+        chain.extend(tail);
+        assert!(
+            matches!(RosterView::from_chain(&chain,T,f.p.crypto()),Err(CoreError::RecoveryNotYetEffective{at}) if at==T+RECOVERY_DELAY_SECS)
+        );
+    }
+}
+
+#[test]
+fn deadline_wins_over_late_cancellation() {
+    let f = Setup::new();
+    let mut v = f.view();
+    let pending = f.recovery();
+    v.apply(pending.clone(), T, f.p.crypto()).unwrap();
+    let end = T + RECOVERY_DELAY_SECS;
+    assert_eq!(
+        v.apply(device(f.next(), &f.b), end, f.p.crypto()),
+        Err(CoreError::RosterFork)
+    );
+    assert_eq!(v.effective(end), &pending.roster);
+    assert!(v.pending().is_none());
 }

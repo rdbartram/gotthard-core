@@ -186,28 +186,15 @@ impl SignedRoster {
     }
 
     fn verify_child(&self, parent: &Self, crypto: &impl OpenMlsCrypto) -> Result<(), CoreError> {
+        if parent.roster.version.checked_add(1) != Some(self.roster.version) {
+            return Err(CoreError::RosterChainMissing);
+        }
         if self.roster.account != parent.roster.account
             || self.roster.prev != parent.hash(crypto)?
         {
             return Err(CoreError::RosterFork);
         }
-        if parent.roster.version.checked_add(1) != Some(self.roster.version) {
-            return Err(CoreError::RosterChainMissing);
-        }
         self.verify(&parent.roster, crypto)
-    }
-
-    fn delayed(&self, old: &DeviceRoster) -> bool {
-        let n = &self.roster;
-        self.signer_kind == SignerKind::Recovery
-            || n.recovery_signers != old.recovery_signers
-            || n.recovery_seal_key != old.recovery_seal_key
-            || n.tenant_seal_key != old.tenant_seal_key
-            || (old.devices.len() > 1
-                && !old
-                    .devices
-                    .iter()
-                    .any(|d| d.signature_key != self.signer_key && n.has_key(&d.signature_key)))
     }
 }
 
@@ -218,42 +205,19 @@ pub enum RosterChange {
     RecoveryCancelled,
 }
 
-struct Accepted {
-    candidate: Candidate,
-    // Keyed by both identifiers so a replacement key gets a fresh cool-off.
-    starts: BTreeMap<(DeviceId, Vec<u8>), u64>,
-}
-
-#[derive(Clone)]
-struct Candidate {
+struct Pending {
     signed: SignedRoster,
-    effective_at: u64,
     first_seen: u64,
-}
-
-impl Candidate {
-    fn new(signed: SignedRoster, parent: &DeviceRoster, now: u64) -> Result<Self, CoreError> {
-        let effective_at = if signed.delayed(parent) {
-            now.checked_add(RECOVERY_DELAY_SECS)
-                .ok_or(CoreError::Codec)?
-        } else {
-            now
-        };
-        Ok(Self {
-            signed,
-            effective_at,
-            first_seen: now,
-        })
-    }
+    effective_at: u64,
 }
 
 /// Local verification state. Times are trusted local seconds, never server timestamps.
 pub struct RosterView {
-    current: Accepted,
-    history: Vec<Accepted>,
-    pending: Option<Candidate>,
-    cancelled: BTreeSet<[u8; 32]>,
-    fork: Option<[Candidate; 2]>,
+    current: SignedRoster,
+    history: Vec<SignedRoster>,
+    // Track the original observation for each uninterrupted device/key pair.
+    starts: BTreeMap<DeviceId, (Vec<u8>, u64)>,
+    pending: Option<Pending>,
 }
 
 impl RosterView {
@@ -271,23 +235,16 @@ impl RosterView {
         }
         first.verify(&first.roster, crypto)?;
         Ok(Self {
-            current: Accepted {
-                // Genesis receives its local timestamps on first timed use.
-                candidate: Candidate {
-                    signed: first,
-                    first_seen: 0,
-                    effective_at: 0,
-                },
-                starts: BTreeMap::new(),
-            },
+            current: first,
             history: Vec::new(),
+            starts: BTreeMap::new(),
             pending: None,
-            cancelled: BTreeSet::new(),
-            fork: None,
         })
     }
-    /// Treat each supplied version as first seen locally at `now`.
-    /// A server-provided chain cannot prove that a delay has already elapsed.
+
+    /// Replay consecutive effective versions from an authenticated genesis.
+    /// Decode each untrusted input with [`crate::decode_exact`] before calling.
+    /// No local observation times can be inferred from a signed chain alone.
     pub fn from_chain(
         chain: &[SignedRoster],
         now: u64,
@@ -297,51 +254,48 @@ impl RosterView {
         let mut view = Self::genesis(first.clone(), crypto)?;
         view.effective(now);
         for item in rest {
-            view.apply(item.clone(), now, crypto)?;
+            if let RosterChange::PendingRecovery { effective_at } =
+                view.apply(item.clone(), now, crypto)?
+            {
+                return Err(CoreError::RecoveryNotYetEffective { at: effective_at });
+            }
         }
         Ok(view)
     }
 
-    fn install(&mut self, c: Candidate) {
-        // Q2.14 gives recovered devices a full day after activation.
-        let start_at = if c.signed.signer_kind == SignerKind::Recovery {
-            c.effective_at
-        } else {
-            c.first_seen
-        };
-        let mut starts = BTreeMap::new();
-        for d in &c.signed.roster.devices {
-            let key = (d.device, d.signature_key.clone());
-            let start = self
-                .current
-                .starts
-                .get(&key)
-                .copied()
-                .unwrap_or_else(|| start_at.max(d.added_at));
-            starts.insert(key, start);
+    fn observe_devices(&mut self, start: u64) {
+        let mut previous = std::mem::take(&mut self.starts);
+        for d in &self.current.roster.devices {
+            // Signed added_at is capped at first observation. Neither backdating
+            // nor a far-future claim can change this local lower bound.
+            let observed = previous
+                .remove(&d.device)
+                .filter(|(key, _)| key == &d.signature_key)
+                .unwrap_or_else(|| (d.signature_key.clone(), start));
+            self.starts.insert(d.device, observed);
         }
-        let next = Accepted {
-            candidate: c,
-            starts,
-        };
+    }
+
+    fn install(&mut self, next: SignedRoster, start: u64) {
         self.history
             .push(std::mem::replace(&mut self.current, next));
+        self.observe_devices(start);
     }
 
     pub fn effective(&mut self, now: u64) -> &DeviceRoster {
-        if self.current.starts.is_empty() {
-            self.current.candidate.first_seen = now;
-            self.current.candidate.effective_at = now;
-            for d in &self.current.candidate.signed.roster.devices {
-                self.current
-                    .starts
-                    .insert((d.device, d.signature_key.clone()), now.max(d.added_at));
-            }
+        if self.starts.is_empty() {
+            self.observe_devices(now);
         }
-        if let Some(c) = self.pending.take_if(|c| now >= c.effective_at) {
-            self.install(c)
+        if let Some(p) = self.pending.take_if(|p| now >= p.effective_at) {
+            // Q2.14 starts a recovered device's full cool-off at activation.
+            let start = if p.signed.signer_kind == SignerKind::Recovery {
+                p.effective_at
+            } else {
+                p.first_seen
+            };
+            self.install(p.signed, start);
         }
-        &self.current.candidate.signed.roster
+        &self.current.roster
     }
 
     pub fn contains_key(&mut self, key: &[u8], now: u64) -> bool {
@@ -349,18 +303,46 @@ impl RosterView {
     }
 
     pub fn pending(&self) -> Option<(&SignedRoster, u64)> {
-        self.pending.as_ref().map(|c| (&c.signed, c.effective_at))
+        self.pending.as_ref().map(|p| (&p.signed, p.effective_at))
     }
 
     pub fn in_cool_off(&mut self, device: DeviceId, now: u64) -> bool {
         self.effective(now);
-        self.current.starts.iter().any(|((id, _), start)| {
-            *id == device && now.saturating_sub(*start) < NEW_DEVICE_COOL_OFF_SECS
-        })
+        self.starts
+            .get(&device)
+            .is_some_and(|(_, start)| now.saturating_sub(*start) < NEW_DEVICE_COOL_OFF_SECS)
     }
 
-    /// A valid competing tip freezes both branches at their common parent.
-    /// On RecoveryCancelled, inspect pending() for a sensitive replacement.
+    fn sensitive(&self, next: &SignedRoster, now: u64) -> bool {
+        let old = &self.current.roster;
+        let new = &next.roster;
+        if new.recovery_signers != old.recovery_signers
+            || new.recovery_seal_key != old.recovery_seal_key
+            || new.tenant_seal_key != old.tenant_seal_key
+        {
+            return true;
+        }
+        // A just-added key cannot stand in for an established peer. A pure
+        // addition or unchanged roster must still be usable as a veto.
+        let mut removed = false;
+        for (id, (key, start)) in &self.starts {
+            if key == &next.signer_key {
+                continue;
+            }
+            let retained = new
+                .devices
+                .iter()
+                .any(|d| d.device == *id && d.signature_key == *key);
+            if retained && now.saturating_sub(*start) >= NEW_DEVICE_COOL_OFF_SECS {
+                return false;
+            }
+            removed |= !retained;
+        }
+        removed
+    }
+
+    /// Decode network inputs with [`crate::decode_exact`] first. A RosterFork
+    /// signals the caller to alert the user. Never switch branches on conflict.
     pub fn apply(
         &mut self,
         next: SignedRoster,
@@ -368,94 +350,36 @@ impl RosterView {
         crypto: &impl OpenMlsCrypto,
     ) -> Result<RosterChange, CoreError> {
         self.effective(now);
-        if self.fork.is_some() {
-            return self.resolve(next, now, crypto);
-        }
-        let tip = &self.current.candidate.signed;
-        let have = tip.roster.version;
+        let have = self.current.roster.version;
         let got = next.roster.version;
-        if got < have
-            || next == *tip
-            || (!self.cancelled.is_empty() && self.cancelled.contains(&next.hash(crypto)?))
-        {
+        if got < have || next == self.current {
             return Err(CoreError::RosterRollback { have, got });
         }
         if got == have {
-            // Authenticate a competing tip against the common parent before freezing.
-            let parent = self.history.last().ok_or(CoreError::RosterFork)?;
-            next.verify_child(&parent.candidate.signed, crypto)?;
-            let other = Candidate::new(next, &parent.candidate.signed.roster, now)?;
-            let previous = self.history.pop().ok_or(CoreError::RosterFork)?;
-            let disputed = std::mem::replace(&mut self.current, previous);
-            self.pending = None;
-            self.fork = Some([disputed.candidate, other]);
             return Err(CoreError::RosterFork);
         }
-        next.verify_child(tip, crypto)?;
-        let c = Candidate::new(next, &tip.roster, now)?;
-        let veto = self.pending.is_some();
-        if let Some(pending) = &self.pending {
-            if pending.signed == c.signed {
-                return Err(CoreError::RosterRollback { have: got, got });
-            }
-            if c.signed.signer_kind != SignerKind::Device
-                || c.signed.signer_key == pending.signed.signer_key
-            {
-                let disputed = self.pending.take().ok_or(CoreError::RosterFork)?;
-                self.fork = Some([disputed, c]);
+        next.verify_child(&self.current, crypto)?;
+        let delayed = next.signer_kind == SignerKind::Recovery || self.sensitive(&next, now);
+        if let Some(p) = &self.pending {
+            if delayed || p.signed.signer_key == next.signer_key {
                 return Err(CoreError::RosterFork);
             }
-            // Remember the exact cancelled signature across subsequent vetoes.
-            self.cancelled.insert(pending.signed.hash(crypto)?);
             self.pending = None;
+            self.install(next, now);
+            return Ok(RosterChange::RecoveryCancelled);
         }
-        let change = self.stage(c, now);
-        Ok(if veto {
-            RosterChange::RecoveryCancelled
-        } else {
-            change
-        })
-    }
-
-    // A veto can itself be sensitive. It has its own first-seen time.
-    fn stage(&mut self, c: Candidate, now: u64) -> RosterChange {
-        let effective_at = c.effective_at;
-        if effective_at > now {
-            self.pending = Some(c);
-            RosterChange::PendingRecovery { effective_at }
-        } else {
-            self.install(c);
-            RosterChange::Applied
+        if delayed {
+            let effective_at = now
+                .checked_add(RECOVERY_DELAY_SECS)
+                .ok_or_else(|| CoreError::Mls("roster delay timestamp overflow".into()))?;
+            self.pending = Some(Pending {
+                signed: next,
+                first_seen: now,
+                effective_at,
+            });
+            return Ok(RosterChange::PendingRecovery { effective_at });
         }
-    }
-
-    // Q2.5: keep neither branch effective until a signed successor names one.
-    fn resolve(
-        &mut self,
-        next: SignedRoster,
-        now: u64,
-        crypto: &impl OpenMlsCrypto,
-    ) -> Result<RosterChange, CoreError> {
-        let branches = self.fork.as_ref().ok_or(CoreError::RosterFork)?;
-        if next.signer_kind != SignerKind::Device {
-            return Err(CoreError::RosterFork);
-        }
-        for branch in branches {
-            if branch.signed.hash(crypto)? != next.roster.prev {
-                continue;
-            }
-            next.verify_child(&branch.signed, crypto)?;
-            if branch.effective_at > now {
-                return Err(CoreError::RecoveryNotYetEffective {
-                    at: branch.effective_at,
-                });
-            }
-            let child = Candidate::new(next, &branch.signed.roster, now)?;
-            let chosen = branch.clone();
-            self.fork = None;
-            self.install(chosen);
-            return Ok(self.stage(child, now));
-        }
-        Err(CoreError::RosterFork)
+        self.install(next, now);
+        Ok(RosterChange::Applied)
     }
 }

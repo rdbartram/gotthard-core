@@ -77,16 +77,31 @@ struct {
 
 ### Accepting roster version n+1
 
-A device holds one **effective** roster version `n`. It considers a `SignedRoster` claiming version `n+1` only if `version`, `account_id`, `roster_version = n+1` and `prev_hash = RosterHash(n)` all match, the encoding has no trailing bytes, and the signature verifies under `signer_key`. Then:
+Each device maintains an **append-only effective chain** starting at an authenticated version 0 (zero previous hash, self-signed by a listed device). It holds at most one pending successor. A pending signer or a competing branch never supplies authority for the next update.
 
-1. **Signed by a device** whose key is in `devices` of version `n`: **effective at once**, except that changing recovery signers or either seal key, or removing every other device, incurs the same delay as recovery (G0 Q2.4).
-2. **Signed by a recovery signer** listed in `recovery_signers` of version `n`: **pending.**
-   - The device records `first_seen`, the moment *this device* first saw this exact roster, in its own persistent state. The server cannot set or shorten it.
-   - The device notifies its user at once ("Recovery started for your account; it completes in 72 h unless you cancel").
-   - It becomes effective when `now − first_seen ≥ RECOVERY_DELAY_SECS` (259 200 s, 72 h), provided no device-signed `n+1` has been seen.
-3. **Cancel.** A device-signed version `n+1` seen before the pending one became effective **cancels** it. For a pending device change, a different current device must sign the cancellation. The replacement is evaluated under rule 1 with its own first-seen time. Cancelling is how a user who still has a device stops a recovery they did not start.
+Use the local clock. `first_seen` is the time this device first observed the exact valid proposal. Neither a server timestamp nor repeated delivery can advance or reset the deadline. Before processing an update, promote the pending version if `now >= first_seen + RECOVERY_DELAY_SECS` (259 200 seconds). A cancellation must arrive before this boundary.
 
-Each device keeps the chain of effective versions it has accepted; a version that does not extend it is rejected. Two different device-signed versions `n+1` are a fork (Q2.5).
+Check against the resulting effective version `n` in this order.
+
+1. Decode each input exactly with `decode_exact`. Reject trailing bytes and malformed encodings with `Codec`.
+2. An older version or exact replay of the effective tip gives `RosterRollback`. Any different proposal at version `n` gives `RosterFork`. A skip beyond `n+1` gives `RosterChainMissing`, even if the hash also differs.
+3. For `n+1`, a different account or a previous hash other than `RosterHash(n)` gives `RosterFork`. Reject unsupported protocol versions with `UnsupportedVersion` and invalid roster shapes with `Codec`.
+4. A device signature requires a device key from version `n`. A recovery signature requires either listed recovery key from version `n`. A key outside its claimed role gives `RosterUnauthorisedSigner`. A failed signature check gives `RosterBadSignature`.
+
+A device update is **sensitive** if it changes recovery signers, changes either seal key, or removes a peer and leaves no established peer. A peer is a device of `n` other than the signer. Count a retained peer only if the same device ID and signature key remain and its local 86 400 second cool-off has ended by `now`. Adding a fresh key and immediately removing the last established peer therefore incurs the delay. Adding a device without removing a peer does not by itself incur a delay.
+
+| Pending before delivery | Valid signer and proposal for n+1 | Result |
+|---|---|---|
+| None | Current device, ordinary update | Append immediately and return `Applied`. |
+| None | Listed recovery signer or current device making a sensitive change | Record the proposal and its local deadline, notify the user and return `PendingRecovery`. Reject deadline overflow with `Mls` and leave state unchanged. |
+| Either kind | Any recovery signature or sensitive device change, including a replay | Return `RosterFork`. Keep the first proposal and its original deadline. |
+| Sensitive device change | Ordinary update by the same device | Return `RosterFork`. Keep the first proposal cancellable. |
+| Recovery | Ordinary update by any current device | Discard the pending proposal, append the cancellation immediately and return `RecoveryCancelled`. |
+| Sensitive device change | Ordinary update by a different current device | Discard the pending proposal, append the cancellation immediately and return `RecoveryCancelled`. |
+
+On `RosterFork`, alert the user. Never store the competing proposal, demote the tip, or accept a successor through a rejected branch. To make a sensitive change while another proposal is pending, first cancel with an ordinary update, then sign a new successor.
+
+`from_chain` replays only consecutive effective versions starting at genesis. Missing genesis gives `RosterChainMissing`. A signed history cannot establish elapsed local time. A step requiring a fresh delay gives `RecoveryNotYetEffective` instead of accepting a pending entry or a successor through it. The persistence task must save and restore the authenticated effective tip, pending proposal and local first-seen times for proposals and device memberships. Cold replay without that local state starts new observation times.
 
 ### Recovery code
 
@@ -138,7 +153,7 @@ When a roster version that drops a device becomes effective, that device must le
 
 ### New-device cool-off
 
-For `NEW_DEVICE_COOL_OFF_SECS` (24 h) after a device is added to the roster, the person's other devices are notified, and bulk export *from* the new device needs a passkey step-up (design §5.3). This is a client and service limit, not a cryptographic property of this construction. Start the clock at the later of the signed `added_at` and local first observation of the version adding the device. For a recovered device, enforce a full cool-off from activation before other devices release history wraps or archive seals (G0 Q2.14).
+For `NEW_DEVICE_COOL_OFF_SECS` (24 h) after a device is added to the roster, the person's other devices are notified, and bulk export *from* the new device needs a passkey step-up (design §5.3). This is a client and service limit, not a cryptographic property of this construction. Cap the signed `added_at` at local first observation before taking the later of those two times. This starts the clock at local first observation even for backdated or far-future claims. Keep that start across updates retaining the same device ID and key. For a recovered device, enforce a full cool-off from activation before other devices release history wraps or archive seals (G0 Q2.14).
 
 ## Security goals (malicious server)
 
@@ -174,8 +189,8 @@ For `NEW_DEVICE_COOL_OFF_SECS` (24 h) after a device is added to the roster, the
   - `verify_signature` checks a signature against the roster's `pk`.
 
   So recovery needs no primitive outside the provider and no exception to the provider rule. Deriving the key from a separate `r` would need a seeded Ed25519 key generation, which the provider does not offer. The binding to `account_id` comes from the signed roster. **Recommendation:** adopt the proposal.
-- **Q2.4 Device-signed updates take effect at once.** A stolen, unlocked device can remove the other devices and the recovery signer at once, leaving no way back. **Recommendation:** updates that change `recovery_signers`, or remove every other device, are also pending for `RECOVERY_DELAY_SECS` and can be cancelled by any other device. G0 decides; it trades stolen-device takeover against slower legitimate rotation.
-- **Q2.5 Forks.** Two valid device-signed versions `n+1` can arise from two devices racing, or from a stolen device. **Recommendation:** accept neither, alert the user, and require a device-signed `n+2` that names the chosen branch's hash.
+- **Q2.4 Sensitive device changes.** The acceptance rules above delay recovery changes and protect the last established peer. A different current device can veto with an ordinary update.
+- **Q2.5 Forks.** The first effective tip stands. Report the conflict and reject the competing tip. There is no branch selection by a later successor.
 - **Q2.5a Split views from per-device delays.** The delay is counted per device, so the server can time deliveries: device X sees the recovery-signed `n+1` early and accepts it after 72 h, while device Y receives the device-signed cancel first and accepts that instead. Devices (and other members) then disagree on the effective roster. **Recommendation:** treat any two different effective versions `n+1` seen by the person's devices as a fork (Q2.5); with akd, a single published version decides, and until then the split is a stated limit.
 - **Q2.6 Archive frequency and freshness.** Sealing every space epoch is heavy; sealing too rarely leaves GroupInfo stale for external commits. The server can also serve old archive entries. **Recommendation:** seal on every commit to a single-person space and on every `Deny` break; for shared spaces only the break keys (members re-add). Freshness relies on the account group's own history and on akd.
 - **Q2.7 Code encoding.** The code carries the 32-byte Ed25519 secret key plus the 4-byte checksum: 36 bytes, about 58 base32 characters. The 32 bytes also meet RFC 5869's expectation of a PRK of at least the hash length. **Recommendation:** Crockford base32 in groups of four.
