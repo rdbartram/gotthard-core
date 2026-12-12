@@ -153,6 +153,27 @@ A signature label for wraps, if one is needed, is still open and is decided in T
 - **All public keys authenticated (class A).** A key is used only after it is checked against an MLS credential, a signed roster or key transparency. A key is never trusted because the server returned it. (Key transparency through akd is the next S0 plan.)
 - **No homemade fixes (class G).** If a construction breaks, it is replaced and re-modelled, not patched with an extra check.
 
+## 8. Security events
+
+**Draft for Ryan (S0a A7).** The core reports security-relevant outcomes as typed `SecurityEvent` values through a `SecurityEventSink` that the app supplies. The apps show them to the user, and X10 can monitor them.
+
+| Event | Emitted when |
+|---|---|
+| `RecoveryPending { account, effective_at, signer_kind }` | A recovery-signed roster is accepted as pending (spec/02). |
+| `DeviceChangePending { account, effective_at }` | A sensitive device-signed change is pending (Q2.4). |
+| `RecoveryCancelled { account }` | A device-signed version cancels the pending one. |
+| `ForkDetected { account, version }` | A roster is rejected as a fork: a competing version, or one that does not chain to the effective roster. |
+| `DeviceAdded { account, device }` | A device enters the effective roster, including when a pending roster matures. |
+| `DeviceInCoolOff { account, device, until }` | A newly added device is in its `NEW_DEVICE_COOL_OFF_SECS` cool-off. |
+| `FreshnessWarning { group, last_commit_at }` | A group has seen no commit or heartbeat for too long (A3; not yet emitted). |
+| `PairingFailed { account }` | A pairing attempt fails (not yet emitted). |
+
+Rules:
+
+- **No event carries key material, signatures or message content.** Events hold identifiers and trusted local timestamps only, so they may be logged.
+- An exact replay of a pending proposal does not repeat its event.
+- Events are informational. Every decision stays in the verifying code; an app that drops events loses alerts, not security checks.
+
 ## Open questions
 
 - **O1. Hash and RNG as components.** The briefs name four components; hash chains and secrets also need the provider's hash and RNG. **Recommendation:** allow `OpenMlsCrypto::hash` and `OpenMlsRand` explicitly. Both are the suite's own, through the same provider, and neither adds a primitive crate.

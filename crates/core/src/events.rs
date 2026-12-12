@@ -1,0 +1,65 @@
+//! Typed security events for the apps (S0a A7, spec/00 "Security events").
+//!
+//! Events carry identifiers and local timestamps only. No variant carries key
+//! material, signatures or message content, so deriving `Debug` is safe.
+use crate::roster::SignerKind;
+use crate::{AccountId, DeviceId, SpaceId};
+
+/// An event the apps surface to the user or to monitoring. Times are trusted
+/// local seconds, as in [`crate::roster::RosterView`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecurityEvent {
+    /// A recovery-signed roster is pending until `effective_at`.
+    RecoveryPending {
+        account: AccountId,
+        effective_at: u64,
+        signer_kind: SignerKind,
+    },
+    /// A device-signed update cancelled the pending roster change.
+    RecoveryCancelled { account: AccountId },
+    /// A sensitive device-signed change (Q2.4) is pending until `effective_at`.
+    DeviceChangePending {
+        account: AccountId,
+        effective_at: u64,
+    },
+    /// A conflicting roster for `version` was rejected. Never switch branches.
+    ForkDetected { account: AccountId, version: u64 },
+    /// A device became part of the effective roster.
+    DeviceAdded {
+        account: AccountId,
+        device: DeviceId,
+    },
+    /// A device is in its new-device cool-off until `until`.
+    DeviceInCoolOff {
+        account: AccountId,
+        device: DeviceId,
+        until: u64,
+    },
+    /// No commit or heartbeat seen in `group` since `last_commit_at` (wired in A3).
+    FreshnessWarning { group: SpaceId, last_commit_at: u64 },
+    /// A pairing attempt for `account` failed.
+    PairingFailed { account: AccountId },
+}
+
+/// Receives security events. Implementations must not block.
+pub trait SecurityEventSink {
+    fn emit(&mut self, e: SecurityEvent);
+}
+
+/// Collects events in order; for tests and simple callers.
+#[derive(Debug, Default)]
+pub struct VecSink(pub Vec<SecurityEvent>);
+
+impl SecurityEventSink for VecSink {
+    fn emit(&mut self, e: SecurityEvent) {
+        self.0.push(e);
+    }
+}
+
+/// Discards every event; used by the event-less wrappers.
+pub(crate) struct NoopSink;
+
+impl SecurityEventSink for NoopSink {
+    fn emit(&mut self, _: SecurityEvent) {}
+}

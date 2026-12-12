@@ -1,4 +1,5 @@
 //! Signed roster chain and device-local delay state (spec 02).
+use crate::events::{NoopSink, SecurityEvent, SecurityEventSink};
 use crate::{check_version, labels, AccountId, CoreError, DeviceId, PROTOCOL_VERSION};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::{
@@ -254,12 +255,22 @@ impl RosterView {
         now: u64,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<Self, CoreError> {
+        Self::from_chain_with_events(chain, now, crypto, &mut NoopSink)
+    }
+
+    /// [`Self::from_chain`], reporting each step to `sink` (S0a A7).
+    pub fn from_chain_with_events(
+        chain: &[SignedRoster],
+        now: u64,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<Self, CoreError> {
         let (first, rest) = chain.split_first().ok_or(CoreError::RosterChainMissing)?;
         let mut view = Self::genesis(first.clone(), crypto)?;
         view.effective(now);
         for item in rest {
             if let RosterChange::PendingRecovery { effective_at } =
-                view.apply(item.clone(), now, crypto)?
+                view.apply_with_events(item.clone(), now, crypto, sink)?
             {
                 return Err(CoreError::RecoveryNotYetEffective { at: effective_at });
             }
@@ -376,7 +387,89 @@ impl RosterView {
 
     /// Decode network inputs with [`crate::decode_exact`] first. A RosterFork
     /// signals the caller to alert the user. Never switch branches on conflict.
+    /// Emits no events; see [`Self::apply_with_events`].
     pub fn apply(
+        &mut self,
+        next: SignedRoster,
+        now: u64,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<RosterChange, CoreError> {
+        self.apply_with_events(next, now, crypto, &mut NoopSink)
+    }
+
+    /// [`Self::apply`], reporting the outcome to `sink` (S0a A7).
+    pub fn apply_with_events(
+        &mut self,
+        next: SignedRoster,
+        now: u64,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<RosterChange, CoreError> {
+        // Before the first timed operation `starts` is empty; the current roster is the baseline.
+        let before: BTreeSet<DeviceId> = if self.starts.is_empty() {
+            self.current
+                .roster
+                .devices
+                .iter()
+                .map(|d| d.device)
+                .collect()
+        } else {
+            self.starts.keys().copied().collect()
+        };
+        let account = self.current.roster.account;
+        let (version, kind) = (next.roster.version, next.signer_kind);
+        let was_pending = self.pending.is_some();
+        let result = self.apply_inner(next, now, crypto);
+        match &result {
+            Ok(RosterChange::PendingRecovery { effective_at }) if !was_pending => {
+                let effective_at = *effective_at;
+                sink.emit(match kind {
+                    SignerKind::Recovery => SecurityEvent::RecoveryPending {
+                        account,
+                        effective_at,
+                        signer_kind: kind,
+                    },
+                    SignerKind::Device => SecurityEvent::DeviceChangePending {
+                        account,
+                        effective_at,
+                    },
+                });
+            }
+            Ok(RosterChange::RecoveryCancelled) => {
+                sink.emit(SecurityEvent::RecoveryCancelled { account });
+            }
+            Err(CoreError::RosterFork) => {
+                sink.emit(SecurityEvent::ForkDetected { account, version });
+            }
+            _ => {}
+        }
+        // Covers both the applied roster and a pending one that matured in `effective`.
+        self.emit_added(&before, now, sink);
+        result
+    }
+
+    fn emit_added(&self, before: &BTreeSet<DeviceId>, now: u64, sink: &mut dyn SecurityEventSink) {
+        let account = self.current.roster.account;
+        for (device, (_, start)) in &self.starts {
+            if before.contains(device) {
+                continue;
+            }
+            sink.emit(SecurityEvent::DeviceAdded {
+                account,
+                device: *device,
+            });
+            let until = start.saturating_add(NEW_DEVICE_COOL_OFF_SECS);
+            if now < until {
+                sink.emit(SecurityEvent::DeviceInCoolOff {
+                    account,
+                    device: *device,
+                    until,
+                });
+            }
+        }
+    }
+
+    fn apply_inner(
         &mut self,
         next: SignedRoster,
         now: u64,
