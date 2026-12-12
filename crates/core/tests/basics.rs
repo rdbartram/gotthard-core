@@ -75,3 +75,20 @@ fn space_id_from_group_id_requires_32_bytes() {
         Err(CoreError::Codec)
     ));
 }
+
+#[test]
+fn short_input_rejected() {
+    assert!(matches!(
+        decode_exact::<ItemId>(&[7u8; 15]),
+        Err(CoreError::Codec)
+    ));
+}
+
+#[test]
+fn space_id_from_33_byte_group_id_rejected() {
+    use openmls::prelude::GroupId;
+    assert!(matches!(
+        SpaceId::from_group_id(&GroupId::from_slice(&[9; 33])),
+        Err(CoreError::Codec)
+    ));
+}

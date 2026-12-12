@@ -17,6 +17,7 @@ macro_rules! id_type {
             pub fn random(rand: &impl OpenMlsRand) -> Result<Self, CoreError> {
                 rand.random_array::<$len>()
                     .map(Self)
+                    // Randomness failure is reported as CoreError::Mls because the error set is fixed by the plan.
                     .map_err(|_| CoreError::Mls("randomness unavailable".into()))
             }
         }

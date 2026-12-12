@@ -126,7 +126,7 @@ Length-prefixing matters because `gotthard/v1/history` is a prefix of `gotthard/
 
 ## 6. Label registry
 
-Every label is a constant in `crates/core/src/labels.rs` and is listed here. Task 5 copies this table verbatim. No label exists outside it.
+Every label is a constant in `crates/core/src/labels.rs` and is listed here. No label exists outside it.
 
 | Label | Use |
 |---|---|
@@ -143,11 +143,9 @@ Every label is a constant in `crates/core/src/labels.rs` and is listed here. Tas
 | `gotthard/v1/index-manifest` | Manifest signatures (search index) |
 | `gotthard/v1/item-sig` | Author signatures on items |
 
-The stubs raise needs that no label covers yet:
-- a signature label for the index segment manifest (04, Q4.2);
-- an authorship signature label for wraps and items (01, Q1.7).
+G0 (2026-12-12, see spec/README.md, G0 decisions 4) adopted two labels, `gotthard/v1/index-manifest` (manifest signatures, 04 Q4.2) and `gotthard/v1/item-sig` (author signatures on items, 01 Q1.7), so the table holds 12 labels.
 
-The recovery seal of 02 Q2.1(A) reuses `recovery-bind`. These needs are open questions, not labels, until G0 decides.
+A signature label for wraps, if one is needed, is still open and is decided in Task 10. The recovery seal of 02 Q2.1(A) reuses `recovery-bind`.
 
 ## 7. Common rules for every construction
 
