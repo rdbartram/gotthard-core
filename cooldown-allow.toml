@@ -1,0 +1,6 @@
+# Only add an exception after Ryan approves it in review.
+# [[allow]]
+# crate = "example"
+# version = "1.2.3"
+# reason = "Explain the urgent fix and link the approval"
+# approver = "Ryan"
