@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Local CI: the same checks as .github/workflows/ci.yml, run on the developer's machine.
+# Local CI: mirrors the jobs in .github/workflows/ci.yml on the developer's machine.
 # Hosted CI is manual-only during bulk development (Ryan, 2026-12-12) to save runner minutes.
 # Run before every merge: bash scripts/ci-local.sh
+# Opt-in fuzz smoke (60 s per target): CI_FUZZ=1 bash scripts/ci-local.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
@@ -13,12 +14,43 @@ step "Dependency cooldown"; bash scripts/check-cooldown.sh
 
 step "Format";    cargo fmt --check
 step "Clippy";    cargo clippy --all-targets -- -D warnings
-step "Test";      cargo test --workspace
+
+step "Test (PROPTEST_CASES=${PROPTEST_CASES:-1024})"
+PROPTEST_CASES="${PROPTEST_CASES:-1024}" cargo test --workspace
+
+step "Release history tests"
+if [ -f crates/core/tests/history.rs ]; then
+  PROPTEST_CASES="${PROPTEST_CASES:-1024}" cargo test --release -p gotthard-core --test history
+else
+  echo "crates/core/tests/history.rs not present yet (added in Task 10); skipping --release history check"
+fi
+
 step "cargo deny"; cargo deny check
 
-# Later tasks append their checks here (spec headings, ProVerif models, fuzz smoke).
 for extra in scripts/check-spec.sh scripts/check-proverif.sh; do
   if [ -f "$extra" ]; then step "$extra"; bash "$extra"; fi
 done
+
+if [ "${CI_FUZZ:-0}" = "1" ]; then
+  step "Fuzz smoke (${CI_FUZZ_SECS:-60}s per target)"
+  targets="$(cargo +nightly fuzz list)"
+  if [ -z "$targets" ]; then
+    echo "FAIL: no fuzz targets found" >&2
+    exit 1
+  fi
+  while IFS= read -r target; do
+    [ -z "$target" ] && continue
+    echo "== fuzz-smoke: $target (${CI_FUZZ_SECS:-60}s)"
+    if [ -d "fuzz/seeds/$target" ]; then
+      mkdir -p "fuzz/corpus/$target"
+      cargo +nightly fuzz run "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" -- -max_total_time="${CI_FUZZ_SECS:-60}"
+    else
+      cargo +nightly fuzz run "$target" -- -max_total_time="${CI_FUZZ_SECS:-60}"
+    fi
+  done <<< "$targets"
+else
+  step "Fuzz smoke (skipped)"
+  echo "Set CI_FUZZ=1 to run 60 s per fuzz target locally."
+fi
 
 printf '\nci-local: all checks passed\n'
