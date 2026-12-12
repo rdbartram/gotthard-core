@@ -1,0 +1,393 @@
+//! Signed roster chain and device-local delay state (spec 02).
+use crate::{check_version, labels, AccountId, CoreError, DeviceId, PROTOCOL_VERSION};
+use openmls_basic_credential::SignatureKeyPair;
+use openmls_traits::{
+    crypto::OpenMlsCrypto,
+    signatures::Signer,
+    types::{HashType, SignatureScheme},
+};
+use std::collections::{BTreeMap, BTreeSet};
+use tls_codec::{Serialize, TlsDeserialize, TlsSerialize, TlsSize};
+
+pub const RECOVERY_DELAY_SECS: u64 = 259_200;
+pub const NEW_DEVICE_COOL_OFF_SECS: u64 = 86_400;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+#[repr(u8)]
+pub enum RecoverySignerKind {
+    UserRecovery = 1,
+    TenantRecovery = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+#[repr(u8)]
+pub enum SignerKind {
+    Device = 1,
+    Recovery = 2,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub struct RecoverySigner {
+    pub kind: RecoverySignerKind,
+    pub signature_key: Vec<u8>,
+    pub threshold: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub struct RosterEntry {
+    pub device: DeviceId,
+    pub signature_key: Vec<u8>,
+    pub added_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub struct DeviceRoster {
+    pub version_tag: u16,
+    pub account: AccountId,
+    pub version: u64,
+    pub prev: [u8; 32],
+    pub devices: Vec<RosterEntry>,
+    pub recovery_signers: Vec<RecoverySigner>,
+    pub recovery_seal_key: Vec<u8>,
+    pub tenant_seal_key: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub struct SignedRoster {
+    pub roster: DeviceRoster,
+    pub signer_kind: SignerKind,
+    pub signer_key: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+fn append(out: &mut Vec<u8>, field: &impl Serialize) -> Result<(), CoreError> {
+    field.tls_serialize(out).map_err(|_| CoreError::Codec)?;
+    Ok(())
+}
+
+fn domain() -> Result<Vec<u8>, CoreError> {
+    let mut bytes = Vec::new();
+    append(&mut bytes, &labels::ROSTER.as_bytes().to_vec())?;
+    append(&mut bytes, &PROTOCOL_VERSION)?;
+    Ok(bytes)
+}
+
+impl DeviceRoster {
+    /// Sign the TBS and the claimed role and public key. Membership is
+    /// checked against the previous version by the receiving view.
+    pub fn sign(
+        self,
+        signer: &SignatureKeyPair,
+        signer_kind: SignerKind,
+    ) -> Result<SignedRoster, CoreError> {
+        if signer.signature_scheme() != SignatureScheme::ED25519 {
+            return Err(CoreError::UnsupportedSuite);
+        }
+        let mut signed = SignedRoster {
+            roster: self,
+            signer_kind,
+            signer_key: signer.to_public_vec(),
+            signature: Vec::new(),
+        };
+        signed.signature = signer
+            .sign(&signed.input()?)
+            .map_err(|_| CoreError::RosterBadSignature)?;
+        Ok(signed)
+    }
+
+    fn validate(&self) -> Result<(), CoreError> {
+        check_version(self.version_tag)?;
+        let mut ids = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        if self.devices.is_empty() {
+            return Err(CoreError::Codec);
+        }
+        for d in &self.devices {
+            if d.signature_key.len() != 32
+                || !ids.insert(d.device)
+                || !keys.insert(&d.signature_key)
+            {
+                return Err(CoreError::Codec);
+            }
+        }
+        let (mut users, mut tenants) = (0usize, 0usize);
+        for r in &self.recovery_signers {
+            if r.threshold != 1 || r.signature_key.len() != 32 || !keys.insert(&r.signature_key) {
+                return Err(CoreError::Codec);
+            }
+            match r.kind {
+                RecoverySignerKind::UserRecovery => users += 1,
+                RecoverySignerKind::TenantRecovery => tenants += 1,
+            }
+        }
+        // ML-KEM-768 public key plus X25519 in the pinned hybrid suite.
+        const SEAL_LEN: usize = 1184 + 32;
+        if users != 1
+            || tenants > 1
+            || self.recovery_seal_key.len() != SEAL_LEN
+            || self.tenant_seal_key.as_ref().map(Vec::len) != (tenants == 1).then_some(SEAL_LEN)
+        {
+            return Err(CoreError::Codec);
+        }
+        Ok(())
+    }
+
+    fn has_key(&self, key: &[u8]) -> bool {
+        self.devices.iter().any(|d| d.signature_key == key)
+    }
+}
+
+impl SignedRoster {
+    fn input(&self) -> Result<Vec<u8>, CoreError> {
+        let mut bytes = domain()?;
+        append(&mut bytes, &self.roster)?;
+        append(&mut bytes, &self.signer_kind)?;
+        append(&mut bytes, &self.signer_key)?;
+        Ok(bytes)
+    }
+    /// Domain-separated hash of the entire signed encoding, including the signature.
+    pub fn hash(&self, crypto: &impl OpenMlsCrypto) -> Result<[u8; 32], CoreError> {
+        let mut bytes = domain()?;
+        append(&mut bytes, self)?;
+        crypto
+            .hash(HashType::Sha2_256, &bytes)
+            .map_err(|_| CoreError::Mls("roster hash failed".into()))?
+            .try_into()
+            .map_err(|_| CoreError::Codec)
+    }
+
+    fn verify(
+        &self,
+        authority: &DeviceRoster,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<(), CoreError> {
+        self.roster.validate()?;
+        let permitted = match self.signer_kind {
+            SignerKind::Device => authority.has_key(&self.signer_key),
+            SignerKind::Recovery => authority
+                .recovery_signers
+                .iter()
+                .any(|r| r.signature_key == self.signer_key),
+        };
+        if !permitted {
+            return Err(CoreError::RosterUnauthorisedSigner);
+        }
+        if self.signature.len() != 64 {
+            return Err(CoreError::RosterBadSignature);
+        }
+        crypto
+            .verify_signature(
+                SignatureScheme::ED25519,
+                &self.input()?,
+                &self.signer_key,
+                &self.signature,
+            )
+            .map_err(|_| CoreError::RosterBadSignature)
+    }
+
+    fn verify_child(&self, parent: &Self, crypto: &impl OpenMlsCrypto) -> Result<(), CoreError> {
+        if parent.roster.version.checked_add(1) != Some(self.roster.version) {
+            return Err(CoreError::RosterChainMissing);
+        }
+        if self.roster.account != parent.roster.account
+            || self.roster.prev != parent.hash(crypto)?
+        {
+            return Err(CoreError::RosterFork);
+        }
+        self.verify(&parent.roster, crypto)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RosterChange {
+    Applied,
+    PendingRecovery { effective_at: u64 },
+    RecoveryCancelled,
+}
+
+struct Pending {
+    signed: SignedRoster,
+    first_seen: u64,
+    effective_at: u64,
+}
+
+/// Local verification state. Times are trusted local seconds, never server timestamps.
+pub struct RosterView {
+    current: SignedRoster,
+    history: Vec<SignedRoster>,
+    // Track the original observation for each uninterrupted device/key pair.
+    starts: BTreeMap<DeviceId, (Vec<u8>, u64)>,
+    pending: Option<Pending>,
+}
+
+impl RosterView {
+    /// The caller authenticates the genesis anchor out of band (Q2.10).
+    /// With no clock argument, first observation is the first timed operation.
+    pub fn genesis(first: SignedRoster, crypto: &impl OpenMlsCrypto) -> Result<Self, CoreError> {
+        if first.roster.version != 0 {
+            return Err(CoreError::RosterChainMissing);
+        }
+        if first.roster.prev != [0; 32] {
+            return Err(CoreError::RosterFork);
+        }
+        if first.signer_kind != SignerKind::Device {
+            return Err(CoreError::RosterUnauthorisedSigner);
+        }
+        first.verify(&first.roster, crypto)?;
+        Ok(Self {
+            current: first,
+            history: Vec::new(),
+            starts: BTreeMap::new(),
+            pending: None,
+        })
+    }
+
+    /// Replay consecutive effective versions from an authenticated genesis.
+    /// Decode each untrusted input with [`crate::decode_exact`] before calling.
+    /// Cold replay treats every device as newly observed at `now`. A peer
+    /// removal therefore fails safe with [`CoreError::RecoveryNotYetEffective`].
+    /// Restore real accounts from persisted local `first_seen` state instead.
+    pub fn from_chain(
+        chain: &[SignedRoster],
+        now: u64,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<Self, CoreError> {
+        let (first, rest) = chain.split_first().ok_or(CoreError::RosterChainMissing)?;
+        let mut view = Self::genesis(first.clone(), crypto)?;
+        view.effective(now);
+        for item in rest {
+            if let RosterChange::PendingRecovery { effective_at } =
+                view.apply(item.clone(), now, crypto)?
+            {
+                return Err(CoreError::RecoveryNotYetEffective { at: effective_at });
+            }
+        }
+        Ok(view)
+    }
+
+    fn observe_devices(&mut self, start: u64) {
+        let mut previous = std::mem::take(&mut self.starts);
+        for d in &self.current.roster.devices {
+            // Signed added_at is capped at first observation. Neither backdating
+            // nor a far-future claim can change this local lower bound.
+            let observed = previous
+                .remove(&d.device)
+                .filter(|(key, _)| key == &d.signature_key)
+                .unwrap_or_else(|| (d.signature_key.clone(), start));
+            self.starts.insert(d.device, observed);
+        }
+    }
+
+    fn install(&mut self, next: SignedRoster, start: u64) {
+        self.history
+            .push(std::mem::replace(&mut self.current, next));
+        self.observe_devices(start);
+    }
+
+    pub fn effective(&mut self, now: u64) -> &DeviceRoster {
+        if self.starts.is_empty() {
+            self.observe_devices(now);
+        }
+        if let Some(p) = self.pending.take_if(|p| now >= p.effective_at) {
+            // Q2.14 starts a recovered device's full cool-off at activation.
+            let start = if p.signed.signer_kind == SignerKind::Recovery {
+                p.effective_at
+            } else {
+                p.first_seen
+            };
+            self.install(p.signed, start);
+        }
+        &self.current.roster
+    }
+
+    pub fn contains_key(&mut self, key: &[u8], now: u64) -> bool {
+        self.effective(now).has_key(key)
+    }
+
+    pub fn pending(&self) -> Option<(&SignedRoster, u64)> {
+        self.pending.as_ref().map(|p| (&p.signed, p.effective_at))
+    }
+
+    pub fn in_cool_off(&mut self, device: DeviceId, now: u64) -> bool {
+        self.effective(now);
+        self.starts
+            .get(&device)
+            .is_some_and(|(_, start)| now.saturating_sub(*start) < NEW_DEVICE_COOL_OFF_SECS)
+    }
+
+    fn sensitive(&self, next: &SignedRoster, now: u64) -> bool {
+        let old = &self.current.roster;
+        let new = &next.roster;
+        if new.recovery_signers != old.recovery_signers
+            || new.recovery_seal_key != old.recovery_seal_key
+            || new.tenant_seal_key != old.tenant_seal_key
+        {
+            return true;
+        }
+        // A just-added key cannot stand in for an established peer. A pure
+        // addition or unchanged roster must still be usable as a veto.
+        let mut removed = false;
+        for (id, (key, start)) in &self.starts {
+            if key == &next.signer_key {
+                continue;
+            }
+            let retained = new
+                .devices
+                .iter()
+                .any(|d| d.device == *id && d.signature_key == *key);
+            if retained && now.saturating_sub(*start) >= NEW_DEVICE_COOL_OFF_SECS {
+                return false;
+            }
+            removed |= !retained;
+        }
+        removed
+    }
+
+    /// Decode network inputs with [`crate::decode_exact`] first. A RosterFork
+    /// signals the caller to alert the user. Never switch branches on conflict.
+    pub fn apply(
+        &mut self,
+        next: SignedRoster,
+        now: u64,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<RosterChange, CoreError> {
+        self.effective(now);
+        let have = self.current.roster.version;
+        let got = next.roster.version;
+        if got < have || next == self.current {
+            return Err(CoreError::RosterRollback { have, got });
+        }
+        if got == have {
+            return Err(CoreError::RosterFork);
+        }
+        next.verify_child(&self.current, crypto)?;
+        let delayed = next.signer_kind == SignerKind::Recovery || self.sensitive(&next, now);
+        if let Some(p) = &self.pending {
+            // Equality includes the entire signed proposal, including the signature.
+            if p.signed == next {
+                return Ok(RosterChange::PendingRecovery {
+                    effective_at: p.effective_at,
+                });
+            }
+            if delayed || p.signed.signer_key == next.signer_key {
+                return Err(CoreError::RosterFork);
+            }
+            self.pending = None;
+            self.install(next, now);
+            return Ok(RosterChange::RecoveryCancelled);
+        }
+        if delayed {
+            let effective_at = now
+                .checked_add(RECOVERY_DELAY_SECS)
+                .ok_or_else(|| CoreError::Mls("roster delay timestamp overflow".into()))?;
+            self.pending = Some(Pending {
+                signed: next,
+                first_seen: now,
+                effective_at,
+            });
+            return Ok(RosterChange::PendingRecovery { effective_at });
+        }
+        self.install(next, now);
+        Ok(RosterChange::Applied)
+    }
+}
