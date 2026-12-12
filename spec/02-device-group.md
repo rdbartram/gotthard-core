@@ -83,17 +83,21 @@ Each device keeps the chain of effective versions it has accepted; a version tha
 
 The printed recovery code is the offline recovery key. It never stays on a device after setup.
 
-This is a proposal (Q2.3). It is provider-only.
+This construction is provider-only (Q2.3).
 
 1. **Generate.** At setup, the first device calls the provider's `signature_key_gen(ED25519)`, which returns `(sk, pk)` with a 32-byte secret key `sk`.
-2. **Checksum** for typing errors: `c = HKDF-Expand(sk, "gotthard/v1/recovery-code", 4)`. (The briefs fix the label, not this derivation.) The printed code is `encode(sk ‖ c)`; the encoding is Q2.7. A code whose checksum does not match is rejected before any use.
-3. **Binding the code to its public key.** `pk` is the `user_recovery` signer in roster version 0. The roster is signed and names `account_id`, so the code acts only for the account whose roster lists its `pk`. If G0 adopts Q2.1(A), the code is also bound to its HPKE public key: `ikm = HKDF-Expand(sk, "gotthard/v1/recovery-bind" ‖ account_id, 32)`, then `derive_hpke_keypair(suite HPKE config, ikm)`. That is the use of the `recovery-bind` label. Without Q2.1(A), the label is unused.
-4. The first device lists `pk` in roster version 0, shows the code once (to print or store in a password manager), and deletes `sk`.
+2. **Format and checksum.** The raw payload is 35 bytes: format version `0x01` (1 byte), the 32-byte key `sk`, and a 2-byte typing-error checksum `c = SHA-256("gotthard/v1/recovery-code" ‖ version ‖ sk)[0..2]`, computed through `OpenMlsCrypto::hash`. The 35 bytes (280 bits) are encoded as 56 Crockford base32 characters (`0-9A-HJKMNP-TV-Z`, no padding) and printed as `GR1-` followed by 14 groups of 4 separated by `-`. Parsing ignores case, ASCII whitespace and hyphens, maps `O` to `0` and `I`/`L` to `1`, verifies `c` first (rejecting typing errors as a checksum error before any use), and then requires version `0x01`.
+3. **Binding and Q2.1(A) seal keypair.** `pk` is listed as the `user_recovery` signer in roster version 0. Per G0 decision 1 (Q2.1(A)), the recovery code also derives an HPKE seal keypair bound to `account_id`:
+   - `info = TLS(label "gotthard/v1/recovery-bind" as opaque<V>, uint16 version = PROTOCOL_VERSION, account_id)` (encoding per [00-overview.md](00-overview.md) §5);
+   - `okm = HKDF-Expand(sk, info, 32)` via `OpenMlsCrypto::hkdf_expand`;
+   - `(seal_sk, seal_pk) = derive_hpke_keypair(suite HPKE config, okm)` via `OpenMlsCrypto::derive_hpke_keypair`.
+   `seal_pk` is listed in the roster so devices can `hpke_seal` the account group's latest `H_acct` and GroupInfo to it.
+4. The first device lists `pk` (and `seal_pk`) in roster version 0, shows the `GR1-` code once (to print or store in a password manager), and deletes `sk`.
 5. **Using it.** On a new device the user enters the code. The device:
-   1. decodes it and checks `c`;
+   1. parses the `GR1-` string, checks `c`, and requires version `0x01`;
    2. fetches the account's latest effective roster (via akd from the next plan);
-   3. signs a test message with the provider's `sign(ED25519, data, sk)` and verifies it with `verify_signature` against the roster's `user_recovery` key, which confirms the code belongs to this account;
-   4. signs roster `n+1`, which lists the new device and typically drops the lost ones.
+   3. binds the code by signing `"gotthard/v1/recovery-bind"` with the provider's `sign(ED25519, data, sk)` and verifying the signature with `verify_signature(ED25519, ...)` against the roster's `user_recovery` public key; only after verification succeeds does it construct the `SignatureKeyPair`;
+   4. signs roster `n+1`, which lists the new device and typically drops the lost ones, and derives `(seal_sk, seal_pk)` via `seal_keypair` to open the account archive.
 
 ### Account archive entries
 
