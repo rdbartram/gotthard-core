@@ -13,7 +13,14 @@ fuzz_target!(|data: &[u8]| {
         let printable = code
             .to_printable(crypto)
             .expect("parsed RecoveryCode must format cleanly");
-        let _ = RecoveryCode::parse(&printable, crypto)
+        let reparsed = RecoveryCode::parse(&printable, crypto)
             .expect("reformatted RecoveryCode must parse cleanly");
+        let reprintable = reparsed
+            .to_printable(crypto)
+            .expect("reparsed RecoveryCode must format cleanly");
+        assert_eq!(
+            &*reprintable, &*printable,
+            "RecoveryCode canonical form must be a fixed point"
+        );
     }
 });

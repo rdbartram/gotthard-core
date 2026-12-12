@@ -1075,7 +1075,6 @@ checksum = "6e02f1e37c90b7e3bbc99980de74d43c7e4c926069ab6265c66237d9b1e90fa8"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.2",
- "hybrid-array",
 ]
 
 [[package]]
@@ -1408,13 +1407,11 @@ dependencies = [
 
 [[package]]
 name = "ml-kem"
-version = "0.3.8"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9925a4d0a6f32ee14147ecbc92a268e7caf4d763225c7c71241d2bae0ac61d4c"
+checksum = "db23cb70644d33429056b818d723b97a1c4f830086d8240a6650c6e87331f7f1"
 dependencies = [
- "cpufeatures 0.3.2",
  "hybrid-array",
- "keccak",
  "kem",
  "module-lattice",
  "rand_core 0.10.1",
@@ -1424,9 +1421,9 @@ dependencies = [
 
 [[package]]
 name = "module-lattice"
-version = "0.2.7"
+version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c396ab437b035a3a853cb605424c527a62400ce0388cdd6391c2167b3e1e54b4"
+checksum = "fd2d44726fa99101900dbaee1ee3821fecffe3eac435ac75ffa18be3a538e8aa"
 dependencies = [
  "ctutils",
  "hybrid-array",

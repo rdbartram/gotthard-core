@@ -22,11 +22,20 @@ fuzz_target!(|data: &[u8]| {
         let _ = signed.hash(crypto);
 
         if RosterView::genesis(signed.clone(), crypto).is_ok() {
-            // Independently verify that genesis only succeeds when the Ed25519 signature verifies.
+            // Independently verify that genesis only succeeds when the signer is authorised
+            // and the Ed25519 signature verifies.
             assert_eq!(signed.roster.version, 0);
             assert_eq!(signed.roster.prev, [0u8; 32]);
             assert_eq!(signed.signer_kind, SignerKind::Device);
             assert_eq!(signed.signature.len(), 64);
+            assert!(
+                signed
+                    .roster
+                    .devices
+                    .iter()
+                    .any(|d| d.signature_key == signed.signer_key),
+                "RosterView::genesis returned Ok for an unauthorised signer_key"
+            );
 
             let mut msg = Vec::new();
             labels::ROSTER
