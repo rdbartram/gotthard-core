@@ -7,6 +7,8 @@
    key (a malicious admin is out of scope by design) nor any device key.
 
    Abstractions (in addition to device_group.pv's, which apply unchanged):
+   - Any number of accepting devices per account (replicated Acceptor); the
+     injective form of goal 2 is false for the same reason as in device_group.pv.
    - Tenants are replicated; each tenant has one recovery key skT, held only by
      its admin device (process Admin), and any number of accounts. Each
      account's genesis roster lists D1 and the tenant key as recovery signer
@@ -56,11 +58,15 @@ event Cancelled(bitstring, pkey).
 event DeviceAcceptedViaTenant(bitstring, pkey).
 event DeviceAccepted(bitstring, pkey).
 
-(* Goal 2: the correspondence of device_group.pv with the tenant recovery signer. *)
+(* Goal 2: the correspondence of device_group.pv with the tenant recovery signer,
+   non-injective (spec form with d', then the stronger same-d form). *)
 query a: bitstring, d: pkey, d2: pkey;
-  inj-event(DeviceAccepted(a, d)) ==> inj-event(SignedByDevice(a, d2)) || (inj-event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))).
+  event(DeviceAccepted(a, d)) ==> event(SignedByDevice(a, d2)) || (event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))).
 query a: bitstring, d: pkey;
-  inj-event(DeviceAccepted(a, d)) ==> inj-event(SignedByDevice(a, d)) || (inj-event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))).
+  event(DeviceAccepted(a, d)) ==> event(SignedByDevice(a, d)) || (event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))).
+(* Finding: the spec's INJECTIVE form is false, as in device_group.pv: every device of
+   the person accepts the same tenant-signed roster. Kept as a negative control. *)
+query a: bitstring, d: pkey, d2: pkey; inj-event(DeviceAccepted(a, d)) ==> inj-event(SignedByDevice(a, d2)) || (inj-event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))). (* sanity *)
 (* Goal 3, weak form of Q3.4, scoped to the tenant path. *)
 query a: bitstring, d: pkey;
   event(DeviceAcceptedViaTenant(a, d)) ==> event(LoggedToTenant(a, d)) && event(NotifiedUser(a, d)).
@@ -106,7 +112,7 @@ let Admin(a: bitstring, skT: skey, h0: bitstring, inperson: channel) =
   out(c, (tbs, kind_recovery, pk(skT), roster_sig(skT, tbs, kind_recovery))).
 
 let Acceptor(a: bitstring, pkD1: pkey, pkT: pkey, h0: bitstring) =
-  in(c, (tbs: bitstring, kind: bitstring, signer: pkey, sig: bitstring)) [precise];
+  in(c, (tbs: bitstring, kind: bitstring, signer: pkey, sig: bitstring));
   let (=PROTOCOL_VERSION, =a, v: nat, =h0, d: pkey, recs: bitstring) = tbs in
   if v = 1 then
   if verify(sig, signer, (label_roster, tbs, kind, signer)) then
@@ -139,7 +145,7 @@ let Account(skT: skey) =
   ( DeviceSigns(a, skD1, pk(skT), h0)
   | NewDevice(a, inperson)
   | Admin(a, skT, h0, inperson)
-  | Acceptor(a, pk(skD1), pk(skT), h0) ).
+  | ! Acceptor(a, pk(skD1), pk(skT), h0) ).
 
 let Tenant =
   new skT: skey;

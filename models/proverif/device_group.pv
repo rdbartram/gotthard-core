@@ -13,11 +13,12 @@
      one version 1 that adds a new device, and the recovery-code holder signs one
      version 1 that adds a different new device. The device list of version 1
      is abstracted to the added device d; dropped devices are not modelled.
-   - One accepting device per account (process Acceptor), which accepts exactly
-     one version 1. Injectivity is therefore per accepting device: one signed
-     roster is legitimately accepted by every device of the person, so with
-     several acceptors per account an injective query naming only (a, d) is
-     false by construction (see the report).
+   - Any number of accepting devices per account (replicated Acceptor); each
+     accepts one version 1. Every device of the person legitimately accepts the
+     same signed roster, so the spec's injective query is false (kept as a
+     negative control) and the correspondence is proved in its non-injective
+     form. Replay to one device is stopped by its version and prev_hash chain,
+     which needs per-device state across versions and is not modelled.
    - Time: the accepting device emits DelayElapsed(a, d) itself, after its own
      wait, modelled as receiving the public token tick from the network (the
      server decides when time "passes"). DelayElapsed and NotifiedUser carry no
@@ -53,12 +54,19 @@ event RecoveryCompleted(bitstring, pkey).
 event Cancelled(bitstring, pkey).
 event DeviceAccepted(bitstring, pkey).
 
-(* The spec's query, with d' as written (any device-signed version for a). *)
+(* The spec's correspondence, with d' as written (any device-signed version for a),
+   non-injective: see the injective form below. *)
 query a: bitstring, d: pkey, d2: pkey;
-  inj-event(DeviceAccepted(a, d)) ==> inj-event(SignedByDevice(a, d2)) || (inj-event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))).
+  event(DeviceAccepted(a, d)) ==> event(SignedByDevice(a, d2)) || (event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))).
 (* Stronger: the device-signed version names the same added device d. *)
 query a: bitstring, d: pkey;
-  inj-event(DeviceAccepted(a, d)) ==> inj-event(SignedByDevice(a, d)) || (inj-event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))).
+  event(DeviceAccepted(a, d)) ==> event(SignedByDevice(a, d)) || (event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))).
+(* Finding: the spec's INJECTIVE form is false. Every device of the person accepts the
+   same signed roster, so one SignedBy event matches several DeviceAccepted events
+   (trace: the server delivers one signed roster to two accepting devices). Kept as a
+   negative control. Replay to a single device is stopped by its version and prev_hash
+   chain, which needs per-device state across versions and is not modelled here. *)
+query a: bitstring, d: pkey, d2: pkey; inj-event(DeviceAccepted(a, d)) ==> inj-event(SignedByDevice(a, d2)) || (inj-event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))). (* sanity *)
 query a: bitstring, d: pkey; event(RecoveryCompleted(a, d)). (* sanity *)
 query a: bitstring, d: pkey; event(Cancelled(a, d)). (* sanity *)
 (* Negative control: the recovery path is live, so device signatures alone do not explain every acceptance. *)
@@ -84,7 +92,7 @@ let RecoverySigns(a: bitstring, skR: skey, h0: bitstring) =
   out(c, (tbs, kind_recovery, pk(skR), roster_sig(skR, tbs, kind_recovery))).
 
 let Acceptor(a: bitstring, pkD1: pkey, pkR: pkey, h0: bitstring) =
-  in(c, (tbs: bitstring, kind: bitstring, signer: pkey, sig: bitstring)) [precise];
+  in(c, (tbs: bitstring, kind: bitstring, signer: pkey, sig: bitstring));
   let (=PROTOCOL_VERSION, =a, v: nat, =h0, d: pkey, recs: bitstring) = tbs in
   if v = 1 then
   if verify(sig, signer, (label_roster, tbs, kind, signer)) then
@@ -117,6 +125,6 @@ let Account =
   out(c, tbs0);
   ( DeviceSigns(a, skD1, pk(skR), h0)
   | RecoverySigns(a, skR, h0)
-  | Acceptor(a, pk(skD1), pk(skR), h0) ).
+  | ! Acceptor(a, pk(skD1), pk(skR), h0) ).
 
 process ! Account

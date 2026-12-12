@@ -4,13 +4,13 @@
    Attacker: owns the network and the server (every wrap is stored on and
    fetched from it; it can drop, replay, substitute and forge wraps). Per space
    kind it is also a member for some epochs:
-   - RemovalSpace (Allow): a member at epochs 0 and 1, removed by the commit
+   - AllowSpace, with a removed member (the attacker picks this or the next kind): a member at epochs 0 and 1, removed by the commit
      that creates epoch r = 2. It receives H(0) and H(1).
    - DenySpace: the person who joins at epoch j = 2 under Deny. It receives
      H(2) and H(3).
    - AllowJoinSpace (negative control): the person who joins at epoch 2 under
      Allow. It receives H(2) and H(3) and, through the chain, earlier keys.
-   - ServerOnlySpace (Allow): not a member at any epoch. Goal 4 is stated
+   - AllowSpace, server only: not a member at any epoch. Goal 4 is stated
      against the server alone and is checked here only.
    All kinds run in parallel and unboundedly often under the same attacker.
 
