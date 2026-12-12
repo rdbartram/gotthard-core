@@ -12,8 +12,9 @@ step() { printf '\n== %s\n' "$1"; }
 step "Cooldown tests"; bash scripts/test-cooldown.sh
 step "Dependency cooldown"; bash scripts/check-cooldown.sh
 
-step "Format";    cargo fmt --check
-step "Clippy";    cargo clippy --all-targets -- -D warnings
+step "Format";        cargo fmt --check
+step "Format (fuzz)"; cargo fmt --check --manifest-path fuzz/Cargo.toml
+step "Clippy";        cargo clippy --all-targets -- -D warnings
 
 step "Test (PROPTEST_CASES=${PROPTEST_CASES:-1024})"
 PROPTEST_CASES="${PROPTEST_CASES:-1024}" cargo test --workspace
@@ -27,13 +28,13 @@ fi
 
 step "cargo deny"; cargo deny check
 
-for extra in scripts/check-spec.sh scripts/check-proverif.sh; do
-  if [ -f "$extra" ]; then step "$extra"; bash "$extra"; fi
-done
+step "Spec checks";     bash scripts/check-spec.sh
+step "ProVerif models"; bash scripts/check-proverif.sh
 
 if [ "${CI_FUZZ:-0}" = "1" ]; then
-  step "Fuzz smoke (${CI_FUZZ_SECS:-60}s per target)"
-  targets="$(cargo +nightly fuzz list)"
+  FUZZ_NIGHTLY="${FUZZ_NIGHTLY:-nightly-2026-12-12}"
+  step "Fuzz smoke (${CI_FUZZ_SECS:-60}s per target, ${FUZZ_NIGHTLY})"
+  targets="$(cargo +"$FUZZ_NIGHTLY" fuzz list)"
   if [ -z "$targets" ]; then
     echo "FAIL: no fuzz targets found" >&2
     exit 1
@@ -43,11 +44,13 @@ if [ "${CI_FUZZ:-0}" = "1" ]; then
     echo "== fuzz-smoke: $target (${CI_FUZZ_SECS:-60}s)"
     if [ -d "fuzz/seeds/$target" ]; then
       mkdir -p "fuzz/corpus/$target"
-      cargo +nightly fuzz run "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" -- -max_total_time="${CI_FUZZ_SECS:-60}"
+      cargo +"$FUZZ_NIGHTLY" fuzz run "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" -- -max_total_time="${CI_FUZZ_SECS:-60}"
     else
-      cargo +nightly fuzz run "$target" -- -max_total_time="${CI_FUZZ_SECS:-60}"
+      cargo +"$FUZZ_NIGHTLY" fuzz run "$target" -- -max_total_time="${CI_FUZZ_SECS:-60}"
     fi
   done <<< "$targets"
+  step "Fuzz lockfile drift check"
+  git diff --exit-code fuzz/Cargo.lock
 else
   step "Fuzz smoke (skipped)"
   echo "Set CI_FUZZ=1 to run 60 s per fuzz target locally."
