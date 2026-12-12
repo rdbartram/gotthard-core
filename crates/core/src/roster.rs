@@ -244,7 +244,9 @@ impl RosterView {
 
     /// Replay consecutive effective versions from an authenticated genesis.
     /// Decode each untrusted input with [`crate::decode_exact`] before calling.
-    /// No local observation times can be inferred from a signed chain alone.
+    /// Cold replay treats every device as newly observed at `now`. A peer
+    /// removal therefore fails safe with [`CoreError::RecoveryNotYetEffective`].
+    /// Restore real accounts from persisted local `first_seen` state instead.
     pub fn from_chain(
         chain: &[SignedRoster],
         now: u64,
@@ -361,6 +363,12 @@ impl RosterView {
         next.verify_child(&self.current, crypto)?;
         let delayed = next.signer_kind == SignerKind::Recovery || self.sensitive(&next, now);
         if let Some(p) = &self.pending {
+            // Equality includes the entire signed proposal, including the signature.
+            if p.signed == next {
+                return Ok(RosterChange::PendingRecovery {
+                    effective_at: p.effective_at,
+                });
+            }
             if delayed || p.signed.signer_key == next.signer_key {
                 return Err(CoreError::RosterFork);
             }

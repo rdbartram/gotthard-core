@@ -288,7 +288,12 @@ fn tenant_recovery_requires_seal_and_observes_delay() {
             effective_at: T + 259200
         })
     );
-    assert!(v.apply(signed, T + 100, f.p.crypto()).is_err());
+    assert_eq!(
+        v.apply(signed, T + 100, f.p.crypto()),
+        Ok(RosterChange::PendingRecovery {
+            effective_at: T + RECOVERY_DELAY_SECS
+        })
+    );
     assert_eq!(v.pending().unwrap().1, T + 259200);
 }
 
@@ -650,4 +655,42 @@ fn deadline_wins_over_late_cancellation() {
     );
     assert_eq!(v.effective(end), &pending.roster);
     assert!(v.pending().is_none());
+}
+
+#[test]
+fn exact_pending_replay_preserves_original_deadline() {
+    let f = Setup::new();
+    let effective_at = T + RECOVERY_DELAY_SECS;
+    for proposal in [f.recovery(), f.sensitive()] {
+        let mut v = f.view();
+        let bytes = proposal.tls_serialize_detached().unwrap();
+        for now in [T, T + 1, effective_at - 1] {
+            let replay = decode_exact::<SignedRoster>(&bytes).unwrap();
+            assert_eq!(
+                v.apply(replay, now, f.p.crypto()),
+                Ok(RosterChange::PendingRecovery { effective_at })
+            );
+            assert_eq!(v.pending(), Some((&proposal, effective_at)));
+        }
+        assert_eq!(
+            v.apply(proposal.clone(), effective_at, f.p.crypto()),
+            Err(CoreError::RosterRollback { have: 1, got: 1 })
+        );
+        assert_eq!(v.effective(effective_at), &proposal.roster);
+        assert!(v.pending().is_none());
+    }
+}
+
+#[test]
+fn cold_chain_cannot_establish_peer_maturity_for_removal() {
+    let f = Setup::new();
+    let one = device(f.add(), &f.a);
+    let mut removal = successor(&f, &one);
+    removal.devices.retain(|d| d.device != f.b.id);
+    let two = device(removal, &f.a);
+    let now = T + NEW_DEVICE_COOL_OFF_SECS;
+    assert!(matches!(
+        RosterView::from_chain(&[f.g.clone(), one, two], now, f.p.crypto()),
+        Err(CoreError::RecoveryNotYetEffective { at }) if at == now + RECOVERY_DELAY_SECS
+    ));
 }

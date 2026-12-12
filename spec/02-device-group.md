@@ -94,14 +94,15 @@ A device update is **sensitive** if it changes recovery signers, changes either 
 |---|---|---|
 | None | Current device, ordinary update | Append immediately and return `Applied`. |
 | None | Listed recovery signer or current device making a sensitive change | Record the proposal and its local deadline, notify the user and return `PendingRecovery`. Reject deadline overflow with `Mls` and leave state unchanged. |
-| Either kind | Any recovery signature or sensitive device change, including a replay | Return `RosterFork`. Keep the first proposal and its original deadline. |
+| Either kind | Byte-identical replay of the pending signed proposal | Return `PendingRecovery` with the original `effective_at`. Leave `first_seen` unchanged. |
+| Either kind | A different recovery-signed proposal or sensitive device change | Return `RosterFork`. Keep the first proposal and its original deadline. |
 | Sensitive device change | Ordinary update by the same device | Return `RosterFork`. Keep the first proposal cancellable. |
 | Recovery | Ordinary update by any current device | Discard the pending proposal, append the cancellation immediately and return `RecoveryCancelled`. |
 | Sensitive device change | Ordinary update by a different current device | Discard the pending proposal, append the cancellation immediately and return `RecoveryCancelled`. |
 
 On `RosterFork`, alert the user. Never store the competing proposal, demote the tip, or accept a successor through a rejected branch. To make a sensitive change while another proposal is pending, first cancel with an ordinary update, then sign a new successor.
 
-`from_chain` replays only consecutive effective versions starting at genesis. Missing genesis gives `RosterChainMissing`. A signed history cannot establish elapsed local time. A step requiring a fresh delay gives `RecoveryNotYetEffective` instead of accepting a pending entry or a successor through it. The persistence task must save and restore the authenticated effective tip, pending proposal and local first-seen times for proposals and device memberships. Cold replay without that local state starts new observation times.
+`from_chain` replays only consecutive effective versions starting at genesis. Missing genesis gives `RosterChainMissing`. A signed history cannot establish elapsed local time. A step requiring a fresh delay gives `RecoveryNotYetEffective` instead of accepting a pending entry or a successor through it. The persistence task must save and restore the authenticated effective tip, pending proposal and local first-seen times for proposals and device memberships. Cold replay treats every device as newly observed at `now`. No peer has completed cool-off, so a history containing a peer removal fails safe with `RecoveryNotYetEffective`. To restore a real account, use persisted local `first_seen` state instead of `from_chain`.
 
 ### Recovery code
 
@@ -168,6 +169,7 @@ For `NEW_DEVICE_COOL_OFF_SECS` (24 h) after a device is added to the roster, the
 
 - **Notification against a withholding server.** The server can hide a pending recovery from the person's devices, so nothing cancels it (Q2.2). This stub relies on key transparency (akd, next S0 plan) for the person's devices to see every roster version.
 - **A stolen, unlocked device.** It is a device of the current roster and can sign updates that take effect at once, including cancelling recoveries (Q2.4).
+- **An attacker who waits out cool-off.** A stolen device can add an attacker-controlled device, wait until its 24-hour cool-off ends and then remove the last legitimate device immediately. The new-device notification gives the user those 24 hours to spot the addition and act.
 - **A stolen recovery code with no device left to cancel.** After the delay, the thief controls the account.
 - **Time.** The delay uses the device's clock; a device whose clock is moved forward shortens its own delay.
 - **Key transparency itself** (the next S0 plan) and the akd encoding of the roster.
