@@ -1,0 +1,8 @@
+[package]
+name = "gotthard-testkit"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.91.0"
+license = "Apache-2.0"
+description = "Test harness for gotthard-core"
+publish = false
