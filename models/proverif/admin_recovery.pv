@@ -1,0 +1,149 @@
+(* Construction 03: admin-assisted recovery.
+   Spec: spec/03-admin-assisted-recovery.md, section "Model".
+
+   Attacker: owns the network and the server, as in device_group.pv. It relays
+   (or replaces) the pairing message from the new device D' to the admin device,
+   every signed roster and every log entry. It does not hold the tenant recovery
+   key (a malicious admin is out of scope by design) nor any device key.
+
+   Abstractions (in addition to device_group.pv's, which apply unchanged):
+   - Tenants are replicated; each tenant has one recovery key skT, held only by
+     its admin device (process Admin), and any number of accounts. Each
+     account's genesis roster lists D1 and the tenant key as recovery signer
+     (it entered through a device-signed update, Q3 construction; genesis
+     trusted). The user recovery code path is modelled in device_group.pv.
+   - Pairing (Q3.1 option A): the admin device shows (p, request_id) in person,
+     modelled as a private channel per recovery. D' sends
+     AEAD(K_pair, pk_D') through the server; HKDF and AEAD are ideal.
+   - The tenant change log is encrypted to admins and can be dropped by the
+     server (Q3.4). LoggedToTenant(a, d) is emitted by the honest admin device
+     when it writes the entry, before it signs. NotifiedUser(a, d) is emitted by
+     the accepting device when it first sees the tenant-signed version. These
+     are the weak meanings of Q3.4; NotifiedUser carries no proof weight.
+   - The logged/notified query is scoped to the tenant path through the event
+     DeviceAcceptedViaTenant(a, d): the unscoped query is false on the
+     device-signed branch (negative control below). *)
+
+free c: channel.
+
+type key.
+type skey.
+type pkey.
+
+const PROTOCOL_VERSION: bitstring.
+const label_roster: bitstring.
+const label_pairing_code: bitstring.
+const zero_hash: bitstring.
+const kind_device: bitstring.
+const kind_recovery: bitstring.
+const tick: bitstring.
+
+fun pk(skey): pkey.
+fun sign(skey, bitstring): bitstring.
+reduc forall sk: skey, m: bitstring; verify(sign(sk, m), pk(sk), m) = true.
+fun hash(bitstring): bitstring.
+fun hkdf(bitstring, bitstring): key.
+fun aead(key, bitstring, pkey): bitstring.
+reduc forall k: key, ad: bitstring, m: pkey; aead_open(k, ad, aead(k, ad, m)) = m.
+
+event SignedByDevice(bitstring, pkey).
+event SignedByRecovery(bitstring, pkey).
+event PairingSent(bitstring, pkey).
+event LoggedToTenant(bitstring, pkey).
+event NotifiedUser(bitstring, pkey).
+event DelayElapsed(bitstring, pkey).
+event Cancelled(bitstring, pkey).
+event DeviceAcceptedViaTenant(bitstring, pkey).
+event DeviceAccepted(bitstring, pkey).
+
+(* Goal 2: the correspondence of device_group.pv with the tenant recovery signer. *)
+query a: bitstring, d: pkey, d2: pkey;
+  inj-event(DeviceAccepted(a, d)) ==> inj-event(SignedByDevice(a, d2)) || (inj-event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))).
+query a: bitstring, d: pkey;
+  inj-event(DeviceAccepted(a, d)) ==> inj-event(SignedByDevice(a, d)) || (inj-event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))).
+(* Goal 3, weak form of Q3.4, scoped to the tenant path. *)
+query a: bitstring, d: pkey;
+  event(DeviceAcceptedViaTenant(a, d)) ==> event(LoggedToTenant(a, d)) && event(NotifiedUser(a, d)).
+(* Goal 4: the admin device signs only a key that D' sent in the pairing. *)
+query a: bitstring, d: pkey; event(SignedByRecovery(a, d)) ==> event(PairingSent(a, d)).
+query attacker(new p).
+query a: bitstring, d: pkey; event(DeviceAcceptedViaTenant(a, d)). (* sanity *)
+query a: bitstring, d: pkey; event(Cancelled(a, d)). (* sanity *)
+(* Negative control: unscoped, the logged/notified query is false (device-signed branch). *)
+query a: bitstring, d: pkey; event(DeviceAccepted(a, d)) ==> event(LoggedToTenant(a, d)) && event(NotifiedUser(a, d)). (* sanity *)
+
+letfun roster_sig(sk: skey, tbs: bitstring, kind: bitstring) =
+  sign(sk, (label_roster, tbs, kind, pk(sk))).
+
+let DeviceSigns(a: bitstring, skD1: skey, pkT: pkey, h0: bitstring) =
+  new skNew: skey;
+  let d = pk(skNew) in
+  let tbs = (PROTOCOL_VERSION, a, 1, h0, d, pkT) in
+  event SignedByDevice(a, d);
+  out(c, (tbs, kind_device, pk(skD1), roster_sig(skD1, tbs, kind_device))).
+
+(* The person's new device D'. *)
+let NewDevice(a: bitstring, inperson: channel) =
+  in(inperson, (p: bitstring, request_id: bitstring));
+  new skNew: skey;
+  let d = pk(skNew) in
+  let k_pair = hkdf(p, (label_pairing_code, PROTOCOL_VERSION, a, request_id)) in
+  event PairingSent(a, d);
+  out(c, (request_id, aead(k_pair, (PROTOCOL_VERSION, a, request_id), d))).
+
+(* The admin device holding the tenant recovery key. *)
+let Admin(a: bitstring, skT: skey, h0: bitstring, inperson: channel) =
+  new request_id: bitstring;
+  new p: bitstring;
+  out(inperson, (p, request_id));
+  in(c, (=request_id, msg: bitstring));
+  let k_pair = hkdf(p, (label_pairing_code, PROTOCOL_VERSION, a, request_id)) in
+  let d = aead_open(k_pair, (PROTOCOL_VERSION, a, request_id), msg) in
+  let tbs = (PROTOCOL_VERSION, a, 1, h0, d, pk(skT)) in
+  event LoggedToTenant(a, d);
+  out(c, hash((tbs, request_id)));            (* the change-log entry, as the server sees it *)
+  event SignedByRecovery(a, d);
+  out(c, (tbs, kind_recovery, pk(skT), roster_sig(skT, tbs, kind_recovery))).
+
+let Acceptor(a: bitstring, pkD1: pkey, pkT: pkey, h0: bitstring) =
+  in(c, (tbs: bitstring, kind: bitstring, signer: pkey, sig: bitstring)) [precise];
+  let (=PROTOCOL_VERSION, =a, v: nat, =h0, d: pkey, recs: bitstring) = tbs in
+  if v = 1 then
+  if verify(sig, signer, (label_roster, tbs, kind, signer)) then
+  if kind = kind_device && signer = pkD1 then
+    event DeviceAccepted(a, d)
+  else if kind = kind_recovery && signer = pkT then (
+    event NotifiedUser(a, d);
+    in(c, next: bitstring);
+    if next = tick then (
+      event DelayElapsed(a, d);
+      event DeviceAcceptedViaTenant(a, d);
+      event DeviceAccepted(a, d)
+    ) else (
+      let (tbs2: bitstring, =kind_device, =pkD1, sig2: bitstring) = next in
+      let (=PROTOCOL_VERSION, =a, v2: nat, =h0, d2: pkey, recs2: bitstring) = tbs2 in
+      if v2 = 1 then
+      if verify(sig2, pkD1, (label_roster, tbs2, kind_device, pkD1)) then
+      event Cancelled(a, d);
+      event DeviceAccepted(a, d2)
+    )
+  ).
+
+let Account(skT: skey) =
+  new a: bitstring;
+  new skD1: skey;
+  new inperson: channel;
+  let tbs0 = (PROTOCOL_VERSION, a, 0, zero_hash, pk(skD1), pk(skT)) in
+  let h0 = hash(tbs0) in
+  out(c, tbs0);
+  ( DeviceSigns(a, skD1, pk(skT), h0)
+  | NewDevice(a, inperson)
+  | Admin(a, skT, h0, inperson)
+  | Acceptor(a, pk(skD1), pk(skT), h0) ).
+
+let Tenant =
+  new skT: skey;
+  out(c, pk(skT));
+  ! Account(skT).
+
+process ! Tenant

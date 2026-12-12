@@ -1,0 +1,122 @@
+(* Construction 02: the per-person device roster and the recovery code.
+   Spec: spec/02-device-group.md, section "Model".
+
+   Attacker: owns the network and the server. It delivers, drops, replays and
+   reorders every signed roster, between accounts too, and signs with any key of
+   its own. It does not hold a device key or the recovery code (a stolen device
+   or code is a non-goal of 02).
+
+   Abstractions:
+   - Signatures and the hash are ideal. Version 0 (genesis) is trusted (Q2.10):
+     the accepting device starts from it.
+   - One step n = 0 -> n + 1 = 1. In each account the honest device D1 signs
+     one version 1 that adds a new device, and the recovery-code holder signs one
+     version 1 that adds a different new device. The device list of version 1
+     is abstracted to the added device d; dropped devices are not modelled.
+   - One accepting device per account (process Acceptor), which accepts exactly
+     one version 1. Injectivity is therefore per accepting device: one signed
+     roster is legitimately accepted by every device of the person, so with
+     several acceptors per account an injective query naming only (a, d) is
+     false by construction (see the report).
+   - Time: the accepting device emits DelayElapsed(a, d) itself, after its own
+     wait, modelled as receiving the public token tick from the network (the
+     server decides when time "passes"). DelayElapsed and NotifiedUser carry no
+     proof weight; the query's content is that a recovery-signed acceptance
+     needs a genuine signature by the account's recovery code.
+   - Cancel: a device-signed version 1 seen while the recovery is pending
+     cancels it and is accepted instead. A server that withholds the cancel is
+     a non-goal (Q2.2); real time, clock attacks and cancellation races are not
+     modelled (spec). *)
+
+free c: channel.
+
+type skey.
+type pkey.
+
+const PROTOCOL_VERSION: bitstring.
+const label_roster: bitstring.
+const zero_hash: bitstring.
+const kind_device: bitstring.
+const kind_recovery: bitstring.
+const tick: bitstring.
+
+fun pk(skey): pkey.
+fun sign(skey, bitstring): bitstring.
+reduc forall sk: skey, m: bitstring; verify(sign(sk, m), pk(sk), m) = true.
+fun hash(bitstring): bitstring.
+
+event SignedByDevice(bitstring, pkey).
+event SignedByRecovery(bitstring, pkey).
+event NotifiedUser(bitstring, pkey).
+event DelayElapsed(bitstring, pkey).
+event RecoveryCompleted(bitstring, pkey).
+event Cancelled(bitstring, pkey).
+event DeviceAccepted(bitstring, pkey).
+
+(* The spec's query, with d' as written (any device-signed version for a). *)
+query a: bitstring, d: pkey, d2: pkey;
+  inj-event(DeviceAccepted(a, d)) ==> inj-event(SignedByDevice(a, d2)) || (inj-event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))).
+(* Stronger: the device-signed version names the same added device d. *)
+query a: bitstring, d: pkey;
+  inj-event(DeviceAccepted(a, d)) ==> inj-event(SignedByDevice(a, d)) || (inj-event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))).
+query a: bitstring, d: pkey; event(RecoveryCompleted(a, d)). (* sanity *)
+query a: bitstring, d: pkey; event(Cancelled(a, d)). (* sanity *)
+(* Negative control: the recovery path is live, so device signatures alone do not explain every acceptance. *)
+query a: bitstring, d: pkey; event(DeviceAccepted(a, d)) ==> event(SignedByDevice(a, d)). (* sanity *)
+
+letfun roster_sig(sk: skey, tbs: bitstring, kind: bitstring) =
+  sign(sk, (label_roster, tbs, kind, pk(sk))).
+
+(* The honest device D1 signs version 1 adding a new device. *)
+let DeviceSigns(a: bitstring, skD1: skey, pkR: pkey, h0: bitstring) =
+  new skNew: skey;
+  let d = pk(skNew) in
+  let tbs = (PROTOCOL_VERSION, a, 1, h0, d, pkR) in
+  event SignedByDevice(a, d);
+  out(c, (tbs, kind_device, pk(skD1), roster_sig(skD1, tbs, kind_device))).
+
+(* A new device, with the recovery code entered, signs version 1 adding itself. *)
+let RecoverySigns(a: bitstring, skR: skey, h0: bitstring) =
+  new skNew: skey;
+  let d = pk(skNew) in
+  let tbs = (PROTOCOL_VERSION, a, 1, h0, d, pk(skR)) in
+  event SignedByRecovery(a, d);
+  out(c, (tbs, kind_recovery, pk(skR), roster_sig(skR, tbs, kind_recovery))).
+
+let Acceptor(a: bitstring, pkD1: pkey, pkR: pkey, h0: bitstring) =
+  in(c, (tbs: bitstring, kind: bitstring, signer: pkey, sig: bitstring)) [precise];
+  let (=PROTOCOL_VERSION, =a, v: nat, =h0, d: pkey, recs: bitstring) = tbs in
+  if v = 1 then
+  if verify(sig, signer, (label_roster, tbs, kind, signer)) then
+  if kind = kind_device && signer = pkD1 then
+    event DeviceAccepted(a, d)
+  else if kind = kind_recovery && signer = pkR then (
+    (* pending: notify at once, then wait for the delay or a device-signed cancel *)
+    event NotifiedUser(a, d);
+    in(c, next: bitstring);
+    if next = tick then (
+      event DelayElapsed(a, d);
+      event RecoveryCompleted(a, d);
+      event DeviceAccepted(a, d)
+    ) else (
+      let (tbs2: bitstring, =kind_device, =pkD1, sig2: bitstring) = next in
+      let (=PROTOCOL_VERSION, =a, v2: nat, =h0, d2: pkey, recs2: bitstring) = tbs2 in
+      if v2 = 1 then
+      if verify(sig2, pkD1, (label_roster, tbs2, kind_device, pkD1)) then
+      event Cancelled(a, d);
+      event DeviceAccepted(a, d2)
+    )
+  ).
+
+let Account =
+  new a: bitstring;
+  new skD1: skey;
+  new skR: skey;
+  let tbs0 = (PROTOCOL_VERSION, a, 0, zero_hash, pk(skD1), pk(skR)) in
+  let h0 = hash(tbs0) in
+  out(c, tbs0);
+  ( DeviceSigns(a, skD1, pk(skR), h0)
+  | RecoverySigns(a, skR, h0)
+  | Acceptor(a, pk(skD1), pk(skR), h0) ).
+
+process ! Account
