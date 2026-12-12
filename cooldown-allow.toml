@@ -1,0 +1,148 @@
+# Only add exceptions approved by Ryan. Dates are inclusive and in UTC.
+
+[[allow]]
+crate = "block-buffer"
+version = "0.12.2"
+reason = "pinned in Task 1 before the cooldown check existed"
+approver = "Ryan 2026-12-12"
+expires = 2026-12-14
+
+[[allow]]
+crate = "borsh"
+version = "1.9.0"
+reason = "pinned in Task 1 before the cooldown check existed"
+approver = "Ryan 2026-12-12"
+expires = 2026-12-14
+
+[[allow]]
+crate = "borsh-derive"
+version = "1.9.0"
+reason = "pinned in Task 1 before the cooldown check existed"
+approver = "Ryan 2026-12-12"
+expires = 2026-12-14
+
+[[allow]]
+crate = "cc"
+version = "1.14.0"
+reason = "pinned in Task 1 before the cooldown check existed"
+approver = "Ryan 2026-12-12"
+expires = 2026-12-18
+
+[[allow]]
+crate = "cpufeatures"
+version = "0.3.2"
+reason = "pinned in Task 1 before the cooldown check existed"
+approver = "Ryan 2026-12-12"
+expires = 2026-12-16
+
+[[allow]]
+crate = "ctutils"
+version = "0.4.9"
+reason = "pinned in Task 1 before the cooldown check existed"
+approver = "Ryan 2026-12-12"
+expires = 2026-12-13
+
+[[allow]]
+crate = "find-msvc-tools"
+version = "0.1.18"
+reason = "pinned in Task 1 before the cooldown check existed"
+approver = "Ryan 2026-12-12"
+expires = 2026-12-18
+
+[[allow]]
+crate = "getrandom"
+version = "0.4.4"
+reason = "pinned in Task 1 before the cooldown check existed"
+approver = "Ryan 2026-12-12"
+expires = 2026-12-14
+
+[[allow]]
+crate = "hybrid-array"
+version = "0.4.16"
+reason = "pinned in Task 1 before the cooldown check existed"
+approver = "Ryan 2026-12-12"
+expires = 2026-12-16
+
+[[allow]]
+crate = "indexmap"
+version = "2.15.0"
+reason = "pinned in Task 1 before the cooldown check existed"
+approver = "Ryan 2026-12-12"
+expires = 2026-12-19
+
+[[allow]]
+crate = "keccak"
+version = "0.2.3"
+reason = "pinned in Task 1 before the cooldown check existed"
+approver = "Ryan 2026-12-12"
+expires = 2026-12-17
+
+[[allow]]
+crate = "memchr"
+version = "2.8.4"
+reason = "pinned in Task 1 before the cooldown check existed"
+approver = "Ryan 2026-12-12"
+expires = 2026-12-13
+
+[[allow]]
+crate = "ml-dsa"
+version = "0.1.3"
+reason = "pinned in Task 1 before the cooldown check existed"
+approver = "Ryan 2026-12-12"
+expires = 2026-12-16
+
+[[allow]]
+crate = "ml-kem"
+version = "0.3.7"
+reason = "pinned in Task 1 before the cooldown check existed"
+approver = "Ryan 2026-12-12"
+expires = 2026-12-16
+
+[[allow]]
+crate = "module-lattice"
+version = "0.2.6"
+reason = "pinned in Task 1 before the cooldown check existed"
+approver = "Ryan 2026-12-12"
+expires = 2026-12-16
+
+[[allow]]
+crate = "rand"
+version = "0.10.5"
+reason = "pinned in Task 1 before the cooldown check existed"
+approver = "Ryan 2026-12-12"
+expires = 2026-12-16
+
+[[allow]]
+crate = "serde"
+version = "1.0.230"
+reason = "pinned in Task 1 before the cooldown check existed"
+approver = "Ryan 2026-12-12"
+expires = 2026-12-15
+
+[[allow]]
+crate = "serde_core"
+version = "1.0.230"
+reason = "pinned in Task 1 before the cooldown check existed"
+approver = "Ryan 2026-12-12"
+expires = 2026-12-15
+
+[[allow]]
+crate = "serde_derive"
+version = "1.0.230"
+reason = "pinned in Task 1 before the cooldown check existed"
+approver = "Ryan 2026-12-12"
+expires = 2026-12-15
+
+[[allow]]
+crate = "serde_json"
+version = "1.0.157"
+reason = "pinned in Task 1 before the cooldown check existed"
+approver = "Ryan 2026-12-12"
+expires = 2026-12-14
+
+[[allow]]
+crate = "siphasher"
+version = "1.0.5"
+reason = "pinned in Task 1 before the cooldown check existed"
+approver = "Ryan 2026-12-12"
+expires = 2026-12-17

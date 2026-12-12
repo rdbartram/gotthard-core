@@ -8,6 +8,9 @@ export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
 
 step() { printf '\n== %s\n' "$1"; }
 
+step "Cooldown tests"; bash scripts/test-cooldown.sh
+step "Dependency cooldown"; bash scripts/check-cooldown.sh
+
 step "Format";    cargo fmt --check
 step "Clippy";    cargo clippy --all-targets -- -D warnings
 step "Test";      cargo test --workspace
