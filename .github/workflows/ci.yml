@@ -1,8 +1,9 @@
 name: ci
 
+# Manual only during bulk development (Ryan, 2026-12-12): run scripts/ci-local.sh before merging.
+# Re-enable push/pull_request triggers when moving back to hosted CI.
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
