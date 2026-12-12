@@ -1,0 +1,81 @@
+(* Construction 05: share links. Spec: spec/05-share-links.md, section "Model".
+
+   Attacker: owns the network and the server. It sees share_id, wrapped and the
+   item ciphertext of every share, and can substitute any stored object. It is
+   also the recipient of other links (process LeakedShare), so it holds item
+   keys and link secrets of other shares; this exercises goals 2 and 4.
+
+   Abstractions:
+   - The link fragment (link_secret) travels sharer -> recipient on a private
+     channel, one per share. The server never sees it (goal 1, verified clients).
+   - HKDF-Expand is an ideal one-way function; AEAD is ideal (decryption fails
+     unless key and associated data match). Nonces are not modelled.
+   - item_key is a fresh key; its derivation from H(e) (construction 01) is
+     modelled in history_keys.pv. Q5.2 (other holders of K_item) is not modelled.
+   - Expiry, revocation and the access code (server tier) are not modelled. *)
+
+free c: channel.
+
+type key.
+
+const label_share_link: bitstring.
+const label_item: bitstring.
+const PROTOCOL_VERSION: bitstring.
+
+fun hkdf(bitstring, bitstring): key.
+fun aead(key, bitstring, bitstring): bitstring.
+reduc forall k: key, ad: bitstring, m: bitstring;
+  aead_open(k, ad, aead(k, ad, m)) = m.
+
+event ItemShared(bitstring, bitstring).
+event ItemAccepted(bitstring, bitstring).
+
+query attacker(new item_key).
+query attacker(new link_secret).
+query attacker(new content).
+query s: bitstring, i: bitstring; event(ItemAccepted(s, i)) ==> event(ItemShared(s, i)).
+query s: bitstring, i: bitstring; event(ItemAccepted(s, i)). (* sanity *)
+
+(* Item version: item_ref names it; its ciphertext is bound to item_ref by the AAD. *)
+let Sharer(link: channel) =
+  new item_key: key;
+  new item_ref: bitstring;
+  new metadata: bitstring;
+  new content: bitstring;
+  new link_secret: bitstring;
+  new share_id: bitstring;
+  let k_link = hkdf(link_secret, (label_share_link, PROTOCOL_VERSION, share_id)) in
+  let wrapped = aead(k_link, (PROTOCOL_VERSION, share_id), (item_key, item_ref, metadata)) in
+  let item_ct = aead(item_key, (PROTOCOL_VERSION, item_ref), content) in
+  event ItemShared(share_id, (item_ref, metadata, content));
+  out(c, (share_id, wrapped, item_ct));
+  out(link, (share_id, link_secret)).
+
+(* Same flow, but the link goes to the attacker (another recipient). *)
+let LeakedShare =
+  new item_key_leaked: key;
+  new item_ref: bitstring;
+  new metadata: bitstring;
+  new content_leaked: bitstring;
+  new link_secret_leaked: bitstring;
+  new share_id: bitstring;
+  let k_link = hkdf(link_secret_leaked, (label_share_link, PROTOCOL_VERSION, share_id)) in
+  let wrapped = aead(k_link, (PROTOCOL_VERSION, share_id), (item_key_leaked, item_ref, metadata)) in
+  let item_ct = aead(item_key_leaked, (PROTOCOL_VERSION, item_ref), content_leaked) in
+  event ItemShared(share_id, (item_ref, metadata, content_leaked));
+  out(c, (share_id, wrapped, item_ct));
+  out(c, (share_id, link_secret_leaked)).
+
+let Recipient(link: channel) =
+  in(link, (share_id: bitstring, link_secret: bitstring));
+  (* fetched by share_id from the server: anything the attacker supplies *)
+  in(c, (wrapped: bitstring, item_ct: bitstring));
+  let k_link = hkdf(link_secret, (label_share_link, PROTOCOL_VERSION, share_id)) in
+  let (item_key: key, item_ref: bitstring, metadata: bitstring) =
+    aead_open(k_link, (PROTOCOL_VERSION, share_id), wrapped) in
+  let content = aead_open(item_key, (PROTOCOL_VERSION, item_ref), item_ct) in
+  event ItemAccepted(share_id, (item_ref, metadata, content)).
+
+process
+  (! new link: channel; (Sharer(link) | Recipient(link)))
+  | (! LeakedShare)

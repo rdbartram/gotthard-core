@@ -1,0 +1,248 @@
+(* Construction 04: search index segments and the signed manifest.
+   Spec: spec/04-index-segment.md, section "Model".
+
+   Attacker: owns the network and the server, and is a removed member. Per space,
+   the honest process Removal emits Removed(s, r) and then releases to the
+   attacker the removed device's signature key skM and H(e) for every e < r.
+   The attacker picks r (any natural), the epochs at which honest devices act
+   (it controls delivery of MLS commits, so it decides each device's view) and
+   every stored object (manifests, segments, compactions). It can sign with any
+   key of its own; those signers are never members.
+
+   Honest parties per space: one writer device W (a member at every epoch) and
+   any number of readers. A reader starts at manifest version 0 and accepts every
+   version itself. W signs a successor only on top of a manifest it has itself
+   accepted under the same rules, re-checked at W's own current epoch, and adds
+   only an entry for the segment it just wrote (event SegmentWritten).
+
+   Abstractions:
+   - MLS: H(e) = hist(ss, e) is a private function of a per-space secret; every
+     honest member computes it, the attacker gets it only from Removal for e < r.
+     Membership is from the space's MLS leaf credentials: W at every epoch, the
+     removed device M at epochs e < r, nobody else.
+   - Each device's current MLS epoch is a natural supplied by the attacker,
+     non-decreasing along one device's run (the server delays or delivers
+     commits). This over-approximates the real MLS view.
+   - HKDF, AEAD, hash and signatures are ideal. Nonces are not modelled.
+   - Manifests are bounded to versions 0 and 1 with one new entry per version.
+     Append-only is encoded as: v1 repeats v0's entry unchanged as its first
+     entry and extends v0 by prev_hash. seq of an entry is its position.
+   - The period field is not modelled (it only enters the HKDF info and AAD).
+   - cur_m per entry: the reader spawns the segment-acceptance branch for an
+     entry at the moment it accepts the manifest that first lists it, with the
+     reader's epoch at that moment, so a later segment acceptance carries the
+     cur_m of the manifest, not the reader's later epoch.
+   - Bounds on compaction: W signs compactions of an accepted version-0 head
+     (WriterNext) and of an accepted version-1 head (WriterCompactV1). A reader
+     that accepts a compaction stops there: what it accepts after a compaction
+     (the replacement entry list, Q4.7's format) is not modelled.
+   - Compaction: a compaction names the hash of the manifest it replaces, is
+     signed at signed_at_epoch, and a reader accepts it only if signed_at_epoch
+     equals the reader's current epoch and the signer is a member there.
+   - Not modelled (spec): manifest freshness (Q4.4), the bootstrapping reader
+     (Q4.9), concurrent writers (Q4.1), metadata. *)
+
+free c: channel.
+
+type key.
+type skey.
+type pkey.
+type spacesecret.
+
+const PROTOCOL_VERSION: bitstring.
+const label_index_segment: bitstring.
+const tag_manifest: bitstring.
+const tag_compaction: bitstring.
+const zero_hash: bitstring.
+
+fun pk(skey): pkey.
+fun sign(skey, bitstring): bitstring.
+reduc forall sk: skey, m: bitstring; verify(sign(sk, m), pk(sk), m) = true.
+
+fun hash(bitstring): bitstring.
+fun hkdf(key, bitstring): key.
+fun aead(key, bitstring, bitstring): bitstring.
+reduc forall k: key, ad: bitstring, m: bitstring;
+  aead_open(k, ad, aead(k, ad, m)) = m.
+
+(* MLS exporter: H(e) of a space; only members compute it. *)
+fun hist(spacesecret, nat): key [private].
+
+event Removed(bitstring, nat).
+event SegmentWritten(bitstring, nat).
+event SegmentWrittenCt(bitstring, nat, bitstring).
+event ManifestAccepted(bitstring, nat, nat).
+event SegmentAccepted(bitstring, nat, nat).
+event SegmentAcceptedCt(bitstring, nat, bitstring, nat).
+event CompactionSigned(bitstring, bitstring).
+event CompactionAccepted(bitstring, bitstring, nat).
+
+(* Segment secrecy, for segments written at epochs e >= r. Segments written at
+   e < r are readable by the removed member by design (it held H(e)). *)
+query attacker(new segment_plaintext).
+query attacker(new segment_plaintext_1).
+(* Main correspondence of the spec. *)
+query s: bitstring, seq: nat, cur_m: nat, r: nat;
+  event(SegmentAccepted(s, seq, cur_m)) ==> event(SegmentWritten(s, seq)) || (event(Removed(s, r)) && cur_m < r).
+(* The same, binding the segment content (ct_hash) as well as seq. *)
+query s: bitstring, seq: nat, h: bitstring, cur_m: nat, r: nat;
+  event(SegmentAcceptedCt(s, seq, h, cur_m)) ==> event(SegmentWrittenCt(s, seq, h)) || (event(Removed(s, r)) && cur_m < r).
+(* Compaction. *)
+query s: bitstring, m: bitstring, cur: nat, r: nat;
+  event(CompactionAccepted(s, m, cur)) ==> event(CompactionSigned(s, m)) || (event(Removed(s, r)) && cur < r).
+query s: bitstring, seq: nat, cur: nat; event(SegmentAccepted(s, seq, cur)). (* sanity *)
+query s: bitstring, m: bitstring, cur: nat; event(CompactionAccepted(s, m, cur)). (* sanity *)
+(* Negative controls: without the Removed disjunct the queries are false, so the
+   removed member is live in the model. *)
+query s: bitstring, seq: nat, cur_m: nat; event(SegmentAccepted(s, seq, cur_m)) ==> event(SegmentWritten(s, seq)). (* sanity *)
+query s: bitstring, m: bitstring, cur: nat; event(CompactionAccepted(s, m, cur)) ==> event(CompactionSigned(s, m)). (* sanity *)
+(* Honest-path sanity: each of these is false only if the honest writer's path
+   is reachable without the removed member, so the true results above are not
+   carried by the Removed disjunct alone. *)
+query s: bitstring, seq: nat, cur_m: nat, r: nat; event(SegmentAccepted(s, seq, cur_m)) ==> (event(Removed(s, r)) && cur_m < r). (* sanity *)
+query s: bitstring, v: nat, cur: nat, r: nat; event(ManifestAccepted(s, v, cur)) ==> (event(Removed(s, r)) && cur < r) || v = 0. (* sanity *)
+query s: bitstring, m: bitstring, cur: nat, r: nat; event(CompactionAccepted(s, m, cur)) ==> (event(Removed(s, r)) && cur < r). (* sanity *)
+
+(* Membership from the space's MLS view. *)
+letfun member(sg: pkey, e: nat, pkW: pkey, pkM: pkey, r: nat) =
+  if sg = pkW then true else if sg = pkM && e < r then true else false.
+
+(* ---- Reader ---- *)
+
+let AcceptSegment(ss: spacesecret, s: bitstring, seq: nat, ep: nat, h: bitstring, cur_m: nat) =
+  in(c, ct: bitstring);
+  if hash(ct) = h then
+  let k_seg = hkdf(hist(ss, ep), (label_index_segment, PROTOCOL_VERSION, s, seq)) in
+  let pt = aead_open(k_seg, (PROTOCOL_VERSION, s, ep, seq), ct) in
+  event SegmentAcceptedCt(s, seq, h, cur_m);
+  event SegmentAccepted(s, seq, cur_m).
+
+let AcceptCompaction(s: bitstring, pkW: pkey, pkM: pkey, r: nat, head: bitstring, sae_head: nat, cur_prev: nat) =
+  in(c, cur: nat);
+  if cur_prev <= cur then
+  in(c, (ctbs: bitstring, signer: pkey, sig: bitstring));
+  let (=PROTOCOL_VERSION, =s, =head, sae: nat) = ctbs in
+  if verify(sig, signer, (tag_compaction, ctbs, signer)) then
+  if sae = cur && sae_head <= sae then
+  if member(signer, cur, pkW, pkM, r) then
+  event CompactionAccepted(s, head, cur).
+
+let Reader(ss: spacesecret, s: bitstring, pkW: pkey, pkM: pkey, r: nat) =
+  (* version 0 *)
+  in(c, cur0: nat);
+  in(c, m0: bitstring);
+  let (tbs0: bitstring, signer0: pkey, sig0: bitstring) = m0 in
+  let (=PROTOCOL_VERSION, =s, v0: nat, sae0: nat, =zero_hash, seq0: nat, ep0: nat, h0: bitstring) = tbs0 in
+  if v0 = 0 && seq0 = 0 && ep0 <= sae0 then
+  if verify(sig0, signer0, (tag_manifest, tbs0, signer0)) then
+  if member(signer0, sae0, pkW, pkM, r) then
+  if member(signer0, cur0, pkW, pkM, r) then
+  event ManifestAccepted(s, 0, cur0);
+  ( AcceptSegment(ss, s, seq0, ep0, h0, cur0)
+  | AcceptCompaction(s, pkW, pkM, r, hash(m0), sae0, cur0)
+  | (* version 1, extending version 0 append-only *)
+    in(c, cur1: nat);
+    if cur0 <= cur1 then
+    in(c, m1: bitstring);
+    let (tbs1: bitstring, signer1: pkey, sig1: bitstring) = m1 in
+    let (=PROTOCOL_VERSION, =s, v1: nat, sae1: nat, prev1: bitstring,
+         =seq0, =ep0, =h0, seq1: nat, ep1: nat, h1: bitstring) = tbs1 in
+    if v1 = 1 && prev1 = hash(m0) && seq1 = 1 && ep1 <= sae1 && sae0 <= sae1 then
+    if verify(sig1, signer1, (tag_manifest, tbs1, signer1)) then
+    if member(signer1, sae1, pkW, pkM, r) then
+    if member(signer1, cur1, pkW, pkM, r) then
+    event ManifestAccepted(s, 1, cur1);
+    ( AcceptSegment(ss, s, seq1, ep1, h1, cur1)
+    | AcceptCompaction(s, pkW, pkM, r, hash(m1), sae1, cur1) ) ).
+
+(* ---- Honest writer W ---- *)
+
+(* Writes segment seq at epoch e with plaintext pt; returns its entry via out. *)
+let SignV0(ss: spacesecret, s: bitstring, skW: skey, e: nat, pt: bitstring) =
+  let ct = aead(hkdf(hist(ss, e), (label_index_segment, PROTOCOL_VERSION, s, 0)),
+                (PROTOCOL_VERSION, s, e, 0), pt) in
+  event SegmentWritten(s, 0);
+  event SegmentWrittenCt(s, 0, hash(ct));
+  let tbs = (PROTOCOL_VERSION, s, 0, e, zero_hash, 0, e, hash(ct)) in
+  out(c, (ct, (tbs, pk(skW), sign(skW, (tag_manifest, tbs, pk(skW)))))).
+
+let SignV1(ss: spacesecret, s: bitstring, skW: skey, e: nat, pt: bitstring,
+           m0: bitstring, seq0: nat, ep0: nat, h0: bitstring) =
+  let ct = aead(hkdf(hist(ss, e), (label_index_segment, PROTOCOL_VERSION, s, 1)),
+                (PROTOCOL_VERSION, s, e, 1), pt) in
+  event SegmentWritten(s, 1);
+  event SegmentWrittenCt(s, 1, hash(ct));
+  let tbs = (PROTOCOL_VERSION, s, 1, e, hash(m0), seq0, ep0, h0, 1, e, hash(ct)) in
+  out(c, (ct, (tbs, pk(skW), sign(skW, (tag_manifest, tbs, pk(skW)))))).
+
+let WriterGenesis(ss: spacesecret, s: bitstring, skW: skey, r: nat) =
+  in(c, e: nat);
+  if r <= e then (new segment_plaintext: bitstring; SignV0(ss, s, skW, e, segment_plaintext))
+  else (new early_plaintext: bitstring; SignV0(ss, s, skW, e, early_plaintext)).
+
+(* W accepts a version-0 manifest under the reader's rules at its own epoch e,
+   then either appends its own segment (version 1) or signs a compaction of it. *)
+let WriterNext(ss: spacesecret, s: bitstring, skW: skey, pkM: pkey, r: nat) =
+  let pkW = pk(skW) in
+  in(c, e: nat);
+  in(c, m0: bitstring);
+  let (tbs0: bitstring, signer0: pkey, sig0: bitstring) = m0 in
+  let (=PROTOCOL_VERSION, =s, v0: nat, sae0: nat, =zero_hash, seq0: nat, ep0: nat, h0: bitstring) = tbs0 in
+  if v0 = 0 && seq0 = 0 && ep0 <= sae0 && sae0 <= e then
+  if verify(sig0, signer0, (tag_manifest, tbs0, signer0)) then
+  if member(signer0, sae0, pkW, pkM, r) then
+  if member(signer0, e, pkW, pkM, r) then
+  ( ( if r <= e then (new segment_plaintext_1: bitstring; SignV1(ss, s, skW, e, segment_plaintext_1, m0, seq0, ep0, h0))
+      else (new early_plaintext_1: bitstring; SignV1(ss, s, skW, e, early_plaintext_1, m0, seq0, ep0, h0)) )
+  | ( let ctbs = (PROTOCOL_VERSION, s, hash(m0), e) in
+      event CompactionSigned(s, hash(m0));
+      out(c, (ctbs, pkW, sign(skW, (tag_compaction, ctbs, pkW)))) ) ).
+
+(* W accepts version 0 at its epoch e0 and version 1 at e1 >= e0, under the
+   reader's rules re-checked at its own epochs, then signs a compaction of the
+   version-1 head at e1. *)
+let WriterCompactV1(s: bitstring, skW: skey, pkM: pkey, r: nat) =
+  let pkW = pk(skW) in
+  in(c, e0: nat);
+  in(c, m0: bitstring);
+  let (tbs0: bitstring, signer0: pkey, sig0: bitstring) = m0 in
+  let (=PROTOCOL_VERSION, =s, v0: nat, sae0: nat, =zero_hash, seq0: nat, ep0: nat, h0: bitstring) = tbs0 in
+  if v0 = 0 && seq0 = 0 && ep0 <= sae0 then
+  if verify(sig0, signer0, (tag_manifest, tbs0, signer0)) then
+  if member(signer0, sae0, pkW, pkM, r) then
+  if member(signer0, e0, pkW, pkM, r) then
+  in(c, e1: nat);
+  if e0 <= e1 then
+  in(c, m1: bitstring);
+  let (tbs1: bitstring, signer1: pkey, sig1: bitstring) = m1 in
+  let (=PROTOCOL_VERSION, =s, v1: nat, sae1: nat, prev1: bitstring,
+       =seq0, =ep0, =h0, seq1: nat, ep1: nat, h1: bitstring) = tbs1 in
+  if v1 = 1 && prev1 = hash(m0) && seq1 = 1 && ep1 <= sae1 && sae0 <= sae1 && sae1 <= e1 then
+  if verify(sig1, signer1, (tag_manifest, tbs1, signer1)) then
+  if member(signer1, sae1, pkW, pkM, r) then
+  if member(signer1, e1, pkW, pkM, r) then
+  let ctbs = (PROTOCOL_VERSION, s, hash(m1), e1) in
+  event CompactionSigned(s, hash(m1));
+  out(c, (ctbs, pkW, sign(skW, (tag_compaction, ctbs, pkW)))).
+
+(* ---- Removal of device M at epoch r ---- *)
+
+let Removal(ss: spacesecret, s: bitstring, skM: skey, r: nat) =
+  event Removed(s, r);
+  out(c, skM);
+  ! in(c, e: nat); if e < r then out(c, hist(ss, e)).
+
+let Space =
+  new s: bitstring;
+  new ss: spacesecret;
+  new skW: skey;
+  new skM: skey;
+  out(c, (s, pk(skW), pk(skM)));
+  in(c, r: nat) [precise];
+  ( Removal(ss, s, skM, r)
+  | ! WriterGenesis(ss, s, skW, r)
+  | ! WriterNext(ss, s, skW, pk(skM), r)
+  | ! WriterCompactV1(s, skW, pk(skM), r)
+  | ! Reader(ss, s, pk(skW), pk(skM), r) ).
+
+process ! Space

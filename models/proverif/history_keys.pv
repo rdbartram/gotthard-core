@@ -1,0 +1,133 @@
+(* Construction 01: history keys and the history chain.
+   Spec: spec/01-history-keys.md, section "Model".
+
+   Attacker: owns the network and the server (every wrap is stored on and
+   fetched from it; it can drop, replay, substitute and forge wraps). Per space
+   kind it is also a member for some epochs:
+   - AllowSpace, with a removed member (the attacker picks this or the next kind): a member at epochs 0 and 1, removed by the commit
+     that creates epoch r = 2. It receives H(0) and H(1).
+   - DenySpace: the person who joins at epoch j = 2 under Deny. It receives
+     H(2) and H(3).
+   - AllowJoinSpace (negative control): the person who joins at epoch 2 under
+     Allow. It receives H(2) and H(3) and, through the chain, earlier keys.
+   - AllowSpace, server only: not a member at any epoch. Goal 4 is stated
+     against the server alone and is checked here only.
+   All kinds run in parallel and unboundedly often under the same attacker.
+
+   Abstractions:
+   - MLS is an oracle: H(e) of every epoch is a fresh name, known to the honest
+     members of epoch e (the process) and given to the attacker exactly for the
+     epochs at which it is a member. Epochs are fixed to 0..3 per space.
+   - HKDF-Expand and AEAD are ideal; nonces are not modelled.
+   - The honest committer of each commit uploads W(e -> e+1) except, under
+     Deny, across the join epoch. Under Deny, existing members seal the
+     pre-break key into their own account archive under an account-group key
+     the attacker never holds (construction 02).
+   - Item keys, the rule's storage (Q1.3) and authorship (Q1.7) are not
+     modelled. *)
+
+free c: channel.
+
+type key.
+
+const PROTOCOL_VERSION: bitstring.
+const label_history_wrap: bitstring.
+const label_account_archive: bitstring.
+const removal: bitstring.
+const server_only: bitstring.
+
+fun hkdf(key, bitstring): key.
+fun aead(key, bitstring, key): bitstring.
+reduc forall k: key, ad: bitstring, m: key; aead_open(k, ad, aead(k, ad, m)) = m.
+
+event HistoryKeyIs(bitstring, nat, key).
+event HistoryKeyAccepted(bitstring, bitstring, nat, key).
+event MemberReadsFirstEpoch(bitstring).
+
+(* Goal 2: a removed member (removed at r = 2) learns no H(e) for e >= r. *)
+query attacker(new H_removed_after).
+query attacker(new H_removed_after_next).
+(* Goal 3: under Deny, the joiner (j = 2) learns no H(e) for e < j. *)
+query attacker(new H_before_join).
+query attacker(new H_before_join_first).
+(* Goal 4, against the server alone: a key accepted from a wrap is the epoch's real key. *)
+query s: bitstring, e: nat, h: key;
+  event(HistoryKeyAccepted(server_only, s, e, h)) ==> event(HistoryKeyIs(s, e, h)).
+query s: bitstring; event(MemberReadsFirstEpoch(s)). (* sanity *)
+(* Negative controls: under Allow the joiner does learn the earlier keys; and
+   goal 4 fails against a removed member, as the spec states (Non-goals, Q1.7). *)
+query attacker(new H_allow_before_join). (* sanity *)
+query s: bitstring, e: nat, h: key; event(HistoryKeyAccepted(removal, s, e, h)) ==> event(HistoryKeyIs(s, e, h)). (* sanity *)
+
+letfun wrap_info(s: bitstring, e: nat) = (label_history_wrap, PROTOCOL_VERSION, s, e, e + 1).
+letfun wrap_ad(s: bitstring, e: nat) = (PROTOCOL_VERSION, s, e, e + 1).
+letfun wrap(s: bitstring, e: nat, h_e: key, h_next: key) =
+  aead(hkdf(h_next, wrap_info(s, e)), wrap_ad(s, e), h_e).
+
+(* A device holding H(3) walks the chain back to epoch 0. *)
+let Joiner(mode: bitstring, s: bitstring, h3: key) =
+  in(c, w23: bitstring);
+  let h2 = aead_open(hkdf(h3, wrap_info(s, 2)), wrap_ad(s, 2), w23) in
+  event HistoryKeyAccepted(mode, s, 2, h2);
+  in(c, w12: bitstring);
+  let h1 = aead_open(hkdf(h2, wrap_info(s, 1)), wrap_ad(s, 1), w12) in
+  event HistoryKeyAccepted(mode, s, 1, h1);
+  in(c, w01: bitstring);
+  let h0 = aead_open(hkdf(h1, wrap_info(s, 0)), wrap_ad(s, 0), w01) in
+  event HistoryKeyAccepted(mode, s, 0, h0);
+  event MemberReadsFirstEpoch(s).
+
+(* Allow space: the attacker is the member removed at r = 2 (mode removal), or
+   no member at all (mode server_only); the attacker picks which. An honest device joins at epoch 3. *)
+let AllowSpace =
+  new s: bitstring;
+  new H0: key;
+  new H1: key;
+  new H_removed_after: key;
+  new H_removed_after_next: key;
+  event HistoryKeyIs(s, 0, H0);
+  event HistoryKeyIs(s, 1, H1);
+  event HistoryKeyIs(s, 2, H_removed_after);
+  event HistoryKeyIs(s, 3, H_removed_after_next);
+  out(c, s);
+  out(c, wrap(s, 0, H0, H1));
+  out(c, wrap(s, 1, H1, H_removed_after));
+  out(c, wrap(s, 2, H_removed_after, H_removed_after_next));
+  (* the attacker picks the kind of space: with or without the removed member *)
+  in(c, with_removed_member: bool) [precise];
+  if with_removed_member then (out(c, (H0, H1)); Joiner(removal, s, H_removed_after_next))
+  else Joiner(server_only, s, H_removed_after_next).
+
+(* Deny space: honest members from epoch 0; the attacker joins at j = 2. *)
+let DenySpace =
+  new s: bitstring;
+  new H_before_join_first: key;
+  new H_before_join: key;
+  new H2: key;
+  new H3: key;
+  new k_account: key;
+  new entry_id: bitstring;
+  out(c, s);
+  out(c, wrap(s, 0, H_before_join_first, H_before_join));
+  (* no wrap across the join epoch: W(1 -> 2) is never uploaded *)
+  out(c, (H2, H3));
+  out(c, wrap(s, 2, H2, H3));
+  (* an existing member keeps the pre-break key in its account archive *)
+  out(c, (entry_id, aead(hkdf(k_account, (label_account_archive, PROTOCOL_VERSION, entry_id)),
+                         (PROTOCOL_VERSION, entry_id), H_before_join))).
+
+(* Negative control: the attacker joins at epoch 2 under Allow. *)
+let AllowJoinSpace =
+  new s: bitstring;
+  new H0: key;
+  new H_allow_before_join: key;
+  new H2: key;
+  new H3: key;
+  out(c, s);
+  out(c, (H2, H3));
+  out(c, wrap(s, 0, H0, H_allow_before_join));
+  out(c, wrap(s, 1, H_allow_before_join, H2));
+  out(c, wrap(s, 2, H2, H3)).
+
+process
+  (! AllowSpace) | (! DenySpace) | (! AllowJoinSpace)
