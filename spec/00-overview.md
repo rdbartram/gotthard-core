@@ -162,8 +162,10 @@ A signature label for wraps, if one is needed, is still open and is decided in T
 | `RecoveryPending { account, effective_at, signer_kind }` | A recovery-signed roster is accepted as pending (spec/02). |
 | `DeviceChangePending { account, effective_at }` | A sensitive device-signed change is pending (Q2.4). |
 | `RecoveryCancelled { account }` | A device-signed version cancels the pending one. |
-| `ForkDetected { account, version }` | A roster is rejected as a fork: a competing version, or one that does not chain to the effective roster. |
+| `ForkDetected { account, version }` | An **authenticated** conflicting roster is rejected as a fork: a competing version `n` signed by a signer that version `n-1` authorises, or a version `n+1` signed by a signer that version `n` authorises but that does not chain to it. |
 | `DeviceAdded { account, device }` | A device enters the effective roster, including when a pending roster matures. |
+| `DeviceKeyChanged { account, device }` | A known device ID enters the effective roster with a different signature key. It is treated as a new device, with a fresh cool-off. |
+| `RecoveryCompleted { account }` | A pending recovery-signed roster becomes effective. |
 | `DeviceInCoolOff { account, device, until }` | A newly added device is in its `NEW_DEVICE_COOL_OFF_SECS` cool-off. |
 | `FreshnessWarning { group, last_commit_at }` | A group has seen no commit or heartbeat for too long (A3; not yet emitted). |
 | `PairingFailed { account }` | A pairing attempt fails (not yet emitted). |
@@ -171,7 +173,10 @@ A signature label for wraps, if one is needed, is still open and is decided in T
 Rules:
 
 - **No event carries key material, signatures or message content.** Events hold identifiers and trusted local timestamps only, so they may be logged.
-- An exact replay of a pending proposal does not repeat its event.
+- **Events are emitted only for authenticated input.** An unsigned or unauthorised roster is rejected silently, so a server cannot raise alerts at will.
+- A pending event fires when the pending proposal changes in that call (compared by hash), so an exact replay does not repeat it, and a new proposal staged right after an earlier one matures is still reported.
+- A pending version that matures is reported by whichever call notices it: `apply_with_events` or `effective_with_events`. Apps that only poll must call `effective_with_events`.
+- `from_chain_with_events` reports events only if the whole chain is accepted.
 - Events are informational. Every decision stays in the verifying code; an app that drops events loses alerts, not security checks.
 
 ## Open questions

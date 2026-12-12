@@ -160,10 +160,10 @@ fn competing_version_emits_fork_detected() {
 }
 
 #[test]
-fn forged_roster_rejected_as_fork_emits_fork_detected() {
+fn validly_signed_conflicting_roster_emits_fork_detected() {
     let f = Setup::new();
     let mut v = f.view();
-    // Validly signed by a listed device, but it does not chain to our genesis.
+    // Signed by a device that version 0 authorises, but it does not chain to version 0.
     let mut forged = f.add();
     forged.prev = [9; 32];
     let mut sink = VecSink::default();
@@ -222,6 +222,7 @@ fn matured_recovery_emits_added_with_cool_off_from_activation() {
     assert_eq!(
         sink.0,
         vec![
+            SecurityEvent::RecoveryCompleted { account: f.account },
             SecurityEvent::DeviceAdded {
                 account: f.account,
                 device: f.c.id,
@@ -264,5 +265,164 @@ fn first_timed_apply_does_not_report_genesis_devices_as_added() {
     let mut sink = VecSink::default();
     v.apply_with_events(device(f.next(), &f.a), T, f.p.crypto(), &mut sink)
         .unwrap();
+    assert!(sink.0.is_empty());
+}
+
+fn junk(mut s: SignedRoster) -> SignedRoster {
+    s.signature = vec![0; 64];
+    s.signer_key = vec![7; 32];
+    s
+}
+
+#[test]
+fn unsigned_junk_at_version_n_or_n_plus_1_emits_nothing() {
+    let f = Setup::new();
+    let mut v = f.view();
+    v.apply(device(f.add(), &f.a), T, f.p.crypto()).unwrap();
+    let tip = device(f.add(), &f.a);
+    let mut sink = VecSink::default();
+    // Version n (1): a competing tip with no valid signature.
+    let mut at_n = f.next();
+    at_n.recovery_seal_key = vec![2; 1216];
+    assert_eq!(
+        v.apply_with_events(junk(device(at_n, &f.a)), T, f.p.crypto(), &mut sink),
+        Err(CoreError::RosterFork)
+    );
+    // Version n+1 (2) with a wrong prev and no valid signature.
+    let mut at_n1 = tip.roster.clone();
+    at_n1.version = 2;
+    at_n1.prev = [3; 32];
+    assert_eq!(
+        v.apply_with_events(junk(device(at_n1, &f.a)), T, f.p.crypto(), &mut sink),
+        Err(CoreError::RosterFork)
+    );
+    // Version 0 junk against a fresh view.
+    let mut fresh = f.view();
+    let mut at_0 = f.g.clone();
+    at_0.roster.recovery_seal_key = vec![2; 1216];
+    assert_eq!(
+        fresh.apply_with_events(junk(at_0), T, f.p.crypto(), &mut sink),
+        Err(CoreError::RosterFork)
+    );
+    assert!(
+        sink.0.is_empty(),
+        "unauthenticated input emitted {:?}",
+        sink.0
+    );
+}
+
+#[test]
+fn matured_recovery_then_new_recovery_reports_both() {
+    let f = Setup::new();
+    let mut v = f.view();
+    let r1 = f.recovery();
+    v.apply(r1.clone(), T, f.p.crypto()).unwrap();
+    let at = T + RECOVERY_DELAY_SECS;
+    let mut n = r1.roster.clone();
+    n.version = 2;
+    n.prev = r1.hash(f.p.crypto()).unwrap();
+    n.devices.retain(|d| d.device != f.a.id);
+    let r2 = n.sign(f.r.signer(), SignerKind::Recovery).unwrap();
+    let mut sink = VecSink::default();
+    assert_eq!(
+        v.apply_with_events(r2, at, f.p.crypto(), &mut sink),
+        Ok(RosterChange::PendingRecovery {
+            effective_at: at + RECOVERY_DELAY_SECS
+        })
+    );
+    assert_eq!(
+        sink.0,
+        vec![
+            SecurityEvent::RecoveryCompleted { account: f.account },
+            SecurityEvent::DeviceAdded {
+                account: f.account,
+                device: f.c.id,
+            },
+            SecurityEvent::DeviceInCoolOff {
+                account: f.account,
+                device: f.c.id,
+                until: at + NEW_DEVICE_COOL_OFF_SECS,
+            },
+            SecurityEvent::RecoveryPending {
+                account: f.account,
+                effective_at: at + RECOVERY_DELAY_SECS,
+                signer_kind: SignerKind::Recovery,
+            },
+        ]
+    );
+}
+
+#[test]
+fn key_change_under_known_device_id_emits_key_changed_and_cool_off() {
+    let f = Setup::new();
+    let mut v = f.view();
+    v.apply(device(f.add(), &f.a), T, f.p.crypto()).unwrap();
+    let parent = device(f.add(), &f.a);
+    let later = T + 2 * NEW_DEVICE_COOL_OFF_SECS;
+    // Replace c's key while a and b stay: not sensitive, so it applies at once.
+    let d = Device::generate(&f.p, f.account).unwrap();
+    let mut n = parent.roster.clone();
+    n.version = 2;
+    n.prev = parent.hash(f.p.crypto()).unwrap();
+    n.devices[2].signature_key = d.public_key().to_vec();
+    let mut sink = VecSink::default();
+    assert_eq!(
+        v.apply_with_events(device(n, &f.a), later, f.p.crypto(), &mut sink),
+        Ok(RosterChange::Applied)
+    );
+    assert_eq!(
+        sink.0,
+        vec![
+            SecurityEvent::DeviceKeyChanged {
+                account: f.account,
+                device: f.c.id,
+            },
+            SecurityEvent::DeviceInCoolOff {
+                account: f.account,
+                device: f.c.id,
+                until: later + NEW_DEVICE_COOL_OFF_SECS,
+            },
+        ]
+    );
+}
+
+#[test]
+fn effective_with_events_reports_a_matured_recovery() {
+    let f = Setup::new();
+    let mut v = f.view();
+    v.apply(f.recovery(), T, f.p.crypto()).unwrap();
+    let at = T + RECOVERY_DELAY_SECS;
+    let mut sink = VecSink::default();
+    assert!(v
+        .effective_with_events(at, f.p.crypto(), &mut sink)
+        .devices
+        .iter()
+        .any(|d| d.device == f.c.id));
+    assert_eq!(
+        sink.0,
+        vec![
+            SecurityEvent::RecoveryCompleted { account: f.account },
+            SecurityEvent::DeviceAdded {
+                account: f.account,
+                device: f.c.id,
+            },
+            SecurityEvent::DeviceInCoolOff {
+                account: f.account,
+                device: f.c.id,
+                until: at + NEW_DEVICE_COOL_OFF_SECS,
+            },
+        ]
+    );
+}
+
+#[test]
+fn failed_chain_reports_nothing() {
+    let f = Setup::new();
+    let chain = [f.g.clone(), f.recovery()];
+    let mut sink = VecSink::default();
+    assert!(matches!(
+        RosterView::from_chain_with_events(&chain, T, f.p.crypto(), &mut sink),
+        Err(CoreError::RecoveryNotYetEffective { .. })
+    ));
     assert!(sink.0.is_empty());
 }

@@ -30,6 +30,13 @@ pub enum SecurityEvent {
         account: AccountId,
         device: DeviceId,
     },
+    /// A known device ID now has a different signature key; treat it as a new device.
+    DeviceKeyChanged {
+        account: AccountId,
+        device: DeviceId,
+    },
+    /// A pending recovery-signed roster became effective.
+    RecoveryCompleted { account: AccountId },
     /// A device is in its new-device cool-off until `until`.
     DeviceInCoolOff {
         account: AccountId,
