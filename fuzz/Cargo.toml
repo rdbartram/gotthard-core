@@ -1,0 +1,44 @@
+# Unpublished fuzzing crate, excluded from the main workspace (root Cargo.toml).
+# Licence note: `libfuzzer-sys` is licensed under `(MIT OR Apache-2.0) AND NCSA`.
+# The NCSA exception is permitted here solely because this crate is unpublished
+# and lives outside the workspace (per Global Constraints in the S0 plan).
+
+[package]
+name = "gotthard-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+arbitrary = { version = "=1.5.0", features = ["derive"] }
+gotthard-core = { path = "../crates/core" }
+libfuzzer-sys = "=0.4.13"
+openmls_libcrux_crypto = { version = "=0.4.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_traits = "=0.6.0"
+tls_codec = "=0.5.0"
+
+[[bin]]
+name = "signed_roster"
+path = "fuzz_targets/signed_roster.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "recovery_code_parse"
+path = "fuzz_targets/recovery_code_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ids"
+path = "fuzz_targets/ids.rs"
+test = false
+doc = false
+bench = false
