@@ -1,0 +1,157 @@
+# 00 Overview: threat model, suite, encoding and labels
+
+Status: **draft v0.1, awaiting G0 review.** Nothing in `spec/` is final until it passes G0.
+
+This file fixes the rules that every construction in `spec/01`-`05` shares.
+
+> **Any change to this file is a new protocol version.** That covers the threat model, the suite, the version rules, the wire encoding, the constants and the label table. A change bumps `PROTOCOL_VERSION`, and every label prefix moves from `gotthard/v1/` to the new version. There is no in-place edit after G0. Before G0, edits are drafts and go through the review log in [README.md](README.md).
+
+## 1. Scope: five constructions, nothing else
+
+gotthard-core designs no protocols. It wires audited components together, and only five custom constructions exist:
+
+| # | Construction | Stub |
+|---|---|---|
+| 1 | History keys for new members | [01-history-keys.md](01-history-keys.md) |
+| 2 | The per-person device group, including the recovery code | [02-device-group.md](02-device-group.md) |
+| 3 | Admin-assisted recovery | [03-admin-assisted-recovery.md](03-admin-assisted-recovery.md) |
+| 4 | The search index segment format | [04-index-segment.md](04-index-segment.md) |
+| 5 | Share links | [05-share-links.md](05-share-links.md) |
+
+Anything beyond these is cut. The recovery code is part of construction 2, not a sixth construction. Each construction gets a spec stub and a ProVerif model (`models/proverif/`) before any glue code.
+
+## 2. Threat model: a fully malicious server
+
+The server is **fully malicious** (research class I). Every construction claims its security goals in this model, feature by feature.
+
+The server, and anyone who compromises or compels its operator, controls:
+
+- every server, the database, the object store, the edge and DNS;
+- the web server that serves the client code (see the honest limits below).
+
+Toward the clients it can:
+
+- drop, delay, replay, reorder, forge and substitute any message or object it stores or relays;
+- serve old state (rollback) and different state to different clients (fork);
+- add devices or members in its own records;
+- withhold messages from some devices and not others.
+
+It cannot:
+
+- read a key generated on a device, unless the device gives it out;
+- forge a signature or an AEAD ciphertext without the key.
+
+Other actors that the stubs consider:
+
+- **external attackers** with network position or stolen credentials;
+- **removed members** who try to keep access;
+- **compromised devices**, which see what their user sees. Detection can only limit and alert.
+
+### Honest limits that apply to every construction
+
+- **Metadata is visible.** The server sees sizes, timings, counts, opaque identifiers and who fetches what.
+- **Plain browsers.** In the web client's reduced-verification mode, the server can serve modified client code that reads everything the user sees, including a URL fragment. The constructions protect native clients, and the web client once its code can be verified. The models assume honest client code.
+- **Availability is not protected.** The server can always refuse service or delete ciphertext.
+- **Losing every device and the recovery code loses the data,** unless admin-assisted recovery applies (construction 3).
+
+## 3. Components
+
+Only these are used, all through OpenMLS and its crypto provider:
+
+| Component | Interface | Used for |
+|---|---|---|
+| MLS RFC 9420 | `openmls` | Groups: spaces, account groups |
+| MLS exporter | `MlsGroup::export_secret` (RFC 9420 §8.5, `MLS-Exporter`) | History keys `H(e)` |
+| HKDF-Expand | `OpenMlsCrypto::hkdf_expand` | Every derived key |
+| AEAD | `OpenMlsCrypto::aead_encrypt` / `aead_decrypt` | Every wrap and seal |
+| Signatures | `Signer`, `OpenMlsCrypto::verify_signature` | Rosters, manifests |
+| Hash | `OpenMlsCrypto::hash` | Hash chains (rosters, manifests) |
+| Randomness | `OpenMlsRand` | Secrets, identifiers, nonces |
+
+No primitive crate is a direct dependency (no ed25519-dalek, hpke-rs, aes-gcm, sha2 or hkdf).
+
+The construction briefs list four components: the exporter, HKDF-Expand, AEAD and signatures. The hash and the RNG above are the suite's own, reached through the same provider; constructions 2 and 4 need a hash for their chains, and every construction needs randomness. See open question O1.
+
+## 4. Suite and version rules
+
+- **One suite:** `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`, served by the OpenMLS **libcrux provider** (D-023). It is hybrid ML-KEM-768 plus X25519 for confidentiality, with Ed25519 signatures. The claim is **post-quantum confidentiality only**, never post-quantum authentication.
+- **Suite parameters used in the stubs:**
+  - `Nh = 32` (SHA-256 output, and the exporter length for history keys);
+  - `Nk = 16`, `Nn = 12` (AES-128-GCM key and nonce);
+  - signatures: Ed25519.
+- **No negotiation, no fallback.** Any other suite is rejected. Agility comes only from a new protocol version plus a migration (MLS ReInit), never from runtime negotiation.
+- **`PROTOCOL_VERSION: u16 = 1`.** It is bound into every signature, every AEAD associated data and every wrap. Any other value is rejected. A client never accepts a version lower than the one it already uses; the server cannot lower it.
+- **Opaque identifiers (D-021).** Group IDs, and so `space_id`, are 32 random bytes. Handshake messages go out as `PrivateMessage`; only external commits are public. Space ratchet trees and space GroupInfo never reach the server in plaintext.
+
+### Constants
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `PROTOCOL_VERSION` | `1` (`u16`) | Bound into every signature, AAD and wrap |
+| `RECOVERY_DELAY_SECS` | `259_200` (72 h) | A recovery-signed roster update becomes effective this long after **this device first saw** it (constructions 2 and 3) |
+| `NEW_DEVICE_COOL_OFF_SECS` | `86_400` (24 h) | No bulk key release to a new device for this long unless an existing device approves (a client and key-service limit, not a cryptographic guarantee) |
+
+### Compensating control for RUSTSEC-2026-0331
+
+The pinned `libcrux-kem` 0.0.9 panics when it decodes a short hybrid public key (D-023 review log). Key packages and leaf nodes come from other members through the server, so a malicious server could crash clients with them. Until the provider is upgraded:
+
+- before any key package or leaf node reaches OpenMLS, gotthard-core checks the HPKE init and encryption key lengths against the suite and **rejects** short keys;
+- the boundary into OpenMLS also catches panics and turns them into errors.
+
+A short hybrid key must be rejected, never crash the client. The malicious-server test `short_hybrid_key_is_rejected_not_panic` covers it.
+
+## 5. Wire encoding
+
+- Every structure is encoded in the **TLS presentation language** (RFC 8446 §3), with the variable-length vector encoding of RFC 9420 §2.1.2, as OpenMLS does through `tls_codec`.
+- **Trailing bytes are rejected.** A decoder must consume its input exactly; anything left over is an error, never ignored.
+- Non-minimal length encodings are rejected (RFC 9420 §2.1.2).
+- Unknown versions, unknown suites and unknown enum values are rejected.
+- Integers are big-endian. Epochs are `uint64`; sequence numbers are `uint64`.
+
+### What `‖` means in the stubs
+
+The stubs write HKDF inputs as `label ‖ a ‖ b ‖ ...`. Read this as the TLS encoding of a struct whose fields are, in order, the label as `opaque<V>` (length-prefixed), `uint16 version` and then the listed fields, each in its TLS type, with variable-length fields length-prefixed. For example, `"gotthard/v1/history-wrap" ‖ space_id ‖ e ‖ e+1` is:
+
+```
+struct {
+    opaque label<V> = "gotthard/v1/history-wrap";
+    uint16 version = PROTOCOL_VERSION;
+    opaque space_id[32];
+    uint64 from_epoch;   /* e   */
+    uint64 to_epoch;     /* e+1 */
+} HistoryWrapInfo;
+```
+
+Length-prefixing matters because `gotthard/v1/history` is a prefix of `gotthard/v1/history-wrap`. This reading is a recommendation for G0 (open question O2).
+
+## 6. Label registry
+
+Every label is a constant in `crates/core/src/labels.rs` and is listed here. Task 5 copies this table verbatim. No label exists outside it.
+
+| Label | Use |
+|---|---|
+| `gotthard/v1/history` | MLS exporter label for history keys |
+| `gotthard/v1/history-wrap` | Wrapping a history key under the next epoch's |
+| `gotthard/v1/item` | Item keys |
+| `gotthard/v1/account-archive` | Archive entries in the account group |
+| `gotthard/v1/roster` | Roster signatures |
+| `gotthard/v1/pairing-code` | Device pairing codes |
+| `gotthard/v1/recovery-code` | Recovery-code checksum |
+| `gotthard/v1/recovery-bind` | Binding a recovery code to its public key |
+| `gotthard/v1/index-segment` | Index segment keys |
+| `gotthard/v1/share-link` | Share-link wrap keys |
+
+The stubs raise needs that no label covers yet: a signature label for the index segment manifest (04, Q4.2) and possibly a seal for recovery material (02, Q2.1). They are open questions, not labels, until G0 decides.
+
+## 7. Common rules for every construction
+
+- **All metadata authenticated (class B).** Anything a client acts on (identifiers, epochs, versions, order, sizes inside the format) is either inside the AEAD associated data or covered by a signature over a hash-chained structure.
+- **All public keys authenticated (class A).** A key is used only after it is checked against an MLS credential, a signed roster or key transparency. A key is never trusted because the server returned it. (Key transparency through akd is the next S0 plan.)
+- **No homemade fixes (class G).** If a construction breaks, it is replaced and re-modelled, not patched with an extra check.
+
+## Open questions
+
+- **O1. Hash and RNG as components.** The briefs name four components; hash chains and secrets also need the provider's hash and RNG. **Recommendation:** allow `OpenMlsCrypto::hash` and `OpenMlsRand` explicitly. Both are the suite's own, through the same provider, and neither adds a primitive crate.
+- **O2. Encoding of `‖`.** Raw concatenation is ambiguous when a label is a prefix of another. **Recommendation:** the TLS-struct reading in §5, with a length-prefixed label and `PROTOCOL_VERSION` in every info string.
+- **O3. AEAD nonces.** The stubs need one nonce rule. **Recommendation:** a fresh 12-byte nonce from `OpenMlsRand` for every encryption, stored next to the ciphertext and covered by nothing else (AES-GCM's random-nonce bound is far above our per-key message counts). Where a key is provably single-use, a fixed nonce would also be safe, but one rule is easier to review.
+- **O4. Version floor storage.** "A client never accepts a lower version" needs the highest seen version stored per device. **Recommendation:** store it with the device state; a fresh device learns it from its account group.

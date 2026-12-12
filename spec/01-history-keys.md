@@ -1,0 +1,116 @@
+# 01 History keys for new members
+
+Status: **draft v0.1, awaiting G0 review.** Shared rules (threat model, suite, encoding, labels, the meaning of `‖`) are in [00-overview.md](00-overview.md).
+
+## Purpose
+
+A space is an MLS group, and each epoch's exporter gives a fresh secret. Members still need to read items written in earlier epochs: devices that join later, and existing members after a commit. This construction gives each epoch a **history key** `H(e)` and chains the epochs together, so that a member holding `H(e+1)` can recover `H(e)`. A per-space rule decides whether people who join later receive the chain.
+
+`H(e)` is also the root of the keys derived per epoch: item keys (this stub), index segment keys ([04](04-index-segment.md)) and the account archive ([02](02-device-group.md)).
+
+## Components used
+
+- MLS exporter (`MLS-Exporter`, RFC 9420 §8.5), with the space's group as the source.
+- Provider HKDF-Expand (HMAC-SHA-256).
+- Provider AEAD (AES-128-GCM).
+- Provider RNG for AEAD nonces (overview O1, O3).
+
+No signatures: authenticity of a wrap comes from the AEAD, because only members of epoch `e+1` can derive its key.
+
+## Construction
+
+Notation: `space_id` is the space's 32-byte MLS group ID. `e` is an epoch (`uint64`). `Nh = 32`, `Nk = 16`.
+
+### History key
+
+```
+H(e) = MLS-Exporter("gotthard/v1/history", space_id, Nh)
+```
+
+evaluated in epoch `e` of the space's group. Every member device of epoch `e` computes the same value. The server never can, because it is not a member.
+
+### Wrap of one epoch's history key under the next
+
+```
+K_wrap(e→e+1) = HKDF-Expand(H(e+1), "gotthard/v1/history-wrap" ‖ space_id ‖ e ‖ e+1, Nk)
+W(e→e+1)      = AEAD(K_wrap(e→e+1), H(e))
+```
+
+with associated data
+
+```
+struct {
+    uint16 version = PROTOCOL_VERSION;
+    opaque space_id[32];
+    uint64 from_epoch;   /* e   */
+    uint64 to_epoch;     /* e+1 */
+} HistoryWrapAAD;
+```
+
+The stored object is `struct { HistoryWrapAAD aad; opaque nonce[12]; opaque ciphertext<V>; }`.
+
+- **Who uploads.** The committer of the commit that creates epoch `e+1` computes `W(e→e+1)` right after merging its own commit, when it holds both `H(e)` and `H(e+1)`, and uploads it. (See Q1.2 for a missing or bad wrap.)
+- **How it is read.** A device that holds `H(j)` fetches `W(j-1→j)`, checks that the stored `aad` matches the expected `space_id`, `j-1`, `j` and version, opens it and obtains `H(j-1)`. It repeats backward. A wrap that fails to open is rejected; it never yields a key.
+- **Local storage.** Devices keep the history keys they hold in their own encrypted state, not on the server.
+
+### The history rule: `Allow` or `Deny`
+
+Each space has a rule (where it lives is Q1.3):
+
+- **`Allow`:** the committer uploads `W(e→e+1)` for every commit, including commits that add people. People who join at epoch `j` receive `H(j)` from the exporter and walk the chain back to the first epoch, or to the last break.
+- **`Deny`:** for a commit that adds a person (or a new device of a person who was not a member before), the committer does **not** upload `W(e→e+1)`. The chain breaks at the join epoch `j = e+1`. The joiner gets `H(j)` and later keys only.
+  - Existing members keep the pre-break keys they already hold.
+  - For their future devices, existing members keep the pre-break keys through **archive entries in their own account group** ([02](02-device-group.md)): each member's device seals `H(e)` for the last epoch before the break into its account archive.
+
+Adding a further device of a person who is already a member is not a "join" for this rule. The new device receives that space's earlier keys through its own account archive, never through a chain the other members can see.
+
+### Item keys
+
+Item keys derive from the epoch's history key:
+
+```
+K_item = HKDF-Expand(H(e), "gotthard/v1/item" ‖ space_id ‖ e ‖ item_id, Nk)
+```
+
+This line is a **proposal**: the briefs fix the label but not the info fields. `item_id` and its format are Q1.5. The item ciphertext's associated data carries `PROTOCOL_VERSION`, `space_id`, `e` and `item_id`.
+
+## Security goals (malicious server)
+
+Against a server that drops, replays, reorders, forges and substitutes everything it stores:
+
+1. **No history key for the server.** The server learns no `H(e)`, `K_wrap` or `K_item`.
+2. **Removed members learn nothing new.** A person removed in the commit that creates epoch `r` learns no `H(e)` for any `e ≥ r`. The wraps `W(e→e+1)` for `e+1 ≥ r` are sealed under keys the removed person cannot derive.
+3. **`Deny` keeps history from joiners.** A person who joins at epoch `j` in a `Deny` space learns no `H(e)` for any `e < j`, from honest members' wraps or from the server.
+4. **No substituted history keys.** A device accepts `H(e)` from a wrap only if it opens under `K_wrap(e→e+1)` with the expected associated data. A forged, replayed or misplaced wrap is rejected; the server cannot make a device use a wrong history key.
+5. **No cross-use.** History keys, wrap keys and item keys of different spaces, epochs or purposes are separated by `space_id`, the epochs and distinct labels.
+
+## Non-goals
+
+- **Forward secrecy for history.** This is deliberate: a device that holds a current `H(e)` can open every earlier epoch back to the last break. A compromised member device therefore exposes the whole readable history of its spaces. MLS still gives post-compromise security for later epochs.
+- **A malicious member under `Deny`.** A member can always upload a wrap across a break, or simply forward content. `Deny` is enforced by honest members' clients, not against them.
+- **Availability.** The server can withhold or delete wraps. That shows as missing history, never as wrong history.
+- **Hiding metadata.** The server sees how many epochs a space has, when wraps are uploaded, and their sizes.
+- **Fine-grained access to history** (per item or per date). The rule is per space.
+
+## Open questions
+
+- **Q1.1 Nonces.** `K_wrap(e→e+1)` is meant for one plaintext, but more than one member may upload a wrap for the same pair (Q1.2). **Recommendation:** a fresh random 12-byte nonce for every wrap and every item encryption (overview O3).
+- **Q1.2 Missing or bad wraps.** The committer may go offline before uploading, and the server may store garbage. **Recommendation:** any member device that holds both `H(e)` and `H(e+1)` and finds `W(e→e+1)` missing or failing uploads a fresh one. Readers try every stored wrap for the pair and use the first that opens. A wrap that fails to open is reported in the security overview as server misbehaviour. Under `Deny`, no device ever uploads a wrap across a join epoch.
+- **Q1.3 Where the rule lives.** The rule must be agreed by all members and changed only through the group. **Recommendation:** a GroupContext extension of the space group, so that every change is a commit that all members see and the server cannot alter. Its encoding joins the overview at G0.
+- **Q1.4 Changing the rule.** If a space switches from `Deny` to `Allow`, may members upload wraps across past breaks, giving earlier joiners history from before their join? **Recommendation:** no. A switch applies from the next epoch only; past breaks stay broken.
+- **Q1.5 Item key info.** The briefs fix `gotthard/v1/item` but not the info fields or the item identifier. **Recommendation:** the proposal above, with `item_id` as 32 random bytes from the RNG and item version numbers inside the item's own associated data.
+- **Q1.6 Suite migration (MLS ReInit).** ReInit creates a new group with a new `space_id` and epoch 0, so the chain stops. **Recommendation:** no cross-group wrap (that would be a new construction). Members carry the old group's last `H(e)` into their account archives ([02](02-device-group.md)) and reach old content through it.
+
+## Model
+
+ProVerif model: `models/proverif/history_keys.pv` (Task 3).
+
+Abstraction: MLS is an oracle that gives the epoch exporter only to that epoch's members. HKDF and AEAD are ideal functions. The attacker owns the network and the server, and can be a removed member.
+
+Queries it must prove:
+
+- `query attacker(H_removed_after)` is false: a removed member never learns a history key of an epoch after their removal.
+- Under `Deny`, `query attacker(H_before_join)` is false toward the joiner: a person who joins under `Deny` never learns a history key from before their join.
+- Sanity (must report `is false` for `not event(...)`, so the model is not vacuous): `event(MemberReadsFirstEpoch)` is reachable, meaning a member who joined later under `Allow` reads the first epoch.
+
+Not modelled in S0: goal 4 as a separate correspondence (it follows from the ideal AEAD), and the rule's storage (Q1.3).
