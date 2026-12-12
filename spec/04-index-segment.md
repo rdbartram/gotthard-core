@@ -73,23 +73,24 @@ struct {
 
 - A device that writes a segment publishes the next manifest version, signed with its MLS signature key in the space. The signature label is Q4.2.
 - A reader accepts manifest version `m+1` only if all of these hold:
-  - the signer is a member device of the space **at `signed_at_epoch`** (checked against the space's MLS leaf credentials at that epoch);
+  - the signer is a member device of the space **at `signed_at_epoch`**, and **is still a member at the reader's current MLS epoch** `cur` (both checked against the space's MLS leaf credentials). This is the same rule as for compaction (Q4.7), applied to every manifest;
   - `signed_at_epoch` is **≥ the `signed_at_epoch` of the last manifest this device accepted**, and every entry's `epoch ≤ signed_at_epoch`;
   - the signature verifies;
   - `manifest_version` and `prev_hash` extend the last manifest this device accepted;
   - **`entries` of `m+1` extend `entries` of `m` (append-only):** every entry of `m` appears unchanged and in the same order. The only exception is an explicit, signed compaction, whose format is Q4.7;
   - the encoding has no trailing bytes.
-- Together these rules mean that a device removed from the space at epoch `r` cannot produce a manifest that a device which has already accepted a manifest signed at an epoch `≥ r` would take. The removed device still holds `H(e)` for `e < r`. Without the `signed_at_epoch` floor and the append-only rule, it could (with the server's help) sign a successor manifest naming only old epochs, and so drop, reorder or replace segments.
+- **Carrying entries forward.** A device signs a successor manifest only on top of a manifest it has itself accepted under these rules. When it signs, it re-checks that rule's signer condition at **its own** current MLS epoch. Its signature then vouches for every carried entry.
+- Together these rules mean that once a reader has processed the commit that removed a device at epoch `r` (so `cur ≥ r`), it accepts no manifest signed by that device, and no honest successor carries such a manifest's entries forward. The removed device still holds its signature key and `H(e)` for `e < r`. Without the rules, it could (with the server's help) sign a manifest at `r-1` and drop, reorder, replace or add segments.
 - A reader accepts a segment only if its `ct` hashes to the entry's `ct_hash`, its `SegmentAAD` matches the entry, and it opens under `K_seg`.
 - So a **dropped, reordered or substituted segment is detectable** (research class B): it is missing from, out of order in, or does not match the signed manifest.
 
 ## Security goals (malicious server)
 
 1. **Segment secrecy.** The server learns nothing of a segment's plaintext. Devices removed from the space learn nothing of segments written after their removal ([01](01-history-keys.md) goal 2).
-Below, a reader's **floor** is the `signed_at_epoch` of the last manifest it accepted, and `r` is the epoch at which a member was removed.
+In the goals, `cur` is the reader's current MLS epoch of the space, and `r` is the epoch at which a member was removed.
 
-2. **Segment authenticity, above the floor.** A reader whose floor is at least `r` for every removed member accepts segment `(s, seq)` only if a device that is a member of space `s` at the manifest's `signed_at_epoch` wrote it. While a reader's floor is still below some member's removal epoch `r`, that removed member (with the server) can sign a manifest at `signed_at_epoch = r-1` that the reader accepts. This window is a stated limit: it closes as soon as the reader accepts any manifest signed at an epoch `≥ r`, or learns `r` through the space's MLS state.
-3. **Completeness and order, above the floor.** Relative to a manifest the reader has accepted, the server cannot drop, reorder, duplicate or substitute segments without detection. With removed members, the same holds once the reader's floor is at least their removal epoch. Below that floor, a removed member can sign an append-only successor. It cannot sign a compaction once the reader has processed its removal (Q4.7).
+2. **Segment authenticity.** A reader accepts segment `(s, seq)` only if a device that is a member of space `s` at the reader's current epoch `cur` signed a manifest listing it. Equivalently, an honest member wrote it, or a member since removed signed it before the reader processed the removal. The only remaining limit is a server that **withholds the removal commit** from the reader, so that `cur < r`. That is the general MLS limit stated in Q4.7.
+3. **Completeness and order.** Relative to a manifest the reader has accepted, neither the server alone nor the server with removed members can drop, reorder, duplicate or substitute segments without detection. The only limit is the same withheld-commit case.
 4. **No rollback below what a device has seen.** A device never accepts a manifest older than the last one it accepted.
 
 ## Non-goals
@@ -104,10 +105,11 @@ Below, a reader's **floor** is the `signed_at_epoch` of the last manifest it acc
 
 - **Q4.1 Nonces and concurrent writers.** Two devices may write segments with the same `(period, seq)` at once, giving the same `K_seg` for different plaintexts. **Recommendation:** a random 12-byte nonce for every encryption (overview O3), and `seq` assigned by appending to the manifest; a conflicting manifest version is rejected and the writer retries with the next `seq`.
 - **Q4.2 Manifest signature label.** The label table has no label for manifest signatures, and reusing `roster` or `index-segment` would mix purposes. **Recommendation:** add `gotthard/v1/index-manifest` at G0. It is a change to the overview, so before G0 it is a draft edit; after G0 it would be a new version.
-- **Q4.3 Who may sign.** Any member device of the space, or only the device that wrote the segment? **Recommendation:** any member device at the epoch named; the signer key is checked against the space's MLS leaf credentials (and so against the signer's roster).
+- **Q4.3 Who may sign.** Any member device of the space, or only the device that wrote the segment? **Recommendation:** any member device at the epoch named that is still a member at the reader's current epoch (see the acceptance rules); the signer key is checked against the space's MLS leaf credentials (and so against the signer's roster).
 - **Q4.4 Freshness of the manifest head.** A hash chain detects tampering inside what a device has seen, not a rollback to an older head for a device with no history. **Recommendation:** each manifest update is also announced in the space as an MLS application message carrying `(manifest_version, head hash)`, which members see in order; a new device of an existing member takes the head from its account archive ([02](02-device-group.md)). A device joining the space for the first time without either has no guarantee; this is stated as a limit.
 - **Q4.5 Period format and periods spanning epochs.** **Recommendation:** `period` is a `uint32` month index; a period that spans epochs has segments under several epochs, and each entry names its epoch. A member that cannot obtain `H(e)` for an entry (a `Deny` joiner) skips it and indexes what it can read.
 - **Q4.7 Compaction.** Manifests are append-only, so they grow without bound. **Recommendation:** a compaction manifest that lists the hash of the manifest it replaces and is signed at an epoch at least as new as that manifest's. A reader accepts a compaction only if its `signed_at_epoch` is the space's **current** epoch as the reader knows it from MLS, never at a stale floor. So once the reader has processed the commit that removed a member, that member can no longer drop entries, whatever the reader's manifest floor is. A server that withholds the removal commit keeps the reader's MLS view stale; that is the general MLS limit, not specific to this construction. The exact format is decided after the D-013 spike.
+- **Q4.8 Liveness cost of the membership check.** A manifest signed at epoch `e` by a device that is no longer a member at `e+1` is rejected by readers already at `e+1`, so a current member must re-sign the successor. This costs extra writes after removals; it is not a security issue. **Recommendation:** after any commit that removes a member, the committer re-signs the space's manifest head at the new epoch.
 - **Q4.6 Plaintext format.** The index entry format inside a segment belongs to the core (D-016) but not to this construction's security. **Recommendation:** specify it separately after the D-013 spike; it must not carry keys.
 
 ## Model
@@ -119,10 +121,11 @@ Abstraction: `H(e)` is given only to members (as in `history_keys.pv`). HKDF, AE
 Queries it must prove:
 
 - Secrecy of segment plaintext: `query attacker(segment_plaintext)` is false.
-- Authenticity with the removed member in the attacker, in two forms:
-  - **General form:** `event(SegmentAccepted(s,seq,f)) ==> event(SegmentWritten(s,seq)) || event(SignedByRemoved(s,seq,f))`. Here `f` is the reader's floor at acceptance, and `SignedByRemoved` is emitted when the removed member's key signs a manifest at an epoch before its removal.
-  - **Above the floor:** in the process where the reader's floor has reached the removal epoch, `event(SegmentAccepted(s,seq,f)) ==> event(SegmentWritten(s,seq))` holds with no disjunct.
-- Compaction: `event(CompactionAccepted(s,m)) ==> event(CompactionSigned(s,m))` by a member at the reader's current MLS epoch. This must hold even while the reader's manifest floor is below the removal epoch, provided the reader has processed the removal commit.
-- Sanity (must report `is false`): a segment is accepted.
+- Removal is modelled as an honest process that emits `event(Removed(s, r))` when it releases the removed member's signature key and `H(e)` for `e < r` to the attacker. Epochs are naturals.
+- Main correspondence, where `cur` is the reader's current MLS epoch at acceptance:
+  `event(SegmentAccepted(s, seq, cur)) ==> event(SegmentWritten(s, seq)) || (event(Removed(s, r)) && cur < r)`.
+  With the membership rule above, the second disjunct only covers readers that have not yet processed the removal, which is the withheld-commit limit of goal 2.
+- Compaction: `event(CompactionAccepted(s, m, cur)) ==> event(CompactionSigned(s, m)) || (event(Removed(s, r)) && cur < r)`, with the same meaning.
+- Sanity (must report `is false`): a segment written by an honest member is accepted, so `event(SegmentAccepted(s, seq, cur))` is reachable.
 
 Not modelled in S0: manifest freshness (Q4.4), concurrent writers (Q4.1), and metadata leakage.
