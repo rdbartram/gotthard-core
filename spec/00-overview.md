@@ -141,7 +141,11 @@ Every label is a constant in `crates/core/src/labels.rs` and is listed here. Tas
 | `gotthard/v1/index-segment` | Index segment keys |
 | `gotthard/v1/share-link` | Share-link wrap keys |
 
-The stubs raise needs that no label covers yet: a signature label for the index segment manifest (04, Q4.2) and possibly a seal for recovery material (02, Q2.1). They are open questions, not labels, until G0 decides.
+The stubs raise needs that no label covers yet:
+- a signature label for the index segment manifest (04, Q4.2);
+- an authorship signature label for wraps and items (01, Q1.7).
+
+The recovery seal of 02 Q2.1(A) reuses `recovery-bind`. These needs are open questions, not labels, until G0 decides.
 
 ## 7. Common rules for every construction
 

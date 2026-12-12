@@ -25,7 +25,13 @@ A member shares one item (a file version, a document, a message) with someone ou
    - The associated data is `struct { uint16 version = PROTOCOL_VERSION; opaque share_id[32]; }`.
 3. It uploads `share_id`, `wrapped` and the server-side settings (expiry, optional access code) to the server.
 4. The link is `https://<host>/s/<share_id>#<link_secret>` (exact format Q5.5). Only the part before `#` reaches the server.
-5. **Opening.** The recipient's client fetches `wrapped` and the item ciphertext by `share_id`, opens `wrapped` under `K_link`, then the item under `K_item`. Anything that fails to open is rejected.
+5. **Opening.** The recipient's client:
+   1. fetches `wrapped` and the item ciphertext by `share_id`;
+   2. opens `wrapped` under `K_link`;
+   3. checks that the item ciphertext's associated data (`space_id`, epoch, `item_id`, `item_version`, [01](01-history-keys.md)) matches `item_ref`;
+   4. opens the item under `K_item`.
+
+   Anything that fails to open or does not match is rejected.
 
 ### Expiry, revocation and access code: server-metadata tier
 
@@ -38,7 +44,7 @@ These are enforced by the server, so they hold only while the server is honest:
 
 1. **Item-key secrecy against the server.** The server never learns `link_secret`, `K_link`, `K_item` or the content. The fragment is never sent.
 2. **Nothing beyond the item.** A link holder learns that one item key, and nothing about `H(e)` or any other item (HKDF-Expand is one-way).
-3. **Authenticity of the shared item.** A recipient accepts only an item and metadata that the holder of `link_secret` wrapped; the server cannot substitute another item, another version or other metadata.
+3. **Authenticity of the shared item, against the server alone.** A recipient accepts only an item and metadata that a holder of `link_secret` wrapped; the server alone cannot substitute another item, another version or other metadata. This goal does not hold against a holder of `K_item`: a past member of that epoch, or another recipient of the link, working with the server ([01](01-history-keys.md) Q1.7, Q5.2).
 4. **No cross-use.** A wrap for one `share_id` does not open under another.
 
 ## Non-goals
@@ -52,7 +58,7 @@ These are enforced by the server, so they hold only while the server is honest:
 ## Open questions
 
 - **Q5.1 Secret length.** HKDF-Expand expects a PRK of at least the hash length (RFC 5869), and the brief requires at least 128 bits. **Recommendation:** 32 bytes (256 bits), base64url in the fragment (43 characters).
-- **Q5.2 Item integrity toward members.** Sharing `K_item` gives the outsider the same key members use for that item. An outsider who colludes with the server could then forge a new ciphertext of that item that members accept, because AEAD under a shared key does not say who wrote it. **Recommendation:** item ciphertexts are covered by an author signature or a signed manifest (research's "signed manifests and version chains", not one of the five constructions), or the share wraps a fresh per-share copy of the item under a new key. G0 decides; until then the limit is stated.
+- **Q5.2 Item integrity toward members.** Sharing `K_item` gives the outsider the same key members use for that item. An outsider who colludes with the server could then forge a new ciphertext of that item that members accept. This is a special case of [01](01-history-keys.md) Q1.7: every past member of the epoch already has this power. **Recommendation:** the author signatures of Q1.7. A share link alone could also wrap a fresh per-share copy under a new key, but that does not solve the general case. G0 decides; until then the limit is stated.
 - **Q5.3 Links that follow new versions.** **Recommendation:** a link pins one version. A "live" link is re-wrapped by the sharer's devices for each new version under the same `share_id`, which needs the sharer online.
 - **Q5.4 Nonce.** `K_link` wraps one record. **Recommendation:** a random nonce anyway (overview O3).
 - **Q5.5 Link format and host.** **Recommendation:** fixed at the S2 sharing epic; the fragment must never appear in logs, referrers or analytics, and the client strips it before any request.

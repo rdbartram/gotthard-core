@@ -59,6 +59,7 @@ struct {
     uint16 version = PROTOCOL_VERSION;
     opaque space_id[32];
     uint64 manifest_version;
+    uint64 signed_at_epoch; /* the space epoch the signer is a member of when signing */
     opaque prev_hash[32];   /* hash of the previous SignedManifest; zero at 0 */
     SegmentEntry entries<V>;
 } ManifestTBS;
@@ -71,15 +72,22 @@ struct {
 ```
 
 - A device that writes a segment publishes the next manifest version, signed with its MLS signature key in the space. The signature label is Q4.2.
-- A reader accepts a manifest only if the signer is a member device of the space at the newest epoch the manifest names, the signature verifies, `manifest_version` and `prev_hash` extend the last manifest this device accepted, and the encoding has no trailing bytes.
+- A reader accepts manifest version `m+1` only if all of these hold:
+  - the signer is a member device of the space **at `signed_at_epoch`** (checked against the space's MLS leaf credentials at that epoch);
+  - `signed_at_epoch` is **≥ the `signed_at_epoch` of the last manifest this device accepted**, and every entry's `epoch ≤ signed_at_epoch`;
+  - the signature verifies;
+  - `manifest_version` and `prev_hash` extend the last manifest this device accepted;
+  - **`entries` of `m+1` extend `entries` of `m` (append-only):** every entry of `m` appears unchanged and in the same order. The only exception is an explicit, signed compaction, whose format is Q4.7;
+  - the encoding has no trailing bytes.
+- Together these rules mean that a device removed from the space at epoch `r` cannot produce a manifest that a device which has already accepted a manifest signed at an epoch `≥ r` would take. The removed device still holds `H(e)` for `e < r`. Without the `signed_at_epoch` floor and the append-only rule, it could (with the server's help) sign a successor manifest naming only old epochs, and so drop, reorder or replace segments.
 - A reader accepts a segment only if its `ct` hashes to the entry's `ct_hash`, its `SegmentAAD` matches the entry, and it opens under `K_seg`.
 - So a **dropped, reordered or substituted segment is detectable** (research class B): it is missing from, out of order in, or does not match the signed manifest.
 
 ## Security goals (malicious server)
 
 1. **Segment secrecy.** The server learns nothing of a segment's plaintext. Devices removed from the space learn nothing of segments written after their removal ([01](01-history-keys.md) goal 2).
-2. **Segment authenticity.** A device accepts segment `(s, seq)` only if a member device of space `s` wrote it.
-3. **Completeness and order.** Relative to a manifest the device has accepted, the server cannot drop, reorder, duplicate or substitute segments without detection.
+2. **Segment authenticity.** A device accepts segment `(s, seq)` only if a device that was a member of space `s` at the manifest's `signed_at_epoch` listed it. Removed members are included in the attacker: they cannot get a segment accepted by a device whose accepted manifests have reached their removal epoch.
+3. **Completeness and order.** Relative to a manifest the device has accepted, the server, alone or with removed members, cannot drop, reorder, duplicate or substitute segments without detection.
 4. **No rollback below what a device has seen.** A device never accepts a manifest older than the last one it accepted.
 
 ## Non-goals
@@ -97,13 +105,14 @@ struct {
 - **Q4.3 Who may sign.** Any member device of the space, or only the device that wrote the segment? **Recommendation:** any member device at the epoch named; the signer key is checked against the space's MLS leaf credentials (and so against the signer's roster).
 - **Q4.4 Freshness of the manifest head.** A hash chain detects tampering inside what a device has seen, not a rollback to an older head for a device with no history. **Recommendation:** each manifest update is also announced in the space as an MLS application message carrying `(manifest_version, head hash)`, which members see in order; a new device of an existing member takes the head from its account archive ([02](02-device-group.md)). A device joining the space for the first time without either has no guarantee; this is stated as a limit.
 - **Q4.5 Period format and periods spanning epochs.** **Recommendation:** `period` is a `uint32` month index; a period that spans epochs has segments under several epochs, and each entry names its epoch. A member that cannot obtain `H(e)` for an entry (a `Deny` joiner) skips it and indexes what it can read.
+- **Q4.7 Compaction.** Manifests are append-only, so they grow without bound. **Recommendation:** a compaction manifest that lists the hash of the manifest it replaces and is signed at an epoch at least as new as that manifest's. The exact format is decided after the D-013 spike.
 - **Q4.6 Plaintext format.** The index entry format inside a segment belongs to the core (D-016) but not to this construction's security. **Recommendation:** specify it separately after the D-013 spike; it must not carry keys.
 
 ## Model
 
 ProVerif model: `models/proverif/index_segment.pv` (Task 3).
 
-Abstraction: `H(e)` is given only to members (as in `history_keys.pv`). HKDF, AEAD and signatures are ideal. The attacker owns the network and the server.
+Abstraction: `H(e)` is given only to members (as in `history_keys.pv`). HKDF, AEAD and signatures are ideal. The attacker owns the network and the server, and **can be a removed member**: it holds that member's signature key and `H(e)` for every epoch before the removal.
 
 Queries it must prove:
 

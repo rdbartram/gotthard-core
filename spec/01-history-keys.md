@@ -69,10 +69,10 @@ Adding a further device of a person who is already a member is not a "join" for 
 Item keys derive from the epoch's history key:
 
 ```
-K_item = HKDF-Expand(H(e), "gotthard/v1/item" ‖ space_id ‖ e ‖ item_id, Nk)
+K_item = HKDF-Expand(H(e), "gotthard/v1/item" ‖ space_id ‖ e ‖ item_id ‖ item_version, Nk)
 ```
 
-This line is a **proposal**: the briefs fix the label but not the info fields. `item_id` and its format are Q1.5. The item ciphertext's associated data carries `PROTOCOL_VERSION`, `space_id`, `e` and `item_id`.
+This line is a **proposal**: the briefs fix the label but not the info fields. `item_id` and its format are Q1.5. Every version of an item (`uint64 item_version`) gets its own key, so a key handed out for one version (for example in a share link, [05](05-share-links.md)) opens no other version. The item ciphertext's associated data carries `PROTOCOL_VERSION`, `space_id`, `e`, `item_id` and `item_version`.
 
 ## Security goals (malicious server)
 
@@ -81,7 +81,7 @@ Against a server that drops, replays, reorders, forges and substitutes everythin
 1. **No history key for the server.** The server learns no `H(e)`, `K_wrap` or `K_item`.
 2. **Removed members learn nothing new.** A person removed in the commit that creates epoch `r` learns no `H(e)` for any `e ≥ r`. The wraps `W(e→e+1)` for `e+1 ≥ r` are sealed under keys the removed person cannot derive.
 3. **`Deny` keeps history from joiners.** A person who joins at epoch `j` in a `Deny` space learns no `H(e)` for any `e < j`, from honest members' wraps or from the server.
-4. **No substituted history keys.** A device accepts `H(e)` from a wrap only if it opens under `K_wrap(e→e+1)` with the expected associated data. A forged, replayed or misplaced wrap is rejected; the server cannot make a device use a wrong history key.
+4. **No substituted history keys, against the server alone.** A device accepts `H(e)` from a wrap only if it opens under `K_wrap(e→e+1)` with the expected associated data. A wrap forged, replayed or misplaced by the server is rejected. This goal does **not** hold against a device that was a member at epoch `e+1`, even one removed later. Such a device can derive `K_wrap(e→e+1)`, so it can seal an arbitrary value as `W(e→e+1)` (Non-goals, Q1.7).
 5. **No cross-use.** History keys, wrap keys and item keys of different spaces, epochs or purposes are separated by `space_id`, the epochs and distinct labels.
 
 ## Non-goals
@@ -91,14 +91,16 @@ Against a server that drops, replays, reorders, forges and substitutes everythin
 - **Availability.** The server can withhold or delete wraps. That shows as missing history, never as wrong history.
 - **Hiding metadata.** The server sees how many epochs a space has, when wraps are uploaded, and their sizes.
 - **Fine-grained access to history** (per item or per date). The rule is per space.
+- **Past members forging past content.** A device that was a member at epoch `e` (including one removed since) holds `H(e)`. With the server's help, it can forge wraps into `e` and items under any `K_item` of `e`, and members cannot tell them from genuine ones. Only authorship signatures would close this (Q1.7).
 
 ## Open questions
 
 - **Q1.1 Nonces.** `K_wrap(e→e+1)` is meant for one plaintext, but more than one member may upload a wrap for the same pair (Q1.2). **Recommendation:** a fresh random 12-byte nonce for every wrap and every item encryption (overview O3).
-- **Q1.2 Missing or bad wraps.** The committer may go offline before uploading, and the server may store garbage. **Recommendation:** any member device that holds both `H(e)` and `H(e+1)` and finds `W(e→e+1)` missing or failing uploads a fresh one. Readers try every stored wrap for the pair and use the first that opens. A wrap that fails to open is reported in the security overview as server misbehaviour. Under `Deny`, no device ever uploads a wrap across a join epoch.
+- **Q1.2 Missing or bad wraps.** The committer may go offline before uploading, and the server may store garbage. **Recommendation:** any member device that holds both `H(e)` and `H(e+1)` and finds `W(e→e+1)` missing or failing uploads a fresh one. A wrap that fails to open is reported in the security overview as server misbehaviour. Readers do **not** take "the first that opens". Two wraps for the same `(e, e+1)` that both open but yield different values are a fork: the reader raises an alarm and uses neither. Only a past member of `e+1` can produce such a pair (goal 4). If only one wrap is stored, a forged one cannot be detected without authorship (Q1.7). Under `Deny`, no device ever uploads a wrap across a join epoch.
 - **Q1.3 Where the rule lives.** The rule must be agreed by all members and changed only through the group. **Recommendation:** a GroupContext extension of the space group, so that every change is a commit that all members see and the server cannot alter. Its encoding joins the overview at G0.
 - **Q1.4 Changing the rule.** If a space switches from `Deny` to `Allow`, may members upload wraps across past breaks, giving earlier joiners history from before their join? **Recommendation:** no. A switch applies from the next epoch only; past breaks stay broken.
-- **Q1.5 Item key info.** The briefs fix `gotthard/v1/item` but not the info fields or the item identifier. **Recommendation:** the proposal above, with `item_id` as 32 random bytes from the RNG and item version numbers inside the item's own associated data.
+- **Q1.5 Item key info.** The briefs fix `gotthard/v1/item` but not the info fields or the item identifier. **Recommendation:** the proposal above. `item_id` is 32 random bytes from the RNG. `item_version` is in **both** the HKDF info (one key per version) and the associated data.
+- **Q1.7 Authorship of wraps and items.** Wraps and items are authenticated only by AEAD under keys that every member of the epoch shares, and that removed members keep for the epochs they were in. So any past member of an epoch can, with the server, forge history keys and items for that epoch. Share links ([05](05-share-links.md) Q5.2) are one more holder of such a key; the problem is the general one stated here. **Recommendation:** the author signs each wrap and item with its MLS signature key. The signature covers the AAD and a hash of the ciphertext, and readers check that the signer was a member at that epoch. This needs a signature label at G0 (for example `gotthard/v1/item-sig`). Until then, the limit stands in the Non-goals.
 - **Q1.6 Suite migration (MLS ReInit).** ReInit creates a new group with a new `space_id` and epoch 0, so the chain stops. **Recommendation:** no cross-group wrap (that would be a new construction). Members carry the old group's last `H(e)` into their account archives ([02](02-device-group.md)) and reach old content through it.
 
 ## Model

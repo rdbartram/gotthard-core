@@ -83,11 +83,17 @@ Each device keeps the chain of effective versions it has accepted; a version tha
 
 The printed recovery code is the offline recovery key. It never stays on a device after setup.
 
-1. At setup, the first device draws `r`, the code's secret, from the RNG (length: Q2.7).
-2. **Checksum** for typing errors: `c = HKDF-Expand(r, "gotthard/v1/recovery-code", 4)` (proposal: the briefs fix the label, not the derivation). The printed code is `encode(r ‖ c)`; the encoding (for example Crockford base32 in groups) is Q2.7. A code whose checksum does not match is rejected before any use.
-3. **Binding the code to its public key:** `seed = HKDF-Expand(r, "gotthard/v1/recovery-bind" ‖ account_id, 32)`. The Ed25519 key pair is generated from `seed`, and its public key is the `user_recovery` signer in the roster. The binding to `account_id` means the same code cannot act as the key of another account. This derivation is a recommendation (Q2.3).
-4. The first device lists the recovery public key in roster version 0, shows the code once (to print or store in a password manager), and deletes `r` and `seed`.
-5. **Using it.** On a new device the user enters the code. The device gets `account_id` from the server (a wrong one only yields a key that does not match the roster), derives the key pair, checks that its public key is the `user_recovery` signer of the latest effective roster, and signs roster `n+1` that lists the new device (and typically drops the lost ones).
+This is a proposal (Q2.3). It is provider-only.
+
+1. **Generate.** At setup, the first device calls the provider's `signature_key_gen(ED25519)`, which returns `(sk, pk)` with a 32-byte secret key `sk`.
+2. **Checksum** for typing errors: `c = HKDF-Expand(sk, "gotthard/v1/recovery-code", 4)`. (The briefs fix the label, not this derivation.) The printed code is `encode(sk ‖ c)`; the encoding is Q2.7. A code whose checksum does not match is rejected before any use.
+3. **Binding the code to its public key.** `pk` is the `user_recovery` signer in roster version 0. The roster is signed and names `account_id`, so the code acts only for the account whose roster lists its `pk`. If G0 adopts Q2.1(A), the code is also bound to its HPKE public key: `ikm = HKDF-Expand(sk, "gotthard/v1/recovery-bind" ‖ account_id, 32)`, then `derive_hpke_keypair(suite HPKE config, ikm)`. That is the use of the `recovery-bind` label. Without Q2.1(A), the label is unused.
+4. The first device lists `pk` in roster version 0, shows the code once (to print or store in a password manager), and deletes `sk`.
+5. **Using it.** On a new device the user enters the code. The device:
+   1. decodes it and checks `c`;
+   2. fetches the account's latest effective roster (via akd from the next plan);
+   3. signs a test message with the provider's `sign(ED25519, data, sk)` and verifies it with `verify_signature` against the roster's `user_recovery` key, which confirms the code belongs to this account;
+   4. signs roster `n+1`, which lists the new device and typically drops the lost ones.
 
 ### Account archive entries
 
@@ -109,6 +115,14 @@ where `a` is the account group's current epoch, `entry_id` is 32 random bytes, t
 - **Single-person spaces:** the new device opens the archive entry, takes the GroupInfo and joins by **external commit** (the only public handshake message allowed, D-021).
 - **Shared spaces:** another member's device adds the new device by commit, after checking that the device is in the person's **effective** roster (from that member's own view, delay included). That member is the committer, so it uploads the history wrap ([01](01-history-keys.md)).
 
+### Removing dropped devices from every space
+
+When a roster version that drops a device becomes effective, that device must leave every group it is in, or it keeps reading every space. This is the main reason to run a recovery.
+
+- The person's own remaining (or recovered) devices commit a **Remove** for the dropped device's leaf in the account group and in every space where the person is a member. They do this first.
+- In a shared space, **any** member device that learns of the effective roster (from its own view, delay included) may commit the Remove, if the person's devices have not already done so. That covers spaces where the person has no device left (Q2.13).
+- A member device refuses to process commits and application messages from a leaf whose device is not in the owner's effective roster.
+
 ### New-device cool-off
 
 A device added by a device-signed roster gets no bulk key release for `NEW_DEVICE_COOL_OFF_SECS` (24 h) unless an existing device approves it, and the other devices are notified. This is a client and key-service limit, not a cryptographic property of this construction.
@@ -118,8 +132,9 @@ A device added by a device-signed roster gets no bulk key release for `NEW_DEVIC
 1. **Only signed devices join.** A device accepts a device into an account's roster (and so into the account group and the person's spaces) only if the roster version was signed by a device of the previous version, or by a recovery signer of the previous version **and** `RECOVERY_DELAY_SECS` have passed since this device first saw it without a device-signed cancel. The server cannot add devices.
 2. **No rollback or skipped versions.** Versions extend a hash chain; the server cannot make a device accept an older roster or a version that skips one.
 3. **Recovery is cancellable from any remaining device** that sees the pending update in time.
-4. **The recovery code works only for its own account.** A code yields only the key bound to its `account_id`.
+4. **The recovery code works only for its own account.** A code acts only for an account whose signed roster lists its public key, and the roster signature covers `account_id`.
 5. **Archive confidentiality.** The server learns no archived `H(e)` or GroupInfo. Devices removed from the account learn no archive entry sealed after their removal (by [01](01-history-keys.md) goal 2 applied to the account group).
+6. **Dropped devices learn nothing new.** A device dropped from the roster learns nothing written in the account group or in any space after the commit that removes it there ([01](01-history-keys.md) goal 2). The window between the roster becoming effective and the Remove commit is a stated limit, and it is as short as the first member device online can make it.
 
 ## Non-goals
 
@@ -132,22 +147,30 @@ A device added by a device-signed roster gets no bulk key release for `NEW_DEVIC
 ## Open questions
 
 - **Q2.1 Recovering data with the code alone (the largest gap).** The recovery key only **signs**. After recovery with no old device online, the new device can sign roster `n+1` and join the account group by external commit, but an external committer obtains only the *new* epoch's secrets: it cannot produce or open `W(e→e+1)` into the account group's earlier epochs, so it cannot open any archive entry. Nothing in the sources gives it a path. Also, the account group's own GroupInfo would have to be available to a device holding only the code. As written, **the code alone restores the account but not the data**, which contradicts the stated limit "losing every device *plus* the recovery key loses the data" (implying the code alone suffices). Options:
-  - (A) Also derive an HPKE key pair from `r`, list its public key in the roster, and have devices HPKE-seal the account group's latest `H_acct` (and its GroupInfo) to it. Devices then hold only a public key, and removed devices learn nothing. This uses provider HPKE (not in the four listed components) and needs a derivation label.
+  - (A) Also derive an HPKE key pair from the code: `derive_hpke_keypair(HKDF-Expand(sk, "gotthard/v1/recovery-bind" ‖ account_id, 32))`. List its public key in the roster, and have devices `hpke_seal` the account group's latest `H_acct` (and its GroupInfo) to it. Devices then hold only a public key, and removed devices learn nothing.
+    - **It is buildable in-provider:** `derive_hpke_keypair` and `hpke_seal` are `OpenMlsCrypto` methods (openmls_traits 0.6.0, `crypto.rs`). It reuses the existing `recovery-bind` label, so the label table is unchanged.
+    - It does add HPKE to the four listed components.
   - (B) Devices keep a symmetric key derived from `r` and seal the latest `H_acct` under it. Only listed components plus one label, but every device holds a long-term secret: a removed device could open later seals until the code is reprinted.
   - (C) Accept that the code restores the account only, and change the product statement.
 
-  Under (A) or (B), anyone with the code reads the data at once; the 72 h delay then protects only roster acceptance (other members, shared spaces), not the person's own archive. **Recommendation:** (A), with that trade-off stated plainly. G0 decides, because it adds a component and a label.
+  Under (A) or (B), anyone with the code reads the data at once; the 72 h delay then protects only roster acceptance (other members, shared spaces), not the person's own archive. **Recommendation:** (A), with that trade-off stated plainly. G0 decides, because it adds a component (HPKE, through the provider).
 - **Q2.2 Withholding.** The 72 h delay protects only if the person's devices see the pending roster. **Recommendation:** treat it as unguaranteed until akd; then devices check their own akd entry regularly, and a roster version they have not seen is an alert.
-- **Q2.3 Code to key.** The proposal above derives the Ed25519 seed with HKDF-Expand under `recovery-bind`, bound to `account_id`. **It cannot be built under the provider-only rule as pinned:** `OpenMlsCrypto::signature_key_gen` takes no seed, and `SignatureKeyPair::from_raw` (openmls_basic_credential 0.6.0) needs the public key already computed, which needs an Ed25519 primitive outside the provider. Options: (A) allow one named exception (an Ed25519 seed-to-public-key function, for example from the provider's own dependency tree) for this purpose only; (B) make the code encode the raw key pair rather than derive it, losing the `account_id` binding; (C) the code encodes a random `r` and the device stores nothing derivable, so the public key in the roster is checked by signing with a key generated from `r` through a seeded generator, which also does not exist. **Recommendation:** (A), decided at G0 as an exception to the provider rule.
+- **Q2.3 Code to key.** The proposal above prints the provider-generated Ed25519 secret key itself. Checked in the pinned sources:
+  - `signature_key_gen` returns `(sk, pk)` with a 32-byte `sk` (openmls_libcrux_crypto 0.4.0, `crypto.rs`);
+  - `sign(alg, data, key)` takes that raw 32-byte `sk`;
+  - `verify_signature` checks a signature against the roster's `pk`.
+
+  So recovery needs no primitive outside the provider and no exception to the provider rule. Deriving the key from a separate `r` would need a seeded Ed25519 key generation, which the provider does not offer. The binding to `account_id` comes from the signed roster. **Recommendation:** adopt the proposal.
 - **Q2.4 Device-signed updates take effect at once.** A stolen, unlocked device can remove the other devices and the recovery signer at once, leaving no way back. **Recommendation:** updates that change `recovery_signers`, or remove every other device, are also pending for `RECOVERY_DELAY_SECS` and can be cancelled by any other device. G0 decides; it trades stolen-device takeover against slower legitimate rotation.
 - **Q2.5 Forks.** Two valid device-signed versions `n+1` can arise from two devices racing, or from a stolen device. **Recommendation:** accept neither, alert the user, and require a device-signed `n+2` that names the chosen branch's hash.
 - **Q2.5a Split views from per-device delays.** The delay is counted per device, so the server can time deliveries: device X sees the recovery-signed `n+1` early and accepts it after 72 h, while device Y receives the device-signed cancel first and accepts that instead. Devices (and other members) then disagree on the effective roster. **Recommendation:** treat any two different effective versions `n+1` seen by the person's devices as a fork (Q2.5); with akd, a single published version decides, and until then the split is a stated limit.
 - **Q2.6 Archive frequency and freshness.** Sealing every space epoch is heavy; sealing too rarely leaves GroupInfo stale for external commits. The server can also serve old archive entries. **Recommendation:** seal on every commit to a single-person space and on every `Deny` break; for shared spaces only the break keys (members re-add). Freshness relies on the account group's own history and on akd.
-- **Q2.7 Code length and encoding.** RFC 5869 expects a PRK of at least the hash length, which suggests 32-byte `r` (about 52 base32 characters). 16 bytes (128 bits) gives a shorter print but departs from that. **Recommendation:** 32 bytes, Crockford base32 in groups of four, with the 4-byte checksum.
+- **Q2.7 Code encoding.** The code carries the 32-byte Ed25519 secret key plus the 4-byte checksum: 36 bytes, about 58 base32 characters. The 32 bytes also meet RFC 5869's expectation of a PRK of at least the hash length. **Recommendation:** Crockford base32 in groups of four.
 - **Q2.8 The account group must be `Allow`.** Inferred, not stated in the sources. **Recommendation:** fix it as a rule of construction 2.
 - **Q2.9 Threshold field.** D-011 allows rules that need several approvers. Adding a field later is a new protocol version. **Recommendation:** add `uint8 threshold` (1 today) per signer kind now, see [03](03-admin-assisted-recovery.md) Q3.3.
 - **Q2.10 Genesis.** Roster version 0 is signed by the first device itself; nothing authenticates it before akd. **Recommendation:** trust version 0 through the in-person enrolment invite (§16) and, from the next plan, akd.
 - **Q2.11 External commits before the delay.** A recovered device could make its external commit before its roster is effective anywhere. **Recommendation:** honest devices refuse to merge a commit whose committer is not in an effective roster, treat it as an alert, and the recovered device waits for its own delay before joining.
+- **Q2.13 Who removes a dropped device when the person has no device in a space.** In a shared space where the person's only device was the dropped one, someone else must commit the Remove, and the server can delay telling them. **Recommendation:** any member device that sees the effective roster removes the leaf at once (as above), and each device checks its spaces' leaves against the owners' rosters on every roster change it sees. If the person's only device in a space was dropped, a recovered device rejoins later as in "Rejoining spaces" above. With akd, roster changes reach every member reliably; until then, this is a limit against a withholding server.
 - **Q2.12 Ordinary device addition** (an existing device approves a new one with a code). **Recommendation:** reuse the pairing mechanism of [03](03-admin-assisted-recovery.md) under the same `pairing-code` label.
 
 ## Model

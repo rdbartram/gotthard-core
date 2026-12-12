@@ -39,9 +39,13 @@ A person who has lost their devices and their recovery code can still get back i
 
 ## Security goals (malicious server)
 
-1. **Only the tenant key or a device starts this.** A device accepts a tenant-signed roster only if the tenant recovery key is a recovery signer of the previous version, which only a device-signed update can arrange.
+1. **Only the tenant key or a device starts this.** A device accepts a tenant-signed roster only if the tenant recovery key is a recovery signer of the previous version. Only two kinds of update can put it there: a device-signed update, or a recovery-signed update after the full delay without a cancel ([02](02-device-group.md) acceptance rules). Whether recovery-signed updates may change `recovery_signers` at all is [02](02-device-group.md) Q2.4.
 2. **Delay and cancel.** The same correspondence as [02](02-device-group.md), with the tenant recovery signer: a device accepts `D'` only if a device signed for it, or the tenant key signed it and the delay passed on that device without a cancel.
-3. **Logged and notified.** A device accepts a tenant-signed roster only if the admin's device wrote it to the tenant change log and the person was notified on the accepting device (see Q3.4 for what the accepting device can check).
+3. **Logged and notified, in the weak form of Q3.4.** If a device accepts a tenant-signed roster, then:
+   - the honest admin device that signed it wrote the entry to the tenant change log before it signed;
+   - the accepting device notified its own user when it first saw the update.
+
+   The accepting device cannot read the tenant log, and the server can drop log entries. So "the log still holds the entry" and "every device of the person was notified" are **not** goals until akd (Q3.4).
 4. **No key substitution during pairing.** The server cannot make the admin's device sign a key that `D'` did not send.
 5. **No operator power.** The operator holds no key or share that can sign a roster.
 
@@ -50,13 +54,22 @@ A person who has lost their devices and their recovery code can still get back i
 - **A malicious admin.** The admin can take over any account whose roster lists the tenant key. The controls are the delay, the notice to the person's devices, the cancel and the log, not prevention. If the person has no device left, nobody cancels.
 - **Notice against a withholding server.** As in [02](02-device-group.md) Q2.2, notice to every device needs key transparency (next S0 plan).
 - **Restoring data, as written.** The tenant key only signs, so admin-assisted recovery inherits [02](02-device-group.md) Q2.1: it restores the account and shared spaces (other members re-add `D'`) but not single-person spaces or the archive, unless G0 adds a seal (Q3.2).
-- **Organisation access to content** (offboarding, eDiscovery, owner of last resort, D-011). That is a separate tenant rule, not this construction.
 - **The implementation.** S0 specifies and models it; building it is out of scope for S0.
 
 ## Open questions
 
 - **Q3.1 The pairing code.** A short code compared or typed by people (6–8 digits) is not enough on its own: the server sees `msg` and can guess a short `p` offline, then forge. Options: (A) a high-entropy `p` (32 bytes, shown as a QR code or a long code), as above; (B) a short code compared on both screens, with a commit-before-reveal exchange, which is a protocol we would design. **Recommendation:** (A), which uses only listed components and is the same "bearer secret" pattern as share links ([05](05-share-links.md)).
 - **Q3.2 Data with admin recovery.** See [02](02-device-group.md) Q2.1. **Recommendation:** if G0 picks option (A) there, also allow a `tenant_recovery` HPKE key to receive the seal, and say plainly that the admin can then read the person's data after recovery.
+- **Q3.2a Tenant access to content: a design gap, not a separate rule.** The sources expect the tenant to reach content:
+  - the design's §16.1 makes the admin, holding a recovery share, the "owner of last resort" for spaces nobody else is in, and the party that runs offboarding;
+  - D-011 gives the tenant keys or recovery shares for organisation access;
+  - D-020 describes admin recovery as "like 1Password's", which restores the user's data.
+
+  With a tenant key that only signs, none of this is possible, and no sixth construction may hold such a share (D-014). G0 must choose one of two paths:
+  - (A) construction 3 carries a **tenant data seal**: a tenant HPKE key that receives the same seal as [02](02-device-group.md) Q2.1(A) (Q3.2), and stated plainly to users;
+  - (B) §16.1, D-011 and D-020 change, so that the tenant can restore accounts but not content.
+
+  **Recommendation:** (A). It is the only option that keeps §16.1 and D-020 as written, and it reuses Q2.1(A)'s mechanism instead of adding a construction.
 - **Q3.3 Threshold (D-011).** D-011 allows rules approved by several people. **Recommendation:** one tenant signer on day one (a single admin, labelled "single operator"); add a `threshold` field to the roster now ([02](02-device-group.md) Q2.9) so k-of-n tenant signers later need no version change.
 - **Q3.4 What "logged" means to the accepting device.** The tenant change log is encrypted to admins (D-021), so the person's devices cannot read it, and the server can drop log entries. **Recommendation:** (a) the tenant-signed `RosterTBS` carries the hash of the admin-signed change-log entry, so the log entry and the roster update cannot be separated later; (b) once akd exists, accepting devices require the roster version to be in akd, which is the publicly witnessed log. Until then, `LoggedToTenant` holds only as "the honest admin device logged before it signed", and `NotifiedUser` as "the accepting device notified its own user"; this is what Task 3 can prove.
 - **Q3.5 Several admins.** Copying one private key to several admin devices weakens it. **Recommendation:** keep it as a sealed item in an MLS group of the tenant's admin devices on day one; move to the customer HSM when available.
