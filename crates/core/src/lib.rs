@@ -1,4 +1,15 @@
 //! Gotthard core: the open-source crypto core (key model, MLS glue, recovery code).
 
+pub mod error;
+pub mod ids;
+pub mod labels;
+pub mod suite;
+pub mod wire;
+
+pub use error::{AdmissionReason, CoreError};
+pub use ids::{AccountId, DeviceId, ItemId, SpaceId};
+pub use suite::{check_suite, check_version, GOTTHARD_SUITE};
+pub use wire::decode_exact;
+
 /// Wire/protocol version of the Gotthard key model.
 pub const PROTOCOL_VERSION: u16 = 1;

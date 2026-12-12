@@ -1,0 +1,77 @@
+use gotthard_core::{
+    check_suite, check_version, decode_exact, labels, CoreError, ItemId, SpaceId, GOTTHARD_SUITE,
+};
+use openmls::prelude::Ciphersuite;
+use openmls_libcrux_crypto::Provider;
+use openmls_traits::crypto::OpenMlsCrypto;
+use openmls_traits::OpenMlsProvider;
+use tls_codec::Serialize;
+
+#[test]
+fn default_suite_is_supported_by_provider() {
+    let p = Provider::default();
+    assert!(p.crypto().supports(GOTTHARD_SUITE).is_ok());
+}
+
+#[test]
+fn other_suites_are_rejected() {
+    for s in [
+        Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519,
+        Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519,
+    ] {
+        assert!(matches!(check_suite(s), Err(CoreError::UnsupportedSuite)));
+    }
+    assert!(check_suite(GOTTHARD_SUITE).is_ok());
+}
+
+#[test]
+fn versions_other_than_one_rejected() {
+    assert!(check_version(1).is_ok());
+    assert!(matches!(
+        check_version(0),
+        Err(CoreError::UnsupportedVersion(0))
+    ));
+    assert!(matches!(
+        check_version(2),
+        Err(CoreError::UnsupportedVersion(2))
+    ));
+}
+
+#[test]
+fn labels_are_unique_and_prefixed() {
+    let set: std::collections::HashSet<_> = labels::ALL.iter().collect();
+    assert_eq!(set.len(), labels::ALL.len());
+    assert_eq!(labels::ALL.len(), 12);
+    assert!(labels::ALL.iter().all(|l| l.starts_with("gotthard/v1/")));
+}
+
+#[test]
+fn ids_are_random_and_distinct() {
+    let p = Provider::default();
+    assert_ne!(
+        SpaceId::random(p.rand()).unwrap(),
+        SpaceId::random(p.rand()).unwrap()
+    );
+}
+
+#[test]
+fn trailing_bytes_rejected() {
+    let mut b = ItemId([7; 16]).tls_serialize_detached().unwrap();
+    assert_eq!(b.len(), 16);
+    assert_eq!(decode_exact::<ItemId>(&b).unwrap(), ItemId([7; 16]));
+    b.push(0);
+    assert!(matches!(decode_exact::<ItemId>(&b), Err(CoreError::Codec)));
+}
+
+#[test]
+fn space_id_from_group_id_requires_32_bytes() {
+    use openmls::prelude::GroupId;
+    assert_eq!(
+        SpaceId::from_group_id(&GroupId::from_slice(&[9; 32])).unwrap(),
+        SpaceId([9; 32])
+    );
+    assert!(matches!(
+        SpaceId::from_group_id(&GroupId::from_slice(&[9; 16])),
+        Err(CoreError::Codec)
+    ));
+}

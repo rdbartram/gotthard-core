@@ -1,0 +1,32 @@
+//! Label registry. Every label is listed in spec/00-overview.md section 6.
+
+pub const HISTORY: &str = "gotthard/v1/history";
+pub const HISTORY_WRAP: &str = "gotthard/v1/history-wrap";
+pub const ITEM: &str = "gotthard/v1/item";
+pub const ACCOUNT_ARCHIVE: &str = "gotthard/v1/account-archive";
+pub const ROSTER: &str = "gotthard/v1/roster";
+pub const PAIRING_CODE: &str = "gotthard/v1/pairing-code";
+pub const RECOVERY_CODE: &str = "gotthard/v1/recovery-code";
+pub const RECOVERY_BIND: &str = "gotthard/v1/recovery-bind";
+pub const INDEX_SEGMENT: &str = "gotthard/v1/index-segment";
+pub const SHARE_LINK: &str = "gotthard/v1/share-link";
+/// Manifest signatures (search index); adopted at G0 (spec/04, Q4.2).
+pub const INDEX_MANIFEST: &str = "gotthard/v1/index-manifest";
+/// Author signatures on items; adopted at G0 (spec/01, Q1.7).
+pub const ITEM_SIG: &str = "gotthard/v1/item-sig";
+
+/// Every label, for uniqueness and prefix checks.
+pub const ALL: &[&str] = &[
+    HISTORY,
+    HISTORY_WRAP,
+    ITEM,
+    ACCOUNT_ARCHIVE,
+    ROSTER,
+    PAIRING_CODE,
+    RECOVERY_CODE,
+    RECOVERY_BIND,
+    INDEX_SEGMENT,
+    SHARE_LINK,
+    INDEX_MANIFEST,
+    ITEM_SIG,
+];

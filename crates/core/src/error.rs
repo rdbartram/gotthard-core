@@ -1,0 +1,62 @@
+//! Error type. Variants never carry key material.
+
+use thiserror::Error;
+
+/// Why a device admission was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum AdmissionReason {
+    #[error("key not in roster")]
+    KeyNotInRoster,
+    #[error("device is pending")]
+    PendingDevice,
+    #[error("unknown account")]
+    UnknownAccount,
+    #[error("external join not allowed")]
+    ExternalJoinNotAllowed,
+    #[error("incomplete device set")]
+    IncompleteDeviceSet,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CoreError {
+    #[error("unsupported ciphersuite")]
+    UnsupportedSuite,
+    #[error("unsupported protocol version {0}")]
+    UnsupportedVersion(u16),
+    #[error("malformed encoding")]
+    Codec,
+    #[error("roster rollback: have {have}, got {got}")]
+    RosterRollback { have: u64, got: u64 },
+    #[error("roster fork")]
+    RosterFork,
+    #[error("roster signed by unauthorised signer")]
+    RosterUnauthorisedSigner,
+    #[error("roster signature invalid")]
+    RosterBadSignature,
+    #[error("roster chain missing")]
+    RosterChainMissing,
+    #[error("device not in roster")]
+    NotInRoster,
+    #[error("pairing code mismatch")]
+    PairingCodeMismatch,
+    #[error("admission denied: {0}")]
+    AdmissionDenied(AdmissionReason),
+    #[error("history gap at epoch {epoch}")]
+    HistoryGap { epoch: u64 },
+    #[error("history wrap invalid")]
+    HistoryWrapInvalid,
+    #[error("item open failed")]
+    ItemOpenFailed,
+    #[error("recovery code format invalid")]
+    RecoveryCodeFormat,
+    #[error("recovery code checksum invalid")]
+    RecoveryCodeChecksum,
+    #[error("recovery key mismatch")]
+    RecoveryKeyMismatch,
+    #[error("recovery not yet effective until {at}")]
+    RecoveryNotYetEffective { at: u64 },
+    #[error("recovery cancelled")]
+    RecoveryCancelled,
+    #[error("MLS error: {0}")]
+    Mls(String),
+}

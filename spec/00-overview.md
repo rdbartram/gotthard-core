@@ -140,6 +140,8 @@ Every label is a constant in `crates/core/src/labels.rs` and is listed here. Tas
 | `gotthard/v1/recovery-bind` | Binding a recovery code to its public key |
 | `gotthard/v1/index-segment` | Index segment keys |
 | `gotthard/v1/share-link` | Share-link wrap keys |
+| `gotthard/v1/index-manifest` | Manifest signatures (search index) |
+| `gotthard/v1/item-sig` | Author signatures on items |
 
 The stubs raise needs that no label covers yet:
 - a signature label for the index segment manifest (04, Q4.2);
