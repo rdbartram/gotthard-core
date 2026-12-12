@@ -104,6 +104,8 @@ On `RosterFork`, alert the user. Never store the competing proposal, demote the 
 
 `from_chain` replays only consecutive effective versions starting at genesis. Missing genesis gives `RosterChainMissing`. A signed history cannot establish elapsed local time. A step requiring a fresh delay gives `RecoveryNotYetEffective` instead of accepting a pending entry or a successor through it. The persistence task must save and restore the authenticated effective tip, pending proposal and local first-seen times for proposals and device memberships. Cold replay treats every device as newly observed at `now`. No peer has completed cool-off, so a history containing a peer removal fails safe with `RecoveryNotYetEffective`. To restore a real account, use persisted local `first_seen` state instead of `from_chain`.
 
+**Joining through pairing.** A new device uses `from_history` only for the effective chain supplied by the device that approved it through the pairing code. It trusts that device to have observed all delays and supplied the settled tip. It verifies genesis, version order, account, hash links, signer roles, membership and signatures. Every current device starts a fresh local cool-off at join time. A signed chain alone cannot establish settlement or freshness. Never apply this shortcut to an unauthenticated server history or to account restoration. Key transparency in the next plan adds an independent check.
+
 ### Recovery code
 
 The printed recovery code is the offline recovery key. It never stays on a device after setup.
