@@ -1,0 +1,53 @@
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check dependency cooldown
+        run: bash scripts/check-cooldown.sh
+      - name: Build locked workspace and collect release files
+        run: |
+          cargo build --release --workspace --locked
+          scripts/sbom.sh
+          mkdir dist
+          cp target/release/libgotthard_core.rlib target/release/libgotthard_testkit.rlib target/sbom.cdx.json dist/
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gotthard-core
+          path: dist/
+          if-no-files-found: error
+
+  # No checkout or execution of build outputs in the signing job.
+  attest:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          merge-multiple: true
+          path: dist
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          create-storage-record: false
+          subject-path: |
+            dist/libgotthard_core.rlib
+            dist/libgotthard_testkit.rlib
+            dist/sbom.cdx.json
