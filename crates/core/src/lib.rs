@@ -1,9 +1,11 @@
 //! Gotthard core: the open-source crypto core (key model, MLS glue, recovery code).
 
+pub mod device;
 pub mod error;
 pub mod ids;
 pub mod labels;
 pub mod recovery_code;
+pub mod roster;
 pub mod suite;
 pub mod wire;
 

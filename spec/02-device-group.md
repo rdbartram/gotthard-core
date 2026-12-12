@@ -38,8 +38,15 @@ The roster is what the next S0 plan publishes to key transparency (akd). Admin-a
 enum { user_recovery(1), tenant_recovery(2), (255) } RecoverySignerKind;
 
 struct {
+    opaque device[16];           /* DeviceId in the MLS BasicCredential */
+    opaque signature_key<V>;      /* Ed25519 public key */
+    uint64 added_at;              /* claimed addition time in seconds */
+} RosterEntry;
+
+struct {
     RecoverySignerKind kind;
     opaque signature_key<V>;      /* Ed25519 public key */
+    uint8 threshold;              /* exactly 1 at v1, Q2.9 */
 } RecoverySigner;
 
 struct {
@@ -47,8 +54,10 @@ struct {
     opaque account_id[32];
     uint64 roster_version;        /* n */
     opaque prev_hash[32];         /* RosterHash(n-1); all zero for n = 0 */
-    opaque device_keys<V><V>;     /* Ed25519 public keys of the devices */
+    RosterEntry devices<V>;
     RecoverySigner recovery_signers<V>;
+    opaque recovery_seal_key<V>;  /* recovery HPKE public key, Q2.1(A) */
+    optional<opaque<V>> tenant_seal_key; /* present iff tenant recovery is enabled */
 } RosterTBS;
 
 enum { device(1), recovery(2), (255) } SignerKind;
@@ -63,19 +72,19 @@ struct {
 
 - `signature = Sign(signer, "gotthard/v1/roster" ‖ tbs ‖ signer_kind ‖ signer_key)`, using the overview's encoding of `‖`.
 - `RosterHash(n) = Hash("gotthard/v1/roster" ‖ SignedRoster(n))`, over the whole signed roster.
-- `recovery_signers` holds exactly one `user_recovery` signer (the printed recovery code). It may also hold one `tenant_recovery` signer ([03](03-admin-assisted-recovery.md)). The format is the same in both stubs; see Q2.9 for a threshold field.
+- `recovery_signers` holds exactly one `user_recovery` signer (the printed recovery code). It may also hold one `tenant_recovery` signer ([03](03-admin-assisted-recovery.md)). The format is the same in both stubs; each threshold is 1 (Q2.9). The optional tenant key uses a one-byte presence flag (0 absent, 1 present) and is for business tenants only.
 - Device keys are the devices' MLS signature keys, so the roster and the MLS credentials name the same keys.
 
 ### Accepting roster version n+1
 
 A device holds one **effective** roster version `n`. It considers a `SignedRoster` claiming version `n+1` only if `version`, `account_id`, `roster_version = n+1` and `prev_hash = RosterHash(n)` all match, the encoding has no trailing bytes, and the signature verifies under `signer_key`. Then:
 
-1. **Signed by a device** whose key is in `device_keys` of version `n`: **effective at once.**
+1. **Signed by a device** whose key is in `devices` of version `n`: **effective at once**, except that changing recovery signers or either seal key, or removing every other device, incurs the same delay as recovery (G0 Q2.4).
 2. **Signed by a recovery signer** listed in `recovery_signers` of version `n`: **pending.**
    - The device records `first_seen`, the moment *this device* first saw this exact roster, in its own persistent state. The server cannot set or shorten it.
    - The device notifies its user at once ("Recovery started for your account; it completes in 72 h unless you cancel").
    - It becomes effective when `now − first_seen ≥ RECOVERY_DELAY_SECS` (259 200 s, 72 h), provided no device-signed `n+1` has been seen.
-3. **Cancel.** A device-signed version `n+1` seen before the pending one became effective **cancels** it. The device-signed version becomes effective; the pending one is discarded. Cancelling is how a user who still has a device stops a recovery they did not start.
+3. **Cancel.** A device-signed version `n+1` seen before the pending one became effective **cancels** it. For a pending device change, a different current device must sign the cancellation. The replacement is evaluated under rule 1 with its own first-seen time. Cancelling is how a user who still has a device stops a recovery they did not start.
 
 Each device keeps the chain of effective versions it has accepted; a version that does not extend it is rejected. Two different device-signed versions `n+1` are a fork (Q2.5).
 
@@ -129,7 +138,7 @@ When a roster version that drops a device becomes effective, that device must le
 
 ### New-device cool-off
 
-For `NEW_DEVICE_COOL_OFF_SECS` (24 h) after a device is added to the roster, the person's other devices are notified, and bulk export *from* the new device needs a passkey step-up (design §5.3). This is a client and service limit, not a cryptographic property of this construction. Whether key release *to* the new device should also be limited is Q2.14.
+For `NEW_DEVICE_COOL_OFF_SECS` (24 h) after a device is added to the roster, the person's other devices are notified, and bulk export *from* the new device needs a passkey step-up (design §5.3). This is a client and service limit, not a cryptographic property of this construction. Start the clock at the later of the signed `added_at` and local first observation of the version adding the device. For a recovered device, enforce a full cool-off from activation before other devices release history wraps or archive seals (G0 Q2.14).
 
 ## Security goals (malicious server)
 
