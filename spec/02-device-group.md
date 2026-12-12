@@ -125,7 +125,7 @@ When a roster version that drops a device becomes effective, that device must le
 
 ### New-device cool-off
 
-A device added by a device-signed roster gets no bulk key release for `NEW_DEVICE_COOL_OFF_SECS` (24 h) unless an existing device approves it, and the other devices are notified. This is a client and key-service limit, not a cryptographic property of this construction.
+For `NEW_DEVICE_COOL_OFF_SECS` (24 h) after a device is added to the roster, the person's other devices are notified, and bulk export *from* the new device needs a passkey step-up (design §5.3). This is a client and service limit, not a cryptographic property of this construction. Whether key release *to* the new device should also be limited is Q2.14.
 
 ## Security goals (malicious server)
 
@@ -171,6 +171,7 @@ A device added by a device-signed roster gets no bulk key release for `NEW_DEVIC
 - **Q2.10 Genesis.** Roster version 0 is signed by the first device itself; nothing authenticates it before akd. **Recommendation:** trust version 0 through the in-person enrolment invite (§16) and, from the next plan, akd.
 - **Q2.11 External commits before the delay.** A recovered device could make its external commit before its roster is effective anywhere. **Recommendation:** honest devices refuse to merge a commit whose committer is not in an effective roster, treat it as an alert, and the recovered device waits for its own delay before joining.
 - **Q2.13 Who removes a dropped device when the person has no device in a space.** In a shared space where the person's only device was the dropped one, someone else must commit the Remove, and the server can delay telling them. **Recommendation:** any member device that sees the effective roster removes the leaf at once (as above), and each device checks its spaces' leaves against the owners' rosters on every roster change it sees. If the person's only device in a space was dropped, a recovered device rejoins later as in "Rejoining spaces" above. With akd, roster changes reach every member reliably; until then, this is a limit against a withholding server.
+- **Q2.14 Limiting key release to a new device.** Design §5.3 limits bulk *export from* a new device. The detection research (preventive limits) also proposes no bulk key *release to* a new device for 24 h unless an existing device approves it. That condition always holds for ordinary additions, since an existing device approves every further device, so it would only bite for recovered devices. **Recommendation:** for recovered devices (recovery-signed rosters), no history wraps or archive seals are released to the device by other devices until `NEW_DEVICE_COOL_OFF_SECS` after the roster becomes effective. G0 decides; it is not part of the construction.
 - **Q2.12 Ordinary device addition** (an existing device approves a new one with a code). **Recommendation:** reuse the pairing mechanism of [03](03-admin-assisted-recovery.md) under the same `pairing-code` label.
 
 ## Model

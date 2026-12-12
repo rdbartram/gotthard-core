@@ -89,7 +89,7 @@ The construction briefs list four components: the exporter, HKDF-Expand, AEAD an
 |---|---|---|
 | `PROTOCOL_VERSION` | `1` (`u16`) | Bound into every signature, AAD and wrap |
 | `RECOVERY_DELAY_SECS` | `259_200` (72 h) | A recovery-signed roster update becomes effective this long after **this device first saw** it (constructions 2 and 3) |
-| `NEW_DEVICE_COOL_OFF_SECS` | `86_400` (24 h) | No bulk key release to a new device for this long unless an existing device approves (a client and key-service limit, not a cryptographic guarantee) |
+| `NEW_DEVICE_COOL_OFF_SECS` | `86_400` (24 h) | For this long after a device is added, the person's other devices are notified and bulk export *from* the new device needs a passkey step-up (design §5.3; a client and service limit, not a cryptographic guarantee) |
 
 ### Compensating control for RUSTSEC-2026-0331
 
