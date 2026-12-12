@@ -24,7 +24,11 @@
      are the weak meanings of Q3.4; NotifiedUser carries no proof weight.
    - The logged/notified query is scoped to the tenant path through the event
      DeviceAcceptedViaTenant(a, d): the unscoped query is false on the
-     device-signed branch (negative control below). *)
+     device-signed branch (negative control below).
+   - Not modelled: Q3.4(a), carrying the hash of the admin-signed change-log
+     entry inside the tenant-signed RosterTBS (the model publishes a log hash
+     separately and does not bind it into the roster); akd (Q3.4(b)); several
+     admins (Q3.5); tenant key rotation (Q3.6); a malicious admin. *)
 
 free c: channel.
 
@@ -65,8 +69,9 @@ query a: bitstring, d: pkey, d2: pkey;
 query a: bitstring, d: pkey;
   event(DeviceAccepted(a, d)) ==> event(SignedByDevice(a, d)) || (event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))).
 (* Finding: the spec's INJECTIVE form is false, as in device_group.pv: every device of
-   the person accepts the same tenant-signed roster. Kept as a negative control. *)
-query a: bitstring, d: pkey, d2: pkey; inj-event(DeviceAccepted(a, d)) ==> inj-event(SignedByDevice(a, d2)) || (inj-event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))). (* sanity *)
+   the person accepts the same tenant-signed roster. Tagged expect-false: G0-1
+   (report, concern 1); it is a spec defect, not a sanity check. *)
+query a: bitstring, d: pkey, d2: pkey; inj-event(DeviceAccepted(a, d)) ==> inj-event(SignedByDevice(a, d2)) || (inj-event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))). (* expect-false: G0-1 *)
 (* Goal 3, weak form of Q3.4, scoped to the tenant path. *)
 query a: bitstring, d: pkey;
   event(DeviceAcceptedViaTenant(a, d)) ==> event(LoggedToTenant(a, d)) && event(NotifiedUser(a, d)).

@@ -32,6 +32,10 @@
      entry at the moment it accepts the manifest that first lists it, with the
      reader's epoch at that moment, so a later segment acceptance carries the
      cur_m of the manifest, not the reader's later epoch.
+   - Bounds on compaction: W signs compactions of an accepted version-0 head
+     (WriterNext) and of an accepted version-1 head (WriterCompactV1). A reader
+     that accepts a compaction stops there: what it accepts after a compaction
+     (the replacement entry list, Q4.7's format) is not modelled.
    - Compaction: a compaction names the hash of the manifest it replaces, is
      signed at signed_at_epoch, and a reader accepts it only if signed_at_epoch
      equals the reader's current epoch and the signer is a member there.
@@ -92,6 +96,12 @@ query s: bitstring, m: bitstring, cur: nat; event(CompactionAccepted(s, m, cur))
    removed member is live in the model. *)
 query s: bitstring, seq: nat, cur_m: nat; event(SegmentAccepted(s, seq, cur_m)) ==> event(SegmentWritten(s, seq)). (* sanity *)
 query s: bitstring, m: bitstring, cur: nat; event(CompactionAccepted(s, m, cur)) ==> event(CompactionSigned(s, m)). (* sanity *)
+(* Honest-path sanity: each of these is false only if the honest writer's path
+   is reachable without the removed member, so the true results above are not
+   carried by the Removed disjunct alone. *)
+query s: bitstring, seq: nat, cur_m: nat, r: nat; event(SegmentAccepted(s, seq, cur_m)) ==> (event(Removed(s, r)) && cur_m < r). (* sanity *)
+query s: bitstring, v: nat, cur: nat, r: nat; event(ManifestAccepted(s, v, cur)) ==> (event(Removed(s, r)) && cur < r) || v = 0. (* sanity *)
+query s: bitstring, m: bitstring, cur: nat, r: nat; event(CompactionAccepted(s, m, cur)) ==> (event(Removed(s, r)) && cur < r). (* sanity *)
 
 (* Membership from the space's MLS view. *)
 letfun member(sg: pkey, e: nat, pkW: pkey, pkM: pkey, r: nat) =
@@ -188,6 +198,33 @@ let WriterNext(ss: spacesecret, s: bitstring, skW: skey, pkM: pkey, r: nat) =
       event CompactionSigned(s, hash(m0));
       out(c, (ctbs, pkW, sign(skW, (tag_compaction, ctbs, pkW)))) ) ).
 
+(* W accepts version 0 at its epoch e0 and version 1 at e1 >= e0, under the
+   reader's rules re-checked at its own epochs, then signs a compaction of the
+   version-1 head at e1. *)
+let WriterCompactV1(s: bitstring, skW: skey, pkM: pkey, r: nat) =
+  let pkW = pk(skW) in
+  in(c, e0: nat);
+  in(c, m0: bitstring);
+  let (tbs0: bitstring, signer0: pkey, sig0: bitstring) = m0 in
+  let (=PROTOCOL_VERSION, =s, v0: nat, sae0: nat, =zero_hash, seq0: nat, ep0: nat, h0: bitstring) = tbs0 in
+  if v0 = 0 && seq0 = 0 && ep0 <= sae0 then
+  if verify(sig0, signer0, (tag_manifest, tbs0, signer0)) then
+  if member(signer0, sae0, pkW, pkM, r) then
+  if member(signer0, e0, pkW, pkM, r) then
+  in(c, e1: nat);
+  if e0 <= e1 then
+  in(c, m1: bitstring);
+  let (tbs1: bitstring, signer1: pkey, sig1: bitstring) = m1 in
+  let (=PROTOCOL_VERSION, =s, v1: nat, sae1: nat, prev1: bitstring,
+       =seq0, =ep0, =h0, seq1: nat, ep1: nat, h1: bitstring) = tbs1 in
+  if v1 = 1 && prev1 = hash(m0) && seq1 = 1 && ep1 <= sae1 && sae0 <= sae1 && sae1 <= e1 then
+  if verify(sig1, signer1, (tag_manifest, tbs1, signer1)) then
+  if member(signer1, sae1, pkW, pkM, r) then
+  if member(signer1, e1, pkW, pkM, r) then
+  let ctbs = (PROTOCOL_VERSION, s, hash(m1), e1) in
+  event CompactionSigned(s, hash(m1));
+  out(c, (ctbs, pkW, sign(skW, (tag_compaction, ctbs, pkW)))).
+
 (* ---- Removal of device M at epoch r ---- *)
 
 let Removal(ss: spacesecret, s: bitstring, skM: skey, r: nat) =
@@ -205,6 +242,7 @@ let Space =
   ( Removal(ss, s, skM, r)
   | ! WriterGenesis(ss, s, skW, r)
   | ! WriterNext(ss, s, skW, pk(skM), r)
+  | ! WriterCompactV1(s, skW, pk(skM), r)
   | ! Reader(ss, s, pk(skW), pk(skM), r) ).
 
 process ! Space

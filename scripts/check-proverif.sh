@@ -5,19 +5,26 @@
 #   - every query is its own `query ... .` statement, and the statement starts
 #     at the beginning of a line with the word `query`;
 #   - a sanity (reachability) query carries the tag `(* sanity *)` on that
-#     same first line.
+#     same first line;
+#   - a query the spec states but that is false under the stated model (a spec
+#     defect for G0) carries `(* expect-false: G0-<n> *)` on that first line.
+#     It must report `is false`, like a sanity query, but is labelled
+#     KNOWN-FALSE so it is never mistaken for a passing check.
 #
 # ProVerif prints one main `RESULT ... is true|false.` line per query, in
 # source order. The i-th RESULT line is paired with the i-th query statement.
 #
 # Fails if:
 #   - any of the five models is missing, or a model has no sanity query;
-#   - a model uses `axiom` or `restriction` (assumptions, not proofs);
+#   - a model uses `axiom` or `restriction` (assumptions, not proofs), weakens
+#     the attacker with `set attacker`, adds `not` (secrecy assumptions), or
+#     declares a private free channel;
 #   - proverif exits non-zero, or prints no RESULT lines, or the number of
 #     RESULT lines differs from the number of query statements;
 #   - any output line contains `cannot be proved`;
 #   - a query not tagged sanity does not report `is true`;
-#   - a sanity query does not report `is false` (its event is unreachable,
+#   - a sanity or expect-false query does not report `is false` (for sanity:
+#     its event is unreachable,
 #     so the model would pass vacuously).
 #
 # ProVerif binary: $PROVERIF if set, else `proverif` on PATH, else the
@@ -54,11 +61,22 @@ for m in "${models[@]}"; do
   if grep -Eq '^[[:space:]]*(axiom|restriction)\b' "$f"; then
     bad "$f uses axiom or restriction"
   fi
+  if grep -Eq '^[[:space:]]*set[[:space:]]+attacker' "$f"; then
+    bad "$f sets the attacker mode"
+  fi
+  if grep -Eq '^[[:space:]]*not[[:space:]]' "$f"; then
+    bad "$f uses a not declaration"
+  fi
+  if grep -Eq 'channel[^.]*\[private\]' "$f"; then
+    bad "$f declares a private free channel"
+  fi
 
-  # Query statements in source order: S = sanity, Q = must be true.
-  grep -E '^query\b' "$f" | while IFS= read -r line; do
+  # Query statements in source order: S = sanity, K = known false (spec
+  # defect for G0), Q = must be true.
+  { grep -E '^query\b' "$f" || true; } | while IFS= read -r line; do
     case "$line" in
       *'(* sanity *)'*) echo S ;;
+      *'(* expect-false: G0-'*) echo K ;;
       *) echo Q ;;
     esac
   done > "$tmp/kinds"
@@ -92,6 +110,11 @@ for m in "${models[@]}"; do
       case "$res" in
         *' is false.') echo "  ok (sanity, is false)   $res" ;;
         *) bad "$f: sanity query is not false (unreachable?): $res" ;;
+      esac
+    elif [ "$kind" = K ]; then
+      case "$res" in
+        *' is false.') echo "  KNOWN-FALSE (spec defect, G0)  $res" ;;
+        *) bad "$f: expect-false query is not false: $res" ;;
       esac
     else
       case "$res" in

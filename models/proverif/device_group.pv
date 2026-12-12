@@ -63,10 +63,10 @@ query a: bitstring, d: pkey;
   event(DeviceAccepted(a, d)) ==> event(SignedByDevice(a, d)) || (event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))).
 (* Finding: the spec's INJECTIVE form is false. Every device of the person accepts the
    same signed roster, so one SignedBy event matches several DeviceAccepted events
-   (trace: the server delivers one signed roster to two accepting devices). Kept as a
-   negative control. Replay to a single device is stopped by its version and prev_hash
+   (trace: the server delivers one signed roster to two accepting devices). Tagged expect-false:
+   G0-1 (report, concern 1); it is a spec defect, not a sanity check. Replay to a single device is stopped by its version and prev_hash
    chain, which needs per-device state across versions and is not modelled here. *)
-query a: bitstring, d: pkey, d2: pkey; inj-event(DeviceAccepted(a, d)) ==> inj-event(SignedByDevice(a, d2)) || (inj-event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))). (* sanity *)
+query a: bitstring, d: pkey, d2: pkey; inj-event(DeviceAccepted(a, d)) ==> inj-event(SignedByDevice(a, d2)) || (inj-event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))). (* expect-false: G0-1 *)
 query a: bitstring, d: pkey; event(RecoveryCompleted(a, d)). (* sanity *)
 query a: bitstring, d: pkey; event(Cancelled(a, d)). (* sanity *)
 (* Negative control: the recovery path is live, so device signatures alone do not explain every acceptance. *)
