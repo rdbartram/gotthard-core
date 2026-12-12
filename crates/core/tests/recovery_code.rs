@@ -10,7 +10,7 @@ fn printable_roundtrip() {
     let p = Provider::default();
     let crypto = p.crypto();
     let (code, public) = generate_recovery_key(&p).unwrap();
-    let printable = code.to_printable(crypto);
+    let printable = code.to_printable(crypto).unwrap();
     let parsed = RecoveryCode::parse(&printable, crypto).unwrap();
     let kp = parsed.bind(&public, crypto).unwrap();
     assert_eq!(kp.public(), public.as_slice());
@@ -22,7 +22,8 @@ fn printable_format_is_gr1_and_14_groups() {
     let crypto = p.crypto();
     let (code, _public) = generate_recovery_key(&p).unwrap();
     let re = regex_lite::Regex::new(r"^GR1(-[0-9A-HJKMNP-TV-Z]{4}){14}$").unwrap();
-    assert!(re.is_match(&code.to_printable(crypto)));
+    let printable = code.to_printable(crypto).unwrap();
+    assert!(re.is_match(&printable));
 }
 
 #[test]
@@ -30,7 +31,7 @@ fn parse_accepts_lowercase_spaces_and_confusables() {
     let p = Provider::default();
     let crypto = p.crypto();
     let (code, public) = generate_recovery_key(&p).unwrap();
-    let printable = code.to_printable(crypto);
+    let printable = code.to_printable(crypto).unwrap();
     // lower-case, '-' -> ' ', every '0' -> 'O', every '1' -> 'l'
     let mangled = printable
         .to_lowercase()
@@ -48,7 +49,7 @@ fn single_char_typo_is_rejected_as_checksum_error() {
     let p = Provider::default();
     let crypto = p.crypto();
     let (code, public) = generate_recovery_key(&p).unwrap();
-    let printable = code.to_printable(crypto);
+    let printable = code.to_printable(crypto).unwrap();
 
     // Strip "GR1-" and hyphens to obtain the 56 payload characters.
     let body: Vec<u8> = printable
@@ -99,17 +100,41 @@ fn wrong_prefix_or_length_is_format_error() {
     let p = Provider::default();
     let crypto = p.crypto();
     let (code, _public) = generate_recovery_key(&p).unwrap();
-    let printable = code.to_printable(crypto);
+    let printable = code.to_printable(crypto).unwrap();
 
+    // Wrong prefix ("GR2-")
     let wrong_prefix = printable.replacen("GR1-", "GR2-", 1);
     assert!(matches!(
         RecoveryCode::parse(&wrong_prefix, crypto),
         Err(CoreError::RecoveryCodeFormat)
     ));
 
+    // Too short (55 payload characters)
     let too_short = &printable[..printable.len() - 1];
     assert!(matches!(
         RecoveryCode::parse(too_short, crypto),
+        Err(CoreError::RecoveryCodeFormat)
+    ));
+
+    // Too long (57 payload characters)
+    let too_long = format!("{}A", printable.as_str());
+    assert!(matches!(
+        RecoveryCode::parse(&too_long, crypto),
+        Err(CoreError::RecoveryCodeFormat)
+    ));
+
+    // Disallowed character ('U' is excluded from Crockford base32)
+    let mut with_u = printable.as_str().to_string();
+    with_u.replace_range(4..5, "U");
+    assert!(matches!(
+        RecoveryCode::parse(&with_u, crypto),
+        Err(CoreError::RecoveryCodeFormat)
+    ));
+
+    // Missing "GR1" prefix (56 valid payload characters alone)
+    let missing_prefix = printable.strip_prefix("GR1-").unwrap();
+    assert!(matches!(
+        RecoveryCode::parse(missing_prefix, crypto),
         Err(CoreError::RecoveryCodeFormat)
     ));
 }

@@ -7,7 +7,6 @@ use crate::suite::GOTTHARD_SUITE;
 use crate::PROTOCOL_VERSION;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::crypto::OpenMlsCrypto;
-use openmls_traits::signatures::Signer;
 use openmls_traits::types::{HpkeKeyPair, SignatureScheme};
 use openmls_traits::OpenMlsProvider;
 use tls_codec::{Serialize as _, TlsSerialize, TlsSize, VLByteSlice};
@@ -62,11 +61,11 @@ pub fn generate_recovery_key(
 
 impl RecoveryCode {
     /// Format the recovery code as `GR1-` followed by 14 groups of 4 Crockford base32 characters.
-    pub fn to_printable(&self, crypto: &impl OpenMlsCrypto) -> String {
-        let checksum = match compute_checksum(FORMAT_VERSION, &self.0, crypto) {
-            Ok(c) => c,
-            Err(_) => unreachable!("SHA-256 is required by GOTTHARD_SUITE"),
-        };
+    pub fn to_printable(
+        &self,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<Zeroizing<String>, CoreError> {
+        let checksum = compute_checksum(FORMAT_VERSION, &self.0, crypto)?;
 
         let mut raw = Zeroizing::new([0u8; RAW_LEN]);
         raw[0] = FORMAT_VERSION;
@@ -76,8 +75,9 @@ impl RecoveryCode {
         let encoded = encode_crockford_35(&raw);
 
         // "GR1" + 14 * ("-" + 4 chars) = 3 + 70 = 73 bytes.
-        let mut out =
-            String::with_capacity(PREFIX_LEN + (BASE32_LEN / GROUP_SIZE) * (GROUP_SIZE + 1));
+        let mut out = Zeroizing::new(String::with_capacity(
+            PREFIX_LEN + (BASE32_LEN / GROUP_SIZE) * (GROUP_SIZE + 1),
+        ));
         out.push_str("GR1");
         for chunk in encoded.as_chunks::<GROUP_SIZE>().0 {
             out.push('-');
@@ -85,7 +85,7 @@ impl RecoveryCode {
                 out.push(b as char);
             }
         }
-        out
+        Ok(out)
     }
 
     /// Parse a printable recovery code, verifying format and checksum.
@@ -152,19 +152,20 @@ impl RecoveryCode {
     }
 
     /// Bind the recovery code to `expected_public` by signing `gotthard/v1/recovery-bind`
-    /// and verifying the signature against `expected_public`.
+    /// through the provider and verifying the signature against `expected_public`.
+    ///
+    /// Constructs and returns the [`SignatureKeyPair`] only after verification succeeds.
     pub fn bind(
         &self,
         expected_public: &[u8],
         crypto: &impl OpenMlsCrypto,
     ) -> Result<SignatureKeyPair, CoreError> {
-        let kp = SignatureKeyPair::from_raw(
-            SignatureScheme::ED25519,
-            self.0.to_vec(),
-            expected_public.to_vec(),
-        );
-        let sig = kp
-            .sign(labels::RECOVERY_BIND.as_bytes())
+        let sig = crypto
+            .sign(
+                SignatureScheme::ED25519,
+                labels::RECOVERY_BIND.as_bytes(),
+                self.0.as_slice(),
+            )
             .map_err(|_| CoreError::RecoveryKeyMismatch)?;
         crypto
             .verify_signature(
@@ -174,7 +175,11 @@ impl RecoveryCode {
                 &sig,
             )
             .map_err(|_| CoreError::RecoveryKeyMismatch)?;
-        Ok(kp)
+        Ok(SignatureKeyPair::from_raw(
+            SignatureScheme::ED25519,
+            self.0.to_vec(),
+            expected_public.to_vec(),
+        ))
     }
 
     /// Derive the Q2.1(A) HPKE seal keypair for `account` from the recovery code.
@@ -275,5 +280,59 @@ fn decode_crockford_char(b: u8) -> Option<u8> {
         b'P'..=b'T' => Some(b - b'P' + 22),
         b'V'..=b'Z' => Some(b - b'V' + 27),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openmls_libcrux_crypto::Provider;
+
+    #[test]
+    fn seal_info_kat_is_exact_60_bytes() {
+        let info = RecoverySealInfo {
+            label: VLByteSlice(labels::RECOVERY_BIND.as_bytes()),
+            version: PROTOCOL_VERSION,
+            account_id: AccountId([0u8; 32]),
+        }
+        .tls_serialize_detached()
+        .unwrap();
+
+        let mut expected = Vec::with_capacity(60);
+        expected.push(0x19); // 25-byte VLByteSlice length prefix
+        expected.extend_from_slice(b"gotthard/v1/recovery-bind");
+        expected.extend_from_slice(&[0x00, 0x01]); // uint16 PROTOCOL_VERSION = 1
+        expected.extend_from_slice(&[0x00; 32]); // opaque account_id[32]
+
+        assert_eq!(info.len(), 60);
+        assert_eq!(info, expected);
+    }
+
+    #[test]
+    fn unknown_version_byte_with_valid_checksum_is_format_error() {
+        let p = Provider::default();
+        let crypto = p.crypto();
+        let key = [0x42u8; KEY_LEN];
+        let unknown_version = 0x02u8;
+        let checksum = compute_checksum(unknown_version, &key, crypto).unwrap();
+
+        let mut raw = [0u8; RAW_LEN];
+        raw[0] = unknown_version;
+        raw[1..1 + KEY_LEN].copy_from_slice(&key);
+        raw[1 + KEY_LEN..RAW_LEN].copy_from_slice(&checksum);
+
+        let encoded = encode_crockford_35(&raw);
+        let mut formatted = String::from("GR1");
+        for chunk in encoded.as_chunks::<GROUP_SIZE>().0 {
+            formatted.push('-');
+            for &b in chunk {
+                formatted.push(b as char);
+            }
+        }
+
+        assert!(matches!(
+            RecoveryCode::parse(&formatted, crypto),
+            Err(CoreError::RecoveryCodeFormat)
+        ));
     }
 }
