@@ -176,7 +176,8 @@ Rules:
 - **Events are emitted only for authenticated input.** An unsigned or unauthorised roster is rejected silently, so a server cannot raise alerts at will.
 - A pending event fires when the pending proposal changes in that call (compared by hash), so an exact replay does not repeat it, and a new proposal staged right after an earlier one matures is still reported.
 - A pending version that matures is reported by whichever call notices it: `apply_with_events` or `effective_with_events`. Apps that only poll must call `effective_with_events`.
-- `from_chain_with_events` reports events only if the whole chain is accepted.
+- `from_chain_with_events` and `from_history_with_events` report events only if the whole chain is accepted. `from_history_with_events` reports every device of the joined chain as added and in cool-off from the join.
+- A view reports each distinct conflicting roster (by hash) at most once, and never reports a replay of the proposal it has just cancelled.
 - Events are informational. Every decision stays in the verifying code; an app that drops events loses alerts, not security checks.
 
 ## Open questions

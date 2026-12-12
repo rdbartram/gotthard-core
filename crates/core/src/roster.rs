@@ -228,6 +228,8 @@ pub struct RosterView {
     // Track the original observation for each uninterrupted device/key pair.
     starts: BTreeMap<DeviceId, (Vec<u8>, u64)>,
     pending: Option<Pending>,
+    // Conflicting roster hashes already reported or just cancelled (S0a A7).
+    quiet_forks: BTreeSet<[u8; 32]>,
 }
 
 impl RosterView {
@@ -249,6 +251,7 @@ impl RosterView {
             history: Vec::new(),
             starts: BTreeMap::new(),
             pending: None,
+            quiet_forks: BTreeSet::new(),
         })
     }
 
@@ -312,6 +315,26 @@ impl RosterView {
                 .push(std::mem::replace(&mut view.current, next.clone()));
         }
         view.observe_devices(now);
+        Ok(view)
+    }
+
+    /// [`Self::from_history`], reporting every device of the accepted chain as
+    /// added and in cool-off from `now` (S0a A7). Nothing is reported on error.
+    pub fn from_history_with_events(
+        chain: &[SignedRoster],
+        now: u64,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<Self, CoreError> {
+        let view = Self::from_history(chain, now, crypto)?;
+        if sink.wants_events() {
+            let before = Snapshot {
+                pairs: BTreeSet::new(),
+                pending: None,
+                history_len: view.history.len(),
+            };
+            view.emit_transitions(&before, now, crypto, sink);
+        }
         Ok(view)
     }
 
@@ -454,13 +477,23 @@ impl RosterView {
                 }
             }
             Ok(RosterChange::RecoveryCancelled) => {
+                // A replay of the proposal just cancelled is expected, not a fork.
+                if let Some((hash, _)) = before.pending {
+                    self.quiet_forks.insert(hash);
+                }
                 sink.emit(SecurityEvent::RecoveryCancelled { account });
             }
             Err(CoreError::RosterFork) if self.authenticated_conflict(&candidate, crypto) => {
-                sink.emit(SecurityEvent::ForkDetected {
-                    account,
-                    version: candidate.roster.version,
-                });
+                // Report each distinct conflicting roster once per view.
+                let fresh = candidate
+                    .hash(crypto)
+                    .is_ok_and(|hash| self.quiet_forks.insert(hash));
+                if fresh {
+                    sink.emit(SecurityEvent::ForkDetected {
+                        account,
+                        version: candidate.roster.version,
+                    });
+                }
             }
             _ => {}
         }

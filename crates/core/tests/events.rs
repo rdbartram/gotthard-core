@@ -491,3 +491,84 @@ fn sink_that_wants_no_events_is_never_called() {
     let chain = [f.g.clone(), device(f.add(), &f.a)];
     RosterView::from_chain_with_events(&chain, T, f.p.crypto(), &mut Refusing).unwrap();
 }
+
+#[test]
+fn replaying_the_cancelled_recovery_never_reports_a_fork() {
+    let f = Setup::new();
+    let mut v = f.view();
+    v.apply(f.recovery(), T, f.p.crypto()).unwrap();
+    let mut sink = VecSink::default();
+    v.apply_with_events(device(f.next(), &f.a), T + 1, f.p.crypto(), &mut sink)
+        .unwrap();
+    assert_eq!(
+        sink.0,
+        vec![SecurityEvent::RecoveryCancelled { account: f.account }]
+    );
+    for i in 0..3 {
+        assert_eq!(
+            v.apply_with_events(f.recovery(), T + 2 + i, f.p.crypto(), &mut sink),
+            Err(CoreError::RosterFork)
+        );
+    }
+    assert_eq!(
+        sink.0.len(),
+        1,
+        "replays of the cancelled proposal emitted {:?}",
+        sink.0
+    );
+}
+
+#[test]
+fn each_distinct_conflict_is_reported_once() {
+    let f = Setup::new();
+    let mut v = f.view();
+    v.apply(device(f.add(), &f.a), T, f.p.crypto()).unwrap();
+    let mut sink = VecSink::default();
+    let competing = device(f.next(), &f.b);
+    let mut other = f.next();
+    other.devices[0].added_at = T + 9;
+    let other = device(other, &f.b);
+    for r in [&competing, &competing, &other, &other] {
+        assert_eq!(
+            v.apply_with_events(r.clone(), T, f.p.crypto(), &mut sink),
+            Err(CoreError::RosterFork)
+        );
+    }
+    let fork = SecurityEvent::ForkDetected {
+        account: f.account,
+        version: 1,
+    };
+    assert_eq!(sink.0, vec![fork, fork]);
+}
+
+#[test]
+fn from_history_with_events_reports_every_device_only_on_success() {
+    let f = Setup::new();
+    let chain = [f.g.clone(), device(f.add(), &f.a)];
+    let mut sink = VecSink::default();
+    RosterView::from_history_with_events(&chain, T, f.p.crypto(), &mut sink).unwrap();
+    for d in [&f.a, &f.b, &f.c] {
+        assert!(sink.0.contains(&SecurityEvent::DeviceAdded {
+            account: f.account,
+            device: d.id,
+        }));
+        assert!(sink.0.contains(&SecurityEvent::DeviceInCoolOff {
+            account: f.account,
+            device: d.id,
+            until: T + NEW_DEVICE_COOL_OFF_SECS,
+        }));
+    }
+    assert_eq!(sink.0.len(), 6);
+
+    let mut broken = f.add();
+    broken.prev = [9; 32];
+    let mut none = VecSink::default();
+    assert!(RosterView::from_history_with_events(
+        &[f.g.clone(), device(broken, &f.a)],
+        T,
+        f.p.crypto(),
+        &mut none
+    )
+    .is_err());
+    assert!(none.0.is_empty());
+}
