@@ -4,7 +4,7 @@ Status: **draft v0.1, awaiting G0 review.** Nothing in `spec/` is final until it
 
 This file fixes the rules that every construction in `spec/01`-`05` shares.
 
-> **Any change to this file is a new protocol version.** That covers the threat model, the suite, the version rules, the wire encoding, the constants and the label table. A change bumps `PROTOCOL_VERSION`, and every label prefix moves from `gotthard/v1/` to the new version. There is no in-place edit after G0. Before G0, edits are drafts and go through the review log in [README.md](README.md).
+> **Any change to this file is a new protocol version.** That covers the threat model, the suite, the version rules, the wire encoding, the constants and the label table. A change bumps `PROTOCOL_VERSION`. (Proposal, not in the sources: every label prefix then moves from `gotthard/v1/` to the new version.) There is no in-place edit after G0. Before G0, edits are drafts and go through the review log in [README.md](README.md).
 
 ## 1. Scope: five constructions, nothing else
 
@@ -52,7 +52,7 @@ Other actors that the stubs consider:
 - **Metadata is visible.** The server sees sizes, timings, counts, opaque identifiers and who fetches what.
 - **Plain browsers.** In the web client's reduced-verification mode, the server can serve modified client code that reads everything the user sees, including a URL fragment. The constructions protect native clients, and the web client once its code can be verified. The models assume honest client code.
 - **Availability is not protected.** The server can always refuse service or delete ciphertext.
-- **Losing every device and the recovery code loses the data,** unless admin-assisted recovery applies (construction 3).
+- **Losing every device and the recovery code loses the data.** As drafted, even the recovery code or admin-assisted recovery alone restores the *account* but not the *data* when no device remains; see [02](02-device-group.md) Q2.1 and [03](03-admin-assisted-recovery.md) Q3.2. G0 decides.
 
 ## 3. Components
 
