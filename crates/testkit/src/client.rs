@@ -95,16 +95,16 @@ impl TestClient {
             .approve_device(&self.p, &offer, &incoming, now)?;
         s.publish_roster(self.device.account, bytes(&approval.roster)?);
         self.cursor = s.post(self.account.id().0, approval.commit);
-        // One delivery envelope containing two length-prefixed fields.
+        // Carry the delivery cursor as queue metadata alongside the paired response.
         s.send_welcome(
             device.id,
-            bytes(&(approval.welcome, approval.confirmation))?,
+            bytes(&(self.cursor, (approval.welcome, approval.confirmation)))?,
         );
         let deliveries = s.take_welcomes(device.id);
         let [envelope] = deliveries.as_slice() else {
             return Err(CoreError::Codec);
         };
-        let (welcome, confirmation): (Vec<u8>, Vec<u8>) = decode_exact(envelope)?;
+        let (cursor, (welcome, confirmation)): (u64, (Vec<u8>, Vec<u8>)) = decode_exact(envelope)?;
         let chain = s
             .rosters(device.account)
             .iter()
@@ -116,8 +116,7 @@ impl TestClient {
         Ok(Self {
             p,
             device,
-            // The honest queue carries one private commit per MLS epoch.
-            cursor: account.epoch(),
+            cursor,
             spaces: BTreeMap::new(),
             now,
             account,
@@ -130,7 +129,12 @@ impl TestClient {
         let rosters = s.rosters(self.device.account);
         let mut events = Vec::new();
         for (seq, msg) in s.fetch(self.account.id().0, self.cursor) {
-            let index = usize::try_from(seq).map_err(|_| CoreError::RosterChainMissing)?;
+            // Roster versions start at zero and advance independently of queue cursors.
+            let version = self.account.roster().effective(now).version;
+            let index = usize::try_from(version)
+                .ok()
+                .and_then(|i| i.checked_add(1))
+                .ok_or(CoreError::RosterChainMissing)?;
             let next: SignedRoster =
                 decode_exact(rosters.get(index).ok_or(CoreError::RosterChainMissing)?)?;
             let mut view = self.account.roster().clone();
