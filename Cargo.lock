@@ -736,6 +736,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 name = "gotthard-core"
 version = "0.0.0"
 dependencies = [
+ "gotthard-testkit",
  "openmls",
  "openmls_basic_credential",
  "openmls_libcrux_crypto",
@@ -750,6 +751,11 @@ dependencies = [
 [[package]]
 name = "gotthard-testkit"
 version = "0.0.0"
+dependencies = [
+ "gotthard-core",
+ "openmls",
+ "openmls_libcrux_crypto",
+]
 
 [[package]]
 name = "group"

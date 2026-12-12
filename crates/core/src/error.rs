@@ -5,6 +5,8 @@ use thiserror::Error;
 /// Why a device admission was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum AdmissionReason {
+    #[error("pairing confirmation failed")]
+    PairingConfirmation,
     #[error("key not in roster")]
     KeyNotInRoster,
     #[error("device is pending")]

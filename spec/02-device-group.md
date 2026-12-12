@@ -18,17 +18,17 @@ The roster is what the next S0 plan publishes to key transparency (akd). Admin-a
 
 - MLS (OpenMLS): the account group, external commits, Add proposals in spaces.
 - MLS exporter, through [01](01-history-keys.md): the account group's own history keys `H_acct(e)`.
-- Provider HKDF-Expand: recovery-code checksum, recovery key derivation, archive keys.
-- Provider AEAD: archive entries.
+- Provider HKDF-Expand: pairing keys, recovery key derivation, archive keys.
+- Provider AEAD: pairing messages and archive entries.
 - Signatures (Ed25519, through `Signer` and `OpenMlsCrypto::verify_signature`): roster signatures.
-- Provider hash (SHA-256): the roster hash chain (overview O1).
-- Provider RNG: recovery-code entropy, archive entry IDs, nonces.
+- Provider hash (SHA-256): the roster hash chain, Welcome binding and recovery-code checksum.
+- Provider RNG: pairing offers, recovery-code entropy, archive entry IDs, nonces.
 
 ## Construction
 
 ### Account group
 
-- The account group is an MLS group in the suite of the overview. Its group ID `account_id` is 32 random bytes (D-021).
+- The account group is an MLS group in the suite of the overview. Its group ID is 32 random bytes independent of `account_id` (D-021).
 - Its members are exactly the devices of the accepted roster. A device accepts an MLS commit to the account group only if the resulting member set matches the roster it holds as effective.
 - The account group runs construction 01 with rule `Allow`, so a new device of the person walks the account group's history chain back to the account's first epoch. (This is a consequence of archive entries being sealed under `H_acct`; see Q2.8.)
 
@@ -103,6 +103,47 @@ A device update is **sensitive** if it changes recovery signers, changes either 
 On `RosterFork`, alert the user. Never store the competing proposal, demote the tip, or accept a successor through a rejected branch. To make a sensitive change while another proposal is pending, first cancel with an ordinary update, then sign a new successor.
 
 `from_chain` replays only consecutive effective versions starting at genesis. Missing genesis gives `RosterChainMissing`. A signed history cannot establish elapsed local time. A step requiring a fresh delay gives `RecoveryNotYetEffective` instead of accepting a pending entry or a successor through it. The persistence task must save and restore the authenticated effective tip, pending proposal and local first-seen times for proposals and device memberships. Cold replay treats every device as newly observed at `now`. No peer has completed cool-off, so a history containing a peer removal fails safe with `RecoveryNotYetEffective`. To restore a real account, use persisted local `first_seen` state instead of `from_chain`.
+
+### Ordinary device addition (Q2.12)
+
+The approving device transfers an offer in person and keeps its own copy. The QR or long-code channel must protect the offer from the server. Both devices use the same high-entropy pairing mechanism as [03](03-admin-assisted-recovery.md) Q3.1, with a direction byte for the two messages. A short comparison code cannot authenticate this exchange.
+
+1. **Offer.** The approving device independently draws a 32-byte request ID and a 32-byte secret from the provider RNG. The fixed TLS encoding is `opaque account_id[32]`, `opaque request_id[32]`, `opaque secret[32]`, in that order. Never upload or log these offer bytes. Use a fresh offer for each pairing.
+2. **Shared key.** Both devices compute `K_pair = HKDF-Expand(secret, info, Nk)` through the suite provider. The label is `gotthard/v1/pairing-code`. The TLS encodings are
+
+   ```
+   info = struct {
+       opaque label<V>;
+       uint16 version = PROTOCOL_VERSION;
+       opaque account_id[32];
+       opaque request_id[32];
+   };
+   aad = struct {
+       uint16 version = PROTOCOL_VERSION;
+       opaque account_id[32];
+       opaque request_id[32];
+       uint8 direction;
+   };
+   ```
+
+   For each seal, draw a fresh `Nn`-byte nonce from the provider RNG. Send the raw nonce followed by the suite AEAD ciphertext and tag, using `K_pair` and the direction-specific `aad`.
+3. **New device to approver (direction 1).** The new device seals its TLS-encoded MLS KeyPackage and publishes the sealed bytes through the server. The approver opens them with its local offer, decodes exactly one package, validates it and checks the account identity. A failed open returns `PairingCodeMismatch` without changing the roster or MLS group.
+4. **Approver to new device (direction 2).** The approver signs the next roster adding the package's device ID and signature key with the current addition time, and stages the corresponding MLS Add. It seals this TLS confirmation
+
+   ```
+   struct {
+       opaque roster_tip_hash[32];
+       opaque group_id[32];
+       opaque welcome_hash[32];
+   } PairingConfirmation;
+   ```
+
+   The tip hash covers the complete signed successor. The group ID is the independent random MLS group ID. The Welcome hash is SHA-256 over the TLS encoding of `opaque label<V>` (the same pairing label), `uint16 version` and `opaque welcome<V>` (the exact serialized MLS Welcome message). Finish sealing before merging. The server delivers the Welcome, sealed confirmation and signed roster chain, and relays the private commit to existing members.
+5. **Verified join.** The new device opens the confirmation using its scanned offer. It verifies the Welcome hash, the account and the full chain with `from_history`, and requires the resulting tip hash to equal the confirmed tip. It checks the staged Welcome's group ID against the confirmed group ID and checks exact membership by account, device ID and signature key before entering the group. A failed confirmation or binding mismatch gives `AdmissionDenied(PairingConfirmation)`.
+
+The confirmation authenticates the approving device's choice of history and Welcome to the holder of the in-person offer. A server cannot substitute its own self-signed genesis and matching group. The approver remains responsible for observing settlement delays. `from_history` verifies genesis, ordering, account, links, roles, membership and signatures, then starts a fresh local cool-off for all current devices. Only use this settled-history path with a confirmed tip. Account restoration requires persisted local state. Key transparency in the next plan adds an independent check.
+
+When [03](03-admin-assisted-recovery.md) is implemented in the next plan, its pairing AAD should include the same direction byte.
 
 ### Recovery code
 
@@ -202,7 +243,7 @@ For `NEW_DEVICE_COOL_OFF_SECS` (24 h) after a device is added to the roster, the
 - **Q2.11 External commits before the delay.** A recovered device could make its external commit before its roster is effective anywhere. **Recommendation:** honest devices refuse to merge a commit whose committer is not in an effective roster, treat it as an alert, and the recovered device waits for its own delay before joining.
 - **Q2.13 Who removes a dropped device when the person has no device in a space.** In a shared space where the person's only device was the dropped one, someone else must commit the Remove, and the server can delay telling them. **Recommendation:** any member device that sees the effective roster removes the leaf at once (as above), and each device checks its spaces' leaves against the owners' rosters on every roster change it sees. If the person's only device in a space was dropped, a recovered device rejoins later as in "Rejoining spaces" above. With akd, roster changes reach every member reliably; until then, this is a limit against a withholding server.
 - **Q2.14 Limiting key release to a new device.** Design §5.3 limits bulk *export from* a new device. The detection research (preventive limits) also proposes no bulk key *release to* a new device for 24 h unless an existing device approves it. That condition always holds for ordinary additions, since an existing device approves every further device, so it would only bite for recovered devices. **Recommendation:** for recovered devices (recovery-signed rosters), no history wraps or archive seals are released to the device by other devices until `NEW_DEVICE_COOL_OFF_SECS` after the roster becomes effective. G0 decides; it is not part of the construction.
-- **Q2.12 Ordinary device addition** (an existing device approves a new one with a code). **Recommendation:** reuse the pairing mechanism of [03](03-admin-assisted-recovery.md) under the same `pairing-code` label.
+- **Q2.12 Ordinary device addition.** The two-direction construction above uses the in-person secret from [03](03-admin-assisted-recovery.md) Q3.1. Direction 1 authenticates the KeyPackage. Direction 2 authenticates the signed roster tip, MLS group ID and Welcome hash.
 
 ## Model
 

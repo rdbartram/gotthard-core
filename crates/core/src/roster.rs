@@ -205,6 +205,7 @@ pub enum RosterChange {
     RecoveryCancelled,
 }
 
+#[derive(Clone)]
 struct Pending {
     signed: SignedRoster,
     first_seen: u64,
@@ -212,6 +213,7 @@ struct Pending {
 }
 
 /// Local verification state. Times are trusted local seconds, never server timestamps.
+#[derive(Clone)]
 pub struct RosterView {
     current: SignedRoster,
     history: Vec<SignedRoster>,
@@ -263,6 +265,35 @@ impl RosterView {
             }
         }
         Ok(view)
+    }
+
+    /// Verify the settled chain and bind its tip to the pairing confirmation in Account::join.
+    /// Never use this for untrusted server replay or account restoration. The
+    /// signatures prove authority and continuity, not that local delays elapsed.
+    /// Decode wire inputs with [`crate::decode_exact`] before calling.
+    pub fn from_history(
+        chain: &[SignedRoster],
+        now: u64,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<Self, CoreError> {
+        let (first, rest) = chain.split_first().ok_or(CoreError::RosterChainMissing)?;
+        let mut view = Self::genesis(first.clone(), crypto)?;
+        for next in rest {
+            next.verify_child(&view.current, crypto)?;
+            view.history
+                .push(std::mem::replace(&mut view.current, next.clone()));
+        }
+        view.observe_devices(now);
+        Ok(view)
+    }
+
+    /// Effective chain for transfer to a device approved through pairing.
+    pub fn history(&self) -> impl Iterator<Item = &SignedRoster> {
+        self.history.iter().chain(std::iter::once(&self.current))
+    }
+
+    pub(crate) fn tip(&self) -> &SignedRoster {
+        &self.current
     }
 
     fn observe_devices(&mut self, start: u64) {
