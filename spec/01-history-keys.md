@@ -21,6 +21,17 @@ No signatures: authenticity of a wrap comes from the AEAD, because only members 
 
 Notation: `space_id` is the space's 32-byte MLS group ID. `e` is an epoch (`uint64`). `Nh = 32`, `Nk = 16`.
 
+### Space admission
+
+A space uses a fresh 32-byte MLS group ID from the provider RNG. Its GroupContext carries private-use extension `0xF0A1` in the required capabilities. Its payload is one byte, `0x01` for `Allow` (family default) or `0x00` for `Deny`. Reject a missing or malformed rule. Change the rule only by an authenticated MLS commit.
+
+Check admission against the receiver's authenticated [roster views](02-device-group.md#accepting-roster-version-n1) at local time. Match the credential's account and device ID and the leaf signature key together. A device in cool-off is effective. A key found only in the pending successor gives `PendingDevice`. An unlisted key gives `KeyNotInRoster` and a missing account gives `UnknownAccount`.
+
+- Adding a person requires one KeyPackage per effective device. When syncing an existing person, retain matching leaves, add new devices and remove dropped leaves in the same commit. For accounts receiving Adds, the resulting leaves must cover the effective roster exactly once or admission fails with `IncompleteDeviceSet`.
+- A Welcome recipient checks all member leaves and its own identity. A member receiving a private commit or application message checks the sender against the effective roster. A member update path must preserve the sender's identity and signature key.
+- Only an external commit can use a public handshake. The account must already have a leaf in the pre-commit group and the joining device must be effective, otherwise return `ExternalJoinNotAllowed`.
+- Check the staged commit before merging. Rejection preserves the epoch, membership, pending commit and receive ratchet. Removing a person removes all their leaves.
+
 ### History key
 
 ```

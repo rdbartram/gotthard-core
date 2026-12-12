@@ -61,6 +61,7 @@ impl Device {
 
     pub fn key_package(&self, p: &impl OpenMlsProvider) -> Result<KeyPackage, CoreError> {
         let bundle = KeyPackage::builder()
+            .leaf_node_capabilities(crate::space::capabilities())
             .build(GOTTHARD_SUITE, p, self.signer(), self.credential_with_key())
             .map_err(|_| CoreError::Mls("key package creation failed".into()))?;
         Ok(bundle.key_package().clone())

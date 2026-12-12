@@ -1,0 +1,477 @@
+//! Shared MLS groups. The history rule travels in the authenticated GroupContext.
+use crate::{
+    check_suite, decode_exact,
+    device::{identity_of, Device},
+    policy::{admit, check_add, check_member, listed, RosterDirectory},
+    roster::RosterView,
+    AccountId,
+    AdmissionReason::*,
+    CoreError::{self, AdmissionDenied},
+    SpaceId, GOTTHARD_SUITE,
+};
+use openmls::prelude::*;
+use openmls_libcrux_crypto::Provider;
+use std::collections::BTreeSet;
+use tls_codec::Serialize;
+use zeroize::Zeroize;
+
+const RULE: u16 = 0xF0A1;
+pub(crate) fn capabilities() -> Capabilities {
+    Capabilities::builder()
+        .extensions(vec![ExtensionType::Unknown(RULE)])
+        .build()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum HistoryAccess {
+    #[default]
+    Allow,
+    Deny,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct SpaceRule {
+    pub history_for_new_people: HistoryAccess,
+}
+
+impl SpaceRule {
+    fn extensions(self) -> Result<Extensions<GroupContext>, CoreError> {
+        let byte = match self.history_for_new_people {
+            HistoryAccess::Allow => 1,
+            HistoryAccess::Deny => 0,
+        };
+        Extensions::from_vec(vec![
+            Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
+                &[ExtensionType::Unknown(RULE)],
+                &[],
+                &[],
+            )),
+            Extension::Unknown(RULE, UnknownExtension(vec![byte])),
+        ])
+        .map_err(mls)
+    }
+    fn read(ctx: &Extensions<GroupContext>) -> Result<Self, CoreError> {
+        let ext = ctx.unknown(RULE).ok_or(CoreError::Codec)?;
+        let history_for_new_people = match ext.0.as_slice() {
+            [1] => HistoryAccess::Allow,
+            [0] => HistoryAccess::Deny,
+            _ => return Err(CoreError::Codec),
+        };
+        Ok(Self {
+            history_for_new_people,
+        })
+    }
+}
+
+pub struct SpaceCommit {
+    pub commit: Vec<u8>,
+    pub welcome: Option<Vec<u8>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SpaceEvent {
+    PersonAdded(AccountId),
+    PersonRemoved(AccountId),
+    RuleChanged,
+    Application(Vec<u8>),
+    Other,
+}
+
+pub struct Space {
+    group: MlsGroup,
+    id: SpaceId,
+    rule: SpaceRule,
+}
+
+fn mls<E>(_: E) -> CoreError {
+    CoreError::Mls("space group operation failed".into())
+}
+fn encode(msg: &MlsMessageOut) -> Result<Vec<u8>, CoreError> {
+    msg.tls_serialize_detached().map_err(|_| CoreError::Codec)
+}
+
+impl Space {
+    pub fn create(
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        rule: SpaceRule,
+        _now: u64,
+    ) -> Result<Self, CoreError> {
+        let id = SpaceId::random(p.rand())?;
+        let config = MlsGroupCreateConfig::builder()
+            .ciphersuite(GOTTHARD_SUITE)
+            .capabilities(capabilities())
+            .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
+            .use_ratchet_tree_extension(true)
+            .with_group_context_extensions(rule.extensions()?)
+            .build();
+        let group = MlsGroup::new_with_group_id(
+            p,
+            device.signer(),
+            &config,
+            GroupId::from_slice(&id.0),
+            device.credential_with_key(),
+        )
+        .map_err(mls)?;
+        Ok(Self { group, id, rule })
+    }
+
+    pub fn id(&self) -> SpaceId {
+        self.id
+    }
+    pub fn epoch(&self) -> u64 {
+        self.group.epoch().as_u64()
+    }
+    pub fn epoch_authenticator(&self) -> &[u8] {
+        self.group.epoch_authenticator().as_slice()
+    }
+    pub fn rule(&self) -> SpaceRule {
+        self.rule
+    }
+
+    pub fn join(
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        welcome: &[u8],
+        dir: &mut dyn RosterDirectory,
+        now: u64,
+    ) -> Result<Self, CoreError> {
+        let MlsMessageBodyIn::Welcome(w) = decode_exact::<MlsMessageIn>(welcome)?.extract() else {
+            return Err(CoreError::Codec);
+        };
+        check_suite(w.ciphersuite())?;
+        let config = MlsGroupJoinConfig::builder()
+            .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
+            .use_ratchet_tree_extension(true)
+            .build();
+        let staged = StagedWelcome::new_from_welcome(p, &config, w, None).map_err(mls)?;
+        let id = SpaceId::from_group_id(staged.group_context().group_id())?;
+        let rule = SpaceRule::read(staged.group_context().extensions())?;
+        let mut own = false;
+        for m in staged.members() {
+            check_member(&m, dir, now)?;
+            if m.index == staged.own_leaf_index() {
+                own = m.signature_key == device.public_key()
+                    && identity_of(&m.credential)? == (device.account, device.id);
+            }
+        }
+        if !own {
+            return Err(AdmissionDenied(KeyNotInRoster));
+        }
+        let group = staged.into_group(p).map_err(mls)?;
+        Ok(Self { group, id, rule })
+    }
+
+    pub fn add_person(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        person: &mut RosterView,
+        kps: Vec<KeyPackage>,
+        now: u64,
+    ) -> Result<SpaceCommit, CoreError> {
+        let account = person.effective(now).account;
+        for m in self.group.members() {
+            if identity_of(&m.credential)?.0 == account {
+                return Err(AdmissionDenied(IncompleteDeviceSet));
+            }
+        }
+        let ids = Self::validate_packages(person, &kps, now)?;
+        if ids.len() != person.effective(now).devices.len() {
+            return Err(AdmissionDenied(IncompleteDeviceSet));
+        }
+        self.commit(p, device, kps, vec![], None)
+    }
+
+    fn validate_packages(
+        person: &mut RosterView,
+        kps: &[KeyPackage],
+        now: u64,
+    ) -> Result<BTreeSet<crate::DeviceId>, CoreError> {
+        let mut ids = BTreeSet::new();
+        for kp in kps {
+            if !ids.insert(check_add(kp, person, now)?) {
+                return Err(AdmissionDenied(IncompleteDeviceSet));
+            }
+        }
+        Ok(ids)
+    }
+
+    pub fn remove_person(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        account: AccountId,
+    ) -> Result<SpaceCommit, CoreError> {
+        let mut remove = Vec::new();
+        for m in self.group.members() {
+            if identity_of(&m.credential)?.0 == account {
+                remove.push(m.index)
+            }
+        }
+        if remove.is_empty() {
+            return Err(AdmissionDenied(UnknownAccount));
+        }
+        self.commit(p, device, vec![], remove, None)
+    }
+
+    pub fn sync_person(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        person: &mut RosterView,
+        kps: Vec<KeyPackage>,
+        now: u64,
+    ) -> Result<Option<SpaceCommit>, CoreError> {
+        let mut supplied = Self::validate_packages(person, &kps, now)?;
+        let roster = person.effective(now);
+        let mut remove = Vec::new();
+        let mut retained = BTreeSet::new();
+        for m in self.group.members() {
+            let (owner, id) = identity_of(&m.credential)?;
+            if owner == roster.account {
+                if listed(roster, id, &m.signature_key) {
+                    retained.insert(id);
+                } else {
+                    remove.push(m.index)
+                }
+            }
+        }
+        if retained.is_empty() && remove.is_empty() {
+            return Err(AdmissionDenied(UnknownAccount));
+        }
+        supplied.extend(&retained);
+        if supplied.len() != roster.devices.len() {
+            return Err(AdmissionDenied(IncompleteDeviceSet));
+        }
+        let mut add = Vec::new();
+        for kp in kps {
+            if !retained.contains(&identity_of(kp.leaf_node().credential())?.1) {
+                add.push(kp)
+            }
+        }
+        if remove.is_empty() && add.is_empty() {
+            return Ok(None);
+        }
+        self.commit(p, device, add, remove, None).map(Some)
+    }
+
+    pub fn change_rule(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        rule: SpaceRule,
+    ) -> Result<SpaceCommit, CoreError> {
+        self.commit(p, device, vec![], vec![], Some(rule))
+    }
+
+    fn commit(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        add: Vec<KeyPackage>,
+        remove: Vec<LeafNodeIndex>,
+        rule: Option<SpaceRule>,
+    ) -> Result<SpaceCommit, CoreError> {
+        let commit = self.stage(p, device, add, remove, rule)?;
+        self.merge_pending_commit(p)?;
+        Ok(commit)
+    }
+
+    /// Stage a self-update for an ordered delivery service. Merge only after
+    /// winning the epoch, or clear and retry on the winning branch.
+    pub fn stage_update(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        device: &Device,
+    ) -> Result<SpaceCommit, CoreError> {
+        self.stage(p, device, vec![], vec![], None)
+    }
+
+    fn stage(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        add: Vec<KeyPackage>,
+        remove: Vec<LeafNodeIndex>,
+        rule: Option<SpaceRule>,
+    ) -> Result<SpaceCommit, CoreError> {
+        let own = self.group.own_leaf_node().ok_or(CoreError::NotInRoster)?;
+        if own.signature_key().as_slice() != device.public_key()
+            || identity_of(own.credential())? != (device.account, device.id)
+        {
+            return Err(CoreError::NotInRoster);
+        }
+        let mut builder = self
+            .group
+            .commit_builder()
+            .propose_adds(add)
+            .propose_removals(remove)
+            .force_self_update(true);
+        if let Some(rule) = rule {
+            builder = builder
+                .propose_group_context_extensions(rule.extensions()?)
+                .map_err(mls)?;
+        }
+        let bundle = builder
+            .load_psks(p.storage())
+            .map_err(mls)?
+            .build(p.rand(), p.crypto(), device.signer(), |_| true)
+            .map_err(mls)?
+            .stage_commit(p)
+            .map_err(mls)?;
+        let result = encode(bundle.commit()).and_then(|commit| {
+            Ok(SpaceCommit {
+                commit,
+                welcome: bundle.to_welcome_msg().as_ref().map(encode).transpose()?,
+            })
+        });
+        if result.is_err() {
+            self.clear_pending_commit(p)?
+        }
+        result
+    }
+
+    pub fn merge_pending_commit(&mut self, p: &impl OpenMlsProvider) -> Result<(), CoreError> {
+        self.group.merge_pending_commit(p).map_err(mls)?;
+        self.rule = SpaceRule::read(self.group.extensions())?;
+        Ok(())
+    }
+
+    pub fn clear_pending_commit(&mut self, p: &impl OpenMlsProvider) -> Result<(), CoreError> {
+        self.group.clear_pending_commit(p.storage()).map_err(mls)
+    }
+
+    /// OpenMLS persists the receive ratchet before returning a StagedCommit.
+    /// Validate on an isolated copy so a denial leaves even the ciphertext
+    /// retryable. Only the admitted transition reaches the live store.
+    pub fn process(
+        &mut self,
+        p: &Provider,
+        msg: &[u8],
+        dir: &mut dyn RosterDirectory,
+        now: u64,
+    ) -> Result<Vec<SpaceEvent>, CoreError> {
+        let message = decode_exact::<MlsMessageIn>(msg)?
+            .try_into_protocol_message()
+            .map_err(mls)?;
+        if message.wire_format() != WireFormat::PrivateMessage && !message.is_external() {
+            return Err(AdmissionDenied(ExternalJoinNotAllowed));
+        }
+        let scratch = Trial::new(p)?;
+        let mut trial = MlsGroup::load(scratch.0.storage(), self.group.group_id())
+            .map_err(mls)?
+            .ok_or_else(|| mls(()))?;
+        if trial.own_leaf_index() != self.group.own_leaf_index()
+            || trial.epoch() != self.group.epoch()
+            || trial.epoch_authenticator().as_slice() != self.epoch_authenticator()
+        {
+            return Err(mls(()));
+        }
+        let processed = trial.process_message(&scratch.0, message).map_err(mls)?;
+        let sender = match *processed.sender() {
+            Sender::Member(index) => {
+                let member = self.group.member_at(index).ok_or(CoreError::NotInRoster)?;
+                check_member(&member, dir, now)?;
+                Some(member)
+            }
+            Sender::NewMemberCommit => None,
+            _ => return Err(AdmissionDenied(ExternalJoinNotAllowed)),
+        };
+        match processed.into_content() {
+            ProcessedMessageContent::StagedCommitMessage(commit) => {
+                if sender.is_none()
+                    != commit
+                        .queued_proposals()
+                        .any(|q| matches!(q.proposal(), Proposal::ExternalInit(_)))
+                {
+                    return Err(AdmissionDenied(ExternalJoinNotAllowed));
+                }
+                if let (Some(m), Some(path)) = (sender, commit.update_path_leaf_node()) {
+                    if path.credential() != &m.credential
+                        || path.signature_key().as_slice() != m.signature_key
+                    {
+                        return Err(AdmissionDenied(KeyNotInRoster));
+                    }
+                }
+                admit(&commit, &self.group, dir, now)?;
+                let rule = SpaceRule::read(commit.group_context().extensions())?;
+                let events = self.events(&commit, rule)?;
+                trial.merge_staged_commit(p, *commit).map_err(mls)?;
+                self.group = trial;
+                self.rule = rule;
+                Ok(events)
+            }
+            ProcessedMessageContent::ApplicationMessage(data) => {
+                // Persist the authenticated application's receive ratchet.
+                let message = decode_exact::<MlsMessageIn>(msg)?
+                    .try_into_protocol_message()
+                    .map_err(mls)?;
+                self.group.process_message(p, message).map_err(mls)?;
+                Ok(vec![SpaceEvent::Application(data.into_bytes())])
+            }
+            _ => Err(CoreError::Codec),
+        }
+    }
+
+    fn events(&self, commit: &StagedCommit, rule: SpaceRule) -> Result<Vec<SpaceEvent>, CoreError> {
+        let mut before = BTreeSet::new();
+        let mut after = BTreeSet::new();
+        let removed: BTreeSet<_> = commit
+            .remove_proposals()
+            .map(|q| q.remove_proposal().removed())
+            .collect();
+        for m in self.group.members() {
+            let (owner, _) = identity_of(&m.credential)?;
+            before.insert(owner);
+            if !removed.contains(&m.index) {
+                after.insert(owner);
+            }
+        }
+        for q in commit.add_proposals() {
+            after.insert(identity_of(q.add_proposal().key_package().leaf_node().credential())?.0);
+        }
+        if let Some(path) = commit.update_path_leaf_node() {
+            after.insert(identity_of(path.credential())?.0);
+        }
+        let mut events: Vec<_> = before
+            .difference(&after)
+            .copied()
+            .map(SpaceEvent::PersonRemoved)
+            .chain(
+                after
+                    .difference(&before)
+                    .copied()
+                    .map(SpaceEvent::PersonAdded),
+            )
+            .collect();
+        if rule != self.rule {
+            events.push(SpaceEvent::RuleChanged)
+        }
+        if events.is_empty() {
+            events.push(SpaceEvent::Other)
+        }
+        Ok(events)
+    }
+}
+
+// S0's libcrux provider uses MemoryStorage. Keep the copy scoped to a single
+// verification and erase serialized secrets when the trial ends.
+struct Trial(Provider);
+impl Trial {
+    fn new(p: &Provider) -> Result<Self, CoreError> {
+        let trial = Self(Provider::new().map_err(mls)?);
+        *trial.0.storage().values.write().map_err(mls)? =
+            p.storage().values.read().map_err(mls)?.clone();
+        Ok(trial)
+    }
+}
+impl Drop for Trial {
+    fn drop(&mut self) {
+        if let Ok(mut values) = self.0.storage().values.write() {
+            for value in values.values_mut() {
+                value.zeroize()
+            }
+        }
+    }
+}

@@ -5,13 +5,19 @@ use gotthard_core::{
     decode_exact,
     device::Device,
     generate_recovery_key,
-    roster::{RosterChange, SignedRoster},
-    AccountId, CoreError, RecoveryCode,
+    policy::RosterDirectory,
+    roster::{RosterChange, RosterView, SignedRoster},
+    space::{Space, SpaceEvent, SpaceRule},
+    AccountId, AdmissionReason, CoreError, RecoveryCode, SpaceId,
 };
-use openmls::prelude::{tls_codec::Serialize, OpenMlsProvider};
+use openmls::prelude::{tls_codec::Serialize, KeyPackageIn, OpenMlsProvider, ProtocolVersion};
 use openmls_libcrux_crypto::Provider;
 
+use std::collections::BTreeMap;
+
 pub struct TestClient {
+    pub spaces: BTreeMap<SpaceId, Space>,
+    now: u64,
     pub p: Provider,
     pub device: Device,
     pub account: Account,
@@ -46,12 +52,15 @@ impl TestClient {
         let seal = code.seal_keypair(id, p.crypto())?.public;
         let (account, first) = Account::create(&p, &device, public, seal, None, now)?;
         s.publish_roster(id, bytes(&first)?);
+        s.publish_key_package(device.id, bytes(&device.key_package(&p)?)?);
         Ok((
             Self {
                 p,
                 device,
                 account,
                 cursor: 0,
+                spaces: BTreeMap::new(),
+                now,
             },
             code,
         ))
@@ -102,17 +111,22 @@ impl TestClient {
             .map(|raw| decode_exact(raw))
             .collect::<Result<Vec<SignedRoster>, _>>()?;
         let account = Account::join(&p, &device, &scanned, &welcome, &chain, &confirmation, now)?;
+        s.publish_key_package(device.id, bytes(&device.key_package(&p)?)?);
+        self.now = now;
         Ok(Self {
             p,
             device,
             // The honest queue carries one private commit per MLS epoch.
             cursor: account.epoch(),
+            spaces: BTreeMap::new(),
+            now,
             account,
         })
     }
 
     /// Honest pairing publishes one signed successor per account commit.
     pub fn sync(&mut self, s: &mut dyn DeliveryServer, now: u64) -> Result<Vec<String>, CoreError> {
+        self.now = now;
         let rosters = s.rosters(self.device.account);
         let mut events = Vec::new();
         for (seq, msg) in s.fetch(self.account.id().0, self.cursor) {
@@ -142,6 +156,120 @@ impl TestClient {
                 }
             }
         }
+        for welcome in s.take_welcomes(self.device.id) {
+            let mut dir = Directory::new(s, &self.p, now);
+            let space = Space::join(&self.p, &self.device, &welcome, &mut dir, now)?;
+            self.spaces.insert(space.id(), space);
+            s.publish_key_package(self.device.id, bytes(&self.device.key_package(&self.p)?)?);
+        }
+        // Honest space queues, like account queues, carry one commit per epoch.
+        for space in self.spaces.values_mut() {
+            for (_, msg) in s.fetch(space.id().0, space.epoch()) {
+                let mut dir = Directory::new(s, &self.p, now);
+                for event in space.process(&self.p, &msg, &mut dir, now)? {
+                    events.push(
+                        match event {
+                            SpaceEvent::PersonAdded(_) => "PersonAdded",
+                            SpaceEvent::PersonRemoved(_) => "PersonRemoved",
+                            SpaceEvent::Application(_) => "Application",
+                            SpaceEvent::RuleChanged => "RuleChanged",
+                            SpaceEvent::Other => "Other",
+                        }
+                        .into(),
+                    );
+                }
+            }
+        }
         Ok(events)
+    }
+
+    /// Infallible setup for honest fixtures, like first_device.
+    pub fn create_space(&mut self, _s: &mut dyn DeliveryServer, rule: SpaceRule) -> SpaceId {
+        let Ok(space) = Space::create(&self.p, &self.device, rule, self.now) else {
+            panic!("space fixture creation failed")
+        };
+        let id = space.id();
+        self.spaces.insert(id, space);
+        id
+    }
+
+    pub fn add_person(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        id: SpaceId,
+        other: AccountId,
+    ) -> Result<(), CoreError> {
+        let space = self.spaces.get_mut(&id).ok_or(CoreError::NotInRoster)?;
+        let mut person = load_roster(s, &self.p, other, self.now)?;
+        let devices: Vec<_> = person
+            .effective(self.now)
+            .devices
+            .iter()
+            .map(|d| d.device)
+            .collect();
+        let mut kps = Vec::new();
+        for device in &devices {
+            let raw = s
+                .claim_key_package(*device)
+                .ok_or(CoreError::AdmissionDenied(
+                    AdmissionReason::IncompleteDeviceSet,
+                ))?;
+            let kp = decode_exact::<KeyPackageIn>(&raw)?
+                .validate(self.p.crypto(), ProtocolVersion::Mls10)
+                .map_err(|_| CoreError::Codec)?;
+            kps.push(kp);
+        }
+        let result = space.add_person(&self.p, &self.device, &mut person, kps, self.now)?;
+        let welcome = result.welcome.ok_or(CoreError::Codec)?;
+        s.post(id.0, result.commit);
+        for device in devices {
+            s.send_welcome(device, welcome.clone())
+        }
+        Ok(())
+    }
+}
+
+// Honest fixture only. Cold replay fails closed on delayed transitions.
+// A production directory needs authenticated roots and persisted local timers.
+fn load_roster(
+    s: &mut dyn DeliveryServer,
+    p: &Provider,
+    id: AccountId,
+    now: u64,
+) -> Result<RosterView, CoreError> {
+    let chain = s
+        .rosters(id)
+        .iter()
+        .map(|r| decode_exact(r))
+        .collect::<Result<Vec<SignedRoster>, _>>()?;
+    let mut view = RosterView::from_chain(&chain, now, p.crypto())?;
+    if view.effective(now).account != id {
+        return Err(CoreError::AdmissionDenied(AdmissionReason::UnknownAccount));
+    }
+    Ok(view)
+}
+
+struct Directory<'a> {
+    server: &'a mut dyn DeliveryServer,
+    p: &'a Provider,
+    now: u64,
+    views: BTreeMap<AccountId, RosterView>,
+}
+impl<'a> Directory<'a> {
+    fn new(server: &'a mut dyn DeliveryServer, p: &'a Provider, now: u64) -> Self {
+        Self {
+            server,
+            p,
+            now,
+            views: BTreeMap::new(),
+        }
+    }
+}
+impl RosterDirectory for Directory<'_> {
+    fn view(&mut self, id: &AccountId) -> Option<&mut RosterView> {
+        if let std::collections::btree_map::Entry::Vacant(slot) = self.views.entry(*id) {
+            slot.insert(load_roster(self.server, self.p, *id, self.now).ok()?);
+        }
+        self.views.get_mut(id)
     }
 }
