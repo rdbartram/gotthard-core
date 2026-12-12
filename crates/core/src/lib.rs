@@ -3,11 +3,13 @@
 pub mod error;
 pub mod ids;
 pub mod labels;
+pub mod recovery_code;
 pub mod suite;
 pub mod wire;
 
 pub use error::{AdmissionReason, CoreError};
 pub use ids::{AccountId, DeviceId, ItemId, SpaceId};
+pub use recovery_code::{generate_recovery_key, RecoveryCode};
 pub use suite::{check_suite, check_version, GOTTHARD_SUITE};
 pub use wire::decode_exact;
 
