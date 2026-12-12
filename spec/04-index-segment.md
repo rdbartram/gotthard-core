@@ -87,9 +87,11 @@ struct {
 ## Security goals (malicious server)
 
 1. **Segment secrecy.** The server learns nothing of a segment's plaintext. Devices removed from the space learn nothing of segments written after their removal ([01](01-history-keys.md) goal 2).
-In the goals, `cur` is the reader's current MLS epoch of the space, and `r` is the epoch at which a member was removed.
+In the goals, `cur` is the reader's current MLS epoch of the space, and `r` is the epoch at which a member was removed. For an entry `(s, seq)`, `cur_m` is the reader's MLS epoch **at the moment it accepted the manifest that first listed `(s, seq)` in its accepted chain**. A segment can be accepted later than that manifest, so `cur_m ≤ cur`.
 
-2. **Segment authenticity.** A reader accepts segment `(s, seq)` only if a device that is a member of space `s` at the reader's current epoch `cur` signed a manifest listing it. Equivalently, an honest member wrote it, or a member since removed signed it before the reader processed the removal. The only remaining limit is a server that **withholds the removal commit** from the reader, so that `cur < r`. That is the general MLS limit stated in Q4.7.
+2. **Segment authenticity.** A reader accepts segment `(s, seq)` only if the manifest that brought it into the reader's chain was signed by a device that was a member of space `s` at the reader's epoch `cur_m`. Equivalently, an honest member wrote it, or a member since removed signed it and the reader accepted that manifest before it processed the removal (`cur_m < r`). Processing the removal afterwards does not withdraw entries already accepted. Two limits remain:
+   - **Withheld commit.** A server that withholds the removal commit from the reader keeps `cur_m < r`. That is the general MLS limit stated in Q4.7.
+   - **Bootstrap.** A reader that starts from a manifest head instead of from version 0 (a new device taking the head from its account archive, Q4.4, or a first-time joiner) never accepts the earlier manifests itself. If an honest but stale signer, at its own epoch `< r`, built that head on a manifest signed by the removed member, the reader accepts those entries even with `cur ≥ r`. Its guarantee is only that of the honest device that vouched for the head (Q4.9).
 3. **Completeness and order.** Relative to a manifest the reader has accepted, neither the server alone nor the server with removed members can drop, reorder, duplicate or substitute segments without detection. The only limit is the same withheld-commit case.
 4. **No rollback below what a device has seen.** A device never accepts a manifest older than the last one it accepted.
 
@@ -111,6 +113,7 @@ In the goals, `cur` is the reader's current MLS epoch of the space, and `r` is t
 - **Q4.7 Compaction.** Manifests are append-only, so they grow without bound. **Recommendation:** a compaction manifest that lists the hash of the manifest it replaces and is signed at an epoch at least as new as that manifest's. A reader accepts a compaction only if its `signed_at_epoch` is the space's **current** epoch as the reader knows it from MLS, never at a stale floor. So once the reader has processed the commit that removed a member, that member can no longer drop entries, whatever the reader's manifest floor is. A server that withholds the removal commit keeps the reader's MLS view stale; that is the general MLS limit, not specific to this construction. The exact format is decided after the D-013 spike.
 - **Q4.8 Liveness cost of the membership check.** A manifest signed at epoch `e` by a device that is no longer a member at `e+1` is rejected by readers already at `e+1`, so a current member must re-sign the successor. This costs extra writes after removals; it is not a security issue. **Recommendation:** after any commit that removes a member, the committer re-signs the space's manifest head at the new epoch.
 - **Q4.6 Plaintext format.** The index entry format inside a segment belongs to the core (D-016) but not to this construction's security. **Recommendation:** specify it separately after the D-013 spike; it must not carry keys.
+- **Q4.9 Bootstrapping reader.** A reader that starts from a head (Q4.4) skips the per-version checks of the acceptance rules for every manifest before the head. **Walking the chain back to version 0 does not close this:** a manifest backdated by a removed member to `r-1` looks the same as one it honestly signed before removal, so only the epoch at which an honest device first accepted it tells them apart. **Recommendation:** a bootstrapping reader accepts a head only if an honest member vouches for it at an epoch `≥` every removal the reader knows of: either its own account archive ([02](02-device-group.md)), or a head announcement (Q4.4) sent at the reader's current epoch by a device that is a member at that epoch. Each honest device records `cur_m` per entry and **does not vouch for a head containing an entry from a manifest signed by a device removed at `r` that it first accepted at `cur_m < r`**; after the removal such a head is vouched for only after the committer re-signs (Q4.8) on top of a chain in which those entries are either dropped by a compaction at the current epoch (Q4.7) or confirmed by a current member. Until G0 decides, the bootstrap case is a stated limit of goal 2.
 
 ## Model
 
@@ -122,10 +125,12 @@ Queries it must prove:
 
 - Secrecy of segment plaintext: `query attacker(segment_plaintext)` is false.
 - Removal is modelled as an honest process that emits `event(Removed(s, r))` when it releases the removed member's signature key and `H(e)` for `e < r` to the attacker. Epochs are naturals.
-- Main correspondence, where `cur` is the reader's current MLS epoch at acceptance:
-  `event(SegmentAccepted(s, seq, cur)) ==> event(SegmentWritten(s, seq)) || (event(Removed(s, r)) && cur < r)`.
-  With the membership rule above, the second disjunct only covers readers that have not yet processed the removal, which is the withheld-commit limit of goal 2.
+- The modelled reader **starts from version 0** and accepts every manifest version itself under the acceptance rules. The bootstrap case (a reader starting from a head, goal 2 and Q4.9) is not modelled in S0.
+- The reader emits `event(ManifestAccepted(s, v, cur_m))` when it accepts manifest version `v` at its MLS epoch `cur_m`. For each entry it stores `cur_m` of the manifest that first listed it, and passes that value when it accepts the segment.
+- Main correspondence, where `cur_m` is the reader's MLS epoch when it accepted the manifest that first listed `(s, seq)` (not its epoch when it accepts the segment):
+  `event(SegmentAccepted(s, seq, cur_m)) ==> event(SegmentWritten(s, seq)) || (event(Removed(s, r)) && cur_m < r)`.
+  The reader is honest and knows `cur_m`, so the query is writable as is. With the membership rule above, the second disjunct only covers manifests the reader accepted before it processed the removal, which is the withheld-commit limit of goal 2. The order "accept manifest at `cur_m < r`, process removal, accept segment at `cur ≥ r`" satisfies the query through that disjunct.
 - Compaction: `event(CompactionAccepted(s, m, cur)) ==> event(CompactionSigned(s, m)) || (event(Removed(s, r)) && cur < r)`, with the same meaning.
 - Sanity (must report `is false`): a segment written by an honest member is accepted, so `event(SegmentAccepted(s, seq, cur))` is reachable.
 
-Not modelled in S0: manifest freshness (Q4.4), concurrent writers (Q4.1), and metadata leakage.
+Not modelled in S0: manifest freshness (Q4.4), the bootstrapping reader (Q4.9), concurrent writers (Q4.1), and metadata leakage.
