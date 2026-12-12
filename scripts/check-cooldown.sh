@@ -72,6 +72,17 @@ def published_at(name, version):
     return published
 
 
+def lockfiles():
+    found = sorted(
+        p
+        for p in Path(".").rglob("Cargo.lock")
+        if "target" not in p.parts and ".git" not in p.parts
+    )
+    if not found:
+        raise ValueError("no Cargo.lock files found")
+    return found
+
+
 def check():
     days = int(os.getenv("COOLDOWN_DAYS", "7"))
     if days < 0:
@@ -79,20 +90,26 @@ def check():
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(days=days)
     allowed = approvals(now.date())
-    packages = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+    seen = set()
     failed = False
-    for package in packages:
-        if "source" not in package:
-            continue  # Workspace and path dependencies have no publication date.
-        name, version = package["name"], package["version"]
-        if package["source"] != REGISTRY:
-            sys.exit(f"cooldown: unsupported source for {name} {version}")
-        published = published_at(name, version)
-        if published > cutoff:
-            exempt = (name, version) in allowed
-            status = "approved exception" if exempt else "too young"
-            print(f"{status}: {name} {version} published {published} ({days}-day cooldown)", file=sys.stderr)
-            failed |= not exempt
+    for lockfile in lockfiles():
+        packages = tomllib.loads(lockfile.read_text()).get("package", [])
+        for package in packages:
+            if "source" not in package:
+                continue  # Workspace and path dependencies have no publication date.
+            name, version = package["name"], package["version"]
+            if package["source"] != REGISTRY:
+                sys.exit(f"cooldown: unsupported source for {name} {version} in {lockfile}")
+            key = (name, version)
+            if key in seen:
+                continue
+            seen.add(key)
+            published = published_at(name, version)
+            if published > cutoff:
+                exempt = key in allowed
+                status = "approved exception" if exempt else "too young"
+                print(f"{status}: {name} {version} published {published} ({days}-day cooldown)", file=sys.stderr)
+                failed |= not exempt
     return int(failed)
 
 
