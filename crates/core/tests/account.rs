@@ -1,5 +1,5 @@
 use gotthard_core::{
-    account::{pairing_code, Account, AccountEvent},
+    account::{seal_key_package, Account, AccountEvent, PairingOffer},
     decode_exact,
     device::Device,
     roster::{RecoverySignerKind, RosterView, SignedRoster, SignerKind},
@@ -53,36 +53,51 @@ fn second_device_joins_after_code_confirmation() {
 }
 
 #[test]
-fn wrong_pairing_code_rejected() {
+fn wrong_pairing_secret_rejected() {
     let mut s = HonestServer::default();
     let (mut a, _) = TestClient::first_device(&mut s, T);
     let p = Provider::new().unwrap();
     let b = Device::generate(&p, a.device.account).unwrap();
     let kp = b.key_package(&p).unwrap();
-    let code = pairing_code(&kp, p.crypto()).unwrap();
-    assert_eq!(code.len(), 8);
-    assert!(code.bytes().all(|b| b.is_ascii_digit()));
-    let wrong = if code == "00000000" {
-        "00000001"
-    } else {
-        "00000000"
-    };
+    let offer = a.account.start_pairing(&a.p).unwrap();
+    let mut wire = offer.to_bytes();
+    assert_eq!(wire.len(), 96);
+    assert!(PairingOffer::from_bytes(&wire[..95]).is_err());
+    wire[95] ^= 1;
+    let wrong = PairingOffer::from_bytes(&wire).unwrap();
+    let bad = seal_key_package(&p, &wrong, &kp).unwrap();
     let epoch = a.account.epoch();
     let before = a.account.roster().effective(T).clone();
     assert!(matches!(
-        a.account
-            .approve_device(&a.p, &a.device, kp.clone(), wrong, T),
+        a.account.approve_device(&a.p, &offer, &bad, T),
         Err(CoreError::PairingCodeMismatch)
     ));
     assert_eq!(a.account.epoch(), epoch);
     assert_eq!(a.account.roster().effective(T), &before);
-    // A failed confirmation must not leave a pending MLS commit behind.
-    let approval = a
-        .account
-        .approve_device(&a.p, &a.device, kp, &code, T)
-        .unwrap();
+    let good = seal_key_package(&p, &offer, &kp).unwrap();
+    let approval = a.account.approve_device(&a.p, &offer, &good, T).unwrap();
     assert_eq!(approval.roster.roster.version, 1);
     assert_eq!(a.account.epoch(), epoch + 1);
+}
+
+#[test]
+fn server_substituted_key_package_rejected() {
+    let mut s = HonestServer::default();
+    let (mut a, _) = TestClient::first_device(&mut s, T);
+    let p = Provider::new().unwrap();
+    let offer = a.account.start_pairing(&a.p).unwrap();
+    let attacker = Device::generate(&p, a.device.account).unwrap();
+    let attacker_offer = a.account.start_pairing(&a.p).unwrap();
+    let fake = seal_key_package(&p, &attacker_offer, &attacker.key_package(&p).unwrap()).unwrap();
+    s.publish_key_package(attacker.id, fake);
+    let substituted = s.claim_key_package(attacker.id).unwrap();
+    let epoch = a.account.epoch();
+    assert!(matches!(
+        a.account.approve_device(&a.p, &offer, &substituted, T),
+        Err(CoreError::PairingCodeMismatch)
+    ));
+    assert_eq!(a.account.epoch(), epoch);
+    assert_eq!(a.account.roster().effective(T).version, 0);
 }
 
 #[test]
@@ -92,9 +107,10 @@ fn device_from_other_account_rejected() {
     let p = Provider::new().unwrap();
     let b = Device::generate(&p, AccountId::random(p.rand()).unwrap()).unwrap();
     let kp = b.key_package(&p).unwrap();
-    let code = pairing_code(&kp, p.crypto()).unwrap();
+    let offer = a.account.start_pairing(&a.p).unwrap();
+    let sealed = seal_key_package(&p, &offer, &kp).unwrap();
     assert!(matches!(
-        a.account.approve_device(&a.p, &a.device, kp, &code, T),
+        a.account.approve_device(&a.p, &offer, &sealed, T),
         Err(CoreError::AdmissionDenied(AdmissionReason::UnknownAccount))
     ));
 }
@@ -162,7 +178,7 @@ fn process_maps_add_and_sync_does_not_replay() {
     let (_, msg) = s.fetch(a.account.id().0, 1).pop().unwrap();
     assert_eq!(
         b.account.process(&b.p, &msg, T + 2).unwrap(),
-        AccountEvent::DeviceAdded(c.device.id)
+        vec![AccountEvent::DeviceAdded(c.device.id)]
     );
     assert_eq!(a.account.epoch(), b.account.epoch());
     assert!(a.sync(&mut s, T + 2).unwrap().is_empty());
@@ -206,7 +222,7 @@ fn real_removal_then_paired_welcome_uses_settled_history() {
         b.account
             .process(&b.p, &commit.tls_serialize_detached().unwrap(), now)
             .unwrap(),
-        AccountEvent::DeviceRemoved(c.device.id)
+        vec![AccountEvent::DeviceRemoved(c.device.id)]
     );
     let mut d = b.add_own_device(&mut s, now + 1);
     assert_eq!(d.account.epoch(), b.account.epoch());
@@ -223,18 +239,29 @@ fn join_rejects_signed_history_with_wrong_leaf_identity() {
     let p = Provider::new().unwrap();
     let b = Device::generate(&p, a.device.account).unwrap();
     let kp = b.key_package(&p).unwrap();
-    let shown = pairing_code(&kp, p.crypto()).unwrap();
+    let offer = a.account.start_pairing(&a.p).unwrap();
+    let sealed = seal_key_package(&p, &offer, &kp).unwrap();
     let approval = a
         .account
-        .approve_device(&a.p, &a.device, kp, &shown, T + 1)
+        .approve_device(&a.p, &offer, &sealed, T + 1)
         .unwrap();
     let mut chain = history(&mut s, a.device.account);
     let mut wrong = approval.roster.roster;
     wrong.devices[0].device.0[0] ^= 1;
     chain.push(wrong.sign(a.device.signer(), SignerKind::Device).unwrap());
     assert!(matches!(
-        Account::join(&p, &b, &approval.welcome, &chain, T + 1),
-        Err(CoreError::AdmissionDenied(AdmissionReason::KeyNotInRoster))
+        Account::join(
+            &p,
+            &b,
+            &offer,
+            &approval.welcome,
+            &chain,
+            &approval.confirmation,
+            T + 1
+        ),
+        Err(CoreError::AdmissionDenied(
+            AdmissionReason::PairingConfirmation
+        ))
     ));
 }
 
@@ -354,4 +381,306 @@ fn create_binds_generated_user_and_tenant_material() {
     assert_eq!(first.roster.recovery_signers[1], signer);
     assert_eq!(first.roster.recovery_seal_key, seal);
     assert_eq!(first.roster.tenant_seal_key, Some(tenant_seal));
+}
+
+#[test]
+fn server_fake_account_chain_and_welcome_rejected() {
+    let mut s = HonestServer::default();
+    let (mut a, _) = TestClient::first_device(&mut s, T);
+    let id = a.device.account;
+    let p = Provider::new().unwrap();
+    let b = Device::generate(&p, id).unwrap();
+    let kp = b.key_package(&p).unwrap();
+    let offer = a.account.start_pairing(&a.p).unwrap();
+    let honest = a
+        .account
+        .approve_device(
+            &a.p,
+            &offer,
+            &seal_key_package(&p, &offer, &kp).unwrap(),
+            T + 1,
+        )
+        .unwrap();
+
+    // Give the adversary even the plaintext public package. Build a real second
+    // group, with a self-signed genesis for the victim's account and a valid v1.
+    let evil = Provider::new().unwrap();
+    let attacker = Device::generate(&evil, id).unwrap();
+    let (code, pk) = gotthard_core::generate_recovery_key(&evil).unwrap();
+    let (mut fake, genesis) = Account::create(
+        &evil,
+        &attacker,
+        pk,
+        code.seal_keypair(id, evil.crypto()).unwrap().public,
+        None,
+        T,
+    )
+    .unwrap();
+    let other = fake.start_pairing(&evil).unwrap();
+    let forged = fake
+        .approve_device(
+            &evil,
+            &other,
+            &seal_key_package(&evil, &other, &kp).unwrap(),
+            T + 1,
+        )
+        .unwrap();
+    let chain = [genesis, forged.roster];
+    RosterView::from_history(&chain, T + 1, p.crypto()).unwrap();
+    for confirmation in [&forged.confirmation, &honest.confirmation] {
+        assert!(matches!(
+            Account::join(&p, &b, &offer, &forged.welcome, &chain, confirmation, T + 1),
+            Err(CoreError::AdmissionDenied(
+                AdmissionReason::PairingConfirmation
+            ))
+        ));
+    }
+    // The fraudulent group and Welcome really do match under the attacker's offer.
+    let joined = Account::join(
+        &p,
+        &b,
+        &other,
+        &forged.welcome,
+        &chain,
+        &forged.confirmation,
+        T + 1,
+    )
+    .unwrap();
+    assert_eq!(joined.id(), fake.id());
+}
+
+#[test]
+fn replayed_confirmation_for_other_request_rejected() {
+    let mut s = HonestServer::default();
+    let (mut a, _) = TestClient::first_device(&mut s, T);
+    let p = Provider::new().unwrap();
+    let b = Device::generate(&p, a.device.account).unwrap();
+    let offer = a.account.start_pairing(&a.p).unwrap();
+    let sealed = seal_key_package(&p, &offer, &b.key_package(&p).unwrap()).unwrap();
+    let approval = a
+        .account
+        .approve_device(&a.p, &offer, &sealed, T + 1)
+        .unwrap();
+    let chain: Vec<_> = a.account.roster().history().cloned().collect();
+    let mut bytes = offer.to_bytes();
+    bytes[32] ^= 1;
+    let other = PairingOffer::from_bytes(&bytes).unwrap();
+    let mut corrupt = approval.welcome.clone();
+    corrupt[0] ^= 1;
+    for (request, welcome, confirmation) in [
+        (&other, &approval.welcome, &approval.confirmation),
+        (&offer, &corrupt, &approval.confirmation),
+        (&offer, &approval.welcome, &sealed),
+    ] {
+        assert!(matches!(
+            Account::join(&p, &b, request, welcome, &chain, confirmation, T + 1),
+            Err(CoreError::AdmissionDenied(
+                AdmissionReason::PairingConfirmation
+            ))
+        ));
+    }
+    Account::join(
+        &p,
+        &b,
+        &offer,
+        &approval.welcome,
+        &chain,
+        &approval.confirmation,
+        T + 1,
+    )
+    .unwrap();
+}
+
+#[test]
+fn confirmation_nonce_failure_clears_pending_commit_for_retry() {
+    use openmls_traits::random::OpenMlsRand;
+    use std::cell::Cell;
+    struct FailNonce<'a>(&'a Provider, Cell<bool>);
+    impl OpenMlsProvider for FailNonce<'_> {
+        type CryptoProvider = <Provider as OpenMlsProvider>::CryptoProvider;
+        type StorageProvider = <Provider as OpenMlsProvider>::StorageProvider;
+        type RandProvider = Self;
+        fn crypto(&self) -> &Self::CryptoProvider {
+            self.0.crypto()
+        }
+        fn storage(&self) -> &Self::StorageProvider {
+            self.0.storage()
+        }
+        fn rand(&self) -> &Self {
+            self
+        }
+    }
+    impl OpenMlsRand for FailNonce<'_> {
+        type Error = std::io::Error;
+        fn random_array<const N: usize>(&self) -> Result<[u8; N], Self::Error> {
+            self.0.rand().random_array().map_err(std::io::Error::other)
+        }
+        fn random_vec(&self, len: usize) -> Result<Vec<u8>, Self::Error> {
+            if len == gotthard_core::GOTTHARD_SUITE.aead_nonce_length() {
+                self.1.set(true);
+                return Err(std::io::Error::other("injected nonce failure"));
+            }
+            self.0.rand().random_vec(len).map_err(std::io::Error::other)
+        }
+    }
+    let mut s = HonestServer::default();
+    let (mut a, _) = TestClient::first_device(&mut s, T);
+    let p = Provider::new().unwrap();
+    let b = Device::generate(&p, a.device.account).unwrap();
+    let offer = a.account.start_pairing(&a.p).unwrap();
+    let sealed = seal_key_package(&p, &offer, &b.key_package(&p).unwrap()).unwrap();
+    let failing = FailNonce(&a.p, Cell::new(false));
+    let epoch = a.account.epoch();
+    assert!(a
+        .account
+        .approve_device(&failing, &offer, &sealed, T)
+        .is_err());
+    assert!(failing.1.get());
+    assert_eq!(a.account.epoch(), epoch);
+    assert_eq!(a.account.roster().effective(T).version, 0);
+    let approval = a.account.approve_device(&a.p, &offer, &sealed, T).unwrap();
+    let chain: Vec<_> = a.account.roster().history().cloned().collect();
+    Account::join(
+        &p,
+        &b,
+        &offer,
+        &approval.welcome,
+        &chain,
+        &approval.confirmation,
+        T,
+    )
+    .unwrap();
+}
+
+#[test]
+fn process_reports_each_add_in_a_single_commit() {
+    use gotthard_core::roster::RosterEntry;
+    use openmls::prelude::{tls_codec::Serialize, GroupId, MlsGroup};
+    let mut s = HonestServer::default();
+    let (mut a, _) = TestClient::first_device(&mut s, T);
+    let mut b = a.add_own_device(&mut s, T + 1);
+    let mut sender = MlsGroup::load(a.p.storage(), &GroupId::from_slice(&a.account.id().0))
+        .unwrap()
+        .unwrap();
+    let p = Provider::new().unwrap();
+    let c = Device::generate(&p, a.device.account).unwrap();
+    let d = Device::generate(&p, a.device.account).unwrap();
+    let (commit, _, _) = sender
+        .add_members(
+            &a.p,
+            a.device.signer(),
+            &[c.key_package(&p).unwrap(), d.key_package(&p).unwrap()],
+        )
+        .unwrap();
+    let tip = history(&mut s, a.device.account).pop().unwrap();
+    let mut next = tip.roster.clone();
+    next.version += 1;
+    next.prev = tip.hash(a.p.crypto()).unwrap();
+    for device in [&c, &d] {
+        next.devices.push(RosterEntry {
+            device: device.id,
+            signature_key: device.public_key().to_vec(),
+            added_at: T + 2,
+        });
+    }
+    b.account
+        .roster()
+        .apply(
+            next.sign(a.device.signer(), SignerKind::Device).unwrap(),
+            T + 2,
+            b.p.crypto(),
+        )
+        .unwrap();
+    let events = b
+        .account
+        .process(&b.p, &commit.tls_serialize_detached().unwrap(), T + 2)
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(events.contains(&AccountEvent::DeviceAdded(c.id)));
+    assert!(events.contains(&AccountEvent::DeviceAdded(d.id)));
+}
+
+#[test]
+fn confirmation_transcript_and_group_id_are_checked_independently() {
+    use gotthard_core::{GOTTHARD_SUITE as suite, PROTOCOL_VERSION};
+    use openmls::prelude::{
+        tls_codec::{Serialize, VLByteSlice},
+        OpenMlsCrypto, OpenMlsRand,
+    };
+    let mut s = HonestServer::default();
+    let (mut a, _) = TestClient::first_device(&mut s, T);
+    let p = Provider::new().unwrap();
+    let b = Device::generate(&p, a.device.account).unwrap();
+    let offer = a.account.start_pairing(&a.p).unwrap();
+    let kp = b.key_package(&p).unwrap();
+    let sealed = seal_key_package(&p, &offer, &kp).unwrap();
+    assert_ne!(sealed, seal_key_package(&p, &offer, &kp).unwrap());
+    let approval = a.account.approve_device(&a.p, &offer, &sealed, T).unwrap();
+    let chain: Vec<_> = a.account.roster().history().cloned().collect();
+    let bytes = offer.to_bytes();
+    let mut domain = VLByteSlice(b"gotthard/v1/pairing-code")
+        .tls_serialize_detached()
+        .unwrap();
+    domain.extend(PROTOCOL_VERSION.to_be_bytes());
+    let mut info = domain.clone();
+    info.extend(&bytes[..64]);
+    let key = p
+        .crypto()
+        .hkdf_expand(
+            suite.hash_algorithm(),
+            &bytes[64..],
+            &info,
+            suite.aead_key_length(),
+        )
+        .unwrap();
+    let mut aad = PROTOCOL_VERSION.to_be_bytes().to_vec();
+    aad.extend(&bytes[..64]);
+    aad.push(1);
+    let (nonce, ct) = sealed.split_at(suite.aead_nonce_length());
+    let plaintext = p
+        .crypto()
+        .aead_decrypt(suite.aead_algorithm(), key.as_slice(), ct, nonce, &aad)
+        .unwrap();
+    assert_eq!(plaintext, kp.tls_serialize_detached().unwrap());
+    let (nonce, ct) = approval.confirmation.split_at(suite.aead_nonce_length());
+    assert!(p
+        .crypto()
+        .aead_decrypt(suite.aead_algorithm(), key.as_slice(), ct, nonce, &aad)
+        .is_err());
+    *aad.last_mut().unwrap() = 2;
+    let mut binding = p
+        .crypto()
+        .aead_decrypt(suite.aead_algorithm(), key.as_slice(), ct, nonce, &aad)
+        .unwrap();
+    assert_eq!(binding.len(), 96);
+    assert_eq!(&binding[..32], approval.roster.hash(p.crypto()).unwrap());
+    assert_eq!(&binding[32..64], a.account.id().0);
+    domain.extend(
+        VLByteSlice(&approval.welcome)
+            .tls_serialize_detached()
+            .unwrap(),
+    );
+    assert_eq!(
+        &binding[64..],
+        p.crypto().hash(suite.hash_algorithm(), &domain).unwrap()
+    );
+    binding[32] ^= 1;
+    let mut altered = p.rand().random_vec(suite.aead_nonce_length()).unwrap();
+    let ciphertext = p
+        .crypto()
+        .aead_encrypt(
+            suite.aead_algorithm(),
+            key.as_slice(),
+            &binding,
+            &altered,
+            &aad,
+        )
+        .unwrap();
+    altered.extend(ciphertext);
+    assert!(matches!(
+        Account::join(&p, &b, &offer, &approval.welcome, &chain, &altered, T + 1),
+        Err(CoreError::AdmissionDenied(
+            AdmissionReason::PairingConfirmation
+        ))
+    ));
 }

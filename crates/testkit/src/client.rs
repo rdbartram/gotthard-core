@@ -1,7 +1,7 @@
 //! Honest fixtures for pairing and processing account-group delivery.
 use crate::DeliveryServer;
 use gotthard_core::{
-    account::{pairing_code, Account, AccountEvent},
+    account::{seal_key_package, Account, AccountEvent, PairingOffer},
     decode_exact,
     device::Device,
     generate_recovery_key,
@@ -57,7 +57,8 @@ impl TestClient {
         ))
     }
 
-    /// Simulates two devices in the same room. Only local data is trusted.
+    /// Convenience for an honest test fixture. Use `try_add_own_device`
+    /// when exercising failed or adversarial deliveries.
     pub fn add_own_device(&mut self, s: &mut dyn DeliveryServer, now: u64) -> Self {
         match self.try_add_own_device(s, now) {
             Ok(client) => client,
@@ -70,24 +71,43 @@ impl TestClient {
         s: &mut dyn DeliveryServer,
         now: u64,
     ) -> Result<Self, CoreError> {
+        // Simulate the QR scan. This is the only out-of-band transfer.
+        let offer = self.account.start_pairing(&self.p)?;
+        let scanned = PairingOffer::from_bytes(&offer.to_bytes())?;
         let p = provider()?;
-        let device = Device::generate(&p, self.device.account)?;
+        let device = Device::generate(&p, scanned.account)?;
         let kp = device.key_package(&p)?;
-        let shown = pairing_code(&kp, p.crypto())?;
+        s.publish_key_package(device.id, seal_key_package(&p, &scanned, &kp)?);
+        let incoming = s
+            .claim_key_package(device.id)
+            .ok_or(CoreError::PairingCodeMismatch)?;
         let approval = self
             .account
-            .approve_device(&self.p, &self.device, kp, &shown, now)?;
-        // Pairing transfers the approving device's settled view directly. Never
-        // use server-supplied history to bypass local recovery delays.
-        let chain: Vec<_> = self.account.roster().history().cloned().collect();
-        let account = Account::join(&p, &device, &approval.welcome, &chain, now)?;
-        s.publish_roster(device.account, bytes(&approval.roster)?);
+            .approve_device(&self.p, &offer, &incoming, now)?;
+        s.publish_roster(self.device.account, bytes(&approval.roster)?);
         self.cursor = s.post(self.account.id().0, approval.commit);
+        // One delivery envelope containing two length-prefixed fields.
+        s.send_welcome(
+            device.id,
+            bytes(&(approval.welcome, approval.confirmation))?,
+        );
+        let deliveries = s.take_welcomes(device.id);
+        let [envelope] = deliveries.as_slice() else {
+            return Err(CoreError::Codec);
+        };
+        let (welcome, confirmation): (Vec<u8>, Vec<u8>) = decode_exact(envelope)?;
+        let chain = s
+            .rosters(device.account)
+            .iter()
+            .map(|raw| decode_exact(raw))
+            .collect::<Result<Vec<SignedRoster>, _>>()?;
+        let account = Account::join(&p, &device, &scanned, &welcome, &chain, &confirmation, now)?;
         Ok(Self {
             p,
             device,
+            // The honest queue carries one private commit per MLS epoch.
+            cursor: account.epoch(),
             account,
-            cursor: self.cursor,
         })
     }
 
@@ -106,7 +126,7 @@ impl TestClient {
                 return Err(CoreError::RecoveryNotYetEffective { at: effective_at });
             }
             let old = std::mem::replace(self.account.roster(), view);
-            let event = match self.account.process(&self.p, &msg, now) {
+            let changes = match self.account.process(&self.p, &msg, now) {
                 Ok(event) => event,
                 Err(e) => {
                     *self.account.roster() = old;
@@ -114,10 +134,12 @@ impl TestClient {
                 }
             };
             self.cursor = seq;
-            match event {
-                AccountEvent::DeviceAdded(_) => events.push("DeviceAdded".into()),
-                AccountEvent::DeviceRemoved(_) => events.push("DeviceRemoved".into()),
-                AccountEvent::Other => {}
+            for event in changes {
+                match event {
+                    AccountEvent::DeviceAdded(_) => events.push("DeviceAdded".into()),
+                    AccountEvent::DeviceRemoved(_) => events.push("DeviceRemoved".into()),
+                    AccountEvent::Other => {}
+                }
             }
         }
         Ok(events)

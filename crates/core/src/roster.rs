@@ -267,7 +267,7 @@ impl RosterView {
         Ok(view)
     }
 
-    /// Bootstrap from settled history supplied directly by the approving device.
+    /// Verify the settled chain and bind its tip to the pairing confirmation in Account::join.
     /// Never use this for untrusted server replay or account restoration. The
     /// signatures prove authority and continuity, not that local delays elapsed.
     /// Decode wire inputs with [`crate::decode_exact`] before calling.

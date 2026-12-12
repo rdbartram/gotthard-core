@@ -5,12 +5,13 @@ use openmls::prelude::{
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::{crypto::OpenMlsCrypto, types::SignatureScheme, OpenMlsProvider};
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 pub struct Device {
     pub id: DeviceId,
     pub account: AccountId,
-    signer: SignatureKeyPair,
+    signer: Arc<SignatureKeyPair>,
 }
 
 impl Device {
@@ -33,7 +34,7 @@ impl Device {
         Ok(Self {
             id,
             account,
-            signer,
+            signer: Arc::new(signer),
         })
     }
 
@@ -43,6 +44,10 @@ impl Device {
 
     pub fn signer(&self) -> &SignatureKeyPair {
         &self.signer
+    }
+
+    pub(crate) fn shared_signer(&self) -> Arc<SignatureKeyPair> {
+        Arc::clone(&self.signer)
     }
 
     pub fn credential_with_key(&self) -> CredentialWithKey {
