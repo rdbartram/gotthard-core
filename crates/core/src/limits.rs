@@ -1,6 +1,7 @@
 //! Inclusive resource limits from spec/00 §4. Check counts before growing state.
 use crate::CoreError;
 
+pub const FRESHNESS_WARN_SECS: u64 = 604_800;
 pub const MAX_DEVICES_PER_ACCOUNT: usize = 32;
 pub const MAX_RECOVERY_SIGNERS: usize = 8;
 pub const MAX_SPACE_ACCOUNTS: usize = 1024;

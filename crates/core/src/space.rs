@@ -1,5 +1,4 @@
 //! Shared MLS groups. The history rule travels in the authenticated GroupContext.
-use crate::limits;
 use crate::{
     device::{identity_of, Device},
     events::{NoopSink, SecurityEvent, SecurityEventSink},
@@ -13,6 +12,7 @@ use crate::{
     CoreError::{self, AdmissionDenied},
     DeviceId, SpaceId, TimeSample, GOTTHARD_SUITE,
 };
+use crate::{freshness::Freshness, limits};
 use openmls::prelude::*;
 use openmls_libcrux_crypto::Provider;
 use std::collections::{BTreeMap, BTreeSet};
@@ -99,6 +99,8 @@ pub enum SpaceEvent {
 }
 
 pub struct Space {
+    freshness: Freshness,
+    signer: std::sync::Arc<openmls_basic_credential::SignatureKeyPair>,
     group: MlsGroup,
     id: SpaceId,
     rule: SpaceRule,
@@ -119,7 +121,7 @@ impl Space {
         p: &impl OpenMlsProvider,
         device: &Device,
         rule: SpaceRule,
-        _now: TimeSample,
+        now: TimeSample,
     ) -> Result<Self, CoreError> {
         let id = SpaceId::random(p.rand())?;
         let config = MlsGroupCreateConfig::builder()
@@ -141,12 +143,33 @@ impl Space {
         let mut history = HistoryChain::new();
         history.insert(h0);
         Ok(Self {
+            freshness: Freshness::new(now),
+            signer: device.shared_signer(),
             group,
             id,
             rule,
             history,
             pending_history_key: None,
         })
+    }
+
+    /// Create an MLS heartbeat. The caller schedules at most one per device
+    /// in this group per `FRESHNESS_WARN_SECS / 4`. Sending never resets silence.
+    pub fn heartbeat(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        now: TimeSample,
+    ) -> Result<Vec<u8>, CoreError> {
+        encode(
+            &self
+                .freshness
+                .send(&mut self.group, p, self.signer.as_ref(), now)?,
+        )
+    }
+
+    /// Poll even when the delivery server sends nothing.
+    pub fn check_freshness(&mut self, now: TimeSample, sink: &mut dyn SecurityEventSink) {
+        self.freshness.check(self.id, now, sink);
     }
 
     pub fn id(&self) -> SpaceId {
@@ -298,6 +321,8 @@ impl Space {
         let mut history = HistoryChain::new();
         history.insert(h);
         Ok(Self {
+            freshness: Freshness::new(now),
+            signer: device.shared_signer(),
             group,
             id,
             rule,
@@ -695,6 +720,7 @@ impl Space {
                 };
                 trial.merge_staged_commit(p, *commit).map_err(mls)?;
                 self.group = trial;
+                self.freshness.progress(now);
                 self.rule = rule;
                 self.pending_history_key = None;
                 if let Some(key) = next_key {
@@ -711,7 +737,15 @@ impl Space {
                     .try_into_protocol_message()
                     .map_err(mls)?;
                 self.group.process_message(p, message).map_err(mls)?;
-                Ok(vec![SpaceEvent::Application(data.into_bytes())])
+                let bytes = data.into_bytes();
+                if sender.is_some()
+                    && self
+                        .freshness
+                        .receive(&bytes, self.group.epoch().as_u64(), now)
+                {
+                    return Ok(Vec::new());
+                }
+                Ok(vec![SpaceEvent::Application(bytes)])
             }
             _ => Err(CoreError::Codec),
         }

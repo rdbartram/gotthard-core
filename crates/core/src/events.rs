@@ -58,7 +58,8 @@ pub enum SecurityEvent {
         devices: Vec<DeviceId>,
         by: DeviceId,
     },
-    /// No commit or heartbeat seen in `group` since `last_commit_at` (wired in A3).
+    /// Silence since the local wall time of the last admitted inbound commit,
+    /// current-epoch heartbeat, or initial group creation or join.
     FreshnessWarning { group: SpaceId, last_commit_at: u64 },
     /// A pairing attempt for `account` failed.
     PairingFailed { account: AccountId },

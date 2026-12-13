@@ -38,6 +38,21 @@ Any current member may add a person, remove a whole person or change the history
 
 A member may remove a subset of their own account’s leaves. To remove only some of another account’s leaves, each removed device ID and signature key pair must already be absent from that account’s locally effective roster. A pending revocation grants no authority. After an authenticated removal commit passes admission and merges, report one `DevicesRemoved` event per affected account with the space ID, account ID, removed device IDs and committing device ID.
 
+### Freshness
+
+A delivery server can withhold a removal or recovery announcement while serving other traffic. Each device tracks silence separately for each space and its account group. At creation or join, initialise `last_progress` to the local [two-clock observation](02-device-group.md#two-clocks). Only two kinds of inbound progress replace it with the local observation at receipt and re-arm the warning.
+
+- An authenticated commit that passes admission and merges successfully.
+- An authenticated MLS application message from an admitted member carrying a heartbeat. Both the MLS epoch and the embedded epoch must equal the receiver’s current epoch.
+
+Reserve exactly 12 bytes of application plaintext for the heartbeat frame, ASCII `GHB1` followed by `Heartbeat { uint64 epoch; }` in network byte order. Consume the frame internally. Ignore a stale embedded epoch. The caller schedules at most one heartbeat per device per group every `FRESHNESS_WARN_SECS / 4` (42 hours). Use normal MLS application encryption. There is no shared control-message padding helper, so no extra padding is added.
+
+Local merges and sends give no evidence of delivery. Ordinary application traffic, server metadata, rejected commits and unauthenticated frames also leave the timer running.
+
+Poll `check_freshness` periodically even when offline. At the first check with elapsed credit since `last_progress` **at least** `FRESHNESS_WARN_SECS` (seven days), emit `FreshnessWarning` once for that silence period. Report `last_progress.wall` as `last_commit_at`, including when a heartbeat set it. Within a boot a wall jump adds no credit and rollback cannot suppress the warning. Across boots the A2 credit cap of six hours applies. Privilege changes use `matured()` and require both wall and elapsed time. This advisory warning uses elapsed credit alone.
+
+Complete withholding looks like a quiet group. The warning tells the user how long progress has been absent. It cannot identify the cause or establish complete delivery. Selective forwarding of valid heartbeats can still mask missing commits.
+
 ### History key
 
 ```

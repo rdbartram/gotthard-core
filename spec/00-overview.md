@@ -90,6 +90,7 @@ The construction briefs list four components: the exporter, HKDF-Expand, AEAD an
 |---|---|---|
 | `PROTOCOL_VERSION` | `1` (`u16`) | Bound into every signature, AAD and wrap |
 | `RECOVERY_DELAY_SECS` | `259_200` (72 h) | A recovery-signed roster update becomes effective this long after **this device first saw** it (constructions 2 and 3) |
+| `FRESHNESS_WARN_SECS` | `604_800` (7 days) | Elapsed credit without authenticated inbound progress before a [freshness warning](01-history-keys.md#freshness) |
 | `NEW_DEVICE_COOL_OFF_SECS` | `86_400` (24 h) | For this long after a device is added, the person's other devices are notified and bulk export *from* the new device needs a passkey step-up (design §5.3; a client and service limit, not a cryptographic guarantee) |
 
 ### Limits
@@ -192,7 +193,7 @@ A signature label for wraps, if one is needed, is still open and is decided in T
 | `RecoveryCompleted { account }` | A pending recovery-signed roster becomes effective. |
 | `DeviceInCoolOff { account, device, until }` | A newly added device is in its `NEW_DEVICE_COOL_OFF_SECS` cool-off. |
 | `DevicesRemoved { space, account, devices, by }` | A space commit removes devices. Report one event per affected account after merge, with sorted device IDs and the committing device ID. |
-| `FreshnessWarning { group, last_commit_at }` | A group has seen no commit or heartbeat for too long (A3; not yet emitted). |
+| `FreshnessWarning { group, last_commit_at }` | A space or account group reaches `FRESHNESS_WARN_SECS` without authenticated inbound progress. Report the local wall time of the last progress or initial observation once per silence period. |
 | `PairingFailed { account }` | A pairing attempt fails (not yet emitted). |
 
 The wall times `effective_at` and `until` are earliest bounds. Consult the local roster view for actual maturity under [Two clocks](02-device-group.md#two-clocks).
@@ -200,7 +201,7 @@ The wall times `effective_at` and `until` are earliest bounds. Consult the local
 Rules:
 
 - **No event carries key material, signatures or message content.** Events hold identifiers, roles, protocol versions, counters and trusted local timestamps only, so they may be logged.
-- **Events are emitted only for authenticated input.** An unsigned or unauthorised roster is rejected silently, so a server cannot raise alerts at will.
+- **Input-driven events require authenticated input.** The freshness warning is triggered locally by silence. An unsigned or unauthorised roster is rejected silently, so a server cannot raise alerts at will.
 - A pending event fires when the pending proposal changes in that call (compared by hash), so an exact replay does not repeat it, and a new proposal staged right after an earlier one matures is still reported.
 - A pending version that matures is reported by whichever call notices it: `apply_with_events` or `effective_with_events`. Apps that only poll must call `effective_with_events`.
 - `from_chain_with_events` and `from_history_with_events` report events only if the whole chain is accepted. `from_history_with_events` reports every device of the joined chain as added and in cool-off from the join.

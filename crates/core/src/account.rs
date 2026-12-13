@@ -1,5 +1,4 @@
 //! Per-person MLS account group and in-person device approval (spec 02).
-use crate::limits;
 use crate::{
     check_suite,
     device::{identity_of, Device},
@@ -11,9 +10,10 @@ use crate::{
         DeviceRoster, RecoverySigner, RecoverySignerKind, RosterChange, RosterEntry, RosterView,
         SignedRoster, SignerKind,
     },
-    AccountId, AdmissionReason, CoreError, DeviceId, SpaceId, TimeSample, GOTTHARD_SUITE,
-    PROTOCOL_VERSION,
+    AccountId, AdmissionReason, CoreError, DeviceId, SecurityEventSink, SpaceId, TimeSample,
+    GOTTHARD_SUITE, PROTOCOL_VERSION,
 };
+use crate::{freshness::Freshness, limits};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use std::{
@@ -25,6 +25,7 @@ pub use pairing::{seal_key_package, PairingOffer};
 use pairing::{welcome_hash, Confirmation};
 
 pub struct Account {
+    freshness: Freshness,
     group: MlsGroup,
     signer: Arc<SignatureKeyPair>,
     own_device: DeviceId,
@@ -179,6 +180,7 @@ impl Account {
         history.insert(h0);
         Ok((
             Self {
+                freshness: Freshness::new(now),
                 group,
                 id,
                 roster,
@@ -189,6 +191,25 @@ impl Account {
             },
             first,
         ))
+    }
+
+    /// Create an MLS heartbeat. The caller schedules at most one per device
+    /// in this group per `FRESHNESS_WARN_SECS / 4`. Sending never resets silence.
+    pub fn heartbeat(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        now: TimeSample,
+    ) -> Result<Vec<u8>, CoreError> {
+        encode(
+            &self
+                .freshness
+                .send(&mut self.group, p, self.signer.as_ref(), now)?,
+        )
+    }
+
+    /// Poll even when the delivery server sends nothing.
+    pub fn check_freshness(&mut self, now: TimeSample, sink: &mut dyn SecurityEventSink) {
+        self.freshness.check(self.id, now, sink);
     }
 
     pub fn id(&self) -> SpaceId {
@@ -620,6 +641,7 @@ impl Account {
         let mut history = HistoryChain::new();
         history.insert(h);
         Ok(Self {
+            freshness: Freshness::new(now),
             group,
             id,
             roster,
@@ -661,8 +683,15 @@ impl Account {
         let roster = self.roster.effective(now);
         let member = self.group.member_at(sender).ok_or(CoreError::NotInRoster)?;
         entry_for(&member.credential, &member.signature_key, roster)?;
-        let ProcessedMessageContent::StagedCommitMessage(commit) = processed.into_content() else {
-            return Ok(Vec::new());
+        let current = processed.epoch() == self.group.epoch();
+        let commit = match processed.into_content() {
+            ProcessedMessageContent::StagedCommitMessage(commit) => commit,
+            ProcessedMessageContent::ApplicationMessage(data) if current => {
+                self.freshness
+                    .receive(&data.into_bytes(), self.group.epoch().as_u64(), now);
+                return Ok(Vec::new());
+            }
+            _ => return Ok(Vec::new()),
         };
         let event = check_commit(&self.group, &commit, roster, &member)?;
         let next_key = if commit.self_removed() {
@@ -677,6 +706,7 @@ impl Account {
             )?)
         };
         self.group.merge_staged_commit(p, *commit).map_err(mls)?;
+        self.freshness.progress(now);
         if let Some(key) = next_key {
             self.history.insert(key);
         }
