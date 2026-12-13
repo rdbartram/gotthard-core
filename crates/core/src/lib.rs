@@ -40,3 +40,12 @@ pub use wire::decode_exact;
 
 /// Wire/protocol version of the Gotthard key model.
 pub const PROTOCOL_VERSION: u16 = 1;
+
+// The account-capture KAT needs a fixed MLS leaf lifetime and device signer.
+// Its setup and deterministic provider exist only in the unit-test binary.
+#[cfg(test)]
+extern crate self as gotthard_core;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/kat_support/mod.rs"]
+mod kat_support;

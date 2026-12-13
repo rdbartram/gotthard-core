@@ -15,6 +15,8 @@ Thanks for your interest in gotthard-core.
 
 ## Before opening a pull request
 
+Install Python 3 and make `python3` available on PATH. The Rust vector tests use its standard JSON library.
+
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings

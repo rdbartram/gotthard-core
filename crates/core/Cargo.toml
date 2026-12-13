@@ -24,3 +24,6 @@ gotthard-testkit = { path = "../testkit" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+
+[features]
+kat-gen = []
