@@ -50,7 +50,7 @@ impl RosterView {
 
     /// Decode **only authenticated local state**. Signatures establish the
     /// chain, but cannot authenticate the genesis anchor or local timer data.
-    /// Use [crate::store::open_state] on disk bytes.
+    /// Use [crate::store::StateStore::open] on disk bytes.
     pub fn decode_state(mut bytes: &[u8], crypto: &impl OpenMlsCrypto) -> Result<Self, CoreError> {
         bound(bytes.len(), MAX_SNAPSHOT_BYTES)?;
         let edges = usize::from(read::<u16>(&mut bytes)?);

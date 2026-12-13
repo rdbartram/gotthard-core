@@ -1,8 +1,6 @@
 //! Device-local sealed state. Persist atomically before committing the counter (spec/07).
 use crate::{
-    check_version,
-    events::NoopSink,
-    limits,
+    check_version, limits,
     roster::RosterView,
     wire::{bounded_length, decode_error},
     CoreError, DeviceId, SecurityEvent, SecurityEventSink, GOTTHARD_SUITE, MAX_DEVICES_PER_ACCOUNT,
@@ -30,6 +28,61 @@ pub trait KeyStore {
     fn unwrap(&self, wrapped: &[u8]) -> Result<Zeroizing<Vec<u8>>, CoreError>;
     fn counter(&self) -> Result<u64, CoreError>;
     fn advance_counter(&self, to: u64) -> Result<(), CoreError>;
+}
+
+/// Exclusive access to one device's state store. Hold the per-device lock from
+/// reading the predecessor through durable replacement and counter commit.
+///
+/// Two concurrent saves cannot borrow the same handle:
+/// ```compile_fail
+/// use gotthard_core::store::{DeviceSnapshot, KeyStore, StateStore};
+/// use openmls_traits::OpenMlsProvider;
+///
+/// fn race<K: KeyStore + Sync, P: OpenMlsProvider + Sync>(
+///     store: &mut StateStore<'_, K>, prev: &[u8], snapshot: &DeviceSnapshot, p: &P,
+/// ) {
+///     std::thread::scope(|scope| {
+///         scope.spawn(|| store.seal(Some(prev), snapshot, p));
+///         scope.spawn(|| store.seal(Some(prev), snapshot, p));
+///     });
+/// }
+/// ```
+pub struct StateStore<'k, K: KeyStore> {
+    keystore: &'k K,
+    device: DeviceId,
+}
+
+impl<'k, K: KeyStore> StateStore<'k, K> {
+    /// Borrow the platform handle exclusively for this store's lifetime.
+    pub fn new(keystore: &'k mut K, device: DeviceId) -> Self {
+        Self { keystore, device }
+    }
+
+    /// Supply the currently persisted record, or `None` on first creation.
+    /// Reopen the record on [CoreError::StatePendingCommit] before retrying.
+    pub fn seal(
+        &mut self,
+        prev: Option<&[u8]>,
+        snapshot: &DeviceSnapshot,
+        provider: &impl OpenMlsProvider,
+    ) -> Result<Vec<u8>, CoreError> {
+        seal_state(provider, snapshot, self.keystore, self.device, prev)
+    }
+
+    /// Advance the trusted counter after the successor is durable.
+    pub fn commit(&mut self, counter: u64) -> Result<(), CoreError> {
+        commit_sealed(self.keystore, counter)
+    }
+
+    /// Restore the persisted state and complete a pending advance before release.
+    pub fn open(
+        &mut self,
+        bytes: &[u8],
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<RestoredState, CoreError> {
+        open_state_with_events(bytes, self.keystore, self.device, crypto, sink)
+    }
 }
 
 #[derive(TlsSerialize, TlsDeserialize, TlsSize)]
@@ -224,23 +277,27 @@ fn failed<E>(_: E) -> CoreError {
     CoreError::Mls("device state operation failed".into())
 }
 
-/// Pass the counter of the persisted record as `prev_counter` (zero on first save).
-/// Never substitute a fresh keystore reading. Serialize saves, persist the
-/// successor durably, then call [commit_sealed]. After a failed or uncertain
-/// advance, reopen the persisted bytes with [open_state] before sealing again.
-pub fn seal_state(
+pub(crate) fn seal_state(
     p: &impl OpenMlsProvider,
     snapshot: &DeviceSnapshot,
     keystore: &dyn KeyStore,
     device: DeviceId,
-    prev_counter: u64,
+    prev: Option<&[u8]>,
 ) -> Result<Vec<u8>, CoreError> {
+    let found = match prev {
+        Some(bytes) => {
+            let (counter, plaintext) = open_state(bytes, keystore, device, p.crypto())?;
+            restore(&plaintext, p.crypto())?;
+            counter
+        }
+        None => 0,
+    };
     let expected = keystore.counter()?;
-    if prev_counter != expected {
-        return Err(CoreError::StateRollback {
-            found: prev_counter,
-            expected,
-        });
+    if expected.checked_add(1) == Some(found) {
+        return Err(CoreError::StatePendingCommit);
+    }
+    if found != expected {
+        return Err(CoreError::StateRollback { found, expected });
     }
     let counter = expected.checked_add(1).ok_or_else(|| failed(()))?;
     let header = Header {
@@ -278,7 +335,7 @@ pub fn seal_state(
 }
 
 /// Advance only after the successor record is durably stored.
-pub fn commit_sealed(keystore: &dyn KeyStore, to: u64) -> Result<(), CoreError> {
+pub(crate) fn commit_sealed(keystore: &dyn KeyStore, to: u64) -> Result<(), CoreError> {
     let expected = keystore.counter()?;
     if expected.checked_add(1) != Some(to) {
         return Err(CoreError::StateRollback {
@@ -289,24 +346,13 @@ pub fn commit_sealed(keystore: &dyn KeyStore, to: u64) -> Result<(), CoreError> 
     keystore.advance_counter(to)
 }
 
-/// Open a local record, completing a durable but uncommitted save if necessary.
-/// Use [open_state_with_events] to receive authenticated rollback alerts.
-pub fn open_state(
+/// Authenticate a record without advancing the counter or releasing state.
+pub(crate) fn open_state(
     bytes: &[u8],
     keystore: &dyn KeyStore,
     expected_device: DeviceId,
     crypto: &impl OpenMlsCrypto,
-) -> Result<RestoredState, CoreError> {
-    open_state_with_events(bytes, keystore, expected_device, crypto, &mut NoopSink)
-}
-
-pub fn open_state_with_events(
-    bytes: &[u8],
-    keystore: &dyn KeyStore,
-    expected_device: DeviceId,
-    crypto: &impl OpenMlsCrypto,
-    sink: &mut dyn SecurityEventSink,
-) -> Result<RestoredState, CoreError> {
+) -> Result<(u64, Zeroizing<Vec<u8>>), CoreError> {
     let sealed = SealedState::from_bytes(bytes, expected_device)?;
     let dek = keystore.unwrap(sealed.wrapped_dek)?;
     if dek.len() != DEK_LEN {
@@ -324,8 +370,18 @@ pub fn open_state_with_events(
             )
             .map_err(failed)?,
     );
+    Ok((sealed.counter(), pt))
+}
+
+pub(crate) fn open_state_with_events(
+    bytes: &[u8],
+    keystore: &dyn KeyStore,
+    expected_device: DeviceId,
+    crypto: &impl OpenMlsCrypto,
+    sink: &mut dyn SecurityEventSink,
+) -> Result<RestoredState, CoreError> {
+    let (found, pt) = open_state(bytes, keystore, expected_device, crypto)?;
     let expected = keystore.counter()?;
-    let found = sealed.counter();
     if found != expected && expected.checked_add(1) != Some(found) {
         sink.emit(SecurityEvent::StateRollbackRefused {
             device: expected_device,

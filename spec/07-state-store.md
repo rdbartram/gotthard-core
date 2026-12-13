@@ -53,11 +53,14 @@ Restore consumes no new time sample. Both high-water marks, raw readings, seen b
 
 ## Save and open
 
-1. Quiesce writes. Capture the MLS bytes and the corresponding roster and outstanding IDs together. Pass the counter of the persisted record as `prev_counter` to `seal_state`. Use zero only for the first save. Never substitute a fresh keystore reading for this argument. The core reads trusted counter `c` and returns `StateRollback` if `prev_counter != c`. Only equality permits sealing for `c + 1`. Refuse counter overflow.
-2. Atomically replace the saved bytes and make them durable, including the directory update where applicable. Keep the previous durable state until replacement succeeds.
-3. Call `commit_sealed` with the successor counter only after persistence. If advancement fails or its outcome is uncertain, call `open_state` on the persisted bytes and require success before another save. This completes a pending advance for a valid successor. Never publish two different snapshots with the same counter.
+Construct one `StateStore::new(&mut keystore, device)` per device namespace. Its public operations are `seal(prev, snapshot, provider)`, `commit(counter)` and `open(bytes, crypto, sink)`. Each requires mutable access to the store. The constructor borrows the platform handle exclusively for the store's lifetime.
 
-Both open APIs take the caller’s `OpenMlsCrypto` for payload authentication and roster verification. On open, check the version, suite and expected device before unwrapping. Authenticate the header and ciphertext before using the counter for a decision or event. Let `s` be the trusted platform value.
+1. Acquire a per-device seal lock before reading the persisted record. Hold it through snapshot capture, sealing, durable replacement and counter commit. Opens can also advance the counter and must take the same lock. Share this lock across processes and across any distinct platform handles for the same namespace. In a process sharing one store, hold exclusive access for the whole sequence.
+2. Quiesce writes and capture the MLS bytes, corresponding roster and outstanding IDs together. Pass the currently persisted bytes as `Some(prev)` to `seal`. Pass `None` only on first creation, when the record is absent and the trusted counter is zero. Surface storage read errors. The platform is responsible for distinguishing an absent record from an unreadable one.
+3. For a supplied record, the core checks the version, suite and expected device, unwraps the key, authenticates the header and ciphertext, and validates the snapshot sections. If the authenticated counter equals trusted counter `s`, seal for `s + 1`. Refuse overflow. A record at `s + 1` returns `StatePendingCommit` without advancing. Call `open` on those persisted bytes to complete the advance before sealing again. Other counter mismatches return `StateRollback`, as does an absent record when `s` is nonzero.
+4. Atomically replace the saved bytes and make them durable, including the directory update where applicable. Keep the previous durable state until replacement succeeds. Call `commit` with the successor counter only after persistence. After an uncertain replacement or failed advance, read and open the durable record under the lock before another save.
+
+On open, check the version, suite and expected device before unwrapping. Authenticate the header and ciphertext before using the counter for a decision or event. Let `s` be the trusted platform value.
 
 | Authenticated counter | Action |
 |---|---|
@@ -65,11 +68,11 @@ Both open APIs take the caller’s `OpenMlsCrypto` for payload authentication an
 | `s + 1` | The save may have reached disk just before a crash. Validate the sections, durably advance once and only then release state. A failed advance releases nothing. A later open sees equality. |
 | Less than `s` or more than one ahead | Refuse with `StateRollback` and emit `StateRollbackRefused` through the event sink. Leave the counter unchanged. |
 
-Use `open_state_with_events` to receive alerts. The convenience wrapper discards events. An unauthenticated edit cannot generate a rollback alert.
+Supply a `SecurityEventSink` to `open` to receive authenticated rollback alerts. An unauthenticated edit cannot generate a rollback alert.
 
 ## Honest limits
 
-A platform without a trusted monotonic counter gets tamper detection only. A counter restored with the disk cannot detect a replay. The counter cannot distinguish two genuine records at the same value. Until the advance commits, the previous snapshot remains acceptable. Deletion, denial of service, compromised running code and misuse of platform privileges remain outside this protection.
+A platform without a trusted monotonic counter gets tamper detection only. A counter restored with the disk cannot detect a replay. Two seals from the same predecessor yield interchangeable valid snapshots at the same counter. The core cannot verify which bytes are on disk. Reusing a cached predecessor or passing `None` a second time while the counter is still zero can therefore create two valid successors, even sequentially. Until the advance commits, the previous snapshot remains acceptable. Deletion, denial of service, compromised running code and misuse of platform privileges remain outside this protection.
 
 The authenticated lifetime roster history is append-only and uncapped. The current snapshot encoder must include the entire chain and fails closed above `MAX_HISTORY_WALK` (4,096 edges after genesis). Once this limit is exceeded the device cannot save again with this format. Checkpointing is planned.
 

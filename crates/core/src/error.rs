@@ -25,6 +25,8 @@ pub enum CoreError {
     LimitExceeded { what: &'static str },
     #[error("device state counter refused: found {found}, expected {expected} or its successor")]
     StateRollback { found: u64, expected: u64 },
+    #[error("persisted state awaits counter commit: reopen it before sealing")]
+    StatePendingCommit,
     #[error("unsupported ciphersuite")]
     UnsupportedSuite,
     #[error("unsupported protocol version {0}")]
