@@ -2,7 +2,12 @@
 use crate::CoreError;
 
 pub const FRESHNESS_WARN_SECS: u64 = 604_800;
+pub const SELF_UPDATE_SECS: u64 = 604_800;
+pub const DEVICE_EXPIRY_SECS: u64 = 7_776_000;
+
 pub const MAX_DEVICES_PER_ACCOUNT: usize = 32;
+/// One slot per ordered author/target pair in a full roster.
+pub const MAX_EXPIRY_VETOES: usize = MAX_DEVICES_PER_ACCOUNT * (MAX_DEVICES_PER_ACCOUNT - 1);
 pub const MAX_RECOVERY_SIGNERS: usize = 8;
 pub const MAX_SPACE_ACCOUNTS: usize = 1024;
 pub const MAX_GROUP_LEAVES: usize = 4096;

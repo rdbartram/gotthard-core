@@ -22,7 +22,7 @@ Every harness checks three properties under `-rss_limit_mb=2048 -malloc_limit_mb
 - `archive_entry`: `decode_exact::<ArchiveEntry>` and canonical re-encoding.
 - `welcome`: `Space::join` (exercising `wire::stage_welcome` framing, recipient-count bounds, and MLS Welcome decoding) returning `Err` with an empty `RosterDirectory`.
 - `sealed_state`: `SealedState::from_bytes` canonical re-encoding (via `#[cfg(fuzzing)]` `SealedState::to_bytes`) and `StateStore::open` over `InMemoryKeyStore` returning `Err` without advancing the counter.
-- `snapshot_sections`: `store::fuzz_snapshot_sections_roundtrip` (`#[cfg(fuzzing)]`), exercising `store::restore`, `RosterView::decode_state`, and `FreshnessSection::decode` for canonical round-trip equality.
+- `snapshot_sections`: `store::fuzz_snapshot_sections_roundtrip` (`#[cfg(fuzzing)]`), exercising `store::restore`, `RosterView::decode_state`, and the freshness and expiry decoders for canonical round-trip equality across all five sections.
 
 ## Deferred targets (pending open PRs)
 

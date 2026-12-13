@@ -5,14 +5,13 @@ use gotthard_core::{
     item::{seal_item, ContentType, SealedItem},
     roster::{RosterView, SignedRoster},
     space::{Space, SpaceRule},
-    store::{DeviceSnapshot, KeyStore, SealedState, StateStore},
+    store::{KeyStore, SealedState, StateStore},
     AccountId, CoreError, DeviceId, ItemId, RecoveryCode, SpaceId, TimeSample, VecSink,
     GOTTHARD_SUITE, PROTOCOL_VERSION,
 };
 use gotthard_testkit::{sample, HonestServer, InMemoryKeyStore, TestClient};
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::{crypto::OpenMlsCrypto, random::OpenMlsRand, OpenMlsProvider};
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use tls_codec::Serialize;
 use zeroize::Zeroizing;
@@ -138,7 +137,7 @@ fn generate_fuzz_seeds() {
 
     // welcome (real MLS Welcome from Space::add_person)
     let mut server = HonestServer::default();
-    let (mut alice, _) = TestClient::first_device(&mut server, sample(1_000));
+    let (alice, _) = TestClient::first_device(&mut server, sample(1_000));
     let (mut bob, _) = TestClient::first_device(&mut server, sample(1_000));
     let mut space =
         Space::create(&alice.p, &alice.device, SpaceRule::default(), sample(1_000)).unwrap();
@@ -160,21 +159,10 @@ fn generate_fuzz_seeds() {
     // sealed_state (valid header for FIXED_DEVICE, wrapped under SeedKeyStore)
     let mut seed_ks = SeedKeyStore::new();
     let mut seed_store = StateStore::new(&mut seed_ks, FIXED_DEVICE);
-    let pending = BTreeSet::from([[0x10; 32], [0x20; 32]]);
-    let (_, alice_freshness) = alice
-        .account
-        .snapshot(vec![])
-        .unwrap()
-        .sections
-        .pop()
+    let mut snap = alice.account.snapshot(vec![1, 2, 3]).unwrap();
+    snap.sections[2].1 = vec![[0x10u8; 32], [0x20; 32]]
+        .tls_serialize_detached()
         .unwrap();
-    let snap = DeviceSnapshot::new(
-        vec![1, 2, 3],
-        alice.account.roster(),
-        &pending,
-        alice_freshness,
-    )
-    .unwrap();
     let sealed_state_bytes = seed_store.seal(None, &snap, &alice.p).unwrap();
     let sealed_state_dir = base.join("sealed_state");
     std::fs::create_dir_all(&sealed_state_dir).unwrap();
@@ -184,13 +172,23 @@ fn generate_fuzz_seeds() {
     )
     .unwrap();
 
-    // snapshot_sections (valid plaintext 4-section snapshot with 2 devices, clock,
-    // 2 pending requests, account heartbeat sender, and 1 space freshness record)
+    // All five sections, including a heartbeat sender, an active space and a signed veto.
     let mut server2 = HonestServer::default();
     let (mut multi, _) = TestClient::first_device(&mut server2, sample(1_000));
     let mut second = multi.add_own_device(&mut server2, sample(1_100));
     let hb = second.account.heartbeat(&second.p, sample(1_150)).unwrap();
     multi.account.process(&multi.p, &hb, sample(1_160)).unwrap();
+    let at = sample(1_200 + gotthard_core::DEVICE_EXPIRY_SECS);
+    let mut sink = VecSink::default();
+    multi
+        .account
+        .propose_expiry(&multi.p, second.device.id, at, &mut sink)
+        .unwrap();
+    multi
+        .account
+        .roster()
+        .deny_expiry(multi.device.signer(), at, multi.p.crypto(), &mut sink)
+        .unwrap();
     multi.account.roster().effective(TimeSample {
         wall_secs: 1_200,
         mono_secs: 200,
@@ -198,21 +196,13 @@ fn generate_fuzz_seeds() {
     });
     let space2 =
         Space::create(&multi.p, &multi.device, SpaceRule::default(), sample(1_200)).unwrap();
-    let (_, multi_freshness) = multi
+    let mut snap2 = multi
         .account
-        .snapshot_with_spaces(vec![], &[&space2])
-        .unwrap()
-        .sections
-        .pop()
+        .snapshot_with_spaces(vec![0xDE, 0xAD, 0xBE, 0xEF], &[&space2])
         .unwrap();
-    let pending2 = BTreeSet::from([[0x11; 32], [0x22; 32]]);
-    let snap2 = DeviceSnapshot::new(
-        vec![0xDE, 0xAD, 0xBE, 0xEF],
-        multi.account.roster(),
-        &pending2,
-        multi_freshness,
-    )
-    .unwrap();
+    snap2.sections[2].1 = vec![[0x11u8; 32], [0x22; 32]]
+        .tls_serialize_detached()
+        .unwrap();
     let sections_bytes = snap2.sections.tls_serialize_detached().unwrap();
     let sections_dir = base.join("snapshot_sections");
     std::fs::create_dir_all(&sections_dir).unwrap();

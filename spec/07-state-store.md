@@ -2,7 +2,7 @@
 
 ## Purpose
 
-A backup restore, a sync tool or malware with disk access can replace a device's state. An older but genuine snapshot could restore a removed member, forget a veto or reuse an approval. The local store protects one coherent snapshot of the MLS storage, roster, outstanding pairing requests and each group’s freshness state. It uses the existing suite and platform key store. No state-store messages travel between peers.
+A backup restore, a sync tool or malware with disk access can replace a device's state. An older but genuine snapshot could restore a removed member, forget a veto or reuse an approval. The local store protects one coherent snapshot of the MLS storage, roster, outstanding pairing requests and each group’s freshness and expiry maintenance state. It uses the existing suite and platform key store. No state-store messages travel between peers.
 
 ## Platform boundary
 
@@ -23,7 +23,7 @@ Section = uint16 section_id || body<V>
 
 Use protocol version 1 and the numeric ID of GOTTHARD_SUITE. Generate a fresh 16-byte DEK and a fresh 12-byte nonce for every seal using the provider RNG. Wrap the DEK through the platform. Encrypt the TLS snapshot with the provider's AES-128-GCM. The AAD is exactly the 28 encoded header bytes. The ciphertext includes the authentication tag. The state label scopes the wrapping operation. It adds no bytes to the AAD.
 
-All four sections are required in this order.
+All five sections are mandatory and must appear in this order. Reject a snapshot with a missing section.
 
 | ID | Contents |
 |---|---|
@@ -31,6 +31,7 @@ All four sections are required in this order.
 | 2 | The authenticated roster view described below. |
 | 3 | TLS vector of distinct 32-byte outstanding request IDs in strictly ascending lexicographic order, at most `MAX_DEVICES_PER_ACCOUNT` (32). |
 | 4 | Freshness for the account group and every space in the MLS export, as specified below. |
+| 5 | Expiry vetoes and local observations for the current parent, followed by group maintenance timers. |
 
 OpenMLS 0.9.2 with the libcrux provider uses `openmls_memory_storage` 0.6.0. Its binary serialize and deserialize helpers require the test-utils feature. Its optional persistence module uses a separate file representation. Neither supplies a stable production snapshot contract for this build. The caller owns the versioning, consistent export and import of section 1. The core returns the bytes only on successful open.
 
@@ -66,12 +67,20 @@ Check the section size against the snapshot byte limit. Each group record is at 
 
 Capture all groups together with `Account::snapshot_with_spaces`. The platform supplies the complete space inventory because section 1 is opaque to the core. On reconstruction, require an exact match between the imported group IDs and the section 4 records. Check the epoch and sender membership against each loaded MLS group. Missing freshness for any group is a decode error. There is no legacy default. Restore uses the saved clock, observation, latch and sender map without taking a new time sample. The next poll applies the [ordinary freshness rule](01-history-keys.md#freshness), including any warning already due.
 
+### Expiry and group maintenance
+
+Section 5 starts with a uint16 veto count and that many complete `ExpiryVetoMessage` records. Require strictly increasing proposal hashes and verify each message against the effective parent. A pending expiry reserves a slot in the 992-entry bound and must have no matching veto. A pending expiry naming the snapshot device is invalid. Next, a uint8 count precedes the observed devices (at most 32). Each entry holds the current device ID, group ID and observation. Require strictly increasing device IDs. Reject unknown devices and observations ahead of the roster clock.
+
+A uint16 group count follows. Each record holds the group ID, uint64 epoch, 32-byte MLS epoch authenticator and clock presence byte. When a clock is present, encode the roster clock format and the last local leaf update observation. Finally encode a uint16 peer count (at most 4,096), then a uint32 leaf index per peer and its observation when a clock is present. For a group snapshot, require the same group IDs in the same order as section 4. Require strictly increasing peer indices. On account or space restore, verify local membership, epoch, authenticator and exact peer index set against imported MLS storage. A group with no clock starts all observations at the first local sample.
+
+Use `Account::snapshot_with_spaces` and `from_restored_with_spaces` for a device with active spaces. Capture the complete active inventory alongside its MLS export. A roster-only snapshot has a zero group count. A restored view can authenticate incoming vetoes directly. Binding the restored account device enables signing new vetoes.
+
 ## Save and open
 
 Construct one `StateStore::new(&mut keystore, device)` per device namespace. Its public operations are `seal(prev, snapshot, provider)`, `commit(counter)` and `open(bytes, crypto, sink)`. Each requires mutable access to the store. The constructor borrows the platform handle exclusively for the store's lifetime.
 
 1. Acquire a per-device seal lock before reading the persisted record. Hold it through snapshot capture, sealing, durable replacement and counter commit. Opens can also advance the counter and must take the same lock. Share this lock across processes and across any distinct platform handles for the same namespace. In a process sharing one store, hold exclusive access for the whole sequence.
-2. Quiesce writes and capture the MLS bytes, corresponding roster, outstanding IDs and freshness for all groups together. Pass the currently persisted bytes as `Some(prev)` to `seal`. Pass `None` only on first creation, when the record is absent and the trusted counter is zero. Surface storage read errors. The platform is responsible for distinguishing an absent record from an unreadable one.
+2. Quiesce writes and capture the MLS bytes, corresponding roster, outstanding IDs, expiry vetoes and observations, and freshness and maintenance timers for all groups together. Pass the currently persisted bytes as `Some(prev)` to `seal`. Pass `None` only on first creation, when the record is absent and the trusted counter is zero. Surface storage read errors. The platform is responsible for distinguishing an absent record from an unreadable one.
 3. For a supplied record, the core checks the version, suite and expected device, unwraps the key, authenticates the header and ciphertext, and validates the snapshot sections. If the authenticated counter equals trusted counter `s`, seal for `s + 1`. Refuse overflow. A record at `s + 1` returns `StatePendingCommit` without advancing. Call `open` on those persisted bytes to complete the advance before sealing again. Other counter mismatches return `StateRollback`, as does an absent record when `s` is nonzero.
 4. Atomically replace the saved bytes and make them durable, including the directory update where applicable. Keep the previous durable state until replacement succeeds. Call `commit` with the successor counter only after persistence. After an uncertain replacement or failed advance, read and open the durable record under the lock before another save.
 

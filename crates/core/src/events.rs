@@ -30,6 +30,17 @@ pub enum SecurityEvent {
         account: AccountId,
         effective_at: u64,
     },
+    /// An expiry is pending. Both the group and last observation are local context.
+    DeviceExpiryProposed {
+        group: SpaceId,
+        device: DeviceId,
+        last_seen: u64,
+    },
+    /// First verified veto of this proposal at its effective parent.
+    ExpiryCancelled {
+        account: AccountId,
+        device: DeviceId,
+    },
     /// A conflicting roster for `version` was rejected. Never switch branches.
     ForkDetected { account: AccountId, version: u64 },
     /// A device became part of the effective roster.

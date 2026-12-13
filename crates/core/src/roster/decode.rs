@@ -77,9 +77,17 @@ impl Deserialize for DeviceRoster {
 
 impl Deserialize for SignedRoster {
     fn tls_deserialize<R: Read>(r: &mut R) -> Result<Self, Error> {
+        let roster = DeviceRoster::tls_deserialize(r)?;
+        let (reason, signer_kind) = match u8::tls_deserialize(r)? {
+            1 => (ChangeReason::Revoke, SignerKind::Device),
+            2 => (ChangeReason::Revoke, SignerKind::Recovery),
+            3 => (ChangeReason::Expiry, SignerKind::tls_deserialize(r)?),
+            _ => return Err(Error::InvalidInput),
+        };
         Ok(Self {
-            roster: DeviceRoster::tls_deserialize(r)?,
-            signer_kind: SignerKind::tls_deserialize(r)?,
+            roster,
+            reason,
+            signer_kind,
             signer_key: fixed::<32>(r)?,
             signature: fixed::<64>(r)?,
         })

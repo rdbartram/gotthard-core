@@ -16,7 +16,7 @@ use gotthard_core::{
         complete_recovery, is_single_account_group_info, observe_recovery, open_recovery_seal,
         start_recovery, RecoverySeal,
     },
-    roster::{RosterChange, RosterView, SignedRoster},
+    roster::{ExpiryVetoMessage, RosterChange, RosterView, SignedRoster},
     space::{Space, SpaceEvent, SpaceRule},
     AccountId, AdmissionReason, CoreError, DeviceId, ItemId, RecoveryCode, SpaceId, TimeSample,
     VecSink, GOTTHARD_SUITE, MAX_HISTORY_WALK,
@@ -93,6 +93,21 @@ pub fn wrap_blob_key(
         .hash(GOTTHARD_SUITE.hash_algorithm(), wrap_bytes)
         .map_err(|_| CoreError::Mls("wrap hash failed".into()))?;
     Ok(format!("wrap/{}/{}/{}", hex(&space.0), to_epoch, hex(&digest)).into_bytes())
+}
+
+/// Vetoes use a separate transport channel from the append-only roster log.
+fn broadcast_veto(
+    s: &mut dyn DeliveryServer,
+    message: &ExpiryVetoMessage,
+) -> Result<(), CoreError> {
+    let key = format!(
+        "expiry-veto/{}/{}/{}",
+        hex(&message.proposal.roster.account.0),
+        hex(&message.veto.proposal_hash),
+        hex(&message.veto.signer_device.0)
+    );
+    s.put_blob(key.into_bytes(), bytes(message)?);
+    Ok(())
 }
 
 fn load_wraps(
@@ -312,6 +327,65 @@ impl TestClient {
         })
     }
 
+    pub fn receive_roster(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        proposal: SignedRoster,
+        now: TimeSample,
+    ) -> Result<RosterChange, CoreError> {
+        let change = self
+            .account
+            .roster()
+            .apply(proposal, now, self.p.crypto())?;
+        if let RosterChange::BroadcastExpiryVeto(message) = &change {
+            broadcast_veto(s, message)?;
+        }
+        Ok(change)
+    }
+
+    pub fn receive_account_message(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        msg: &[u8],
+        now: TimeSample,
+    ) -> Result<Vec<AccountEvent>, CoreError> {
+        let events = self.account.process(&self.p, msg, now)?;
+        for event in &events {
+            if let AccountEvent::BroadcastExpiryVeto(message) = event {
+                broadcast_veto(s, message)?;
+            }
+        }
+        Ok(events)
+    }
+
+    /// Republish retained vetoes on each sync so a lost broadcast can be delivered.
+    pub fn retry_expiry_vetoes(&mut self, s: &mut dyn DeliveryServer) -> Result<(), CoreError> {
+        for veto in self.account.roster().expiry_vetoes() {
+            broadcast_veto(s, veto)?;
+        }
+        Ok(())
+    }
+
+    pub fn sync_expiry_vetoes(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+        sink: &mut dyn gotthard_core::SecurityEventSink,
+    ) -> Result<(), CoreError> {
+        self.retry_expiry_vetoes(s)?;
+        let prefix = format!("expiry-veto/{}/", hex(&self.device.account.0));
+        for key in s.list_blobs(prefix.as_bytes()) {
+            let wire = s.get_blob(&key).ok_or(CoreError::Codec)?;
+            self.account.roster().apply_expiry_veto(
+                &decode_exact(&wire)?,
+                now,
+                self.p.crypto(),
+                sink,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Honest pairing publishes one signed successor per account commit.
     pub fn sync(
         &mut self,
@@ -331,13 +405,19 @@ impl TestClient {
             let next: SignedRoster =
                 decode_exact(rosters.get(index).ok_or(CoreError::RosterChainMissing)?)?;
             let mut view = self.account.roster().clone();
-            if let RosterChange::PendingRecovery { effective_at } =
-                view.apply(next, now, self.p.crypto())?
-            {
-                return Err(CoreError::RecoveryNotYetEffective { at: effective_at });
+            match view.apply(next, now, self.p.crypto())? {
+                RosterChange::PendingRecovery { effective_at } => {
+                    return Err(CoreError::RecoveryNotYetEffective { at: effective_at });
+                }
+                RosterChange::BroadcastExpiryVeto(message) => {
+                    *self.account.roster() = view;
+                    broadcast_veto(s, &message)?;
+                    return Err(CoreError::ExpiryVetoed);
+                }
+                RosterChange::Applied | RosterChange::RecoveryCancelled => {}
             }
             let old = std::mem::replace(self.account.roster(), view);
-            let changes = match self.account.process(&self.p, &msg, now) {
+            let changes = match self.receive_account_message(s, &msg, now) {
                 Ok(event) => event,
                 Err(e) => {
                     *self.account.roster() = old;
@@ -352,6 +432,7 @@ impl TestClient {
                 match event {
                     AccountEvent::DeviceAdded(_) => events.push("DeviceAdded".into()),
                     AccountEvent::DeviceRemoved(_) => events.push("DeviceRemoved".into()),
+                    AccountEvent::BroadcastExpiryVeto(_) => events.push("ExpiryVeto".into()),
                     AccountEvent::Other => {}
                 }
             }
@@ -373,9 +454,8 @@ impl TestClient {
         for space_id in space_ids {
             let since = self.spaces[&space_id].epoch();
             for (_, msg) in s.fetch(space_id.0, since) {
-                let own_roster = self.account.roster().clone();
                 let mut dir = Directory::new(s, &self.p, self.device.id, now);
-                dir.views.insert(self.device.account, own_roster);
+                dir.own = Some((self.device.account, self.account.roster()));
                 let space = self
                     .spaces
                     .get_mut(&space_id)
@@ -395,6 +475,10 @@ impl TestClient {
                             SpaceEvent::PersonRemoved(_) => "PersonRemoved",
                             SpaceEvent::Application(_) => "Application",
                             SpaceEvent::RuleChanged => "RuleChanged",
+                            SpaceEvent::BroadcastExpiryVeto(message) => {
+                                broadcast_veto(s, &message)?;
+                                "ExpiryVeto"
+                            }
                             SpaceEvent::Other => "Other",
                         }
                         .into(),
@@ -402,6 +486,7 @@ impl TestClient {
                 }
             }
         }
+        self.sync_expiry_vetoes(s, now, &mut gotthard_core::VecSink::default())?;
         Ok(events)
     }
 
@@ -874,6 +959,7 @@ struct Directory<'a> {
     recipient: DeviceId,
     now: TimeSample,
     views: BTreeMap<AccountId, RosterView>,
+    own: Option<(AccountId, &'a mut RosterView)>,
 }
 impl<'a> Directory<'a> {
     fn new(
@@ -888,11 +974,15 @@ impl<'a> Directory<'a> {
             p,
             now,
             views: BTreeMap::new(),
+            own: None,
         }
     }
 }
 impl RosterDirectory for Directory<'_> {
     fn view(&mut self, id: &AccountId) -> Option<&mut RosterView> {
+        if let Some((_, view)) = self.own.as_mut().filter(|(account, _)| account == id) {
+            return Some(view);
+        }
         if let std::collections::btree_map::Entry::Vacant(slot) = self.views.entry(*id) {
             slot.insert(load_roster(self.server, self.p, *id, self.recipient, self.now).ok()?);
         }

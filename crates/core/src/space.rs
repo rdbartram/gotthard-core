@@ -1,4 +1,5 @@
 //! Shared MLS groups. The history rule travels in the authenticated GroupContext.
+use crate::freshness::Freshness;
 use crate::{
     device::{identity_of, Device},
     events::{NoopSink, SecurityEvent, SecurityEventSink},
@@ -12,7 +13,10 @@ use crate::{
     CoreError::{self, AdmissionDenied},
     DeviceId, SpaceId, TimeSample, GOTTHARD_SUITE,
 };
-use crate::{freshness::Freshness, limits};
+use crate::{
+    limits,
+    maintenance::{changes, check_update, GroupActivity},
+};
 use openmls::prelude::*;
 use openmls_libcrux_crypto::Provider;
 use std::collections::{BTreeMap, BTreeSet};
@@ -91,6 +95,10 @@ pub struct SpaceCommit {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SpaceEvent {
+    /// The caller MUST publish this veto immediately and retry it from
+    /// [`crate::roster::RosterView::expiry_vetoes`] until delivered, even with security events
+    /// disabled. A peer that misses it can install the expiry and fork the roster.
+    BroadcastExpiryVeto(Box<crate::roster::ExpiryVetoMessage>),
     PersonAdded(AccountId),
     PersonRemoved(AccountId),
     RuleChanged,
@@ -100,7 +108,9 @@ pub enum SpaceEvent {
 
 pub struct Space {
     freshness: Freshness,
+    own_account: AccountId,
     signer: std::sync::Arc<openmls_basic_credential::SignatureKeyPair>,
+    activity: GroupActivity,
     group: MlsGroup,
     id: SpaceId,
     rule: SpaceRule,
@@ -144,7 +154,9 @@ impl Space {
         history.insert(h0);
         Ok(Self {
             freshness: Freshness::new(now),
+            own_account: device.account,
             signer: device.shared_signer(),
+            activity: GroupActivity::new(&group, now),
             group,
             id,
             rule,
@@ -171,25 +183,22 @@ impl Space {
         p: &impl OpenMlsProvider,
         device: &Device,
         saved: crate::freshness::SavedGroup,
+        timers: crate::maintenance::SavedActivity,
     ) -> Result<Self, CoreError> {
         let id = saved.id;
         let group = MlsGroup::load(p.storage(), &GroupId::from_slice(&id.0))
             .map_err(mls)?
             .ok_or(CoreError::Codec)?;
         crate::check_suite(group.ciphersuite())?;
-        let own = group.own_leaf().ok_or(CoreError::NotInRoster)?;
-        if !group.is_active()
-            || identity_of(own.credential())? != (device.account, device.id)
-            || own.signature_key().as_slice() != device.public_key()
-        {
-            return Err(CoreError::NotInRoster);
-        }
+        Self::check_local_member(&group, device.account, device.id, device.public_key())?;
         MembershipBudget::retained(&group, &BTreeSet::new())?;
         let rule = SpaceRule::read(group.extensions())?;
         let freshness = saved.into_freshness(&group)?;
         let mut history = HistoryChain::new();
         history.insert(HistoryKey::current(&group, id, p.crypto())?);
         Ok(Self {
+            activity: timers.bind(&group)?,
+            own_account: device.account,
             group,
             id,
             signer: device.shared_signer(),
@@ -217,6 +226,115 @@ impl Space {
     /// Poll even when the delivery server sends nothing.
     pub fn check_freshness(&mut self, now: TimeSample, sink: &mut dyn SecurityEventSink) {
         self.freshness.check(self.id, now, sink);
+    }
+
+    pub(crate) fn encode_activity(
+        &self,
+        out: &mut Vec<u8>,
+        account: AccountId,
+        device: DeviceId,
+        key: &[u8],
+    ) -> Result<(), CoreError> {
+        Self::check_local_member(&self.group, account, device, key)?;
+        self.activity.encode(out, &self.group)
+    }
+
+    fn check_local_member(
+        group: &MlsGroup,
+        account: AccountId,
+        device: DeviceId,
+        key: &[u8],
+    ) -> Result<(), CoreError> {
+        let own = group.own_leaf().ok_or(CoreError::NotInRoster)?;
+        if !group.is_active()
+            || identity_of(own.credential())? != (account, device)
+            || own.signature_key().as_slice() != key
+        {
+            return Err(CoreError::NotInRoster);
+        }
+        Ok(())
+    }
+
+    pub fn due_self_update(&self, now: TimeSample) -> bool {
+        self.group.is_active() && self.activity.due(now)
+    }
+
+    pub fn stale_devices(&self, now: TimeSample) -> Vec<LeafNodeIndex> {
+        self.activity.stale(now)
+    }
+
+    /// Only an owning device may sign an account-roster expiry. The caller
+    /// distributes the signed successor; this never stages an MLS Remove.
+    pub fn propose_expiry(
+        &self,
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        target: LeafNodeIndex,
+        owner: &mut RosterView,
+        now: TimeSample,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<crate::roster::SignedRoster, CoreError> {
+        let seen = self
+            .activity
+            .stale_since(target, now)
+            .ok_or(CoreError::NotInRoster)?;
+        let own = self.group.own_leaf().ok_or(CoreError::NotInRoster)?;
+        let member = self.group.member_at(target).ok_or(CoreError::NotInRoster)?;
+        let (account, id) = identity_of(&member.credential)?;
+        let roster = owner.effective(now);
+        if device.account != account
+            || roster.account != account
+            || identity_of(own.credential())? != (account, device.id)
+            || own.signature_key().as_slice() != device.public_key()
+            || !listed(roster, id, &member.signature_key)
+        {
+            return Err(CoreError::NotInRoster);
+        }
+        owner.propose_expiry(id, device.signer(), (self.id, seen), now, p.crypto(), sink)
+    }
+
+    /// Send an identity-preserving MLS Update for another member to commit.
+    pub fn propose_leaf_update(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        device: &Device,
+    ) -> Result<Vec<u8>, CoreError> {
+        encode(&crate::maintenance::propose_leaf_update(
+            &mut self.group,
+            p,
+            device.signer(),
+        )?)
+    }
+
+    pub fn self_update(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        dir: &mut dyn RosterDirectory,
+        now: TimeSample,
+    ) -> Result<SpaceCommit, CoreError> {
+        let own = self
+            .group
+            .member_at(self.group.own_leaf_index())
+            .ok_or(CoreError::NotInRoster)?;
+        check_member(&own, dir, now)?;
+        let commit = self.stage(p, device, vec![], vec![], None, true)?;
+        let pending = self.group.pending_commit().ok_or_else(|| mls(()))?;
+        if let Err(error) = admit(pending, &self.group, dir, now) {
+            self.clear_pending_commit(p)?;
+            return Err(error);
+        }
+        self.merge_pending_commit_at(p, now)?;
+        Ok(commit)
+    }
+
+    pub fn merge_pending_commit_at(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        now: TimeSample,
+    ) -> Result<(), CoreError> {
+        self.activity.observe(now);
+        self.merge_pending_commit(p)
     }
 
     pub fn id(&self) -> SpaceId {
@@ -326,6 +444,8 @@ impl Space {
         Ok((
             Self {
                 freshness: Freshness::new(now),
+                activity: GroupActivity::new(&group, now),
+                own_account: device.account,
                 signer: device.shared_signer(),
                 group,
                 id,
@@ -371,7 +491,9 @@ impl Space {
         history.insert(h);
         Ok(Self {
             freshness: Freshness::new(now),
+            own_account: device.account,
             signer: device.shared_signer(),
+            activity: GroupActivity::new(&group, now),
             group,
             id,
             rule,
@@ -399,6 +521,7 @@ impl Space {
         if ids.len() != person.effective(now).devices.len() {
             return Err(AdmissionDenied(IncompleteDeviceSet));
         }
+        self.activity.observe(now);
         self.commit(p, device, kps, vec![], None, &mut NoopSink)
     }
 
@@ -497,6 +620,7 @@ impl Space {
         if remove.is_empty() && add.is_empty() {
             return Ok(None);
         }
+        self.activity.observe(now);
         self.commit(p, device, add, remove, None, sink).map(Some)
     }
 
@@ -519,7 +643,7 @@ impl Space {
         sink: &mut dyn SecurityEventSink,
     ) -> Result<SpaceCommit, CoreError> {
         let removals = self.removal_events(remove.iter().copied(), device.id, sink)?;
-        let commit = self.stage(p, device, add, remove, rule)?;
+        let commit = self.stage(p, device, add, remove, rule, false)?;
         self.merge_pending_commit(p)?;
         for event in removals {
             sink.emit(event)
@@ -537,7 +661,7 @@ impl Space {
         p: &impl OpenMlsProvider,
         device: &Device,
     ) -> Result<SpaceCommit, CoreError> {
-        self.stage(p, device, vec![], vec![], None)
+        self.stage(p, device, vec![], vec![], None, false)
     }
 
     fn stage(
@@ -547,6 +671,7 @@ impl Space {
         add: Vec<KeyPackage>,
         remove: Vec<LeafNodeIndex>,
         rule: Option<SpaceRule>,
+        include_updates: bool,
     ) -> Result<SpaceCommit, CoreError> {
         let own = self.group.own_leaf_node().ok_or(CoreError::NotInRoster)?;
         if own.signature_key().as_slice() != device.public_key()
@@ -572,6 +697,7 @@ impl Space {
         let mut builder = self
             .group
             .commit_builder()
+            .consume_proposal_store(include_updates)
             .propose_adds(add)
             .propose_removals(remove)
             .force_self_update(true);
@@ -634,16 +760,18 @@ impl Space {
         }
     }
 
+    // TODO: remove legacy untimed merge/commit entry points once callers supply a local merge sample.
     pub fn merge_pending_commit(&mut self, p: &impl OpenMlsProvider) -> Result<(), CoreError> {
         let pending = self.group.pending_commit().ok_or_else(|| mls(()))?;
         let pending_epoch = pending.group_context().epoch().as_u64();
+        let (removed, refreshed) = changes(&self.group, pending, true);
         if let Some(ref k) = self.pending_history_key {
             if k.epoch != pending_epoch {
                 return Err(CoreError::HistoryWrapInvalid);
             }
         }
-        let removed = Freshness::removed_leaves(pending);
         self.group.merge_pending_commit(p).map_err(mls)?;
+        self.activity.reconcile(&self.group, &removed, refreshed);
         self.freshness.forget_removed(removed);
         self.rule = SpaceRule::read(self.group.extensions())?;
         let key = match self.pending_history_key.take() {
@@ -716,8 +844,8 @@ impl Space {
         let sender = match *processed.sender() {
             Sender::Member(index) => {
                 let member = self.group.member_at(index).ok_or(CoreError::NotInRoster)?;
-                check_member(&member, dir, now)?;
-                Some(member)
+                let identity = check_member(&member, dir, now)?;
+                Some((member, identity))
             }
             Sender::NewMemberCommit => None,
             _ => return Err(AdmissionDenied(ExternalJoinNotAllowed)),
@@ -731,7 +859,7 @@ impl Space {
                 {
                     return Err(AdmissionDenied(ExternalJoinNotAllowed));
                 }
-                if let (Some(m), Some(path)) = (sender, commit.update_path_leaf_node()) {
+                if let (Some((m, _)), Some(path)) = (&sender, commit.update_path_leaf_node()) {
                     if path.credential() != &m.credential
                         || path.signature_key().as_slice() != m.signature_key
                     {
@@ -740,7 +868,7 @@ impl Space {
                 }
                 admit(&commit, &self.group, dir, now)?;
                 let rule = SpaceRule::read(commit.group_context().extensions())?;
-                let events = self.events(&commit, rule)?;
+                let mut events = self.events(&commit, rule)?;
                 let removals = if let Some(path) = commit.update_path_leaf_node() {
                     let (_, by) = identity_of(path.credential())?;
                     self.removal_events(
@@ -764,8 +892,13 @@ impl Space {
                         p.crypto(),
                     )?)
                 };
-                let removed = Freshness::removed_leaves(&commit);
+                let (removed, refreshed) = changes(&self.group, &commit, false);
                 trial.merge_staged_commit(p, *commit).map_err(mls)?;
+                self.activity.observe(now);
+                if let Some((member, _)) = &sender {
+                    self.activity.received(member.index, now);
+                }
+                self.activity.reconcile(&trial, &removed, refreshed);
                 self.freshness.forget_removed(removed);
                 self.group = trial;
                 self.freshness.progress(now);
@@ -777,6 +910,9 @@ impl Space {
                 for event in removals {
                     sink.emit(event)
                 }
+                if let Some(event) = self.record_activity(sender, dir, now, p.crypto(), sink)? {
+                    events.push(event);
+                }
                 Ok(events)
             }
             ProcessedMessageContent::ApplicationMessage(data) => {
@@ -786,16 +922,70 @@ impl Space {
                     .map_err(mls)?;
                 self.group.process_message(p, message).map_err(mls)?;
                 let bytes = data.into_bytes();
-                if sender.is_some_and(|member| {
-                    self.freshness
-                        .receive(&bytes, self.group.epoch().as_u64(), member.index, now)
-                }) {
-                    return Ok(Vec::new());
+                let mut heartbeat = false;
+                if let Some((member, _)) = &sender {
+                    heartbeat = self.freshness.receive(
+                        &bytes,
+                        self.group.epoch().as_u64(),
+                        member.index,
+                        now,
+                    );
+                    self.activity.received(member.index, now);
                 }
-                Ok(vec![SpaceEvent::Application(bytes)])
+                let mut events = Vec::new();
+                if !heartbeat {
+                    events.push(SpaceEvent::Application(bytes));
+                }
+                events.extend(self.record_activity(sender, dir, now, p.crypto(), sink)?);
+                Ok(events)
+            }
+            ProcessedMessageContent::ProposalMessage(q)
+                if matches!(q.proposal(), Proposal::Update(_)) =>
+            {
+                check_update(&self.group, &q)?;
+                if sender.is_none()
+                    || self
+                        .group
+                        .pending_proposals()
+                        .any(|p| p.sender() == q.sender())
+                {
+                    return Err(CoreError::Codec);
+                }
+                let message = crate::wire::protocol(msg)?
+                    .try_into_protocol_message()
+                    .map_err(mls)?;
+                self.group.process_message(p, message).map_err(mls)?;
+                self.group
+                    .store_pending_proposal(p.storage(), *q)
+                    .map_err(mls)?;
+                Ok(Vec::new())
             }
             _ => Err(CoreError::Codec),
         }
+    }
+
+    fn record_activity(
+        &mut self,
+        sender: Option<(Member, (AccountId, DeviceId))>,
+        dir: &mut dyn RosterDirectory,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<Option<SpaceEvent>, CoreError> {
+        if let Some((member, (account, device))) = sender {
+            if let Some(view) = dir.view(&account) {
+                let veto = view.received(
+                    self.id,
+                    (device, &member.signature_key),
+                    (account == self.own_account).then_some(self.signer.as_ref()),
+                    now,
+                    crypto,
+                    sink,
+                )?;
+                return Ok(veto.map(SpaceEvent::BroadcastExpiryVeto));
+            }
+        }
+        Ok(None)
     }
 
     // Resolve indices against the pre-commit tree. A merged tree can reuse

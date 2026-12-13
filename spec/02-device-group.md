@@ -64,13 +64,14 @@ enum { device(1), recovery(2), (255) } SignerKind;
 
 struct {
     RosterTBS tbs;
+    /* ChangeReason: Revoke uses zero bytes; Expiry uses uint8 3. */
     SignerKind signer_kind;
     opaque signer_key<V>;         /* must be listed in version n-1 */
     opaque signature<V>;
 } SignedRoster;
 ```
 
-- `signature = Sign(signer, "gotthard/v1/roster" ‖ tbs ‖ signer_kind ‖ signer_key)`, using the overview's encoding of `‖`.
+- `signature = Sign(signer, "gotthard/v1/roster" ‖ tbs ‖ reason ‖ signer_kind ‖ signer_key)`, using the overview's encoding of `‖`.
 - `RosterHash(n) = Hash("gotthard/v1/roster" ‖ SignedRoster(n))`, over the whole signed roster.
 - `recovery_signers` holds exactly one `user_recovery` signer (the printed recovery code). It may also hold one `tenant_recovery` signer ([03](03-admin-assisted-recovery.md)). The format is the same in both stubs; each threshold is 1 (Q2.9). The optional tenant key uses a one-byte presence flag (0 absent, 1 present) and is for business tenants only.
 - Device keys are the devices' MLS signature keys, so the roster and the MLS credentials name the same keys.
@@ -96,7 +97,8 @@ A device update is **sensitive** if it changes recovery signers, changes either 
 | None | Listed recovery signer or current device making a sensitive change | Record the proposal and its local deadline, notify the user and return `PendingRecovery`. Reject deadline overflow with `Mls` and leave state unchanged. |
 | Either kind | Byte-identical replay of the pending signed proposal | Return `PendingRecovery` with the original `effective_at`. Leave `first_seen` unchanged. |
 | Either kind | A different recovery-signed proposal or sensitive device change | Return `RosterFork`. Keep the first proposal and its original deadline. |
-| Sensitive device change | Ordinary update by the same device | Return `RosterFork`. Keep the first proposal cancellable. |
+| Expiry | Ordinary update by any current device | Discard the pending expiry and append the signed update. The signed successor supersedes the proposal. Use an ExpiryVeto to deny just the expiry. |
+| Other sensitive device change | Ordinary update by the same device | Return `RosterFork`. Keep the first proposal cancellable. |
 | Recovery | Ordinary update by any current device | Discard the pending proposal, append the cancellation immediately and return `RecoveryCancelled`. |
 | Sensitive device change | Ordinary update by a different current device | Discard the pending proposal, append the cancellation immediately and return `RecoveryCancelled`. |
 
@@ -117,6 +119,31 @@ Initialise `max_wall` with the first wall reading and raise it only when a curre
 A timer of duration `D` matures only when **both** `wall_secs.saturating_sub(first_seen_wall) >= D` and `elapsed_secs.saturating_sub(first_seen_elapsed) >= D`. This applies to recovery and Q2.4 changes (72 hours) and to device cool-off (24 hours), including peer eligibility. Recovered devices start their full cool-off at the sample that activates recovery. The wall times `effective_at` and `until` are earliest possible deadlines. Callers must consult the roster view for actual maturity.
 
 A forward wall jump alone cannot shorten a delay. An attacker controlling wall time and forcing reboots can gain at most six hours per observed reboot. Honest gaps longer than the cap can extend a delay. The A7 event sink reports `RecoveryPending` immediately on accepting a new pending recovery so the owner can act during the delay.
+
+### Key refresh and expiry
+
+Each device schedules a self-update in each account group and space after `SELF_UPDATE_SECS` (604 800 seconds, seven days). Start at local creation or Welcome acceptance. Use the two-clock rule above. Reset the timer on a successful merge that refreshes this device's MLS leaf. This includes its own Commit with an UpdatePath and a peer Commit covering its authenticated Update. A peer refreshing only its own leaf leaves the timer running. Sending a proposal, clearing a staged commit and processing an application message do not refresh the leaf. Leaf Updates must preserve the roster identity and signing key. The usual membership, history-wrap and space policy checks apply. For ordered delivery supply the local merge time to `merge_pending_commit_at`. Legacy operations without a time argument use the most recent local observation, which can schedule the next refresh early.
+
+Record local receipt of an admitted member Commit or application message against its sender in that group. Start a new leaf's baseline when it first becomes a local member. Discard it on removal, including when the same index is reused. After `DEVICE_EXPIRY_SECS` (7 776 000 seconds, 90 days) on both clocks, the device may list the peer as stale. Exclude self and bound the list by `MAX_GROUP_LEAVES`. An established device of the target's account may propose expiry. Its own roster cool-off must have ended. Use the same authoritative local roster view for authenticated activity across groups and for pending changes.
+
+**Pre-G0 v1 wire change, for maintainer review.** `ChangeReason` has two values. For `Revoke`, encode the empty byte string before `signer_kind`. For `Expiry`, encode the TLS uint8 value 3 there. To decode, a first byte of 1 or 2 is the legacy signer kind and implies `Revoke`. A first byte of 3 requires a following valid signer kind. Reject all other tags, truncation and trailing data. Include these exact bytes in both the signature input and the signed roster hash. Legacy signatures, chain links and ordinary revocation semantics are preserved.
+
+An expiry must be device-signed and remove exactly one other device. All retained entries, their order, recovery signers and seal keys stay identical. Reject attempts to expire the last device, the author, or a recovery signer. Creating a proposal leaves MLS membership and the effective roster intact. A receiver stages a new expiry as a sensitive change, including when another established peer remains. The target immediately signs and broadcasts its veto on receipt and keeps its effective membership. Show the warning while it is pending. Its 72 hours start at first local receipt and require both clocks. Ordinary `Revoke` still follows Q2.4. The remaining devices propagate an MLS Remove only after the roster becomes effective, as described below.
+
+Any current device of this account can veto the pending expiry. An owner action, receipt of an expiry naming the local device, or authenticated traffic from the target during the window all use the same signing path. For the activity trigger, the observing account device signs, including when it saw the traffic in a shared space. A member of another account has no signing authority here.
+
+```text
+ExpiryVeto = proposal_hash[32] || signer_device[16] || sig[64]
+proposal_hash = RosterHash(signed expiry proposal)
+sig = Sign(device_key, "gotthard/v1/expiry-veto" ‖ proposal_hash ‖ signer_device)
+ExpiryVetoMessage = SignedRoster || ExpiryVeto
+```
+
+The signature input uses the overview's length-prefixed label and uint16 protocol version. Broadcast the message immediately on the account's veto channel, including when user notifications are disabled. The transport carries the signed proposal alongside the 112-byte veto so recipients can verify either delivery order. Decode exactly, using the existing roster and wire bounds. Verify the proposal's reason, signature, shape and parent link. Match its full signed hash and verify the veto using the signer's device key from that parent. Check signatures on duplicates too.
+
+Before maturity, retain one verified message per proposal hash under its effective parent. Drop only the matching pending proposal. Return `ExpiryVetoed` for a re-sent denied proposal. A veto received first establishes the same guard. Simultaneous signers leave the roster tip and future chain links identical. Retain the message for retransmission across restart. Bound the set to 992 entries (32 × 31 possible author/target pairs), reserve a slot for a pending expiry and reject excess entries without evicting a guard. Installing a successor discards the previous parent's set. A later expiry with identical signed bytes under that parent remains vetoed.
+
+A malicious server can make a device appear stale by withholding traffic. It can also delay the veto until another device has installed the expiry on both clocks. That recipient verifies the veto against the original parent, reports `ForkDetected` and keeps its effective chain. This delivery race remains possible even when all devices sign correctly.
 
 ### Ordinary device addition (Q2.12)
 

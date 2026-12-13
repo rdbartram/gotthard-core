@@ -471,7 +471,7 @@ fn request_window_is_bounded_and_never_silently_truncated() {
     let (mut a, mut k) = fixture();
     let mut store = StateStore::new(&mut k, a.device.id);
     let mut ids: BTreeSet<_> = (0..32).map(|i| [i; 32]).collect();
-    let (id, freshness) = a.account.snapshot(vec![]).unwrap().sections.pop().unwrap();
+    let (id, freshness) = a.account.snapshot(vec![]).unwrap().sections.remove(3);
     assert_eq!(id, FRESHNESS);
     let snap = DeviceSnapshot::new(vec![], a.account.roster(), &ids, freshness.clone()).unwrap();
     let msg = store.seal(None, &snap, &a.p).unwrap();
@@ -716,13 +716,13 @@ fn restore_keeps_the_last_heartbeat_from_each_sender() {
 fn missing_or_oversized_freshness_fails_before_counter_advance() {
     let (a, mut k) = fixture();
     let mut snapshot = a.account.snapshot(vec![]).unwrap();
-    let (id, mut section) = snapshot.sections.pop().unwrap();
+    let (id, mut section) = snapshot.sections.remove(3);
     assert_eq!(id, FRESHNESS);
     let missing = authenticated_fixture(&a, &k, 1, &snapshot);
     // A sender count greater than the account limit, with no following entries.
     let count = section.len() - 2;
     section[count..].copy_from_slice(&33u16.to_be_bytes());
-    snapshot.sections.push((id, section));
+    snapshot.sections.insert(3, (id, section));
     let oversized = authenticated_fixture(&a, &k, 1, &snapshot);
     let mut store = StateStore::new(&mut k, a.device.id);
     assert!(matches!(
@@ -744,18 +744,27 @@ fn space_freshness_round_trip_requires_every_imported_group() {
     };
     let (a, mut k) = fixture();
     let space = Space::create(&a.p, &a.device, SpaceRule::default(), at(1, 1, 1)).unwrap();
-    let ids = [space.id()];
-    let original = a.account.snapshot_with_spaces(vec![9], &[&space]).unwrap();
+    let other = Space::create(&a.p, &a.device, SpaceRule::default(), at(2, 2, 1)).unwrap();
+    let ids = [space.id(), other.id()];
+    let original = a
+        .account
+        .snapshot_with_spaces(vec![9], &[&space, &other])
+        .unwrap();
     let mut store = StateStore::new(&mut k, a.device.id);
     let bytes = store.seal(None, &original, &a.p).unwrap();
     let mut events = VecSink::default();
     let state = store.open(&bytes, a.p.crypto(), &mut events).unwrap();
     let (account, mut spaces) =
         Account::from_restored_with_spaces(&a.p, &a.device, a.account.id(), state, &ids).unwrap();
-    let restored = spaces.get_mut(&ids[0]).unwrap();
-    let snapshot = account.snapshot_with_spaces(vec![9], &[restored]).unwrap();
+    // Reversing the caller's inventory preserves both canonical group sections.
+    let snapshot = account
+        .snapshot_with_spaces(vec![9], &[&spaces[&ids[1]], &spaces[&ids[0]]])
+        .unwrap();
     assert_eq!(original.sections, snapshot.sections);
-    restored.check_freshness(at(169, 169, 1), &mut events);
+    spaces
+        .get_mut(&ids[0])
+        .unwrap()
+        .check_freshness(at(169, 169, 1), &mut events);
     assert_eq!(
         events.0,
         [SecurityEvent::FreshnessWarning {
@@ -779,14 +788,14 @@ fn freshness_group_count_and_space_sender_limit_are_checked_before_allocation() 
     let space = Space::create(&a.p, &a.device, SpaceRule::default(), at(1, 1, 1)).unwrap();
     let mut snapshot = a.account.snapshot_with_spaces(vec![], &[&space]).unwrap();
     let account_only = a.account.snapshot(vec![]).unwrap();
-    let (_, section) = snapshot.sections.last_mut().unwrap();
+    let (_, section) = &mut snapshot.sections[3];
     let count = section.len() - 2;
     section[count..].copy_from_slice(&4097u16.to_be_bytes());
     let oversized_senders = authenticated_fixture(&a, &k, 1, &snapshot);
-    let (_, section) = snapshot.sections.last_mut().unwrap();
-    section.truncate(account_only.sections.last().unwrap().1.len());
+    let (_, section) = &mut snapshot.sections[3];
+    section.truncate(account_only.sections[3].1.len());
     let missing_space = authenticated_fixture(&a, &k, 1, &snapshot);
-    let (_, section) = snapshot.sections.last_mut().unwrap();
+    let (_, section) = &mut snapshot.sections[3];
     section[..4].copy_from_slice(&u32::MAX.to_be_bytes());
     let oversized_groups = authenticated_fixture(&a, &k, 1, &snapshot);
     let mut store = StateStore::new(&mut k, a.device.id);
@@ -911,4 +920,46 @@ fn unsorted_freshness_senders_and_spaces_rejected() {
         Some(CoreError::Codec)
     );
     assert_eq!(k.counter().unwrap(), 0);
+}
+
+#[test]
+fn missing_or_out_of_order_expiry_section_is_rejected() {
+    for missing in [true, false] {
+        let (a, mut k) = fixture();
+        let mut snapshot = a.account.snapshot(vec![]).unwrap();
+        if missing {
+            assert_eq!(snapshot.sections.pop().unwrap().0, EXPIRY_STATE);
+        } else {
+            let last = snapshot.sections.len() - 1;
+            snapshot.sections.swap(last - 1, last);
+        }
+        let wire = authenticated_fixture(&a, &k, 1, &snapshot);
+        let mut store = StateStore::new(&mut k, a.device.id);
+        assert!(matches!(
+            store.seal(None, &snapshot, &a.p),
+            Err(CoreError::Codec)
+        ));
+        assert!(matches!(
+            store.open(&wire, a.p.crypto(), &mut VecSink::default()),
+            Err(CoreError::Codec)
+        ));
+        assert_eq!(k.counter().unwrap(), 0);
+    }
+}
+
+#[test]
+fn excessive_veto_count_is_rejected_before_reading_entries() {
+    let (a, mut k) = fixture();
+    let mut snapshot = a.account.snapshot(vec![]).unwrap();
+    let section = snapshot
+        .sections
+        .iter_mut()
+        .find(|(id, _)| *id == EXPIRY_STATE)
+        .unwrap();
+    section.1 = 993u16.to_be_bytes().to_vec();
+    let mut store = StateStore::new(&mut k, a.device.id);
+    assert!(matches!(
+        store.seal(None, &snapshot, &a.p),
+        Err(CoreError::LimitExceeded { .. })
+    ));
 }
