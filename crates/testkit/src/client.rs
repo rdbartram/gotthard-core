@@ -8,7 +8,7 @@ use gotthard_core::{
     policy::RosterDirectory,
     roster::{RosterChange, RosterView, SignedRoster},
     space::{Space, SpaceEvent, SpaceRule},
-    AccountId, AdmissionReason, CoreError, RecoveryCode, SpaceId,
+    AccountId, AdmissionReason, CoreError, DeviceId, RecoveryCode, SpaceId,
 };
 use openmls::prelude::{tls_codec::Serialize, KeyPackageIn, OpenMlsProvider, ProtocolVersion};
 use openmls_libcrux_crypto::Provider;
@@ -106,7 +106,7 @@ impl TestClient {
         };
         let (welcome, confirmation): (Vec<u8>, Vec<u8>) = decode_exact(envelope)?;
         let chain = s
-            .rosters(device.account)
+            .rosters_for(device.account, device.id)
             .iter()
             .map(|raw| decode_exact(raw))
             .collect::<Result<Vec<SignedRoster>, _>>()?;
@@ -127,7 +127,7 @@ impl TestClient {
     /// Honest pairing publishes one signed successor per account commit.
     pub fn sync(&mut self, s: &mut dyn DeliveryServer, now: u64) -> Result<Vec<String>, CoreError> {
         self.now = now;
-        let rosters = s.rosters(self.device.account);
+        let rosters = s.rosters_for(self.device.account, self.device.id);
         let mut events = Vec::new();
         for (seq, msg) in s.fetch(self.account.id().0, self.cursor) {
             let index = usize::try_from(seq).map_err(|_| CoreError::RosterChainMissing)?;
@@ -157,7 +157,7 @@ impl TestClient {
             }
         }
         for welcome in s.take_welcomes(self.device.id) {
-            let mut dir = Directory::new(s, &self.p, now);
+            let mut dir = Directory::new(s, &self.p, self.device.id, now);
             let space = Space::join(&self.p, &self.device, &welcome, &mut dir, now)?;
             self.spaces.insert(space.id(), space);
             s.publish_key_package(self.device.id, bytes(&self.device.key_package(&self.p)?)?);
@@ -165,7 +165,7 @@ impl TestClient {
         // Honest space queues, like account queues, carry one commit per epoch.
         for space in self.spaces.values_mut() {
             for (_, msg) in s.fetch(space.id().0, space.epoch()) {
-                let mut dir = Directory::new(s, &self.p, now);
+                let mut dir = Directory::new(s, &self.p, self.device.id, now);
                 for event in space.process(&self.p, &msg, &mut dir, now)? {
                     events.push(
                         match event {
@@ -200,7 +200,7 @@ impl TestClient {
         other: AccountId,
     ) -> Result<(), CoreError> {
         let space = self.spaces.get_mut(&id).ok_or(CoreError::NotInRoster)?;
-        let mut person = load_roster(s, &self.p, other, self.now)?;
+        let mut person = load_roster(s, &self.p, other, self.device.id, self.now)?;
         let devices: Vec<_> = person
             .effective(self.now)
             .devices
@@ -235,10 +235,11 @@ fn load_roster(
     s: &mut dyn DeliveryServer,
     p: &Provider,
     id: AccountId,
+    recipient: DeviceId,
     now: u64,
 ) -> Result<RosterView, CoreError> {
     let chain = s
-        .rosters(id)
+        .rosters_for(id, recipient)
         .iter()
         .map(|r| decode_exact(r))
         .collect::<Result<Vec<SignedRoster>, _>>()?;
@@ -252,13 +253,20 @@ fn load_roster(
 struct Directory<'a> {
     server: &'a mut dyn DeliveryServer,
     p: &'a Provider,
+    recipient: DeviceId,
     now: u64,
     views: BTreeMap<AccountId, RosterView>,
 }
 impl<'a> Directory<'a> {
-    fn new(server: &'a mut dyn DeliveryServer, p: &'a Provider, now: u64) -> Self {
+    fn new(
+        server: &'a mut dyn DeliveryServer,
+        p: &'a Provider,
+        recipient: DeviceId,
+        now: u64,
+    ) -> Self {
         Self {
             server,
+            recipient,
             p,
             now,
             views: BTreeMap::new(),
@@ -268,7 +276,7 @@ impl<'a> Directory<'a> {
 impl RosterDirectory for Directory<'_> {
     fn view(&mut self, id: &AccountId) -> Option<&mut RosterView> {
         if let std::collections::btree_map::Entry::Vacant(slot) = self.views.entry(*id) {
-            slot.insert(load_roster(self.server, self.p, *id, self.now).ok()?);
+            slot.insert(load_roster(self.server, self.p, *id, self.recipient, self.now).ok()?);
         }
         self.views.get_mut(id)
     }
