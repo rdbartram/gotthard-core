@@ -483,6 +483,24 @@ fn request_window_is_bounded_and_never_silently_truncated() {
     assert!(DeviceSnapshot::new(vec![], a.account.roster(), &ids, freshness).is_err());
 }
 
+#[test]
+fn roster_only_snapshot_new_is_rejected_by_account_restore() {
+    let (mut a, mut k) = fixture();
+    let mut store = StateStore::new(&mut k, a.device.id);
+    let (id, freshness) = a.account.snapshot(vec![]).unwrap().sections.remove(3);
+    assert_eq!(id, FRESHNESS);
+    let snap =
+        DeviceSnapshot::new(vec![], a.account.roster(), &BTreeSet::new(), freshness).unwrap();
+    let msg = store.seal(None, &snap, &a.p).unwrap();
+    let restored = store
+        .open(&msg, a.p.crypto(), &mut VecSink::default())
+        .unwrap();
+    assert!(matches!(
+        gotthard_core::account::Account::from_restored(&a.p, &a.device, a.account.id(), restored),
+        Err(CoreError::Codec)
+    ));
+}
+
 fn authenticated_fixture(
     a: &TestClient,
     k: &InMemoryKeyStore,
@@ -928,7 +946,7 @@ fn missing_or_out_of_order_expiry_section_is_rejected() {
         let (a, mut k) = fixture();
         let mut snapshot = a.account.snapshot(vec![]).unwrap();
         if missing {
-            assert_eq!(snapshot.sections.pop().unwrap().0, EXPIRY_STATE);
+            assert_eq!(snapshot.sections.pop().unwrap().0, PENDING_VETO_STATE);
         } else {
             let last = snapshot.sections.len() - 1;
             snapshot.sections.swap(last - 1, last);
@@ -954,9 +972,11 @@ fn excessive_veto_count_is_rejected_before_reading_entries() {
     let section = snapshot
         .sections
         .iter_mut()
-        .find(|(id, _)| *id == EXPIRY_STATE)
+        .find(|(id, _)| *id == PENDING_VETO_STATE)
         .unwrap();
-    section.1 = 993u16.to_be_bytes().to_vec();
+    section.1 = (gotthard_core::MAX_PENDING_VETOES as u16 + 1)
+        .to_be_bytes()
+        .to_vec();
     let mut store = StateStore::new(&mut k, a.device.id);
     assert!(matches!(
         store.seal(None, &snapshot, &a.p),

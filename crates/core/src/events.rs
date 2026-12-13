@@ -23,7 +23,7 @@ pub enum SecurityEvent {
         effective_at: u64,
         signer_kind: SignerKind,
     },
-    /// A device-signed update cancelled the pending roster change.
+    /// A device-signed veto or ordinary update cancelled the pending roster change.
     RecoveryCancelled { account: AccountId },
     /// A sensitive device-signed change (Q2.4) is pending until `effective_at`.
     DeviceChangePending {

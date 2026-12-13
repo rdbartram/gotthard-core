@@ -16,7 +16,7 @@ use gotthard_core::{
         complete_recovery, is_single_account_group_info, observe_recovery, open_recovery_seal,
         start_recovery, RecoverySeal,
     },
-    roster::{ExpiryVetoMessage, RosterChange, RosterView, SignedRoster},
+    roster::{PendingVetoMessage, RosterChange, RosterView, SignedRoster},
     space::{Space, SpaceEvent, SpaceRule},
     AccountId, AdmissionReason, CoreError, DeviceId, ItemId, RecoveryCode, SpaceId, TimeSample,
     VecSink, GOTTHARD_SUITE,
@@ -98,10 +98,10 @@ pub fn wrap_blob_key(
 /// Vetoes use a separate transport channel from the append-only roster log.
 fn broadcast_veto(
     s: &mut dyn DeliveryServer,
-    message: &ExpiryVetoMessage,
+    message: &PendingVetoMessage,
 ) -> Result<(), CoreError> {
     let key = format!(
-        "expiry-veto/{}/{}/{}",
+        "pending-veto/{}/{}/{}",
         hex(&message.proposal.roster.account.0),
         hex(&message.veto.proposal_hash),
         hex(&message.veto.signer_device.0)
@@ -304,10 +304,28 @@ impl TestClient {
             .account
             .roster()
             .apply(proposal, now, self.p.crypto())?;
-        if let RosterChange::BroadcastExpiryVeto(message) = &change {
+        if let RosterChange::BroadcastPendingVeto(message) = &change {
             broadcast_veto(s, message)?;
         }
         Ok(change)
+    }
+
+    pub fn deny_pending(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        proposal_hash: [u8; 32],
+        now: TimeSample,
+        sink: &mut dyn gotthard_core::SecurityEventSink,
+    ) -> Result<PendingVetoMessage, CoreError> {
+        let message = self.account.roster().deny_pending(
+            proposal_hash,
+            self.device.signer(),
+            now,
+            self.p.crypto(),
+            sink,
+        )?;
+        broadcast_veto(s, &message)?;
+        Ok(message)
     }
 
     pub fn receive_account_message(
@@ -318,7 +336,7 @@ impl TestClient {
     ) -> Result<Vec<AccountEvent>, CoreError> {
         let events = self.account.process(&self.p, msg, now)?;
         for event in &events {
-            if let AccountEvent::BroadcastExpiryVeto(message) = event {
+            if let AccountEvent::BroadcastPendingVeto(message) = event {
                 broadcast_veto(s, message)?;
             }
         }
@@ -326,24 +344,26 @@ impl TestClient {
     }
 
     /// Republish retained vetoes on each sync so a lost broadcast can be delivered.
-    pub fn retry_expiry_vetoes(&mut self, s: &mut dyn DeliveryServer) -> Result<(), CoreError> {
-        for veto in self.account.roster().expiry_vetoes() {
+    pub fn retry_pending_vetoes(&mut self, s: &mut dyn DeliveryServer) -> Result<(), CoreError> {
+        for veto in self.account.roster().pending_vetoes() {
             broadcast_veto(s, veto)?;
         }
         Ok(())
     }
 
-    pub fn sync_expiry_vetoes(
+    pub fn sync_pending_vetoes(
         &mut self,
         s: &mut dyn DeliveryServer,
         now: TimeSample,
         sink: &mut dyn gotthard_core::SecurityEventSink,
     ) -> Result<(), CoreError> {
-        self.retry_expiry_vetoes(s)?;
-        let prefix = format!("expiry-veto/{}/", hex(&self.device.account.0));
-        for key in s.list_blobs(prefix.as_bytes()) {
-            let wire = s.get_blob(&key).ok_or(CoreError::Codec)?;
-            self.account.roster().apply_expiry_veto(
+        self.retry_pending_vetoes(s)?;
+        let prefix = format!("pending-veto/{}/", hex(&self.device.account.0));
+        for key in s.list_blobs_for(prefix.as_bytes(), self.device.id) {
+            let wire = s
+                .get_blob_for(&key, self.device.id)
+                .ok_or(CoreError::Codec)?;
+            self.account.roster().apply_pending_veto(
                 &decode_exact(&wire)?,
                 now,
                 self.p.crypto(),
@@ -376,10 +396,10 @@ impl TestClient {
                 RosterChange::PendingRecovery { effective_at } => {
                     return Err(CoreError::RecoveryNotYetEffective { at: effective_at });
                 }
-                RosterChange::BroadcastExpiryVeto(message) => {
+                RosterChange::BroadcastPendingVeto(message) => {
                     *self.account.roster() = view;
                     broadcast_veto(s, &message)?;
-                    return Err(CoreError::ExpiryVetoed);
+                    return Err(CoreError::PendingVetoed);
                 }
                 RosterChange::Applied | RosterChange::RecoveryCancelled => {}
             }
@@ -399,7 +419,7 @@ impl TestClient {
                 match event {
                     AccountEvent::DeviceAdded(_) => events.push("DeviceAdded".into()),
                     AccountEvent::DeviceRemoved(_) => events.push("DeviceRemoved".into()),
-                    AccountEvent::BroadcastExpiryVeto(_) => events.push("ExpiryVeto".into()),
+                    AccountEvent::BroadcastPendingVeto(_) => events.push("PendingVeto".into()),
                     AccountEvent::Other => {}
                 }
             }
@@ -442,9 +462,9 @@ impl TestClient {
                             SpaceEvent::PersonRemoved(_) => "PersonRemoved",
                             SpaceEvent::Application(_) => "Application",
                             SpaceEvent::RuleChanged => "RuleChanged",
-                            SpaceEvent::BroadcastExpiryVeto(message) => {
+                            SpaceEvent::BroadcastPendingVeto(message) => {
                                 broadcast_veto(s, &message)?;
-                                "ExpiryVeto"
+                                "PendingVeto"
                             }
                             SpaceEvent::Other => "Other",
                         }
@@ -453,7 +473,7 @@ impl TestClient {
                 }
             }
         }
-        self.sync_expiry_vetoes(s, now, &mut gotthard_core::VecSink::default())?;
+        self.sync_pending_vetoes(s, now, &mut gotthard_core::VecSink::default())?;
         Ok(events)
     }
 
@@ -854,6 +874,13 @@ impl TestClient {
         s.publish_roster(account, bytes(&proposal)?);
         let mut sink = VecSink::default();
         let mut view = observe_recovery(&initial_chain, proposal, start, p.crypto(), &mut sink)?;
+
+        let veto_prefix = format!("pending-veto/{}/", hex(&account.0));
+        for key in s.list_blobs_for(veto_prefix.as_bytes(), device.id) {
+            if let Some(wire) = s.get_blob_for(&key, device.id) {
+                view.apply_pending_veto(&decode_exact(&wire)?, complete, p.crypto(), &mut sink)?;
+            }
+        }
 
         let updates = s
             .rosters(account)

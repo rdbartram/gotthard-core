@@ -6,7 +6,7 @@ use gotthard_core::{
     decode_exact,
     history::WrappedHistoryKey,
     item::{ContentType, SealedItem},
-    roster::{SignedRoster, SignerKind},
+    roster::{PendingVetoMessage, SignedRoster, SignerKind},
     AccountId, DeviceId, ItemId, SpaceId,
 };
 use openmls::prelude::{
@@ -40,10 +40,13 @@ pub enum Attack {
         account: AccountId,
         to_version: u64,
     },
-    /// Hide matching signed roster entries only on reads by `from_device`.
-    /// When `signer_kind` is `Some(kind)`, only entries with that signer kind at
-    /// `version` are suppressed (for example, hiding a `Device` veto while still
-    /// delivering a `Recovery` proposal at the same version).
+    /// Hide matching signed roster entries and `pending-veto/` channel messages only on
+    /// reads by `from_device`.
+    /// When `signer_kind` is `Some(kind)`, only roster entries with that signer kind at
+    /// `version` are suppressed; for `pending-veto/` messages, `None` or
+    /// `Some(SignerKind::Device)` suppresses vetoes targeting a `version` proposal of
+    /// `account` (for example, hiding a `Device` veto while still delivering a `Recovery`
+    /// proposal at the same version).
     SuppressRoster {
         account: AccountId,
         version: u64,
@@ -129,6 +132,32 @@ impl MaliciousServer {
             }
         }
         chain
+    }
+
+    fn is_veto_suppressed(&mut self, key: &[u8], recipient: DeviceId) -> bool {
+        if !key.starts_with(b"pending-veto/") {
+            return false;
+        }
+        let Some(raw) = self.inner.get_blob(key) else {
+            return false;
+        };
+        let Ok(msg) = decode_exact::<PendingVetoMessage>(&raw) else {
+            return false;
+        };
+        self.attacks.iter().any(|attack| match attack {
+            Attack::SuppressRoster {
+                account,
+                version,
+                signer_kind,
+                from_device,
+            } => {
+                *from_device == recipient
+                    && msg.proposal.roster.account == *account
+                    && msg.proposal.roster.version == *version
+                    && signer_kind.is_none_or(|kind| kind == SignerKind::Device)
+            }
+            _ => false,
+        })
     }
 }
 
@@ -338,8 +367,22 @@ impl DeliveryServer for MaliciousServer {
         Some(blob)
     }
 
+    fn get_blob_for(&mut self, key: &[u8], recipient: DeviceId) -> Option<Vec<u8>> {
+        if self.is_veto_suppressed(key, recipient) {
+            return None;
+        }
+        self.get_blob(key)
+    }
+
     fn list_blobs(&mut self, prefix: &[u8]) -> Vec<Vec<u8>> {
         self.inner.list_blobs(prefix)
+    }
+
+    fn list_blobs_for(&mut self, prefix: &[u8], recipient: DeviceId) -> Vec<Vec<u8>> {
+        let keys = self.inner.list_blobs(prefix);
+        keys.into_iter()
+            .filter(|key| !self.is_veto_suppressed(key, recipient))
+            .collect()
     }
 
     fn send_welcome(&mut self, device: DeviceId, bytes: Vec<u8>) {
@@ -578,5 +621,64 @@ mod tests {
             vec![v0.clone(), v1_recovery.clone(), v1_veto.clone()]
         );
         assert_eq!(s.rosters(account), vec![v0, v1_recovery, v1_veto]);
+    }
+
+    #[test]
+    fn d_suppress_roster_hides_pending_veto_channel_per_recipient() {
+        use openmls::prelude::OpenMlsProvider;
+
+        let mut s = MaliciousServer::default();
+        let (mut a, code) = crate::TestClient::first_device(&mut s, crate::sample(100));
+        let mut b = a.add_own_device(&mut s, crate::sample(100));
+        let c = a.add_own_device(&mut s, crate::sample(100));
+        b.sync(&mut s, crate::sample(100)).unwrap();
+        let account = a.device.account;
+        let chain: Vec<_> = a.account.roster().history().cloned().collect();
+        let p_new = openmls_libcrux_crypto::Provider::new().unwrap();
+        let rec_dev = gotthard_core::device::Device::generate(&p_new, account).unwrap();
+        let (proposal, _) = gotthard_core::recovery::start_recovery(
+            &p_new,
+            &code,
+            &chain,
+            &rec_dev,
+            crate::sample(200),
+        )
+        .unwrap();
+        let hash = proposal.hash(a.p.crypto()).unwrap();
+        a.account
+            .roster()
+            .apply(proposal.clone(), crate::sample(200), a.p.crypto())
+            .unwrap();
+        a.deny_pending(
+            &mut s,
+            hash,
+            crate::sample(210),
+            &mut gotthard_core::VecSink::default(),
+        )
+        .unwrap();
+
+        let keys = s.list_blobs(b"pending-veto/");
+        assert_eq!(keys.len(), 1);
+
+        s.attack(Attack::SuppressRoster {
+            account,
+            version: proposal.roster.version,
+            signer_kind: Some(SignerKind::Device),
+            from_device: c.device.id,
+        });
+        assert!(s.list_blobs_for(b"pending-veto/", c.device.id).is_empty());
+        assert!(s.get_blob_for(&keys[0], c.device.id).is_none());
+        assert_eq!(s.list_blobs_for(b"pending-veto/", b.device.id), keys);
+        assert!(s.get_blob_for(&keys[0], b.device.id).is_some());
+
+        // Suppressing only Recovery does not suppress Device-signed pending vetoes.
+        s.clear_attacks();
+        s.attack(Attack::SuppressRoster {
+            account,
+            version: proposal.roster.version,
+            signer_kind: Some(SignerKind::Recovery),
+            from_device: c.device.id,
+        });
+        assert_eq!(s.list_blobs_for(b"pending-veto/", c.device.id), keys);
     }
 }

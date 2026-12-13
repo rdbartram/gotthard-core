@@ -22,7 +22,7 @@ pub const MLS_STORAGE: u16 = 1;
 pub const ROSTER_VIEW: u16 = 2;
 pub const PENDING_REQUESTS: u16 = 3;
 pub const FRESHNESS: u16 = 4;
-pub const EXPIRY_STATE: u16 = 5;
+pub const PENDING_VETO_STATE: u16 = 5;
 
 /// One trusted device namespace. Wrap authenticated DEKs with a non-exportable
 /// platform key dedicated to [crate::labels::STATE]. Both wrap and unwrap
@@ -202,8 +202,13 @@ impl RestoredState {
 }
 
 impl DeviceSnapshot {
-    /// Assemble all five sections. Supply the encoded account and space freshness
-    /// records for this MLS export. Prefer Account::snapshot_with_spaces for capture.
+    /// Assemble a roster-only snapshot with all five sections and a group-activity
+    /// count of zero (spec/07).
+    ///
+    /// Because no account group activity record is encoded, [`crate::account::Account::from_restored`]
+    /// and [`crate::account::Account::from_restored_with_spaces`] will reject snapshots built with
+    /// this constructor. Callers restoring an [`crate::account::Account`] MUST capture snapshots via
+    /// [`crate::account::Account::snapshot`] or [`crate::account::Account::snapshot_with_spaces`].
     pub fn new(
         mls: Vec<u8>,
         view: &RosterView,
@@ -235,18 +240,18 @@ impl DeviceSnapshot {
             ids.tls_serialize_detached().map_err(|_| CoreError::Codec)?,
         ));
         result.sections.push((FRESHNESS, freshness));
-        let mut expiry = Zeroizing::new(Vec::new());
-        view.encode_expiry(&mut expiry)?;
+        let mut pending_vetoes = Zeroizing::new(Vec::new());
+        view.encode_pending_vetoes(&mut pending_vetoes)?;
         put(
-            &mut expiry,
+            &mut pending_vetoes,
             &u16::try_from(groups).map_err(|_| CoreError::LimitExceeded {
                 what: "snapshot groups",
             })?,
         )?;
-        encode_groups(&mut expiry)?;
+        encode_groups(&mut pending_vetoes)?;
         result
             .sections
-            .push((EXPIRY_STATE, std::mem::take(&mut *expiry)));
+            .push((PENDING_VETO_STATE, std::mem::take(&mut *pending_vetoes)));
         Ok(result)
     }
 
@@ -256,7 +261,7 @@ impl DeviceSnapshot {
             ROSTER_VIEW,
             PENDING_REQUESTS,
             FRESHNESS,
-            EXPIRY_STATE,
+            PENDING_VETO_STATE,
         ]) {
             return Err(CoreError::Codec);
         }
@@ -315,21 +320,21 @@ fn restore<'a>(
     let mut roster = RosterView::decode_state(roster, crypto)?;
     roster.protect_restored_device(device)?;
     let mut activity = BTreeMap::new();
-    let mut expiry = section(EXPIRY_STATE)?;
-    roster.restore_expiry(&mut expiry, crypto)?;
-    let groups = usize::from(read::<u16>(&mut expiry)?);
+    let mut pending_vetoes = section(PENDING_VETO_STATE)?;
+    roster.restore_pending_vetoes(&mut pending_vetoes, crypto)?;
+    let groups = usize::from(read::<u16>(&mut pending_vetoes)?);
     if groups > 0 {
         if groups != 1 + freshness.spaces.len() {
             return Err(CoreError::Codec);
         }
         for expected in std::iter::once(&freshness.account.id).chain(freshness.spaces.keys()) {
-            if read::<SpaceId>(&mut expiry)? != *expected {
+            if read::<SpaceId>(&mut pending_vetoes)? != *expected {
                 return Err(CoreError::Codec);
             }
-            activity.insert(*expected, SavedActivity::decode(&mut expiry)?);
+            activity.insert(*expected, SavedActivity::decode(&mut pending_vetoes)?);
         }
     }
-    if !expiry.is_empty() {
+    if !pending_vetoes.is_empty() {
         return Err(CoreError::Codec);
     }
     let mut ids = vector(&mut requests, MAX_DEVICES_PER_ACCOUNT * 32)?;

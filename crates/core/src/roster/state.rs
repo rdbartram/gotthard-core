@@ -130,15 +130,15 @@ impl RosterView {
 }
 
 impl RosterView {
-    pub(crate) fn encode_expiry(&self, out: &mut Vec<u8>) -> Result<(), CoreError> {
-        bound(self.expiry.denied.len(), limits::MAX_EXPIRY_VETOES)?;
-        put(out, &(self.expiry.denied.len() as u16))?;
-        for veto in self.expiry.denied.values() {
+    pub(crate) fn encode_pending_vetoes(&self, out: &mut Vec<u8>) -> Result<(), CoreError> {
+        bound(self.vetoes.denied.len(), limits::MAX_PENDING_VETOES)?;
+        put(out, &(self.vetoes.denied.len() as u16))?;
+        for veto in self.vetoes.denied.values() {
             put(out, veto)?;
         }
-        bound(self.expiry.seen.len(), MAX_DEVICES_PER_ACCOUNT)?;
-        put(out, &(self.expiry.seen.len() as u8))?;
-        for (id, (group, obs)) in &self.expiry.seen {
+        bound(self.vetoes.seen.len(), MAX_DEVICES_PER_ACCOUNT)?;
+        put(out, &(self.vetoes.seen.len() as u8))?;
+        for (id, (group, obs)) in &self.vetoes.seen {
             put(out, id)?;
             put(out, group)?;
             put(out, obs)?;
@@ -146,32 +146,32 @@ impl RosterView {
         Ok(())
     }
 
-    pub(crate) fn restore_expiry(
+    pub(crate) fn restore_pending_vetoes(
         &mut self,
         input: &mut &[u8],
         crypto: &impl OpenMlsCrypto,
     ) -> Result<(), CoreError> {
         let n = usize::from(read::<u16>(input)?);
         bound(
-            n + usize::from(self.pending_expiry().is_some()),
-            limits::MAX_EXPIRY_VETOES,
+            n + usize::from(self.pending.is_some()),
+            limits::MAX_PENDING_VETOES,
         )?;
         for _ in 0..n {
-            let message: ExpiryVetoMessage = read(input)?;
+            let message: PendingVetoMessage = read(input)?;
             message.verify(&self.current, crypto)?;
             if self
                 .pending
                 .as_ref()
                 .is_some_and(|p| p.signed == message.proposal)
                 || self
-                    .expiry
+                    .vetoes
                     .denied
                     .last_key_value()
                     .is_some_and(|(last, _)| *last >= message.veto.proposal_hash)
             {
                 return Err(CoreError::Codec);
             }
-            self.expiry
+            self.vetoes
                 .denied
                 .insert(message.veto.proposal_hash, message);
         }
@@ -185,14 +185,14 @@ impl RosterView {
                     .as_ref()
                     .is_some_and(|clock| clock.has_observed(obs))
                 || self
-                    .expiry
+                    .vetoes
                     .seen
                     .last_key_value()
                     .is_some_and(|(last, _)| *last >= id)
             {
                 return Err(CoreError::Codec);
             }
-            self.expiry.seen.insert(id, (group, obs));
+            self.vetoes.seen.insert(id, (group, obs));
         }
         Ok(())
     }
@@ -201,7 +201,7 @@ impl RosterView {
         if self.pending_expiry() == Some(device) {
             return Err(CoreError::Codec);
         }
-        self.expiry.local = Some((device, std::sync::Weak::new()));
+        self.vetoes.local = Some((device, std::sync::Weak::new()));
         Ok(())
     }
 }

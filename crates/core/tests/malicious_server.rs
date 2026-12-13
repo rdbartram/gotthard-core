@@ -815,3 +815,82 @@ fn f_history_wrap_key_never_opens_item() {
 
     assert!(state(&mut b) == before);
 }
+
+#[test]
+fn d_suppressed_pending_veto_leaves_recipient_unchanged_until_delivered() {
+    let mut s = MaliciousServer::default();
+    let (mut a, code) = TestClient::first_device(&mut s, sample(T));
+    let mut b = a.add_own_device(&mut s, sample(T));
+    let mut c = a.add_own_device(&mut s, sample(T));
+    b.sync(&mut s, sample(T)).unwrap();
+    let account = a.device.account;
+    let parent = a.account.roster().history().last().unwrap().clone();
+
+    let _d = recovery(&mut s, &mut a, &code);
+    let proposal: SignedRoster = decode_exact(s.rosters(account).last().unwrap()).unwrap();
+    let proposal_hash = proposal.hash(a.p.crypto()).unwrap();
+
+    // All surviving devices stage the pending recovery.
+    for peer in [&mut a, &mut b, &mut c] {
+        assert!(matches!(
+            peer.account
+                .roster()
+                .apply(proposal.clone(), sample(T + 10), peer.p.crypto()),
+            Ok(RosterChange::PendingRecovery { .. })
+        ));
+    }
+
+    // A denies the recovery and broadcasts the PendingVeto on pending-veto/.
+    a.deny_pending(
+        &mut s,
+        proposal_hash,
+        sample(T + 20),
+        &mut gotthard_core::VecSink::default(),
+    )
+    .unwrap();
+    assert_eq!(s.list_blobs(b"pending-veto/").len(), 1);
+
+    // Malicious server suppresses the device-signed veto from C only.
+    s.attack(Attack::SuppressRoster {
+        account,
+        version: proposal.roster.version,
+        signer_kind: Some(SignerKind::Device),
+        from_device: c.device.id,
+    });
+
+    // B (not targeted) receives the veto and cancels its pending recovery.
+    let mut b_sink = gotthard_core::VecSink::default();
+    b.sync_pending_vetoes(&mut s, sample(T + 30), &mut b_sink)
+        .unwrap();
+    assert!(b.account.roster().pending().is_none());
+    assert_eq!(b.account.roster().pending_vetoes().count(), 1);
+
+    // C (targeted) sees no veto: its state and pending proposal remain unchanged.
+    let c_before = state(&mut c);
+    let mut c_sink = gotthard_core::VecSink::default();
+    c.sync_pending_vetoes(&mut s, sample(T + 30), &mut c_sink)
+        .unwrap();
+    assert!(state(&mut c) == c_before);
+    assert_eq!(
+        c.account.roster().pending().map(|(r, _)| r),
+        Some(&proposal)
+    );
+    assert_eq!(c.account.roster().pending_vetoes().count(), 0);
+    assert!(c_sink.0.is_empty());
+
+    // Once the server delivers the veto before 72 h, C applies it and all peers converge.
+    s.clear_attacks();
+    c.sync_pending_vetoes(&mut s, sample(T + 40), &mut c_sink)
+        .unwrap();
+    assert!(c.account.roster().pending().is_none());
+    assert_eq!(c.account.roster().pending_vetoes().count(), 1);
+    let after = sample(T + 10 + gotthard_core::roster::RECOVERY_DELAY_SECS);
+    for peer in [&mut a, &mut b, &mut c] {
+        assert_eq!(peer.account.roster().effective(after), &parent.roster);
+        assert_eq!(peer.account.roster().history().last(), Some(&parent));
+    }
+    assert!(!c_sink
+        .0
+        .iter()
+        .any(|e| matches!(e, gotthard_core::SecurityEvent::ForkDetected { .. })));
+}

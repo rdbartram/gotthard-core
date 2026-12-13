@@ -9,7 +9,7 @@ pub const ITEM_CHUNK: &str = "gotthard/v1/item-chunk";
 /// Per-object chunk key (D-024, spec/06).
 pub const ITEM_CHUNK_KEY: &str = "gotthard/v1/item-chunk-key";
 pub const ACCOUNT_ARCHIVE: &str = "gotthard/v1/account-archive";
-pub const EXPIRY_VETO: &str = "gotthard/v1/expiry-veto";
+pub const PENDING_VETO: &str = "gotthard/v1/pending-veto";
 pub const ROSTER: &str = "gotthard/v1/roster";
 pub const PAIRING_CODE: &str = "gotthard/v1/pairing-code";
 pub const RECOVERY_CODE: &str = "gotthard/v1/recovery-code";
@@ -31,7 +31,7 @@ pub const ALL: &[&str] = &[
     ITEM_CHUNK_KEY,
     ACCOUNT_ARCHIVE,
     ROSTER,
-    EXPIRY_VETO,
+    PENDING_VETO,
     PAIRING_CODE,
     RECOVERY_CODE,
     RECOVERY_BIND,

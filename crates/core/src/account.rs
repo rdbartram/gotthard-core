@@ -57,9 +57,9 @@ pub struct DeviceApproval {
 #[derive(Debug, PartialEq, Eq)]
 pub enum AccountEvent {
     /// The caller MUST publish this veto immediately and retry it from
-    /// [`crate::roster::RosterView::expiry_vetoes`] until delivered, even with security events
-    /// disabled. A peer that misses it can install the expiry and fork the roster.
-    BroadcastExpiryVeto(Box<crate::roster::ExpiryVetoMessage>),
+    /// [`crate::roster::RosterView::pending_vetoes`] until delivered, even with security events
+    /// disabled. A peer that misses it can install the delayed proposal and fork the roster.
+    BroadcastPendingVeto(Box<crate::roster::PendingVetoMessage>),
     DeviceAdded(DeviceId),
     DeviceRemoved(DeviceId),
     Other,
@@ -948,7 +948,7 @@ impl Account {
                 )?;
                 return Ok(veto
                     .into_iter()
-                    .map(AccountEvent::BroadcastExpiryVeto)
+                    .map(AccountEvent::BroadcastPendingVeto)
                     .collect());
             }
             ProcessedMessageContent::ProposalMessage(q)
@@ -998,7 +998,7 @@ impl Account {
             p.crypto(),
             sink,
         )? {
-            event.push(AccountEvent::BroadcastExpiryVeto(veto));
+            event.push(AccountEvent::BroadcastPendingVeto(veto));
         }
         Ok(event)
     }

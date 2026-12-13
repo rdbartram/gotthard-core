@@ -6,8 +6,10 @@ pub const SELF_UPDATE_SECS: u64 = 604_800;
 pub const DEVICE_EXPIRY_SECS: u64 = 7_776_000;
 
 pub const MAX_DEVICES_PER_ACCOUNT: usize = 32;
-/// One slot per ordered author/target pair in a full roster.
-pub const MAX_EXPIRY_VETOES: usize = MAX_DEVICES_PER_ACCOUNT * (MAX_DEVICES_PER_ACCOUNT - 1);
+/// One slot per expiry author/target pair (32 × 31 = 992), one sensitive change
+/// per current device (32), and one recovery proposal per recovery signer slot (8).
+pub const MAX_PENDING_VETOES: usize =
+    MAX_DEVICES_PER_ACCOUNT * MAX_DEVICES_PER_ACCOUNT + MAX_RECOVERY_SIGNERS;
 pub const MAX_RECOVERY_SIGNERS: usize = 8;
 pub const MAX_SPACE_ACCOUNTS: usize = 1024;
 pub const MAX_GROUP_LEAVES: usize = 4096;
