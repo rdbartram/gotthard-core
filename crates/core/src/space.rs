@@ -153,6 +153,53 @@ impl Space {
         })
     }
 
+    pub(crate) fn encode_freshness(
+        &self,
+        out: &mut Vec<u8>,
+        account: AccountId,
+        device: DeviceId,
+    ) -> Result<(), CoreError> {
+        let own = self.group.own_leaf().ok_or(CoreError::NotInRoster)?;
+        if identity_of(own.credential())? != (account, device) {
+            return Err(CoreError::NotInRoster);
+        }
+        self.freshness
+            .encode_group(out, self.id, self.epoch(), crate::MAX_GROUP_LEAVES)
+    }
+
+    pub(crate) fn from_saved_group(
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        saved: crate::freshness::SavedGroup,
+    ) -> Result<Self, CoreError> {
+        let id = saved.id;
+        let group = MlsGroup::load(p.storage(), &GroupId::from_slice(&id.0))
+            .map_err(mls)?
+            .ok_or(CoreError::Codec)?;
+        crate::check_suite(group.ciphersuite())?;
+        let own = group.own_leaf().ok_or(CoreError::NotInRoster)?;
+        if !group.is_active()
+            || identity_of(own.credential())? != (device.account, device.id)
+            || own.signature_key().as_slice() != device.public_key()
+        {
+            return Err(CoreError::NotInRoster);
+        }
+        MembershipBudget::retained(&group, &BTreeSet::new())?;
+        let rule = SpaceRule::read(group.extensions())?;
+        let freshness = saved.into_freshness(&group)?;
+        let mut history = HistoryChain::new();
+        history.insert(HistoryKey::current(&group, id, p.crypto())?);
+        Ok(Self {
+            group,
+            id,
+            signer: device.shared_signer(),
+            rule,
+            freshness,
+            history,
+            pending_history_key: None,
+        })
+    }
+
     /// Create an MLS heartbeat. The caller schedules at most one per device
     /// in this group per `FRESHNESS_WARN_SECS / 4`. Sending never resets silence.
     pub fn heartbeat(

@@ -1,6 +1,8 @@
 //! Device-local sealed state. Persist atomically before committing the counter (spec/07).
 use crate::{
-    check_version, limits,
+    check_version,
+    freshness::FreshnessSection,
+    limits,
     roster::RosterView,
     wire::{bounded_length, decode_error},
     CoreError, DeviceId, SecurityEvent, SecurityEventSink, GOTTHARD_SUITE, MAX_DEVICES_PER_ACCOUNT,
@@ -18,6 +20,7 @@ const DEK_LEN: usize = 16;
 pub const MLS_STORAGE: u16 = 1;
 pub const ROSTER_VIEW: u16 = 2;
 pub const PENDING_REQUESTS: u16 = 3;
+pub const FRESHNESS: u16 = 4;
 
 /// One trusted device namespace. Wrap authenticated DEKs with a non-exportable
 /// platform key dedicated to [crate::labels::STATE]. Both wrap and unwrap
@@ -173,6 +176,7 @@ pub struct RestoredState {
     pub mls: Zeroizing<Vec<u8>>,
     pub roster: RosterView,
     pub(crate) pending_requests: BTreeSet<[u8; 32]>,
+    pub(crate) freshness: FreshnessSection,
 }
 
 impl RestoredState {
@@ -184,14 +188,18 @@ impl RestoredState {
 }
 
 impl DeviceSnapshot {
+    /// Assemble all four sections. Supply the encoded account and space freshness
+    /// records for this MLS export. Prefer Account::snapshot_with_spaces for capture.
     pub fn new(
         mls: Vec<u8>,
         view: &RosterView,
         pending: &BTreeSet<[u8; 32]>,
+        freshness: Vec<u8>,
     ) -> Result<Self, CoreError> {
         let mut mls = Zeroizing::new(mls);
         bound(mls.len(), MAX_SNAPSHOT_BYTES)?;
         bound(pending.len(), MAX_DEVICES_PER_ACCOUNT)?;
+        bound(freshness.len(), MAX_SNAPSHOT_BYTES)?;
         let mut result = Self {
             sections: vec![(MLS_STORAGE, std::mem::take(&mut *mls))],
         };
@@ -201,11 +209,12 @@ impl DeviceSnapshot {
             PENDING_REQUESTS,
             ids.tls_serialize_detached().map_err(|_| CoreError::Codec)?,
         ));
+        result.sections.push((FRESHNESS, freshness));
         Ok(result)
     }
 
     fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-        if self.sections.len() != 3 {
+        if self.sections.len() != 4 {
             return Err(CoreError::Codec);
         }
         for (_, bytes) in &self.sections {
@@ -236,6 +245,7 @@ struct Sections<'a> {
     mls: &'a [u8],
     roster: RosterView,
     pending_requests: BTreeSet<[u8; 32]>,
+    freshness: FreshnessSection,
 }
 
 fn restore<'a>(
@@ -255,6 +265,7 @@ fn restore<'a>(
     let mls = section(MLS_STORAGE)?;
     let roster = section(ROSTER_VIEW)?;
     let mut requests = section(PENDING_REQUESTS)?;
+    let freshness = FreshnessSection::decode(section(FRESHNESS)?)?;
     let mut ids = vector(&mut requests, MAX_DEVICES_PER_ACCOUNT * 32)?;
     if !body.is_empty() || !requests.is_empty() || !ids.len().is_multiple_of(32) {
         return Err(CoreError::Codec);
@@ -270,6 +281,7 @@ fn restore<'a>(
         mls,
         roster,
         pending_requests,
+        freshness,
     })
 }
 
@@ -399,5 +411,6 @@ pub(crate) fn open_state_with_events(
         mls: Zeroizing::new(state.mls.to_vec()),
         roster: state.roster,
         pending_requests: state.pending_requests,
+        freshness: state.freshness,
     })
 }

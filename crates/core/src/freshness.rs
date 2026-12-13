@@ -36,11 +36,13 @@ impl Heartbeat {
     }
 }
 
-// TODO(A6): persist the clock, last_progress, warned and bounded last_sent_at map
-// together in snapshot section 4 before release.
+mod state;
+pub(crate) use state::{FreshnessSection, SavedGroup};
 pub(crate) struct Freshness {
     clock: ElapsedClock,
     last_progress: Observation,
+    progress_mono: u64,
+    progress_boot: [u8; 16],
     warned: bool,
     // Only admitted current leaves have entries. Merges discard removed indices.
     last_sent_at: BTreeMap<LeafNodeIndex, u64>,
@@ -52,6 +54,8 @@ impl Freshness {
         Self {
             last_progress: clock.current(),
             clock,
+            progress_mono: now.mono_secs,
+            progress_boot: now.boot_id,
             warned: false,
             last_sent_at: BTreeMap::new(),
         }
@@ -74,6 +78,8 @@ impl Freshness {
 
     pub(crate) fn progress(&mut self, now: TimeSample) {
         self.last_progress = self.clock.advance(now);
+        self.progress_mono = now.mono_secs;
+        self.progress_boot = now.boot_id;
         self.warned = false;
     }
 

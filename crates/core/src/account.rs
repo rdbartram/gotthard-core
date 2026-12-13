@@ -17,7 +17,7 @@ use crate::{freshness::Freshness, limits};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 mod pairing;
@@ -223,8 +223,37 @@ impl Account {
     /// Capture the local view and pending pairing IDs alongside a consistent
     /// platform export of this account's MLS storage.
     pub fn snapshot(&self, storage: Vec<u8>) -> Result<crate::store::DeviceSnapshot, CoreError> {
+        self.snapshot_with_spaces(storage, &[])
+    }
+
+    /// Capture the account and every space in the platform's quiesced MLS export.
+    pub fn snapshot_with_spaces(
+        &self,
+        storage: Vec<u8>,
+        spaces: &[&crate::space::Space],
+    ) -> Result<crate::store::DeviceSnapshot, CoreError> {
+        let mut storage = zeroize::Zeroizing::new(storage);
+        let mut freshness = crate::freshness::FreshnessSection::start(spaces.len())?;
+        self.freshness.encode_group(
+            &mut freshness,
+            self.id,
+            self.epoch(),
+            crate::MAX_DEVICES_PER_ACCOUNT,
+        )?;
+        for space in spaces {
+            space.encode_freshness(
+                &mut freshness,
+                self.roster.tip().roster.account,
+                self.own_device,
+            )?;
+        }
         let requests = self.pending_requests.lock().map_err(mls)?;
-        crate::store::DeviceSnapshot::new(storage, &self.roster, &requests)
+        crate::store::DeviceSnapshot::new(
+            std::mem::take(&mut *storage),
+            &self.roster,
+            &requests,
+            freshness,
+        )
     }
 
     /// Reopen after importing this snapshot's MLS bytes into the provider.
@@ -236,6 +265,22 @@ impl Account {
         id: SpaceId,
         state: crate::store::RestoredState,
     ) -> Result<Self, CoreError> {
+        Ok(Self::from_restored_with_spaces(p, device, id, state, &[])?.0)
+    }
+
+    /// Supply the complete space inventory from the imported MLS storage.
+    /// Return the groups together only after every freshness record matches.
+    pub fn from_restored_with_spaces(
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        id: SpaceId,
+        state: crate::store::RestoredState,
+        space_ids: &[SpaceId],
+    ) -> Result<(Self, BTreeMap<SpaceId, crate::space::Space>), CoreError> {
+        let mut saved = state.freshness;
+        if saved.account.id != id || saved.spaces.len() != space_ids.len() {
+            return Err(CoreError::Codec);
+        }
         if state.device != device.id || state.roster.tip().roster.account != device.account {
             return Err(CoreError::NotInRoster);
         }
@@ -257,15 +302,28 @@ impl Account {
         check_members(group.members(), &state.roster.tip().roster)?;
         let mut history = HistoryChain::new();
         history.insert(HistoryKey::current(&group, id, p.crypto())?);
-        Ok(Self {
-            group,
-            id,
-            roster: state.roster,
-            signer: device.shared_signer(),
-            own_device: device.id,
-            pending_requests: Mutex::new(state.pending_requests),
-            history,
-        })
+        let freshness = saved.account.into_freshness(&group)?;
+        let mut spaces = BTreeMap::new();
+        for space_id in space_ids {
+            let record = saved.spaces.remove(space_id).ok_or(CoreError::Codec)?;
+            spaces.insert(
+                *space_id,
+                crate::space::Space::from_saved_group(p, device, record)?,
+            );
+        }
+        Ok((
+            Self {
+                freshness,
+                group,
+                id,
+                roster: state.roster,
+                signer: device.shared_signer(),
+                own_device: device.id,
+                pending_requests: Mutex::new(state.pending_requests),
+                history,
+            },
+            spaces,
+        ))
     }
 
     pub fn roster(&mut self) -> &mut RosterView {
