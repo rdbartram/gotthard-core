@@ -80,7 +80,7 @@ struct {
 
 Each device maintains an **append-only effective chain** starting at an authenticated version 0 (zero previous hash, self-signed by a listed device). It holds at most one pending successor. A pending signer or a competing branch never supplies authority for the next update.
 
-Record the first local observation of each valid proposal. Neither server timestamps nor repeated delivery can advance or reset its timer. Before processing an update, promote a pending version only when both clocks below have advanced by `RECOVERY_DELAY_SECS` (259 200 seconds). A cancellation may arrive until then, even after the displayed wall deadline.
+Record the first local observation of each valid proposal. Neither server timestamps nor repeated delivery can advance or reset its timer. Before processing an update, promote a pending version only when both clocks below have advanced by `RECOVERY_DELAY_SECS` (259 200 seconds). A cancellation may arrive until then, even after the displayed wall deadline. Under Q2.1(A), this 72-hour delay protects roster membership and future writes, **not** the confidentiality of archived history: anyone holding the printed recovery code can open the recovery seal and read archived history immediately, with no delay and no announcement (see [Recovery code](#recovery-code)).
 
 Check against the resulting effective version `n` in this order.
 
@@ -253,6 +253,11 @@ This construction is provider-only (Q2.3).
    2. fetches the account's latest effective roster (via akd from the next plan);
    3. binds the code by signing `"gotthard/v1/recovery-bind"` with the provider's `sign(ED25519, data, sk)` and verifying the signature with `verify_signature(ED25519, ...)` against the roster's `user_recovery` public key; only after verification succeeds does it construct the `SignatureKeyPair`;
    4. signs roster `n+1`, which lists the new device and typically drops the lost ones, and derives `(seal_sk, seal_pk)` via `seal_keypair` to open the account archive.
+
+#### Limits of the recovery delay and code rotation
+
+- **What the 72-hour delay does not cover.** Under Q2.1(A), the holder of the printed recovery code can open the `RecoverySeal` immediately, obtain `H_acct`, and decrypt every archived space history key and all archived history with **no delay and no announcement** to surviving devices. The 72-hour delay protects roster membership, admission into the account group and shared spaces, and future writes — it is not a confidentiality control over previously archived history. Treat the printed recovery code as sensitive as a master password.
+- **Rotating the code does not revoke older seals.** Rotating the recovery code (during recovery or via a sensitive device update) replaces the roster's `user_recovery` signing key and `recovery_seal_key` for future seals only. Any earlier `RecoverySeal` kept by the server or an attacker still opens with the old code and exposes all history reachable from that seal's epoch back. This is inherent to sealing data to an offline key. When a user rotates a recovery code because it may have been exposed, the client must inform them that rotation stops future takeover and future seals, but does not revoke access to history covered by earlier seals.
 
 ### Account archive entries
 

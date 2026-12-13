@@ -13,6 +13,14 @@ use zeroize::{Zeroize, Zeroizing};
 /// Length of an exported epoch history key (`Nh = 32` in spec/00 and spec/01).
 pub const HISTORY_KEY_LEN: usize = 32;
 
+/// Maximum number of wraps inspected in a single [`unwrap_chain`] call
+/// (`MAX_HISTORY_WALK * MAX_WRAP_CANDIDATES_PER_EDGE`).
+///
+/// Callers with larger wrap sets should page once with [`HistoryWalker`], which
+/// pre-filters the slice once per walk rather than rescanning on every page.
+pub const MAX_WRAP_SLICE_PER_CALL: usize =
+    crate::MAX_HISTORY_WALK * crate::MAX_WRAP_CANDIDATES_PER_EDGE;
+
 /// Per-epoch history key exported from an MLS group (`H(e)`).
 ///
 /// Intentionally does not implement `Debug` so key material cannot leak in logs or panic messages.
@@ -315,11 +323,70 @@ fn unwrap_one(
     })
 }
 
+fn index_wraps<'a>(
+    space: SpaceId,
+    down_to: u64,
+    newest_epoch: u64,
+    wraps: &'a [WrappedHistoryKey],
+) -> Result<HashMap<u64, Vec<&'a WrappedHistoryKey>>, CoreError> {
+    let mut by_to_epoch: HashMap<u64, Vec<&'a WrappedHistoryKey>> = HashMap::new();
+    for w in wraps {
+        if w.space != space
+            || w.from_epoch.checked_add(1) != Some(w.to_epoch)
+            || w.to_epoch <= down_to
+            || w.to_epoch > newest_epoch
+        {
+            continue;
+        }
+        let bucket = by_to_epoch.entry(w.to_epoch).or_default();
+        crate::limits::wrap_candidates(bucket.len() + 1)?;
+        bucket.push(w);
+    }
+    Ok(by_to_epoch)
+}
+
+fn unwrap_edge(
+    cur: &HistoryKey,
+    candidates: &[&WrappedHistoryKey],
+    target_epoch: u64,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<HistoryKey, CoreError> {
+    // Open every candidate on this edge: skip failed candidates (e.g. losing-branch wraps),
+    // and reject as a fork if two candidates both open to different keys.
+    let mut recovered: Option<HistoryKey> = None;
+    let mut last_err: Option<CoreError> = None;
+    for w in candidates {
+        match unwrap_one(cur, w, crypto) {
+            Ok(candidate) => {
+                if let Some(prev) = &recovered {
+                    if prev.as_bytes() != candidate.as_bytes() {
+                        return Err(CoreError::HistoryWrapInvalid);
+                    }
+                } else {
+                    recovered = Some(candidate);
+                }
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+    match recovered {
+        Some(key) => Ok(key),
+        None => Err(last_err.unwrap_or(CoreError::HistoryGap {
+            epoch: target_epoch,
+        })),
+    }
+}
+
 /// Iteratively walk backward from `newest` down to `down_to` (inclusive) using `wraps`.
 ///
 /// Returns `[H(newest.epoch), H(newest.epoch - 1), ..., H(down_to)]`.
 /// Filters `wraps` to `newest.space` and valid `(e, e+1)` edges within `(down_to, newest.epoch]`;
 /// foreign-space, malformed, or out-of-range wraps are ignored rather than failing the walk.
+/// Rejects `wraps.len() > MAX_WRAP_SLICE_PER_CALL` with [`CoreError::LimitExceeded`] so one
+/// call cannot be forced to scan an unbounded slice; callers paging across larger histories
+/// should use [`HistoryWalker`].
 /// On each visited edge, candidates that fail to open (for example from a losing concurrent
 /// commit branch) are skipped; if two candidates both open to different keys (a fork), returns
 /// [`CoreError::HistoryWrapInvalid`]. If an edge has matching candidates and none open, returns
@@ -334,27 +401,16 @@ pub fn unwrap_chain(
         return Err(CoreError::HistoryWrapInvalid);
     }
 
-    // Enforce MAX_HISTORY_WALK per call before scanning or allocating (spec/00 §4).
-    // Callers walking further step `down_to` in chunks of at most MAX_HISTORY_WALK.
+    // Enforce MAX_HISTORY_WALK and MAX_WRAP_SLICE_PER_CALL per call before scanning or
+    // allocating (spec/00 §4). Callers walking further use HistoryWalker.
     let span = newest.epoch - down_to;
     let span_usize = usize::try_from(span).map_err(|_| CoreError::LimitExceeded {
         what: "history edges",
     })?;
     crate::limits::history_walk(span_usize)?;
+    crate::limits::check(wraps.len(), MAX_WRAP_SLICE_PER_CALL, "wrap slice")?;
 
-    let mut by_to_epoch: HashMap<u64, Vec<&WrappedHistoryKey>> = HashMap::new();
-    for w in wraps {
-        if w.space != newest.space
-            || w.from_epoch.checked_add(1) != Some(w.to_epoch)
-            || w.to_epoch <= down_to
-            || w.to_epoch > newest.epoch
-        {
-            continue;
-        }
-        let bucket = by_to_epoch.entry(w.to_epoch).or_default();
-        crate::limits::wrap_candidates(bucket.len() + 1)?;
-        bucket.push(w);
-    }
+    let by_to_epoch = index_wraps(newest.space, down_to, newest.epoch, wraps)?;
 
     // Bound pre-allocation by the number of relevant wraps so a large epoch span with
     // missing wraps cannot trigger unbounded allocation.
@@ -369,40 +425,168 @@ pub fn unwrap_chain(
             epoch: target_epoch,
         })?;
         let cur = out.last().ok_or(CoreError::HistoryWrapInvalid)?;
-
-        // Open every candidate on this edge: skip failed candidates (e.g. losing-branch wraps),
-        // and reject as a fork if two candidates both open to different keys.
-        let mut recovered: Option<HistoryKey> = None;
-        let mut last_err: Option<CoreError> = None;
-        for w in candidates {
-            match unwrap_one(cur, w, crypto) {
-                Ok(candidate) => {
-                    if let Some(prev) = &recovered {
-                        if prev.as_bytes() != candidate.as_bytes() {
-                            return Err(CoreError::HistoryWrapInvalid);
-                        }
-                    } else {
-                        recovered = Some(candidate);
-                    }
-                }
-                Err(err) => {
-                    last_err = Some(err);
-                }
-            }
-        }
-        let next_key = match recovered {
-            Some(key) => key,
-            None => {
-                return Err(last_err.unwrap_or(CoreError::HistoryGap {
-                    epoch: target_epoch,
-                }))
-            }
-        };
+        let next_key = unwrap_edge(cur, candidates, target_epoch, crypto)?;
         cur_epoch = next_key.epoch;
         out.push(next_key);
     }
 
     Ok(out)
+}
+
+/// Outcome of one bounded page step in [`HistoryWalker::next_page_into`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalkStep {
+    /// Completed a full page and more epochs remain above `down_to`.
+    More,
+    /// Reached `down_to` cleanly.
+    Done,
+    /// Stopped at a missing wrap for `epoch` with no pre-populated archived key in `chain`.
+    /// All keys recovered before the gap have been inserted into `chain`, and calling
+    /// [`HistoryWalker::next_page_into`] again after supplying `epoch` in `chain` resumes from there.
+    Gap { epoch: u64 },
+}
+
+/// Bounded, resumable backward history walker that pre-filters `wraps` once per walk.
+///
+/// Each [`next_page`](Self::next_page) or [`next_page_into`](Self::next_page_into) call steps
+/// across at most `page_size` edges (default [`crate::MAX_HISTORY_WALK`]), avoiding repeated
+/// O(N) slice scans across pages and letting production clients share the same paging and
+/// Deny-break bridging logic.
+///
+/// Intentionally does not implement `Debug` so key material cannot leak in logs or panic messages.
+pub struct HistoryWalker<'a> {
+    cur: HistoryKey,
+    down_to: u64,
+    page_size: usize,
+    by_to_epoch: HashMap<u64, Vec<&'a WrappedHistoryKey>>,
+}
+
+impl<'a> HistoryWalker<'a> {
+    /// Create a walker from `newest` down to `down_to` (inclusive), indexing relevant wraps once.
+    pub fn new(
+        newest: HistoryKey,
+        wraps: &'a [WrappedHistoryKey],
+        down_to: u64,
+    ) -> Result<Self, CoreError> {
+        if newest.key.len() != HISTORY_KEY_LEN || down_to > newest.epoch {
+            return Err(CoreError::HistoryWrapInvalid);
+        }
+        let by_to_epoch = index_wraps(newest.space, down_to, newest.epoch, wraps)?;
+        Ok(Self {
+            cur: newest,
+            down_to,
+            page_size: crate::MAX_HISTORY_WALK,
+            by_to_epoch,
+        })
+    }
+
+    /// Override the maximum number of edges stepped per page (`1..=MAX_HISTORY_WALK`).
+    pub fn with_page_size(mut self, page_size: usize) -> Result<Self, CoreError> {
+        if page_size == 0 {
+            return Err(CoreError::HistoryWrapInvalid);
+        }
+        crate::limits::history_walk(page_size)?;
+        self.page_size = page_size;
+        Ok(self)
+    }
+
+    /// Current epoch cursor; starts at `newest.epoch` and moves down toward `down_to`.
+    pub fn cursor_epoch(&self) -> u64 {
+        self.cur.epoch
+    }
+
+    /// Target lower-bound epoch (inclusive) for this walk.
+    pub fn down_to(&self) -> u64 {
+        self.down_to
+    }
+
+    /// Returns `true` once the cursor has reached `down_to`.
+    pub fn is_done(&self) -> bool {
+        self.cur.epoch == self.down_to
+    }
+
+    /// Advance backward by at most one bounded page, returning newly unwrapped keys in
+    /// descending epoch order `[H(cursor - 1), ..., H(next_cursor)]`, or `Ok(None)` when done.
+    ///
+    /// Fails with [`CoreError::HistoryGap`] on a missing wrap or [`CoreError::HistoryWrapInvalid`]
+    /// on tampered/forked wraps without advancing the cursor.
+    pub fn next_page(
+        &mut self,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<Option<Vec<HistoryKey>>, CoreError> {
+        if self.is_done() {
+            return Ok(None);
+        }
+        let target = self
+            .cur
+            .epoch
+            .saturating_sub(self.page_size as u64)
+            .max(self.down_to);
+        let steps =
+            usize::try_from(self.cur.epoch - target).map_err(|_| CoreError::LimitExceeded {
+                what: "history edges",
+            })?;
+        let mut out = Vec::with_capacity(steps.min(self.by_to_epoch.len()));
+        let mut cur = self.cur.clone();
+        while cur.epoch > target {
+            let target_epoch = cur.epoch - 1;
+            let candidates = self
+                .by_to_epoch
+                .get(&cur.epoch)
+                .ok_or(CoreError::HistoryGap {
+                    epoch: target_epoch,
+                })?;
+            let next_key = unwrap_edge(&cur, candidates, target_epoch, crypto)?;
+            cur = next_key.clone();
+            out.push(next_key);
+        }
+        self.cur = cur;
+        Ok(Some(out))
+    }
+
+    /// Advance backward by at most one bounded page, inserting recovered keys into `chain` and
+    /// bridging missing wrap edges (such as `Deny` breaks) whenever `chain` already holds an
+    /// authenticated archived key for the target epoch.
+    ///
+    /// Never fabricates wraps. Tampered or forked wraps still fail immediately with
+    /// [`CoreError::HistoryWrapInvalid`].
+    pub fn next_page_into(
+        &mut self,
+        chain: &mut HistoryChain,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<WalkStep, CoreError> {
+        if chain.get(self.cur.space, self.cur.epoch).is_none() {
+            chain.insert(self.cur.clone());
+        }
+        if self.is_done() {
+            return Ok(WalkStep::Done);
+        }
+        for _ in 0..self.page_size {
+            if self.is_done() {
+                return Ok(WalkStep::Done);
+            }
+            let target_epoch = self.cur.epoch - 1;
+            if let Some(candidates) = self.by_to_epoch.get(&self.cur.epoch) {
+                let next_key = unwrap_edge(&self.cur, candidates, target_epoch, crypto)?;
+                chain.insert(next_key.clone());
+                self.cur = next_key;
+            } else if let Some(archived) = chain.get(self.cur.space, target_epoch).cloned() {
+                if archived.key.len() != HISTORY_KEY_LEN {
+                    return Err(CoreError::HistoryWrapInvalid);
+                }
+                self.cur = archived;
+            } else {
+                return Ok(WalkStep::Gap {
+                    epoch: target_epoch,
+                });
+            }
+        }
+        if self.is_done() {
+            Ok(WalkStep::Done)
+        } else {
+            Ok(WalkStep::More)
+        }
+    }
 }
 
 fn archive_info_and_aad(

@@ -517,6 +517,12 @@ fn max_item_serialises_under_wire_cap() {
     assert_eq!(MAX_SINGLE_ITEM_BYTES, 983_039);
 }
 
+// Layer coverage for the four server-tampering integration tests below:
+// - `RelabelItem` and `SwapItem` are caught before key lookup / AEAD by the expected
+//   `(space, item)` check (AEAD binding of `space` and `item` under attacker-consistent IDs
+//   is verified separately in `tampered_header_field_fails` and `item_key_differs_per_item_and_epoch`).
+// - `RewriteItemEpoch` and `FlipContentType` pass the expected `(space, item)` check and
+//   are caught by HKDF key derivation and AEAD authentication.
 fn reject_attack(attack: impl FnOnce(ItemId, ItemId) -> Attack) {
     let mut s = MaliciousServer::default();
     let mut a = TestClient::first_device(&mut s, sample(1)).0;

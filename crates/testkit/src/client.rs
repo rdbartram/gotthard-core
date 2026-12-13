@@ -9,7 +9,7 @@ use gotthard_core::{
     decode_exact,
     device::Device,
     generate_recovery_key,
-    history::{unwrap_chain, wrap, ArchiveEntry, HistoryKey, WrappedHistoryKey},
+    history::{wrap, ArchiveEntry, HistoryKey, HistoryWalker, WalkStep, WrappedHistoryKey},
     item::{open_item_with_ref, seal_item, ContentType, SealedItem},
     policy::RosterDirectory,
     recovery::{
@@ -19,7 +19,7 @@ use gotthard_core::{
     roster::{ExpiryVetoMessage, RosterChange, RosterView, SignedRoster},
     space::{Space, SpaceEvent, SpaceRule},
     AccountId, AdmissionReason, CoreError, DeviceId, ItemId, RecoveryCode, SpaceId, TimeSample,
-    VecSink, GOTTHARD_SUITE, MAX_HISTORY_WALK,
+    VecSink, GOTTHARD_SUITE,
 };
 use openmls::prelude::{
     tls_codec::Serialize, KeyPackageIn, OpenMlsCrypto, OpenMlsProvider, ProtocolVersion,
@@ -138,30 +138,22 @@ fn load_archives(
     Ok(entries)
 }
 
-/// Walk a wrap chain backward in chunks of at most `MAX_HISTORY_WALK` edges per call.
+/// Walk a wrap chain backward in bounded pages using [`HistoryWalker`].
 fn unwrap_chain_paginated(
     newest: &HistoryKey,
     wraps: &[WrappedHistoryKey],
     down_to: u64,
     crypto: &impl OpenMlsCrypto,
 ) -> Result<Vec<HistoryKey>, CoreError> {
+    let mut walker = HistoryWalker::new(newest.clone(), wraps, down_to)?;
     let mut out = vec![newest.clone()];
-    let mut cur = newest.clone();
-    while cur.epoch > down_to {
-        let target = cur
-            .epoch
-            .saturating_sub(MAX_HISTORY_WALK as u64)
-            .max(down_to);
-        let chunk = unwrap_chain(&cur, wraps, target, crypto)?;
-        if let Some(last) = chunk.last() {
-            cur = last.clone();
-        }
-        out.extend(chunk.into_iter().skip(1));
+    while let Some(page) = walker.next_page(crypto)? {
+        out.extend(page);
     }
     Ok(out)
 }
 
-/// Walk backward from `start_epoch` toward `down_to` in paginated chunks, stepping across
+/// Walk backward from `start_epoch` toward `down_to` in bounded pages, stepping across
 /// any `Deny` breaks using archived keys already stored in `space.history()` without
 /// fabricating wraps.
 fn unwrap_space_history(
@@ -171,39 +163,14 @@ fn unwrap_space_history(
     down_to: u64,
     crypto: &impl OpenMlsCrypto,
 ) -> Result<(), CoreError> {
-    let id = space.id();
-    let mut cur_epoch = start_epoch;
-    loop {
-        if cur_epoch <= down_to {
-            break;
-        }
-        let Some(cur_key) = space.history().get(id, cur_epoch).cloned() else {
-            break;
-        };
-        let chunk_target = cur_epoch
-            .saturating_sub(MAX_HISTORY_WALK as u64)
-            .max(down_to);
-        match unwrap_chain(&cur_key, wraps, chunk_target, crypto) {
-            Ok(recovered) => {
-                space.history_mut().extend(recovered);
-                cur_epoch = chunk_target;
-            }
-            Err(CoreError::HistoryGap { epoch: gap }) => {
-                // Recover any contiguous segment before the gap.
-                if gap + 1 < cur_epoch {
-                    let partial = unwrap_chain(&cur_key, wraps, gap + 1, crypto)?;
-                    space.history_mut().extend(partial);
-                }
-                // Bridge a Deny break only if an archived key for `gap` is already present.
-                if space.history().get(id, gap).is_some() {
-                    cur_epoch = gap;
-                } else {
-                    break;
-                }
-            }
-            Err(err) => return Err(err),
-        }
+    if start_epoch <= down_to {
+        return Ok(());
     }
+    let Some(start_key) = space.history().get(space.id(), start_epoch).cloned() else {
+        return Ok(());
+    };
+    let mut walker = HistoryWalker::new(start_key, wraps, down_to)?;
+    while walker.next_page_into(space.history_mut(), crypto)? == WalkStep::More {}
     Ok(())
 }
 

@@ -1,5 +1,8 @@
 use gotthard_core::{
-    history::{unwrap_chain, wrap, ArchiveEntry, HistoryChain, HistoryKey, WrappedHistoryKey},
+    history::{
+        unwrap_chain, wrap, ArchiveEntry, HistoryChain, HistoryKey, HistoryWalker, WalkStep,
+        WrappedHistoryKey, MAX_WRAP_SLICE_PER_CALL,
+    },
     labels,
     roster::RosterView,
     space::{HistoryAccess, Space, SpaceEvent, SpaceRule},
@@ -790,4 +793,159 @@ fn zz_committer_receiver_keys_agree() {
         .collect();
     let chain = unwrap_chain(&hb, &wraps, 1, b.p.crypto()).unwrap();
     assert_eq!(chain.len() as u64, sa.epoch());
+}
+
+#[test]
+fn history_walker_pages_10k_epochs_and_tracks_cursor() {
+    const N: usize = 10_000;
+    let p = Provider::new().unwrap();
+    let space = SpaceId::random(p.rand()).unwrap();
+
+    let mut keys = Vec::with_capacity(N + 1);
+    for epoch in 0..=N as u64 {
+        let mut raw = [0u8; 32];
+        raw[..8].copy_from_slice(&epoch.to_be_bytes());
+        raw[8..16].copy_from_slice(&(!epoch).to_be_bytes());
+        keys.push(HistoryKey::from_bytes(space, epoch, raw));
+    }
+    let mut wraps = Vec::with_capacity(N);
+    for e in 0..N {
+        wraps.push(wrap(&keys[e], &keys[e + 1], &p).unwrap());
+    }
+
+    let mut walker = HistoryWalker::new(keys[N].clone(), &wraps, 0).unwrap();
+    assert_eq!(walker.cursor_epoch(), N as u64);
+    assert_eq!(walker.down_to(), 0);
+    assert!(!walker.is_done());
+
+    let mut recovered = vec![keys[N].clone()];
+    let mut pages = 0usize;
+    while let Some(page) = walker.next_page(p.crypto()).unwrap() {
+        assert!(page.len() <= gotthard_core::MAX_HISTORY_WALK);
+        recovered.extend(page);
+        pages += 1;
+    }
+    assert_eq!(pages, 3); // 4096 + 4096 + 1808 = 10_000
+    assert!(walker.is_done());
+    assert_eq!(walker.cursor_epoch(), 0);
+    assert!(walker.next_page(p.crypto()).unwrap().is_none());
+    assert_eq!(recovered.len(), N + 1);
+    for (i, key) in recovered.iter().enumerate() {
+        let epoch = (N - i) as u64;
+        assert_eq!(key.epoch, epoch);
+        assert!(key.as_bytes() == keys[epoch as usize].as_bytes());
+    }
+}
+
+#[test]
+fn history_walker_custom_page_size_and_deny_break_resume() {
+    let p = Provider::new().unwrap();
+    let space = SpaceId::random(p.rand()).unwrap();
+    let keys: Vec<HistoryKey> = (0u64..=6)
+        .map(|ep| HistoryKey::from_bytes(space, ep, [ep as u8 + 1; 32]))
+        .collect();
+    let mut wraps = Vec::new();
+    for ep in 0..6 {
+        // Omit edge 2 -> 3 to simulate a Deny break.
+        if ep == 2 {
+            continue;
+        }
+        wraps.push(wrap(&keys[ep], &keys[ep + 1], &p).unwrap());
+    }
+
+    // Invalid page sizes rejected.
+    assert_eq!(
+        HistoryWalker::new(keys[6].clone(), &wraps, 0)
+            .unwrap()
+            .with_page_size(0)
+            .err(),
+        Some(CoreError::HistoryWrapInvalid)
+    );
+    assert_eq!(
+        HistoryWalker::new(keys[6].clone(), &wraps, 0)
+            .unwrap()
+            .with_page_size(gotthard_core::MAX_HISTORY_WALK + 1)
+            .err(),
+        Some(CoreError::LimitExceeded {
+            what: "history edges"
+        })
+    );
+
+    let mut walker = HistoryWalker::new(keys[6].clone(), &wraps, 0)
+        .unwrap()
+        .with_page_size(2)
+        .unwrap();
+    let mut chain = HistoryChain::new();
+
+    // First page covers 6 -> 5 -> 4.
+    assert_eq!(
+        walker.next_page_into(&mut chain, p.crypto()).unwrap(),
+        WalkStep::More
+    );
+    assert_eq!(walker.cursor_epoch(), 4);
+    assert!(chain.get(space, 6).is_some());
+    assert!(chain.get(space, 5).is_some());
+    assert!(chain.get(space, 4).is_some());
+    assert!(chain.get(space, 3).is_none());
+
+    // Second page covers 4 -> 3, then hits the missing Deny break at epoch 2.
+    assert_eq!(
+        walker.next_page_into(&mut chain, p.crypto()).unwrap(),
+        WalkStep::Gap { epoch: 2 }
+    );
+    assert_eq!(walker.cursor_epoch(), 3);
+    assert!(chain.get(space, 3).is_some());
+    assert!(chain.get(space, 2).is_none());
+
+    // Supplying the archived pre-break key for epoch 2 lets the same walker resume cleanly.
+    chain.insert(keys[2].clone());
+    assert_eq!(
+        walker.next_page_into(&mut chain, p.crypto()).unwrap(),
+        WalkStep::More
+    );
+    assert_eq!(walker.cursor_epoch(), 1);
+    assert_eq!(
+        walker.next_page_into(&mut chain, p.crypto()).unwrap(),
+        WalkStep::Done
+    );
+    assert!(walker.is_done());
+    for ep in 0u64..=6 {
+        let got = chain.get(space, ep).expect("all epochs must be recovered");
+        assert!(got.as_bytes() == keys[ep as usize].as_bytes());
+    }
+
+    // Tampered wrap on an edge still fails even if chain already holds the target epoch key.
+    let mut bad_wrap = wrap(&keys[0], &keys[1], &p).unwrap();
+    bad_wrap.ct[0] ^= 0xff;
+    let bad_wraps = [bad_wrap];
+    let mut bad_walker = HistoryWalker::new(keys[1].clone(), &bad_wraps, 0).unwrap();
+    let mut prefilled = HistoryChain::new();
+    prefilled.insert(keys[0].clone());
+    assert_eq!(
+        bad_walker.next_page_into(&mut prefilled, p.crypto()),
+        Err(CoreError::HistoryWrapInvalid)
+    );
+}
+
+#[test]
+fn unwrap_chain_rejects_oversized_wrap_slice() {
+    let p = Provider::new().unwrap();
+    let space = SpaceId::random(p.rand()).unwrap();
+    let other_space = SpaceId::random(p.rand()).unwrap();
+    let h0 = HistoryKey::from_bytes(space, 0, [0x11; 32]);
+    let h1 = HistoryKey::from_bytes(space, 1, [0x22; 32]);
+    let dummy = WrappedHistoryKey {
+        version_tag: PROTOCOL_VERSION,
+        space: other_space,
+        from_epoch: 0,
+        to_epoch: 1,
+        nonce: [0; 12],
+        ct: Vec::new(),
+    };
+    let mut oversized = vec![dummy; MAX_WRAP_SLICE_PER_CALL];
+    oversized.push(wrap(&h0, &h1, &p).unwrap());
+    assert_eq!(
+        unwrap_chain(&h1, &oversized, 0, p.crypto()).err(),
+        Some(CoreError::LimitExceeded { what: "wrap slice" })
+    );
 }

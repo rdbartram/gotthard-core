@@ -298,6 +298,9 @@ pub fn observe_recovery(
 /// Complete account recovery once both wall and elapsed clocks have passed `RECOVERY_DELAY_SECS`.
 ///
 /// Convenience wrapper over [`complete_recovery_with_events`] using a no-op event sink.
+/// Callers should immediately seal the recovered state through [`crate::store::StateStore`]
+/// (spec/07) right after completion so the recovered `RosterView` and cool-off timers are
+/// durably protected against rollback.
 pub fn complete_recovery(
     p: &impl OpenMlsProvider,
     new_device: &Device,
@@ -326,6 +329,10 @@ pub fn complete_recovery(
 ///   [`CoreError::RecoveryNotYetEffective`] with the earliest wall-clock bound.
 /// - Otherwise joins the account group by external commit and commits the removal of every leaf
 ///   not listed in the new effective roster, returning `(Account, commits)`.
+///
+/// Callers should immediately capture [`Account::snapshot`] and persist it through
+/// [`crate::store::StateStore`] (spec/07) right after completion so the recovered `RosterView`,
+/// two-clock state, and new-device cool-off baseline survive restarts without cold replay.
 pub fn complete_recovery_with_events(
     p: &impl OpenMlsProvider,
     new_device: &Device,

@@ -7,13 +7,18 @@ use gotthard_core::{
         complete_recovery, complete_recovery_with_events, observe_recovery, open_recovery_seal,
         start_recovery, RecoverySeal,
     },
-    roster::{RosterChange, RosterView, SignedRoster, SignerKind, RECOVERY_DELAY_SECS},
+    roster::{
+        RosterChange, RosterView, SignedRoster, SignerKind, NEW_DEVICE_COOL_OFF_SECS,
+        RECOVERY_DELAY_SECS,
+    },
     space::{HistoryAccess, SpaceRule},
+    store::StateStore,
     AccountId, AdmissionReason, CoreError, SecurityEvent, SpaceId, TimeSample, VecSink,
     FRESHNESS_WARN_SECS, MAX_HISTORY_WALK, PROTOCOL_VERSION,
 };
 use gotthard_testkit::{
-    recovery_seal_blob_key, sample, wrap_edge_prefix, DeliveryServer, HonestServer, TestClient,
+    recovery_seal_blob_key, sample, wrap_edge_prefix, DeliveryServer, HonestServer,
+    InMemoryKeyStore, TestClient,
 };
 use openmls::prelude::{LeafNodeParameters, MlsGroup, MlsMessageBodyIn, MlsMessageIn};
 use openmls_libcrux_crypto::Provider;
@@ -853,4 +858,70 @@ fn recovery_seal_and_archive_bounds_and_tamper_rejected() {
             what: "history edges"
         })
     );
+}
+
+#[test]
+fn recovered_account_seals_and_restores_via_state_store() {
+    let mut server = HonestServer::default();
+    let (alice, code) = TestClient::first_device(&mut server, sample(10));
+    let account_id = alice.device.account;
+    drop(alice);
+
+    let t0 = 100_000;
+    let t_done = t0 + RECOVERY_DELAY_SECS;
+    let (recovered, _new_code) =
+        TestClient::recover(&mut server, &code, account_id, sample(t0), sample(t_done)).unwrap();
+
+    // Seal the recovered account state immediately after recovery via A6 StateStore.
+    let mut ks = InMemoryKeyStore::new().unwrap();
+    let mut store = StateStore::new(&mut ks, recovered.device.id);
+    let snap = recovered
+        .account
+        .snapshot(b"recovered-mls-bytes".to_vec())
+        .unwrap();
+    let sealed = store.seal(None, &snap, &recovered.p).unwrap();
+    store.commit(1).unwrap();
+
+    let mut sink = VecSink::default();
+    let mut restored = store
+        .open(&sealed, recovered.p.crypto(), &mut sink)
+        .unwrap();
+    assert_eq!(restored.mls.as_slice(), b"recovered-mls-bytes");
+    assert_eq!(
+        restored.roster.effective(sample(t_done)).account,
+        account_id
+    );
+    assert_eq!(restored.roster.effective(sample(t_done)).devices.len(), 1);
+    assert_eq!(
+        restored.roster.effective(sample(t_done)).devices[0].device,
+        recovered.device.id
+    );
+    // Cool-off for the recovered device started at t_done and survives StateStore roundtrip.
+    assert!(restored.roster.in_cool_off(
+        recovered.device.id,
+        sample(t_done + NEW_DEVICE_COOL_OFF_SECS - 1)
+    ));
+    assert!(!restored.roster.in_cool_off(
+        recovered.device.id,
+        sample(t_done + NEW_DEVICE_COOL_OFF_SECS)
+    ));
+
+    // A second save advances the counter and makes the first recovery snapshot non-replayable.
+    let snap2 = recovered
+        .account
+        .snapshot(b"post-recovery-mls-bytes".to_vec())
+        .unwrap();
+    let sealed2 = store.seal(Some(&sealed), &snap2, &recovered.p).unwrap();
+    store.commit(2).unwrap();
+    assert_eq!(
+        store.open(&sealed, recovered.p.crypto(), &mut sink).err(),
+        Some(CoreError::StateRollback {
+            found: 1,
+            expected: 2,
+        })
+    );
+    let restored2 = store
+        .open(&sealed2, recovered.p.crypto(), &mut sink)
+        .unwrap();
+    assert_eq!(restored2.mls.as_slice(), b"post-recovery-mls-bytes");
 }
