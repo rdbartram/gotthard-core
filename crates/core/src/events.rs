@@ -8,7 +8,7 @@ use crate::{AccountId, DeviceId, SpaceId};
 /// An event the apps surface to the user or to monitoring. Times are trusted
 /// local seconds, as in [`crate::roster::RosterView`].
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecurityEvent {
     /// A recovery-signed roster is pending until `effective_at`.
     RecoveryPending {
@@ -42,6 +42,14 @@ pub enum SecurityEvent {
         account: AccountId,
         device: DeviceId,
         until: u64,
+    },
+    /// One entry per account in a merged space commit. `by` identifies
+    /// the committing device. Device IDs are sorted for stable reporting.
+    DevicesRemoved {
+        space: SpaceId,
+        account: AccountId,
+        devices: Vec<DeviceId>,
+        by: DeviceId,
     },
     /// No commit or heartbeat seen in `group` since `last_commit_at` (wired in A3).
     FreshnessWarning { group: SpaceId, last_commit_at: u64 },

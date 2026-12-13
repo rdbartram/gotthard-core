@@ -2,16 +2,17 @@
 use crate::{
     check_suite, decode_exact,
     device::{identity_of, Device},
-    policy::{admit, check_add, check_member, listed, RosterDirectory},
+    events::{NoopSink, SecurityEvent, SecurityEventSink},
+    policy::{admit, check_add, check_cover, check_member, listed, RosterDirectory},
     roster::RosterView,
     AccountId,
     AdmissionReason::*,
     CoreError::{self, AdmissionDenied},
-    SpaceId, GOTTHARD_SUITE,
+    DeviceId, SpaceId, GOTTHARD_SUITE,
 };
 use openmls::prelude::*;
 use openmls_libcrux_crypto::Provider;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use tls_codec::Serialize;
 use zeroize::Zeroize;
 
@@ -50,16 +51,25 @@ impl SpaceRule {
         ])
         .map_err(mls)
     }
-    fn read(ctx: &Extensions<GroupContext>) -> Result<Self, CoreError> {
+    pub(crate) fn read(ctx: &Extensions<GroupContext>) -> Result<Self, CoreError> {
         let ext = ctx.unknown(RULE).ok_or(CoreError::Codec)?;
         let history_for_new_people = match ext.0.as_slice() {
             [1] => HistoryAccess::Allow,
             [0] => HistoryAccess::Deny,
             _ => return Err(CoreError::Codec),
         };
-        Ok(Self {
+        let rule = Self {
             history_for_new_people,
-        })
+        };
+        // Check the complete set, including RequiredCapabilities. Only the
+        // rule byte may vary, even when MLS supports additional extensions.
+        let allowed = rule.extensions()?;
+        if ctx.iter().count() != allowed.iter().count()
+            || !ctx.iter().all(|ext| allowed.iter().any(|a| a == ext))
+        {
+            return Err(CoreError::Codec);
+        }
+        Ok(rule)
     }
 }
 
@@ -147,16 +157,23 @@ impl Space {
         let staged = StagedWelcome::new_from_welcome(p, &config, w, None).map_err(mls)?;
         let id = SpaceId::from_group_id(staged.group_context().group_id())?;
         let rule = SpaceRule::read(staged.group_context().extensions())?;
+        let mut devices = BTreeMap::<AccountId, BTreeSet<DeviceId>>::new();
         let mut own = false;
         for m in staged.members() {
-            check_member(&m, dir, now)?;
+            let (account, id) = check_member(&m, dir, now)?;
+            if !devices.entry(account).or_default().insert(id) {
+                return Err(AdmissionDenied(IncompleteDeviceSet));
+            }
             if m.index == staged.own_leaf_index() {
                 own = m.signature_key == device.public_key()
-                    && identity_of(&m.credential)? == (device.account, device.id);
+                    && (account, id) == (device.account, device.id);
             }
         }
         if !own {
             return Err(AdmissionDenied(KeyNotInRoster));
+        }
+        for (account, ids) in devices {
+            check_cover(account, &ids, dir, now)?;
         }
         let group = staged.into_group(p).map_err(mls)?;
         Ok(Self { group, id, rule })
@@ -180,7 +197,7 @@ impl Space {
         if ids.len() != person.effective(now).devices.len() {
             return Err(AdmissionDenied(IncompleteDeviceSet));
         }
-        self.commit(p, device, kps, vec![], None)
+        self.commit(p, device, kps, vec![], None, &mut NoopSink)
     }
 
     fn validate_packages(
@@ -203,6 +220,17 @@ impl Space {
         device: &Device,
         account: AccountId,
     ) -> Result<SpaceCommit, CoreError> {
+        self.remove_person_with_events(p, device, account, &mut NoopSink)
+    }
+
+    /// Report the removed devices after the local commit merges.
+    pub fn remove_person_with_events(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        account: AccountId,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<SpaceCommit, CoreError> {
         let mut remove = Vec::new();
         for m in self.group.members() {
             if identity_of(&m.credential)?.0 == account {
@@ -212,7 +240,7 @@ impl Space {
         if remove.is_empty() {
             return Err(AdmissionDenied(UnknownAccount));
         }
-        self.commit(p, device, vec![], remove, None)
+        self.commit(p, device, vec![], remove, None, sink)
     }
 
     pub fn sync_person(
@@ -222,6 +250,19 @@ impl Space {
         person: &mut RosterView,
         kps: Vec<KeyPackage>,
         now: u64,
+    ) -> Result<Option<SpaceCommit>, CoreError> {
+        self.sync_person_with_events(p, device, person, kps, now, &mut NoopSink)
+    }
+
+    /// Report removals from a successful sync against the effective roster.
+    pub fn sync_person_with_events(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        person: &mut RosterView,
+        kps: Vec<KeyPackage>,
+        now: u64,
+        sink: &mut dyn SecurityEventSink,
     ) -> Result<Option<SpaceCommit>, CoreError> {
         let mut supplied = Self::validate_packages(person, &kps, now)?;
         let roster = person.effective(now);
@@ -253,7 +294,7 @@ impl Space {
         if remove.is_empty() && add.is_empty() {
             return Ok(None);
         }
-        self.commit(p, device, add, remove, None).map(Some)
+        self.commit(p, device, add, remove, None, sink).map(Some)
     }
 
     pub fn change_rule(
@@ -262,7 +303,7 @@ impl Space {
         device: &Device,
         rule: SpaceRule,
     ) -> Result<SpaceCommit, CoreError> {
-        self.commit(p, device, vec![], vec![], Some(rule))
+        self.commit(p, device, vec![], vec![], Some(rule), &mut NoopSink)
     }
 
     fn commit(
@@ -272,9 +313,14 @@ impl Space {
         add: Vec<KeyPackage>,
         remove: Vec<LeafNodeIndex>,
         rule: Option<SpaceRule>,
+        sink: &mut dyn SecurityEventSink,
     ) -> Result<SpaceCommit, CoreError> {
+        let removals = self.removal_events(remove.iter().copied(), device.id, sink)?;
         let commit = self.stage(p, device, add, remove, rule)?;
         self.merge_pending_commit(p)?;
+        for event in removals {
+            sink.emit(event)
+        }
         Ok(commit)
     }
 
@@ -352,11 +398,28 @@ impl Space {
         dir: &mut dyn RosterDirectory,
         now: u64,
     ) -> Result<Vec<SpaceEvent>, CoreError> {
+        self.process_with_events(p, msg, dir, now, &mut NoopSink)
+    }
+
+    /// Report device removals only after authenticating, admitting and merging the commit.
+    pub fn process_with_events(
+        &mut self,
+        p: &Provider,
+        msg: &[u8],
+        dir: &mut dyn RosterDirectory,
+        now: u64,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<Vec<SpaceEvent>, CoreError> {
         let message = decode_exact::<MlsMessageIn>(msg)?
             .try_into_protocol_message()
             .map_err(mls)?;
         if message.wire_format() != WireFormat::PrivateMessage && !message.is_external() {
             return Err(AdmissionDenied(ExternalJoinNotAllowed));
+        }
+        // Spaces retain no past epochs. Reject misrouted or stale frames
+        // before allocating a trial store. These headers confer no authority.
+        if message.group_id() != self.group.group_id() || message.epoch() != self.group.epoch() {
+            return Err(mls(()));
         }
         let scratch = Trial::new(p)?;
         let mut trial = MlsGroup::load(scratch.0.storage(), self.group.group_id())
@@ -397,9 +460,24 @@ impl Space {
                 admit(&commit, &self.group, dir, now)?;
                 let rule = SpaceRule::read(commit.group_context().extensions())?;
                 let events = self.events(&commit, rule)?;
+                let removals = if let Some(path) = commit.update_path_leaf_node() {
+                    let (_, by) = identity_of(path.credential())?;
+                    self.removal_events(
+                        commit
+                            .remove_proposals()
+                            .map(|p| p.remove_proposal().removed()),
+                        by,
+                        sink,
+                    )?
+                } else {
+                    Vec::new()
+                };
                 trial.merge_staged_commit(p, *commit).map_err(mls)?;
                 self.group = trial;
                 self.rule = rule;
+                for event in removals {
+                    sink.emit(event)
+                }
                 Ok(events)
             }
             ProcessedMessageContent::ApplicationMessage(data) => {
@@ -412,6 +490,37 @@ impl Space {
             }
             _ => Err(CoreError::Codec),
         }
+    }
+
+    // Resolve indices against the pre-commit tree. A merged tree can reuse
+    // the same index for a new leaf. Publish only once the merge succeeds.
+    fn removal_events(
+        &self,
+        indices: impl Iterator<Item = LeafNodeIndex>,
+        by: DeviceId,
+        sink: &dyn SecurityEventSink,
+    ) -> Result<Vec<SecurityEvent>, CoreError> {
+        if !sink.wants_events() {
+            return Ok(Vec::new());
+        }
+        let mut accounts = BTreeMap::<AccountId, Vec<DeviceId>>::new();
+        for index in indices {
+            let m = self.group.member_at(index).ok_or(CoreError::NotInRoster)?;
+            let (account, id) = identity_of(&m.credential)?;
+            accounts.entry(account).or_default().push(id);
+        }
+        Ok(accounts
+            .into_iter()
+            .map(|(account, mut devices)| {
+                devices.sort_unstable();
+                SecurityEvent::DevicesRemoved {
+                    space: self.id,
+                    account,
+                    devices,
+                    by,
+                }
+            })
+            .collect())
     }
 
     fn events(&self, commit: &StagedCommit, rule: SpaceRule) -> Result<Vec<SpaceEvent>, CoreError> {
@@ -455,8 +564,11 @@ impl Space {
     }
 }
 
-// S0's libcrux provider uses MemoryStorage. Keep the copy scoped to a single
-// verification and erase serialized secrets when the trial ends.
+// OpenMLS 0.9.2 process_message writes the ratchet before admission.
+// Its unprotect_message and epoch key types are private. MemoryStorage has
+// no per-group transaction, so loading a second group on the live provider
+// would still consume the ciphertext on denial. Keep an isolated copy until
+// storage supports scoped transactions, and erase its values on drop.
 struct Trial(Provider);
 impl Trial {
     fn new(p: &Provider) -> Result<Self, CoreError> {

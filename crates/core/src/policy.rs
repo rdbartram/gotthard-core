@@ -3,6 +3,7 @@ use crate::{
     account::{check_leaf, check_package, HYBRID_LEN},
     device::identity_of,
     roster::{DeviceRoster, RosterView},
+    space::SpaceRule,
     AccountId,
     AdmissionReason::*,
     CoreError::{self, AdmissionDenied},
@@ -11,6 +12,10 @@ use crate::{
 use openmls::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Supply locally timed views rooted in account-authenticated genesis data
+/// (for example, a confirmed pairing or previously authenticated persisted
+/// state). Cold `from_chain` over server data alone cannot establish trust.
+/// The testkit's honest directory is for fixtures only.
 pub trait RosterDirectory {
     fn view(&mut self, account: &AccountId) -> Option<&mut RosterView>;
 }
@@ -55,13 +60,14 @@ pub(crate) fn check_member(
     m: &Member,
     dir: &mut dyn RosterDirectory,
     now: u64,
-) -> Result<(), CoreError> {
+) -> Result<(AccountId, DeviceId), CoreError> {
     if m.encryption_key.len() != HYBRID_LEN {
         return Err(CoreError::Codec);
     }
     let (account, id) = identity_of(&m.credential)?;
     let view = dir.view(&account).ok_or(AdmissionDenied(UnknownAccount))?;
-    check(view, account, id, &m.signature_key, now)
+    check(view, account, id, &m.signature_key, now)?;
+    Ok((account, id))
 }
 
 pub(crate) fn check_add(
@@ -74,6 +80,62 @@ pub(crate) fn check_add(
     let (account, id) = identity_of(leaf.credential())?;
     check(view, account, id, leaf.signature_key().as_slice(), now)?;
     Ok(id)
+}
+
+/// Each ID must already have been matched to its effective signature key.
+/// Uniqueness plus equal cardinality then proves exact coverage.
+pub(crate) fn check_cover(
+    account: AccountId,
+    devices: &BTreeSet<DeviceId>,
+    dir: &mut dyn RosterDirectory,
+    now: u64,
+) -> Result<(), CoreError> {
+    let roster = dir
+        .view(&account)
+        .ok_or(AdmissionDenied(UnknownAccount))?
+        .effective(now);
+    if roster.account != account || devices.len() != roster.devices.len() {
+        return Err(AdmissionDenied(IncompleteDeviceSet));
+    }
+    Ok(())
+}
+
+fn check_removals(
+    group: &MlsGroup,
+    removed: &BTreeSet<LeafNodeIndex>,
+    staged: &StagedCommit,
+    dir: &mut dyn RosterDirectory,
+    now: u64,
+) -> Result<(), CoreError> {
+    if removed.is_empty() {
+        return Ok(());
+    }
+    // A Remove requires a path. Space::process checks this leaf against
+    // the authenticated committer, independent of who proposed the Remove.
+    let path = staged.update_path_leaf_node().ok_or(CoreError::Codec)?;
+    let (by, _) = identity_of(path.credential())?;
+    let mut retained = BTreeSet::new();
+    for member in group.members().filter(|m| !removed.contains(&m.index)) {
+        retained.insert(identity_of(&member.credential)?.0);
+    }
+    for &index in removed {
+        let m = group.member_at(index).ok_or(CoreError::NotInRoster)?;
+        let (account, device) = identity_of(&m.credential)?;
+        if account == by || !retained.contains(&account) {
+            continue;
+        }
+        let roster = dir
+            .view(&account)
+            .ok_or(AdmissionDenied(UnknownAccount))?
+            .effective(now);
+        if roster.account != account {
+            return Err(AdmissionDenied(UnknownAccount));
+        }
+        if listed(roster, device, &m.signature_key) {
+            return Err(AdmissionDenied(IncompleteDeviceSet));
+        }
+    }
+    Ok(())
 }
 
 /// Validate the projected membership before merging. The authenticated sender
@@ -105,7 +167,9 @@ pub fn admit(
                 removed.insert(r.removed());
             }
             Proposal::ExternalInit(_) => external = true,
-            Proposal::GroupContextExtensions(_) => {}
+            Proposal::GroupContextExtensions(proposal) => {
+                SpaceRule::read(proposal.extensions())?;
+            }
             // Device identity changes require an explicit remove and add.
             _ => return Err(AdmissionDenied(KeyNotInRoster)),
         }
@@ -129,10 +193,13 @@ pub fn admit(
             }
             let view = dir.view(&account).ok_or_else(|| denied.clone())?;
             check(view, account, id, key, now).map_err(|_| denied)?;
+            // The external path contributes the new leaf in place of an Add.
+            added.entry(account).or_default().insert(id);
         }
     } else if external {
         return Err(AdmissionDenied(ExternalJoinNotAllowed));
     }
+    check_removals(group, &removed, staged, dir, now)?;
     for (account, mut devices) in added {
         let view = dir.view(&account).ok_or(AdmissionDenied(UnknownAccount))?;
         for m in group.members().filter(|m| !removed.contains(&m.index)) {
@@ -144,9 +211,7 @@ pub fn admit(
                 }
             }
         }
-        if view.effective(now).devices.len() != devices.len() {
-            return Err(AdmissionDenied(IncompleteDeviceSet));
-        }
+        check_cover(account, &devices, dir, now)?;
     }
     Ok(())
 }
