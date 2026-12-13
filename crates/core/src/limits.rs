@@ -52,13 +52,10 @@ pub(crate) fn wrap_candidates(n: usize) -> Result<(), CoreError> {
     check(n, MAX_WRAP_CANDIDATES_PER_EDGE, "wrap candidates")
 }
 
-/// Size preflight only. A10 defines final-chunk handling.
-#[cfg(test)]
 pub(crate) fn chunk_bytes(n: usize) -> Result<(), CoreError> {
     check(n, CHUNK_BYTES, "chunk bytes")
 }
 
-#[cfg(test)]
 pub(crate) fn item_bytes(n: u64) -> Result<(), CoreError> {
     if n > MAX_ITEM_BYTES {
         return Err(CoreError::LimitExceeded { what: "item bytes" });

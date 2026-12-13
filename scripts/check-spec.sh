@@ -25,6 +25,7 @@ labels=(
   "gotthard/v1/history-wrap"
   "gotthard/v1/item"
   "gotthard/v1/item-chunk"
+  "gotthard/v1/item-chunk-key"
   "gotthard/v1/account-archive"
   "gotthard/v1/roster"
   "gotthard/v1/pairing-code"

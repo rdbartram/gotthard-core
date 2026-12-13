@@ -112,7 +112,7 @@ fn unpad(mut padded: Zeroizing<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>, CoreError
     Ok(padded)
 }
 
-fn derive_item_key(
+pub(crate) fn derive_item_key(
     key: &HistoryKey,
     header: &ItemHeader,
     crypto: &impl OpenMlsCrypto,

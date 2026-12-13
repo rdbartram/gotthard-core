@@ -4,6 +4,10 @@ pub const STATE: &str = "gotthard/v1/state";
 pub const HISTORY: &str = "gotthard/v1/history";
 pub const HISTORY_WRAP: &str = "gotthard/v1/history-wrap";
 pub const ITEM: &str = "gotthard/v1/item";
+/// Chunked item root key (D-024, spec/06).
+pub const ITEM_CHUNK: &str = "gotthard/v1/item-chunk";
+/// Per-object chunk key (D-024, spec/06).
+pub const ITEM_CHUNK_KEY: &str = "gotthard/v1/item-chunk-key";
 pub const ACCOUNT_ARCHIVE: &str = "gotthard/v1/account-archive";
 pub const ROSTER: &str = "gotthard/v1/roster";
 pub const PAIRING_CODE: &str = "gotthard/v1/pairing-code";
@@ -22,6 +26,8 @@ pub const ALL: &[&str] = &[
     HISTORY,
     HISTORY_WRAP,
     ITEM,
+    ITEM_CHUNK,
+    ITEM_CHUNK_KEY,
     ACCOUNT_ARCHIVE,
     ROSTER,
     PAIRING_CODE,

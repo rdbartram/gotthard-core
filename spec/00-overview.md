@@ -155,8 +155,9 @@ Every implemented label is a constant in `crates/core/src/labels.rs`. This regis
 | `gotthard/v1/state` | Platform key-wrapping context for [sealed device state](07-state-store.md) |
 | `gotthard/v1/history` | MLS exporter label for history keys |
 | `gotthard/v1/history-wrap` | Wrapping a history key under the next epoch's |
-| `gotthard/v1/item` | Item keys |
-| `gotthard/v1/item-chunk` | Per-object chunk key (D-024, reserved for phase 2) |
+| `gotthard/v1/item` | Single-shot item keys |
+| `gotthard/v1/item-chunk` | Chunked item root key (D-024) |
+| `gotthard/v1/item-chunk-key` | Per-object chunk key (D-024) |
 | `gotthard/v1/account-archive` | Archive entries in the account group |
 | `gotthard/v1/roster` | Roster signatures |
 | `gotthard/v1/pairing-code` | Device pairing codes |
@@ -167,7 +168,7 @@ Every implemented label is a constant in `crates/core/src/labels.rs`. This regis
 | `gotthard/v1/index-manifest` | Manifest signatures (search index) |
 | `gotthard/v1/item-sig` | Author signatures on items |
 
-G0 (2026-12-12, see spec/README.md, G0 decisions 4) adopted two labels, `gotthard/v1/index-manifest` (manifest signatures, 04 Q4.2) and `gotthard/v1/item-sig` (author signatures on items, 01 Q1.7), bringing the G0 registry to 12 labels. The local state store adds `gotthard/v1/state`. D-024 proposes the additional item-chunk label for review.
+G0 (2026-12-12, see spec/README.md, G0 decisions 4) adopted two labels, `gotthard/v1/index-manifest` (manifest signatures, 04 Q4.2) and `gotthard/v1/item-sig` (author signatures on items, 01 Q1.7), bringing the G0 registry to 12 labels. The local state store adds `gotthard/v1/state`. D-024 adds the two chunked-sealing labels (`gotthard/v1/item-chunk` for the chunk root and `gotthard/v1/item-chunk-key` for the per-object chunk key) for review.
 
 A signature label for wraps, if one is needed, is still open and is decided in Task 10. The recovery seal of 02 Q2.1(A) reuses `recovery-bind`.
 

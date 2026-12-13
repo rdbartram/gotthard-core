@@ -143,7 +143,8 @@ struct {
 } SealedItem;
 ```
 
-- **Key derivation:** `K_item = HKDF-Expand(H(epoch), tls(ItemKeyInfo), Nk)` (`Nk = 16`). `ItemKeyInfo` puts the length-prefixed label before `ItemHeader` (which begins with `uint16 version_tag = PROTOCOL_VERSION`, matching overview §5).
+- **Key derivation:** `K_item = HKDF-Expand(H(epoch), tls(ItemKeyInfo), Nk)` (`Nk = 16`). `ItemKeyInfo` puts the length-prefixed label before `ItemHeader` (which begins with `uint16 version_tag = PROTOCOL_VERSION`, matching overview §5). `K_item` is used exclusively as a single-shot AEAD key and is never reused as an HKDF PRK for chunked sealing ([06](06-chunked-sealing.md)).
+- **Single-shot vs chunked exclusivity:** a given item revision `(space, epoch, item, item_version, content_type)` is sealed either as a single-shot item (this section) or as a chunked object ([06](06-chunked-sealing.md)), never both. Single-shot `open_item` refuses a chunked object presented as single-shot, and chunked readers refuse a single-shot item presented as chunked.
 - **AEAD:** `ct = AEAD(K_item, nonce, padded_plaintext, tls(ItemHeader))`, where `nonce` is 12 random bytes from the provider RNG and the associated data is `tls(ItemHeader)`.
 - **Version and suite checks:** `open_item` checks `header.version_tag` (`UnsupportedVersion`) and `header.suite` (`UnsupportedSuite`) before looking up `H(epoch)` or deriving any key. At this same stage it compares the header space and item ID with the requested values. Either mismatch returns `ItemOpenFailed`.
 - **Single-shot size cap:** single-shot `seal_item` accepts plaintext of at most `983_039` bytes. This leaves one delimiter byte in the 960 KiB bucket and room for the header, nonce, length and tag under the 1 MiB wire limit. Larger inputs return `LimitExceeded { what: "item" }` and require chunked sealing (A10).

@@ -41,7 +41,7 @@ fn versions_other_than_one_rejected() {
 fn labels_are_unique_and_prefixed() {
     let set: std::collections::HashSet<_> = labels::ALL.iter().collect();
     assert_eq!(set.len(), labels::ALL.len());
-    assert_eq!(labels::ALL.len(), 13);
+    assert_eq!(labels::ALL.len(), 15);
     assert!(labels::ALL.iter().all(|l| l.starts_with("gotthard/v1/")));
 }
 

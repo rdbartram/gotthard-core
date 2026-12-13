@@ -1,7 +1,8 @@
 //! Deterministic delivery faults. Writes always go to the honest store.
 //! Reads apply matching faults in order, leaving the original log intact.
-use crate::{item_blob_key, DeliveryServer, HonestServer};
+use crate::{chunked_blob_key, item_blob_key, DeliveryServer, HonestServer};
 use gotthard_core::{
+    chunked::{ChunkDescriptor, DESCRIPTOR_WIRE_LEN},
     decode_exact,
     history::WrappedHistoryKey,
     item::{ContentType, SealedItem},
@@ -297,6 +298,42 @@ impl DeliveryServer for MaliciousServer {
                 }
             }
             blob = sealed.tls_serialize_detached().ok()?;
+        } else if key.starts_with(b"chunked/") && !self.attacks.is_empty() {
+            let desc_len = DESCRIPTOR_WIRE_LEN as usize;
+            let Some((head, tail)) = blob.split_at_checked(desc_len) else {
+                return Some(blob);
+            };
+            let Ok(mut desc) = decode_exact::<ChunkDescriptor>(head) else {
+                return Some(blob);
+            };
+            let mut body = tail.to_vec();
+            for attack in &self.attacks {
+                match *attack {
+                    Attack::RelabelItem { item, to_space } if desc.header.item == item => {
+                        desc.header.space = to_space;
+                    }
+                    Attack::RewriteItemEpoch { item, epoch } if desc.header.item == item => {
+                        desc.header.epoch = epoch;
+                    }
+                    Attack::SwapItem { item, with } if desc.header.item == item => {
+                        if let Some(other) = self
+                            .inner
+                            .get_blob(&chunked_blob_key(desc.header.space, with))
+                        {
+                            if let Some((o_head, o_tail)) = other.split_at_checked(desc_len) {
+                                if let Ok(o_desc) = decode_exact::<ChunkDescriptor>(o_head) {
+                                    desc = o_desc;
+                                    body = o_tail.to_vec();
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut rebuilt = desc.tls_serialize_detached().ok()?;
+            rebuilt.extend_from_slice(&body);
+            blob = rebuilt;
         }
         Some(blob)
     }

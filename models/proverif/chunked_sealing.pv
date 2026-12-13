@@ -1,29 +1,32 @@
-(* Construction 06, spec/06-chunked-sealing.md, D-024.
+(* Construction 06, spec/06-chunked-sealing.md, D-024 (with m1–m4 rulings).
    c is the attacker's store and network. Every descriptor and ciphertext is
    public and every read (including framing and EOF) is attacker supplied.
    A nested pair is a sequence of records; eof is its exact end.
 
    Bound: one, two or three chunks. The store schedules writes and reads for
    any number of objects at revisions 0 and 1, including repeated writes;
-   the test deliberately reuses the object ID across revisions and one item key
-   across ALL objects and revisions. This exercises the header binding even if
-   the parent KDF does not separate revisions. Real writers mint new object IDs.
-   Prefixes are fresh names. Tuples model canonical encoding; plaintext names
-   stand for chunk contents after successful local size/padding checks.
-   Ideal AEAD checks key, full nonce and full AAD. No compromise, byte parsing,
-   rollback protection or authorship signature is modelled. *)
+   the model derives chunk_root from H(epoch) with label_item_chunk and the
+   spec/01 ItemKeyInfo fields, and chunk_key from chunk_root with
+   label_item_chunk_key, version_tag and object_id. It deliberately reuses the
+   object ID across revisions under one shared H(epoch). Real writers mint new
+   object IDs. Prefixes are fresh names. Tuples model canonical encoding;
+   plaintext names stand for chunk contents after successful local size/padding
+   checks. Ideal AEAD checks key, full nonce and full AAD. No compromise, byte
+   parsing, rollback protection or authorship signature is modelled. *)
 
 free c: channel.
 type key.
-const version_tag, suite, label_item_chunk, eof: bitstring.
+const version_tag, suite, label_item_chunk, label_item_chunk_key, content_type, eof: bitstring.
 
 fun hkdf(key, bitstring): key.
 fun seal(key, bitstring, bitstring, bitstring): bitstring.
 reduc forall k: key, nonce: bitstring, aad: bitstring, m: bitstring;
   open_chunk(k, nonce, aad, seal(k, nonce, aad, m)) = m.
 
-letfun chunk_key(ik: key, obj: bitstring) =
-  hkdf(ik, (label_item_chunk, version_tag, obj)).
+letfun chunk_root(h_epoch: key, space: bitstring, epoch: nat, item: bitstring, rev: nat, ct: bitstring) =
+  hkdf(h_epoch, (label_item_chunk, version_tag, suite, space, epoch, item, rev, ct)).
+letfun chunk_key(root: key, obj: bitstring) =
+  hkdf(root, (label_item_chunk_key, version_tag, obj)).
 letfun header(space: bitstring, epoch: nat, item: bitstring, rev: nat, obj: bitstring, n: nat) =
   (version_tag, suite, space, epoch, item, rev, obj, n).
 letfun nonce(p: bitstring, i: nat, n: nat) =
@@ -49,18 +52,20 @@ query h: bitstring, p: bitstring, a: bitstring, f: bitstring; event(ObjectAccept
 query h: bitstring, p: bitstring, a: bitstring, b: bitstring, f: bitstring; event(ObjectAccepted(h,p,(a,(b,eof)),f)). (* sanity *)
 query h: bitstring, p: bitstring, a: bitstring, b: bitstring, d: bitstring, f: bitstring; event(ObjectAccepted(h,p,(a,(b,(d,eof))),f)). (* sanity *)
 query h: bitstring, p: bitstring, m: bitstring; event(ChunkAccepted(h,p,1,false,m)). (* sanity *)
+query h: bitstring, p: bitstring, i: nat, m: bitstring; event(ChunkAccepted(h,p,i,true,m)). (* sanity *)
 
 letfun pack(n: nat, a: bitstring, b: bitstring, d: bitstring) =
   if n = 1 then (a,eof) else if n = 2 then (a,(b,eof)) else (a,(b,(d,eof))).
 
-let Writer(ik: key, space: bitstring, epoch: nat, item: bitstring, rev: nat, obj: bitstring) =
+let Writer(h_epoch: key, space: bitstring, epoch: nat, item: bitstring, rev: nat, ct: bitstring, obj: bitstring) =
   in(c, n: nat);
   if 1 <= n && n <= 3 then
   new p: bitstring;
   new first_chunk: bitstring;
   new second_chunk: bitstring;
   new third_chunk: bitstring;
-  let k = chunk_key(ik,obj) in
+  let root = chunk_root(h_epoch,space,epoch,item,rev,ct) in
+  let k = chunk_key(root,obj) in
   let h = header(space,epoch,item,rev,obj,n) in
   let contents = pack(n,first_chunk,second_chunk,third_chunk) in
   let frames = pack(n,seal(k,nonce(p,0,n),h,first_chunk),
@@ -102,22 +107,23 @@ let FullRead(k: key, h: bitstring, p: bitstring, n: nat) =
     )
   ).
 
-let Reader(ik: key, space: bitstring, epoch: nat, item: bitstring, rev: nat, obj: bitstring) =
+let Reader(h_epoch: key, space: bitstring, epoch: nat, item: bitstring, rev: nat, ct: bitstring, obj: bitstring) =
   in(c, (h: bitstring, p: bitstring));
   let (=version_tag, =suite, =space, =epoch, =item, =rev, =obj, n: nat) = h in
   if 1 <= n && n <= 3 then
-  let k = chunk_key(ik,obj) in
+  let root = chunk_root(h_epoch,space,epoch,item,rev,ct) in
+  let k = chunk_key(root,obj) in
   (RangeRead(k,h,p,n) | FullRead(k,h,p,n)).
 
-let Object(ik: key, space: bitstring, item: bitstring) =
+let Object(h_epoch: key, space: bitstring, item: bitstring, ct: bitstring) =
   new obj: bitstring;
   out(c,obj);
-  ( (! in(c, rev: nat); if rev <= 1 then Writer(ik,space,0,item,rev,obj))
-  | (! in(c, target: nat); if target <= 1 then Reader(ik,space,0,item,target,obj)) ).
+  ( (! in(c, rev: nat); if rev <= 1 then Writer(h_epoch,space,0,item,rev,ct,obj))
+  | (! in(c, target: nat); if target <= 1 then Reader(h_epoch,space,0,item,target,ct,obj)) ).
 
 process
-  new item_key: key;
+  new h_epoch: key;
   new space: bitstring;
   new item: bitstring;
   out(c,(space,item));
-  ! Object(item_key,space,item)
+  ! Object(h_epoch,space,item,content_type)

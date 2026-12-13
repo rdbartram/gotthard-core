@@ -2,6 +2,7 @@
 use crate::DeliveryServer;
 use gotthard_core::{
     account::{seal_key_package, Account, AccountEvent, PairingOffer},
+    chunked::{open_object, seal_object, TrustedItemRef},
     decode_exact,
     device::Device,
     generate_recovery_key,
@@ -59,6 +60,11 @@ pub fn recovery_seal_blob_key(account: AccountId) -> Vec<u8> {
 /// Blob key for a sealed item: `item/<space id>/<item id>`.
 pub fn item_blob_key(space: SpaceId, item: ItemId) -> Vec<u8> {
     format!("item/{}/{}", hex(&space.0), hex(&item.0)).into_bytes()
+}
+
+/// Blob key for a chunked sealed object: `chunked/<space id>/<item id>`.
+pub fn chunked_blob_key(space: SpaceId, item: ItemId) -> Vec<u8> {
+    format!("chunked/{}/{}", hex(&space.0), hex(&item.0)).into_bytes()
 }
 
 /// Blob key for a member device's account archive entry: `archive/<account id>/<space id>/<epoch>`.
@@ -574,6 +580,58 @@ impl TestClient {
         }
         let sp = self.spaces.get(&space).ok_or(CoreError::ItemOpenFailed)?;
         open_item(&sealed, space, item, sp.history(), self.p.crypto()).map(|pt| pt.to_vec())
+    }
+
+    /// Seal `pt` as a chunked object under the space's current history key and store it at `chunked/<space>/<item>`.
+    pub fn post_chunked_item(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        space: SpaceId,
+        ct: ContentType,
+        pt: &[u8],
+    ) -> Result<TrustedItemRef, CoreError> {
+        let sp = self.spaces.get(&space).ok_or(CoreError::NotInRoster)?;
+        let key = sp.current_history_key().ok_or(CoreError::ItemOpenFailed)?;
+        let item = ItemId::random(self.p.rand())?;
+        let mut wire = Vec::new();
+        let desc = seal_object(key, item, 1, ct, pt.len() as u64, pt, &mut wire, &self.p)?;
+        s.put_blob(chunked_blob_key(space, item), wire);
+        Ok(desc.trusted_ref(ct))
+    }
+
+    /// Fetch `chunked/<space>/<item>`, unwrap earlier history keys if needed, and open the chunked object.
+    pub fn read_chunked_item(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        expected: &TrustedItemRef,
+    ) -> Result<Vec<u8>, CoreError> {
+        let raw = s
+            .get_blob(&chunked_blob_key(expected.space, expected.item))
+            .ok_or(CoreError::ItemOpenFailed)?;
+        let need_unwrap = {
+            let sp = self
+                .spaces
+                .get(&expected.space)
+                .ok_or(CoreError::ItemOpenFailed)?;
+            sp.history().get(expected.space, expected.epoch).is_none()
+                && expected.epoch < sp.epoch()
+        };
+        if need_unwrap {
+            let wraps = load_wraps(s, expected.space)?;
+            let sp = self
+                .spaces
+                .get_mut(&expected.space)
+                .ok_or(CoreError::ItemOpenFailed)?;
+            let start_epoch = sp.epoch();
+            unwrap_space_history(sp, &wraps, start_epoch, expected.epoch, self.p.crypto())?;
+        }
+        let sp = self
+            .spaces
+            .get(&expected.space)
+            .ok_or(CoreError::ItemOpenFailed)?;
+        let mut out = Vec::new();
+        open_object(expected, &raw[..], &mut out, sp.history(), self.p.crypto())?;
+        Ok(out)
     }
 
     /// Sync `other`'s effective roster devices into `id` (adding new devices and removing dropped ones).
