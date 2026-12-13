@@ -18,6 +18,8 @@ use pairing::{welcome_hash, Confirmation};
 pub struct Account {
     group: MlsGroup,
     signer: Arc<SignatureKeyPair>,
+    own_device: DeviceId,
+    used_requests: BTreeSet<[u8; 32]>,
     id: SpaceId,
     roster: RosterView,
 }
@@ -163,6 +165,8 @@ impl Account {
                 id,
                 roster,
                 signer: device.shared_signer(),
+                own_device: device.id,
+                used_requests: BTreeSet::new(),
             },
             first,
         ))
@@ -186,7 +190,9 @@ impl Account {
     }
 
     /// Only the locally generated offer may be used here. Never accept an
-    /// offer supplied by the delivery server.
+    /// offer supplied by the delivery server. Successful approval consumes the
+    /// request ID on this account, including copies of the serialized offer.
+    /// A pairing mismatch leaves an unused request available for retry.
     pub fn approve_device(
         &mut self,
         p: &impl OpenMlsProvider,
@@ -194,7 +200,9 @@ impl Account {
         sealed_kp: &[u8],
         now: u64,
     ) -> Result<DeviceApproval, CoreError> {
-        if offer.account != self.roster.tip().roster.account {
+        if offer.account != self.roster.tip().roster.account
+            || self.used_requests.contains(&offer.request_id)
+        {
             return Err(CoreError::PairingCodeMismatch);
         }
         let new_kp = offer
@@ -203,7 +211,9 @@ impl Account {
         let mut candidate = self.roster.clone();
         let mut next = candidate.effective(now).clone();
         let own = self.group.own_leaf().ok_or(CoreError::NotInRoster)?;
-        if own.signature_key().as_slice() != self.signer.public() {
+        if own.signature_key().as_slice() != self.signer.public()
+            || identity_of(own.credential())? != (next.account, self.own_device)
+        {
             return Err(CoreError::NotInRoster);
         }
         check_members(self.group.members(), &next)?;
@@ -253,11 +263,19 @@ impl Account {
         })();
         match result {
             Ok(approval) => {
+                self.used_requests.insert(offer.request_id);
                 self.roster = candidate;
                 Ok(approval)
             }
             Err(error) => {
-                self.group.clear_pending_commit(p.storage()).map_err(mls)?;
+                if self.group.clear_pending_commit(p.storage()).is_err() {
+                    // Preserve the original error and keep provider details out of logs.
+                    use std::io::Write;
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "account approval: pending commit cleanup failed"
+                    );
+                }
                 Err(error)
             }
         }
@@ -324,6 +342,8 @@ impl Account {
             id,
             roster,
             signer: device.shared_signer(),
+            own_device: device.id,
+            used_requests: BTreeSet::new(),
         })
     }
 

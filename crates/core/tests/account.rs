@@ -684,3 +684,65 @@ fn confirmation_transcript_and_group_id_are_checked_independently() {
         ))
     ));
 }
+
+#[test]
+fn successful_pairing_consumes_offer_even_after_serialization() {
+    let mut server = HonestServer::default();
+    let (mut a, _) = TestClient::first_device(&mut server, T);
+    let p = Provider::new().unwrap();
+    let b = Device::generate(&p, a.device.account).unwrap();
+    let c = Device::generate(&p, a.device.account).unwrap();
+    let offer = a.account.start_pairing(&a.p).unwrap();
+    let copy = PairingOffer::from_bytes(&offer.to_bytes()).unwrap();
+    let first = seal_key_package(&p, &offer, &b.key_package(&p).unwrap()).unwrap();
+    a.account.approve_device(&a.p, &offer, &first, T).unwrap();
+    let epoch = a.account.epoch();
+    let before = a.account.roster().effective(T).clone();
+    let another = c.key_package(&p).unwrap();
+    let second = seal_key_package(&p, &copy, &another).unwrap();
+    for used in [&offer, &copy] {
+        assert!(matches!(
+            a.account.approve_device(&a.p, used, &second, T + 1),
+            Err(CoreError::PairingCodeMismatch)
+        ));
+        assert_eq!(a.account.epoch(), epoch);
+        assert_eq!(a.account.roster().effective(T + 1), &before);
+    }
+    let fresh = a.account.start_pairing(&a.p).unwrap();
+    let sealed = seal_key_package(&p, &fresh, &another).unwrap();
+    a.account
+        .approve_device(&a.p, &fresh, &sealed, T + 2)
+        .unwrap();
+}
+
+#[test]
+fn pairing_mismatch_leaves_offer_available_for_retry() {
+    let mut server = HonestServer::default();
+    let (mut a, _) = TestClient::first_device(&mut server, T);
+    let p = Provider::new().unwrap();
+    let b = Device::generate(&p, a.device.account).unwrap();
+    let offer = a.account.start_pairing(&a.p).unwrap();
+    let sealed = seal_key_package(&p, &offer, &b.key_package(&p).unwrap()).unwrap();
+    let mut damaged = sealed.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        a.account.approve_device(&a.p, &offer, &damaged, T),
+        Err(CoreError::PairingCodeMismatch)
+    ));
+    a.account
+        .approve_device(&a.p, &offer, &sealed, T + 1)
+        .unwrap();
+    assert!(a.account.roster().contains_key(b.public_key(), T + 1));
+}
+
+#[test]
+fn joining_client_uses_delivery_cursor_independent_of_epoch() {
+    let mut server = HonestServer::default();
+    let (mut a, _) = TestClient::first_device(&mut server, T);
+    // Earlier queue traffic makes delivery sequence numbers differ from MLS epochs.
+    server.post(a.account.id().0, vec![0]);
+    let mut b = a.add_own_device(&mut server, T + 1);
+    assert!(b.sync(&mut server, T + 1).unwrap().is_empty());
+    let _c = a.add_own_device(&mut server, T + 2);
+    assert_eq!(b.sync(&mut server, T + 2).unwrap(), ["DeviceAdded"]);
+}
