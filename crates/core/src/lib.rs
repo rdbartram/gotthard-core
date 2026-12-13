@@ -5,8 +5,10 @@ pub mod device;
 pub mod error;
 pub mod ids;
 pub mod labels;
+pub mod policy;
 pub mod recovery_code;
 pub mod roster;
+pub mod space;
 pub mod suite;
 pub mod wire;
 

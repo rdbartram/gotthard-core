@@ -50,8 +50,8 @@ fn encode(value: &impl tls_codec::Serialize) -> Result<Vec<u8>, CoreError> {
 
 // RUSTSEC-2026-0331: ML-KEM-768 plus X25519. OpenMLS exposes a leaf's
 // encryption key as an opaque TLS vector, without a public byte accessor.
-const HYBRID_LEN: usize = 1184 + 32;
-fn check_leaf(leaf: &LeafNode) -> Result<(), CoreError> {
+pub(crate) const HYBRID_LEN: usize = 1184 + 32;
+pub(crate) fn check_leaf(leaf: &LeafNode) -> Result<(), CoreError> {
     let key = decode_exact::<VLBytes>(&encode(leaf.encryption_key())?)?;
     if key.as_slice().len() != HYBRID_LEN {
         return Err(CoreError::Codec);
@@ -59,7 +59,7 @@ fn check_leaf(leaf: &LeafNode) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn check_package(kp: &KeyPackage) -> Result<(), CoreError> {
+pub(crate) fn check_package(kp: &KeyPackage) -> Result<(), CoreError> {
     check_suite(kp.ciphersuite())?;
     if kp.hpke_init_key().as_slice().len() != HYBRID_LEN {
         return Err(CoreError::Codec);
