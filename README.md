@@ -22,6 +22,21 @@ Early work in progress. Maintenance model: **single operator, reviewed by Ryan p
 
 - `crates/core`: `gotthard-core`, the library.
 - `crates/testkit`: `gotthard-testkit`, test harness (not published).
+- `fuzz`: `gotthard-fuzz`, libFuzzer targets (unpublished, outside the workspace; see [fuzz/README.md](fuzz/README.md)).
+
+## CI and branch protection
+
+During bulk development, hosted CI (`.github/workflows/ci.yml`) is manual-only (`workflow_dispatch`). Run `bash scripts/ci-local.sh` before every merge (set `CI_FUZZ=1` to include the 60 s per-target fuzz smoke pass).
+
+When hosted CI is switched back on (re-enabling the commented-out `push`, `pull_request`, and daily `schedule` triggers in `.github/workflows/ci.yml`), mark these seven jobs as required status checks on `main`:
+
+- `Format and clippy` (`fmt-clippy`)
+- `Test` (`test`)
+- `Cargo deny` (`deny`)
+- `Dependency cooldown` (`cooldown`)
+- `Spec checks` (`spec`)
+- `ProVerif models` (`proverif`)
+- `Fuzz smoke` (`fuzz-smoke`)
 
 ## Contributing and security
 
