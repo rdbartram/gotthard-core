@@ -18,7 +18,7 @@ except ImportError:
 
 AGENT = "gotthard-core-cooldown (github.com/rdbartram/gotthard-core)"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
-CACHE = Path("target/cooldown")
+CACHE = Path(os.getenv("CARGO_TARGET_DIR") or "target") / "cooldown"
 
 
 def approvals(today):
