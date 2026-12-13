@@ -38,6 +38,19 @@ impl Device {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_device(
+        account: AccountId,
+        id: DeviceId,
+        signer: SignatureKeyPair,
+    ) -> Self {
+        Self {
+            account,
+            id,
+            signer: Arc::new(signer),
+        }
+    }
+
     pub fn public_key(&self) -> &[u8] {
         self.signer.public()
     }

@@ -1,0 +1,15 @@
+{
+  "deterministic": true,
+  "cases": {
+    "current_epoch": {
+      "epoch": "0000000000000001",
+      "expect": "ok",
+      "sent_at": "000000006553f11e",
+      "wire": "474842310000000000000001000000006553f11e"
+    },
+    "wrong_epoch": {
+      "expect": "ignored",
+      "wire": "474842310000000000000000000000006553f11f"
+    }
+  }
+}

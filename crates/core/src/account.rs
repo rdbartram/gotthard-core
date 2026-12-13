@@ -150,6 +150,26 @@ impl Account {
         tenant: Option<(RecoverySigner, Vec<u8>)>,
         now: TimeSample,
     ) -> Result<(Self, SignedRoster), CoreError> {
+        Self::create_with_lifetime(
+            p,
+            device,
+            recovery_public,
+            recovery_seal_key,
+            tenant,
+            now,
+            Lifetime::default(),
+        )
+    }
+
+    fn create_with_lifetime(
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        recovery_public: Vec<u8>,
+        recovery_seal_key: Vec<u8>,
+        tenant: Option<(RecoverySigner, Vec<u8>)>,
+        now: TimeSample,
+        lifetime: Lifetime,
+    ) -> Result<(Self, SignedRoster), CoreError> {
         let mut recovery_signers = vec![RecoverySigner {
             kind: RecoverySignerKind::UserRecovery,
             signature_key: recovery_public,
@@ -181,6 +201,7 @@ impl Account {
             .ciphersuite(GOTTHARD_SUITE)
             .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
             .use_ratchet_tree_extension(true)
+            .lifetime(lifetime)
             .build();
         let group = MlsGroup::new_with_group_id(
             p,
@@ -1050,3 +1071,7 @@ fn check_commit(
     }
     Ok(events)
 }
+
+#[cfg(test)]
+#[path = "../tests/kat_support/account_capture.rs"]
+mod account_capture;

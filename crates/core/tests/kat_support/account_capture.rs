@@ -1,0 +1,59 @@
+use super::*;
+use crate::kat_support::{
+    identity::{Identity, RECOVERY_PUBLIC},
+    provider::SeededProvider,
+    unhex, Vectors,
+};
+use tls_codec::Serialize;
+
+#[path = "state.rs"]
+mod state;
+
+fn cases(v: &mut Vectors) {
+    let p = SeededProvider::new("state_account");
+    let account = AccountId(p.draw());
+    let id = Identity::new();
+    let device = Device::fixture_device(account, DeviceId(p.draw()), id.signer);
+    let t = 1_700_000_000;
+    let now = TimeSample {
+        wall_secs: t,
+        mono_secs: 1,
+        boot_id: p.draw(),
+    };
+    // The lifetime contributes to the MLS tree hash and hence the epoch authenticator.
+    let (live, _) = Account::create_with_lifetime(
+        &p,
+        &device,
+        unhex(RECOVERY_PUBLIC),
+        id.code.seal_keypair(account, p.crypto()).unwrap().public,
+        None,
+        now,
+        Lifetime::init(t, t + 86400),
+    )
+    .unwrap();
+    let offer = live.start_pairing(&p).unwrap();
+    let capture = live.snapshot(b"opaque MLS storage".to_vec()).unwrap();
+    v.bytes("first_save", "device", &device.id.0);
+    v.bytes(
+        "first_save",
+        "plaintext",
+        &capture.sections.tls_serialize_detached().unwrap(),
+    );
+    let restored = state::envelope(v, device.id, &capture);
+    let account = Account::from_restored(&p, &device, live.id(), restored).unwrap();
+    let again = account.snapshot(b"opaque MLS storage".to_vec()).unwrap();
+    assert!(again.sections == capture.sections);
+    account.cancel_pairing(&offer).unwrap();
+}
+
+#[test]
+fn state_store_capture() {
+    Vectors::verify("state_store", cases);
+}
+
+#[cfg(feature = "kat-gen")]
+#[test]
+#[ignore = "explicitly replaces the reviewed state vector"]
+fn generate_state_store() {
+    Vectors::write("state_store", cases);
+}
