@@ -3,6 +3,7 @@ use crate::{
     check_suite, decode_exact,
     device::{identity_of, Device},
     events::{NoopSink, SecurityEvent, SecurityEventSink},
+    history::{wrap, HistoryChain, HistoryKey, WrappedHistoryKey},
     policy::{admit, check_add, check_cover, check_member, listed, RosterDirectory},
     roster::RosterView,
     AccountId,
@@ -76,6 +77,7 @@ impl SpaceRule {
 pub struct SpaceCommit {
     pub commit: Vec<u8>,
     pub welcome: Option<Vec<u8>>,
+    pub history_wrap: Option<WrappedHistoryKey>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -91,12 +93,14 @@ pub struct Space {
     group: MlsGroup,
     id: SpaceId,
     rule: SpaceRule,
+    history: HistoryChain,
+    pending_history_key: Option<HistoryKey>,
 }
 
 fn mls<E>(_: E) -> CoreError {
     CoreError::Mls("space group operation failed".into())
 }
-fn encode(msg: &MlsMessageOut) -> Result<Vec<u8>, CoreError> {
+fn encode(msg: &impl Serialize) -> Result<Vec<u8>, CoreError> {
     msg.tls_serialize_detached().map_err(|_| CoreError::Codec)
 }
 
@@ -123,7 +127,16 @@ impl Space {
             device.credential_with_key(),
         )
         .map_err(mls)?;
-        Ok(Self { group, id, rule })
+        let h0 = HistoryKey::current(&group, id, p.crypto())?;
+        let mut history = HistoryChain::new();
+        history.insert(h0);
+        Ok(Self {
+            group,
+            id,
+            rule,
+            history,
+            pending_history_key: None,
+        })
     }
 
     pub fn id(&self) -> SpaceId {
@@ -137,6 +150,26 @@ impl Space {
     }
     pub fn rule(&self) -> SpaceRule {
         self.rule
+    }
+    pub fn history(&self) -> &HistoryChain {
+        &self.history
+    }
+    pub fn history_mut(&mut self) -> &mut HistoryChain {
+        &mut self.history
+    }
+    pub fn current_history_key(&self) -> Option<&HistoryKey> {
+        self.history.get(self.id, self.epoch())
+    }
+    pub fn export_group_info(
+        &self,
+        p: &impl OpenMlsProvider,
+        device: &Device,
+    ) -> Result<Vec<u8>, CoreError> {
+        let info = self
+            .group
+            .export_group_info(p.crypto(), device.signer(), true)
+            .map_err(mls)?;
+        encode(&info)
     }
 
     pub fn join(
@@ -176,7 +209,16 @@ impl Space {
             check_cover(account, &ids, dir, now)?;
         }
         let group = staged.into_group(p).map_err(mls)?;
-        Ok(Self { group, id, rule })
+        let h = HistoryKey::current(&group, id, p.crypto())?;
+        let mut history = HistoryChain::new();
+        history.insert(h);
+        Ok(Self {
+            group,
+            id,
+            rule,
+            history,
+            pending_history_key: None,
+        })
     }
 
     pub fn add_person(
@@ -348,6 +390,14 @@ impl Space {
         {
             return Err(CoreError::NotInRoster);
         }
+        let h_prev = match self.current_history_key() {
+            Some(k) => k.clone(),
+            None => HistoryKey::current(&self.group, self.id, p.crypto())?,
+        };
+        let mut existing_accounts = BTreeSet::new();
+        for m in self.group.members() {
+            existing_accounts.insert(identity_of(&m.credential)?.0);
+        }
         let mut builder = self
             .group
             .commit_builder()
@@ -366,25 +416,63 @@ impl Space {
             .map_err(mls)?
             .stage_commit(p)
             .map_err(mls)?;
-        let result = encode(bundle.commit()).and_then(|commit| {
-            Ok(SpaceCommit {
-                commit,
-                welcome: bundle.to_welcome_msg().as_ref().map(encode).transpose()?,
-            })
-        });
-        if result.is_err() {
-            self.clear_pending_commit(p)?
+        let result = (|| {
+            let staged = self.group.pending_commit().ok_or_else(|| mls(()))?;
+            let next_epoch = staged.group_context().epoch().as_u64();
+            let h_next = HistoryKey::from_staged(staged, self.id, next_epoch, p.crypto())?;
+            let mut adds_new_person = false;
+            for q in staged.add_proposals() {
+                let owner = identity_of(q.add_proposal().key_package().leaf_node().credential())?.0;
+                if !existing_accounts.contains(&owner) {
+                    adds_new_person = true;
+                    break;
+                }
+            }
+            let staged_rule = SpaceRule::read(staged.group_context().extensions())?;
+            let deny_join = adds_new_person
+                && (self.rule.history_for_new_people == HistoryAccess::Deny
+                    || staged_rule.history_for_new_people == HistoryAccess::Deny);
+            let history_wrap = if deny_join {
+                None
+            } else {
+                Some(wrap(&h_prev, &h_next, p)?)
+            };
+            let commit = encode(bundle.commit())?;
+            let welcome = bundle.to_welcome_msg().as_ref().map(encode).transpose()?;
+            Ok((
+                SpaceCommit {
+                    commit,
+                    welcome,
+                    history_wrap,
+                },
+                h_next,
+            ))
+        })();
+        match result {
+            Ok((space_commit, h_next)) => {
+                self.pending_history_key = Some(h_next);
+                Ok(space_commit)
+            }
+            Err(err) => {
+                self.clear_pending_commit(p)?;
+                Err(err)
+            }
         }
-        result
     }
 
     pub fn merge_pending_commit(&mut self, p: &impl OpenMlsProvider) -> Result<(), CoreError> {
         self.group.merge_pending_commit(p).map_err(mls)?;
         self.rule = SpaceRule::read(self.group.extensions())?;
+        let key = match self.pending_history_key.take() {
+            Some(k) => k,
+            None => HistoryKey::current(&self.group, self.id, p.crypto())?,
+        };
+        self.history.insert(key);
         Ok(())
     }
 
     pub fn clear_pending_commit(&mut self, p: &impl OpenMlsProvider) -> Result<(), CoreError> {
+        self.pending_history_key = None;
         self.group.clear_pending_commit(p.storage()).map_err(mls)
     }
 
@@ -472,9 +560,24 @@ impl Space {
                 } else {
                     Vec::new()
                 };
+                let next_key = if commit.self_removed() {
+                    None
+                } else {
+                    let next_epoch = commit.group_context().epoch().as_u64();
+                    Some(HistoryKey::from_staged(
+                        &commit,
+                        self.id,
+                        next_epoch,
+                        p.crypto(),
+                    )?)
+                };
                 trial.merge_staged_commit(p, *commit).map_err(mls)?;
                 self.group = trial;
                 self.rule = rule;
+                self.pending_history_key = None;
+                if let Some(key) = next_key {
+                    self.history.insert(key);
+                }
                 for event in removals {
                     sink.emit(event)
                 }

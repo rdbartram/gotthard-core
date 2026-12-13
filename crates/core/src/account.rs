@@ -2,6 +2,10 @@
 use crate::{
     check_suite, decode_exact,
     device::{identity_of, Device},
+    history::{
+        open_archive_with_key, seal_archive_with_key, wrap, ArchiveEntry, HistoryChain, HistoryKey,
+        WrappedHistoryKey,
+    },
     roster::{
         DeviceRoster, RecoverySigner, RecoverySignerKind, RosterChange, RosterEntry, RosterView,
         SignedRoster, SignerKind,
@@ -22,6 +26,7 @@ pub struct Account {
     used_requests: BTreeSet<[u8; 32]>,
     id: SpaceId,
     roster: RosterView,
+    history: HistoryChain,
 }
 
 pub struct DeviceApproval {
@@ -29,6 +34,7 @@ pub struct DeviceApproval {
     pub welcome: Vec<u8>,
     pub confirmation: Vec<u8>,
     pub roster: SignedRoster,
+    pub history_wrap: WrappedHistoryKey,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -159,6 +165,9 @@ impl Account {
             device.credential_with_key(),
         )
         .map_err(mls)?;
+        let h0 = HistoryKey::current(&group, id, p.crypto())?;
+        let mut history = HistoryChain::new();
+        history.insert(h0);
         Ok((
             Self {
                 group,
@@ -167,6 +176,7 @@ impl Account {
                 signer: device.shared_signer(),
                 own_device: device.id,
                 used_requests: BTreeSet::new(),
+                history,
             },
             first,
         ))
@@ -182,6 +192,53 @@ impl Account {
 
     pub fn roster(&mut self) -> &mut RosterView {
         &mut self.roster
+    }
+
+    pub fn history(&self) -> &HistoryChain {
+        &self.history
+    }
+
+    pub fn history_mut(&mut self) -> &mut HistoryChain {
+        &mut self.history
+    }
+
+    pub fn current_history_key(&self) -> Option<&HistoryKey> {
+        self.history.get(self.id, self.epoch())
+    }
+
+    /// Seal a space `HistoryKey` and its `GroupInfo` into an account archive entry
+    /// under this account group's current history key (`H_acct(a)`).
+    pub fn seal_archive(
+        &self,
+        p: &impl OpenMlsProvider,
+        key: &HistoryKey,
+        group_info: &[u8],
+    ) -> Result<ArchiveEntry, CoreError> {
+        let account_epoch = self.epoch();
+        let account_key =
+            self.history
+                .get(self.id, account_epoch)
+                .ok_or(CoreError::HistoryGap {
+                    epoch: account_epoch,
+                })?;
+        let account_id = self.roster.tip().roster.account;
+        seal_archive_with_key(p, account_id, account_key, key, group_info)
+    }
+
+    /// Open an account archive entry using the account's history key for `e.account_epoch`.
+    pub fn open_archive(
+        &self,
+        e: &ArchiveEntry,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<(HistoryKey, Vec<u8>), CoreError> {
+        let account_key =
+            self.history
+                .get(self.id, e.account_epoch)
+                .ok_or(CoreError::HistoryGap {
+                    epoch: e.account_epoch,
+                })?;
+        let account_id = self.roster.tip().roster.account;
+        open_archive_with_key(crypto, account_id, account_key, e)
     }
 
     /// Retain this locally and show its bytes to the new device in person.
@@ -237,12 +294,20 @@ impl Account {
             return Err(deny(AdmissionReason::PendingDevice));
         }
         let tip = roster.hash(p.crypto())?;
+        let h_prev = match self.current_history_key() {
+            Some(k) => k.clone(),
+            None => HistoryKey::current(&self.group, self.id, p.crypto())?,
+        };
         // Finish every fallible encoding and sealing step before merging.
         let result = (|| {
             let (commit, welcome, _) = self
                 .group
                 .add_members(p, self.signer.as_ref(), &[new_kp])
                 .map_err(mls)?;
+            let staged = self.group.pending_commit().ok_or_else(|| mls(()))?;
+            let next_epoch = staged.group_context().epoch().as_u64();
+            let h_next = HistoryKey::from_staged(staged, self.id, next_epoch, p.crypto())?;
+            let history_wrap = wrap(&h_prev, &h_next, p)?;
             let commit = encode(&commit)?;
             let welcome = encode(&welcome)?;
             let confirmation = offer.confirm(
@@ -254,17 +319,22 @@ impl Account {
                 },
             )?;
             self.group.merge_pending_commit(p).map_err(mls)?;
-            Ok(DeviceApproval {
-                commit,
-                welcome,
-                roster,
-                confirmation,
-            })
+            Ok((
+                DeviceApproval {
+                    commit,
+                    welcome,
+                    roster,
+                    confirmation,
+                    history_wrap,
+                },
+                h_next,
+            ))
         })();
         match result {
-            Ok(approval) => {
+            Ok((approval, h_next)) => {
                 self.used_requests.insert(offer.request_id);
                 self.roster = candidate;
+                self.history.insert(h_next);
                 Ok(approval)
             }
             Err(error) => {
@@ -337,6 +407,9 @@ impl Account {
             return Err(CoreError::NotInRoster);
         }
         let group = staged.into_group(p).map_err(mls)?;
+        let h = HistoryKey::current(&group, id, p.crypto())?;
+        let mut history = HistoryChain::new();
+        history.insert(h);
         Ok(Self {
             group,
             id,
@@ -344,6 +417,7 @@ impl Account {
             signer: device.shared_signer(),
             own_device: device.id,
             used_requests: BTreeSet::new(),
+            history,
         })
     }
 
@@ -371,7 +445,21 @@ impl Account {
             return Ok(Vec::new());
         };
         let event = check_commit(&self.group, &commit, roster, &member)?;
+        let next_key = if commit.self_removed() {
+            None
+        } else {
+            let next_epoch = commit.group_context().epoch().as_u64();
+            Some(HistoryKey::from_staged(
+                &commit,
+                self.id,
+                next_epoch,
+                p.crypto(),
+            )?)
+        };
         self.group.merge_staged_commit(p, *commit).map_err(mls)?;
+        if let Some(key) = next_key {
+            self.history.insert(key);
+        }
         Ok(event)
     }
 }
