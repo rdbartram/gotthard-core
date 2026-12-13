@@ -36,6 +36,7 @@ impl PairingOffer {
     /// Decode an offer received in person. The checksum detects transcription
     /// errors and provides no authentication of the offer's source.
     pub fn from_printable(input: &str) -> Result<Self, CoreError> {
+        crate::limits::wire(input.len())?;
         let bytes = input.split_whitespace().flat_map(str::bytes);
         let raw = crockford::decode::<RAW_LEN>(b"GP1", bytes).ok_or(CoreError::Codec)?;
         let (body, given) = raw.split_at_checked(BODY_LEN).ok_or(CoreError::Codec)?;

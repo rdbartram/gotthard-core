@@ -1,7 +1,9 @@
 //! Signed roster chain and device-local delay state (spec 02).
+mod decode;
 use crate::clock::{ElapsedClock, Observation};
 pub use crate::clock::{TimeSample, REBOOT_CREDIT_CAP_SECS};
 use crate::events::{NoopSink, SecurityEvent, SecurityEventSink, VecSink};
+use crate::limits;
 use crate::{check_version, labels, AccountId, CoreError, DeviceId, PROTOCOL_VERSION};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::{
@@ -9,7 +11,7 @@ use openmls_traits::{
     signatures::Signer,
     types::{HashType, SignatureScheme},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tls_codec::{Serialize, TlsDeserialize, TlsSerialize, TlsSize};
 
 pub const RECOVERY_DELAY_SECS: u64 = 259_200;
@@ -29,21 +31,21 @@ pub enum SignerKind {
     Recovery = 2,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsSize)]
 pub struct RecoverySigner {
     pub kind: RecoverySignerKind,
     pub signature_key: Vec<u8>,
     pub threshold: u8,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsSize)]
 pub struct RosterEntry {
     pub device: DeviceId,
     pub signature_key: Vec<u8>,
     pub added_at: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsSize)]
 pub struct DeviceRoster {
     pub version_tag: u16,
     pub account: AccountId,
@@ -55,7 +57,7 @@ pub struct DeviceRoster {
     pub tenant_seal_key: Option<Vec<u8>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsSize)]
 pub struct SignedRoster {
     pub roster: DeviceRoster,
     pub signer_kind: SignerKind,
@@ -75,7 +77,29 @@ fn domain() -> Result<Vec<u8>, CoreError> {
     Ok(bytes)
 }
 
+const SEAL_LEN: usize = crate::account::HYBRID_LEN;
+
 impl DeviceRoster {
+    fn check_sizes(&self) -> Result<(), CoreError> {
+        limits::devices(self.devices.len())?;
+        limits::check(
+            self.recovery_signers.len(),
+            crate::MAX_RECOVERY_SIGNERS,
+            "recovery signers",
+        )?;
+        for d in &self.devices {
+            limits::check(d.signature_key.len(), 32, "device key")?;
+        }
+        for r in &self.recovery_signers {
+            limits::check(r.signature_key.len(), 32, "recovery key")?;
+        }
+        limits::check(self.recovery_seal_key.len(), SEAL_LEN, "recovery seal key")?;
+        if let Some(key) = &self.tenant_seal_key {
+            limits::check(key.len(), SEAL_LEN, "tenant seal key")?;
+        }
+        Ok(())
+    }
+
     /// Sign the TBS and the claimed role and public key. Membership is
     /// checked against the previous version by the receiving view.
     pub fn sign(
@@ -83,6 +107,7 @@ impl DeviceRoster {
         signer: &SignatureKeyPair,
         signer_kind: SignerKind,
     ) -> Result<SignedRoster, CoreError> {
+        self.check_sizes()?;
         if signer.signature_scheme() != SignatureScheme::ED25519 {
             return Err(CoreError::UnsupportedSuite);
         }
@@ -123,8 +148,6 @@ impl DeviceRoster {
                 RecoverySignerKind::TenantRecovery => tenants += 1,
             }
         }
-        // ML-KEM-768 public key plus X25519 in the pinned hybrid suite.
-        const SEAL_LEN: usize = 1184 + 32;
         if users != 1
             || tenants > 1
             || self.recovery_seal_key.len() != SEAL_LEN
@@ -141,6 +164,12 @@ impl DeviceRoster {
 }
 
 impl SignedRoster {
+    fn check_sizes(&self) -> Result<(), CoreError> {
+        self.roster.check_sizes()?;
+        limits::check(self.signer_key.len(), 32, "signer key")?;
+        limits::check(self.signature.len(), 64, "signature")
+    }
+
     fn input(&self) -> Result<Vec<u8>, CoreError> {
         let mut bytes = domain()?;
         append(&mut bytes, &self.roster)?;
@@ -150,6 +179,7 @@ impl SignedRoster {
     }
     /// Domain-separated hash of the entire signed encoding, including the signature.
     pub fn hash(&self, crypto: &impl OpenMlsCrypto) -> Result<[u8; 32], CoreError> {
+        self.check_sizes()?;
         let mut bytes = domain()?;
         append(&mut bytes, self)?;
         crypto
@@ -164,6 +194,7 @@ impl SignedRoster {
         authority: &DeviceRoster,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<(), CoreError> {
+        self.check_sizes()?;
         self.roster.validate()?;
         let permitted = match self.signer_kind {
             SignerKind::Device => authority.has_key(&self.signer_key),
@@ -236,10 +267,21 @@ pub struct RosterView {
     clock: Option<ElapsedClock>,
     pending: Option<Pending>,
     // Conflicting roster hashes already reported or just cancelled (S0a A7).
-    quiet_forks: BTreeSet<[u8; 32]>,
+    quiet_forks: VecDeque<[u8; 32]>,
 }
 
 impl RosterView {
+    fn remember_fork(&mut self, hash: [u8; 32]) -> bool {
+        if self.quiet_forks.contains(&hash) {
+            return false;
+        }
+        if self.quiet_forks.len() == crate::MAX_FORK_EVENTS_RETAINED {
+            self.quiet_forks.pop_front();
+        }
+        self.quiet_forks.push_back(hash);
+        true
+    }
+
     /// The caller authenticates the genesis anchor out of band (Q2.10).
     /// With no clock argument, first observation is the first timed operation.
     pub fn genesis(first: SignedRoster, crypto: &impl OpenMlsCrypto) -> Result<Self, CoreError> {
@@ -259,7 +301,7 @@ impl RosterView {
             starts: BTreeMap::new(),
             clock: None,
             pending: None,
-            quiet_forks: BTreeSet::new(),
+            quiet_forks: VecDeque::new(),
         })
     }
 
@@ -284,6 +326,8 @@ impl RosterView {
         sink: &mut dyn SecurityEventSink,
     ) -> Result<Self, CoreError> {
         let (first, rest) = chain.split_first().ok_or(CoreError::RosterChainMissing)?;
+        limits::history_walk(rest.len())?;
+        first.check_sizes()?;
         let mut view = Self::genesis(first.clone(), crypto)?;
         view.effective(now);
         // Buffer so a chain that fails later reports nothing.
@@ -294,6 +338,7 @@ impl RosterView {
             &mut NoopSink
         };
         for item in rest {
+            item.check_sizes()?;
             if let RosterChange::PendingRecovery { effective_at } =
                 view.apply_with_events(item.clone(), now, crypto, step)?
             {
@@ -316,6 +361,8 @@ impl RosterView {
         crypto: &impl OpenMlsCrypto,
     ) -> Result<Self, CoreError> {
         let (first, rest) = chain.split_first().ok_or(CoreError::RosterChainMissing)?;
+        limits::history_walk(rest.len())?;
+        first.check_sizes()?;
         let mut view = Self::genesis(first.clone(), crypto)?;
         for next in rest {
             next.verify_child(&view.current, crypto)?;
@@ -470,6 +517,7 @@ impl RosterView {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<RosterChange, CoreError> {
+        next.check_sizes()?;
         if !sink.wants_events() {
             return self.apply_inner(next, now, crypto);
         }
@@ -501,15 +549,15 @@ impl RosterView {
             Ok(RosterChange::RecoveryCancelled) => {
                 // A replay of the proposal just cancelled is expected, not a fork.
                 if let Some((hash, _)) = before.pending {
-                    self.quiet_forks.insert(hash);
+                    self.remember_fork(hash);
                 }
                 sink.emit(SecurityEvent::RecoveryCancelled { account });
             }
             Err(CoreError::RosterFork) if self.authenticated_conflict(&candidate, crypto) => {
-                // Report each distinct conflicting roster once per view.
+                // Report each distinct conflicting roster once per retention window.
                 let fresh = candidate
                     .hash(crypto)
-                    .is_ok_and(|hash| self.quiet_forks.insert(hash));
+                    .is_ok_and(|hash| self.remember_fork(hash));
                 if fresh {
                     sink.emit(SecurityEvent::ForkDetected {
                         account,

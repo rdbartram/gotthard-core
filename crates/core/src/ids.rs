@@ -48,6 +48,7 @@ id_type!(
 impl SpaceId {
     /// Succeeds only for a group id of exactly 32 bytes.
     pub fn from_group_id(g: &GroupId) -> Result<Self, CoreError> {
+        crate::limits::wire(g.as_slice().len())?;
         let arr: [u8; 32] = g.as_slice().try_into().map_err(|_| CoreError::Codec)?;
         Ok(Self(arr))
     }

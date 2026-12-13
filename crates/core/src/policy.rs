@@ -1,4 +1,5 @@
 //! Admission against the receiver's authenticated, locally timed roster views.
+use crate::limits;
 use crate::{
     account::{check_leaf, check_package, HYBRID_LEN},
     device::identity_of,
@@ -139,20 +140,31 @@ fn check_removals(
 }
 
 /// Validate the projected membership before merging. The authenticated sender
-/// is checked separately in Space::process (StagedCommit has no sender).
+/// must already be admitted by Space::process for member commits. Supply
+/// resolved, authenticated roster views and an MLS-authenticated commit.
+/// External path membership is checked here.
 pub fn admit(
     staged: &StagedCommit,
     group: &MlsGroup,
     dir: &mut dyn RosterDirectory,
     now: TimeSample,
 ) -> Result<(), CoreError> {
+    let cap = crate::MAX_GROUP_LEAVES;
+    limits::group_leaves(group.members().take(cap + 1).count())?;
+    limits::group_leaves(staged.remove_proposals().take(cap + 1).count())?;
+    limits::group_leaves(staged.add_proposals().take(cap + 1).count())?;
+    let removed = staged
+        .remove_proposals()
+        .map(|r| r.remove_proposal().removed())
+        .collect();
+    let mut budget = MembershipBudget::retained(group, &removed)?;
     let mut added: BTreeMap<AccountId, BTreeSet<DeviceId>> = BTreeMap::new();
-    let mut removed = BTreeSet::new();
     let mut external = false;
     for q in staged.queued_proposals() {
         match q.proposal() {
             Proposal::Add(add) => {
                 let kp = add.key_package();
+                budget.include(kp.leaf_node().credential())?;
                 let (account, _) = identity_of(kp.leaf_node().credential())?;
                 let view = dir.view(&account).ok_or(AdmissionDenied(UnknownAccount))?;
                 if !added
@@ -163,9 +175,7 @@ pub fn admit(
                     return Err(AdmissionDenied(IncompleteDeviceSet));
                 }
             }
-            Proposal::Remove(r) => {
-                removed.insert(r.removed());
-            }
+            Proposal::Remove(_) => {}
             Proposal::ExternalInit(_) => external = true,
             Proposal::GroupContextExtensions(proposal) => {
                 SpaceRule::read(proposal.extensions())?;
@@ -194,6 +204,7 @@ pub fn admit(
             let view = dir.view(&account).ok_or_else(|| denied.clone())?;
             check(view, account, id, key, now).map_err(|_| denied)?;
             // The external path contributes the new leaf in place of an Add.
+            budget.include(path.credential())?;
             added.entry(account).or_default().insert(id);
         }
     } else if external {
@@ -214,4 +225,84 @@ pub fn admit(
         check_cover(account, &devices, dir, now)?;
     }
     Ok(())
+}
+
+/// Count retained members and new leaves before building the device sets.
+/// A remove/add replacement pays for only the resulting leaf.
+#[derive(Default)]
+pub(crate) struct MembershipBudget {
+    leaves: usize,
+    accounts: BTreeMap<AccountId, usize>,
+}
+
+impl MembershipBudget {
+    pub(crate) fn include(&mut self, credential: &Credential) -> Result<(), CoreError> {
+        limits::group_leaves(self.leaves + 1)?;
+        let (owner, _) = identity_of(credential)?;
+        if !self.accounts.contains_key(&owner) {
+            limits::space_accounts(self.accounts.len() + 1)?;
+        }
+        let count = self.accounts.entry(owner).or_default();
+        limits::devices(*count + 1)?;
+        *count += 1;
+        self.leaves += 1;
+        Ok(())
+    }
+
+    pub(crate) fn retained(
+        group: &MlsGroup,
+        removed: &BTreeSet<LeafNodeIndex>,
+    ) -> Result<Self, CoreError> {
+        let mut budget = Self::default();
+        for member in group.members().filter(|m| !removed.contains(&m.index)) {
+            budget.include(&member.credential)?;
+        }
+        Ok(budget)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projected_counts_include_retained_accounts_and_devices() {
+        let mut budget = MembershipBudget::default();
+        let credential = |account: u32, device: u8| {
+            let mut identity = account.to_be_bytes().to_vec();
+            identity.resize(32, 0);
+            identity.resize(48, device);
+            Credential::from(BasicCredential::new(identity))
+        };
+        let mut single = MembershipBudget::default();
+        for device in 0..32 {
+            single.include(&credential(0, device)).unwrap();
+        }
+        assert!(matches!(
+            single.include(&credential(0, 32)),
+            Err(CoreError::LimitExceeded {
+                what: "account devices"
+            })
+        ));
+        for account in 0..1024 {
+            budget.include(&credential(account, 0)).unwrap();
+        }
+        assert!(matches!(
+            budget.include(&credential(1024, 0)),
+            Err(CoreError::LimitExceeded {
+                what: "space accounts"
+            })
+        ));
+        for account in 0..1024 {
+            for device in 1..4 {
+                budget.include(&credential(account, device)).unwrap();
+            }
+        }
+        assert!(matches!(
+            budget.include(&credential(0, 4)),
+            Err(CoreError::LimitExceeded {
+                what: "group leaves"
+            })
+        ));
+    }
 }

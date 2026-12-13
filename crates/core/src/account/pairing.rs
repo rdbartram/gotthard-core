@@ -47,6 +47,7 @@ pub(super) fn welcome_hash(
     crypto: &impl OpenMlsCrypto,
     welcome: &[u8],
 ) -> Result<[u8; 32], CoreError> {
+    crate::limits::wire(welcome.len())?;
     let mut input = encode(&VLByteSlice(labels::PAIRING_CODE.as_bytes()))?;
     input.extend(PROTOCOL_VERSION.to_be_bytes());
     VLByteSlice(welcome)
@@ -79,6 +80,7 @@ impl PairingOffer {
 
     /// Only accept bytes received directly from the approving device.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CoreError> {
+        crate::limits::wire(bytes.len())?;
         let (account, rest) = bytes.split_at_checked(32).ok_or(CoreError::Codec)?;
         let (request, secret) = rest.split_at_checked(32).ok_or(CoreError::Codec)?;
         Ok(Self {
@@ -120,6 +122,9 @@ impl PairingOffer {
         direction: Direction,
         data: &[u8],
     ) -> Result<Vec<u8>, CoreError> {
+        crate::limits::wire(data.len().saturating_add(
+            GOTTHARD_SUITE.aead_nonce_length() + GOTTHARD_SUITE.aead_algorithm().tag_size(),
+        ))?;
         let mut nonce = p
             .rand()
             .random_vec(GOTTHARD_SUITE.aead_nonce_length())
@@ -144,6 +149,7 @@ impl PairingOffer {
         direction: Direction,
         data: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        crate::limits::wire(data.len())?;
         let (nonce, ciphertext) = data
             .split_at_checked(GOTTHARD_SUITE.aead_nonce_length())
             .ok_or(CoreError::PairingCodeMismatch)?;
@@ -168,7 +174,7 @@ impl PairingOffer {
         sealed: &[u8],
     ) -> Result<KeyPackage, CoreError> {
         let bytes = self.open(p, Direction::Package, sealed)?;
-        let kp = decode_exact::<KeyPackageIn>(&bytes)?
+        let kp = crate::wire::key_package(&bytes)?
             .validate(p.crypto(), ProtocolVersion::Mls10)
             .map_err(|_| CoreError::PairingCodeMismatch)?;
         check_package(&kp)?;

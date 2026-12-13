@@ -91,6 +91,24 @@ The construction briefs list four components: the exporter, HKDF-Expand, AEAD an
 | `RECOVERY_DELAY_SECS` | `259_200` (72 h) | A recovery-signed roster update becomes effective this long after **this device first saw** it (constructions 2 and 3) |
 | `NEW_DEVICE_COOL_OFF_SECS` | `86_400` (24 h) | For this long after a device is added, the person's other devices are notified and bulk export *from* the new device needs a passkey step-up (design §5.3; a client and service limit, not a cryptographic guarantee) |
 
+### Limits
+
+Limits are inclusive. Reject excess input with `LimitExceeded` before allocating from a declared length or growing a collection. Check the outer wire size before decoding. For encrypted MLS fields, check the decrypted counts as soon as OpenMLS exposes them, before accepting the group or merging a commit.
+
+| Constant | Value | Scope |
+|---|---:|---|
+| `MAX_DEVICES_PER_ACCOUNT` | 32 | Devices per roster or account, and outstanding approvals on an approving account. Approval or cancellation releases a slot. |
+| `MAX_RECOVERY_SIGNERS` | 8 | Encoded signer entries. The stricter signer roles and thresholds in spec/02 still apply. |
+| `MAX_SPACE_ACCOUNTS` | 1,024 | Distinct accounts in a space roster or rule set. |
+| `MAX_GROUP_LEAVES` | 4,096 | MLS leaves in a Welcome, commit or external join, including the joining leaf. |
+| `MAX_HISTORY_WALK` | 4,096 | Edges per history open or roster replay or verification call. A genesis plus 4,096 successors fits one batch. Each roster message is bounded separately. Authenticated lifetime roster history stays append-only without a lifetime cap. |
+| `MAX_WRAP_CANDIDATES_PER_EDGE` | 16 | Wrap candidates fetched for one epoch transition. |
+| `CHUNK_BYTES` | 65,536 | Fixed chunk size (D-024, A10). |
+| `MAX_ITEM_BYTES` | 4,294,967,296 | 4 GiB, or 65,536 chunks (Task 11 and A10). |
+| `MAX_WIRE_MESSAGE_BYTES` | 1,048,576 | Bytes in one encoded message, blob or printable input, including separators. |
+| `MAX_FORK_EVENTS_RETAINED` | 64 | Distinct conflicting or cancelled hashes retained per roster view. Evict the oldest first. |
+| `MAX_SEEN_BOOTS` | 64 | Recent boot IDs including the current boot (spec/02). Evict the oldest first. |
+
 ### Compensating control for RUSTSEC-2026-0331
 
 The pinned `libcrux-kem` 0.0.9 panics when it decodes a short hybrid public key (D-023 review log). Key packages and leaf nodes come from other members through the server, so a malicious server could crash clients with them. Until the provider is upgraded:
@@ -167,8 +185,11 @@ A signature label for wraps, if one is needed, is still open and is decided in T
 | `DeviceKeyChanged { account, device }` | A known device ID enters the effective roster with a different signature key. It is treated as a new device, with a fresh cool-off. |
 | `RecoveryCompleted { account }` | A pending recovery-signed roster becomes effective. |
 | `DeviceInCoolOff { account, device, until }` | A newly added device is in its `NEW_DEVICE_COOL_OFF_SECS` cool-off. |
+| `DevicesRemoved { space, account, devices, by }` | A space commit removes devices. Report one event per affected account after merge, with sorted device IDs and the committing device ID. |
 | `FreshnessWarning { group, last_commit_at }` | A group has seen no commit or heartbeat for too long (A3; not yet emitted). |
 | `PairingFailed { account }` | A pairing attempt fails (not yet emitted). |
+
+The wall times `effective_at` and `until` are earliest bounds. Consult the local roster view for actual maturity under [Two clocks](02-device-group.md#two-clocks).
 
 Rules:
 
@@ -177,7 +198,7 @@ Rules:
 - A pending event fires when the pending proposal changes in that call (compared by hash), so an exact replay does not repeat it, and a new proposal staged right after an earlier one matures is still reported.
 - A pending version that matures is reported by whichever call notices it: `apply_with_events` or `effective_with_events`. Apps that only poll must call `effective_with_events`.
 - `from_chain_with_events` and `from_history_with_events` report events only if the whole chain is accepted. `from_history_with_events` reports every device of the joined chain as added and in cool-off from the join.
-- A view reports each distinct conflicting roster (by hash) at most once, and never reports a replay of the proposal it has just cancelled.
+- A view suppresses repeat fork alerts and replays of cancelled proposals while their hashes remain in the FIFO window. Replays do not refresh a slot. Eviction can cause another alert, without changing fork rejection.
 - Events are informational. Every decision stays in the verifying code; an app that drops events loses alerts, not security checks.
 
 ## Open questions
