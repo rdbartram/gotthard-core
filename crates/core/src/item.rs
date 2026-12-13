@@ -14,6 +14,8 @@ use zeroize::{Zeroize, Zeroizing};
 /// Larger payloads use chunked sealing (A10).
 pub use crate::MAX_SINGLE_ITEM_BYTES;
 
+pub use crate::chunked::{ItemFormat, TrustedItemRef};
+
 const FIXED_BUCKETS: [usize; 5] = [256, 1_024, 4_096, 16_384, 65_536];
 const STEP_BUCKET: usize = 65_536;
 const ITEM_KEY_LEN: usize = 16;
@@ -50,6 +52,20 @@ pub struct SealedItem {
     pub header: ItemHeader,
     pub nonce: [u8; NONCE_LEN],
     pub ct: Vec<u8>,
+}
+
+impl SealedItem {
+    /// Construct a single-shot [`TrustedItemRef`] from this sealed item's header.
+    pub fn trusted_ref(&self) -> TrustedItemRef {
+        TrustedItemRef {
+            space: self.header.space,
+            epoch: self.header.epoch,
+            item: self.header.item,
+            item_version: self.header.item_version,
+            content_type: self.header.content_type,
+            format: ItemFormat::SingleShot,
+        }
+    }
 }
 
 #[derive(TlsSerialize, TlsSize)]
@@ -112,7 +128,7 @@ fn unpad(mut padded: Zeroizing<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>, CoreError
     Ok(padded)
 }
 
-fn derive_item_key(
+pub(crate) fn derive_item_key(
     key: &HistoryKey,
     header: &ItemHeader,
     crypto: &impl OpenMlsCrypto,
@@ -141,7 +157,12 @@ fn derive_item_key(
 }
 
 /// Seal a single-shot item under `key` (`H(epoch)`) with authenticated A4 bucket padding.
-/// Callers must use a new item version for each revision of an item.
+///
+/// Key derivation (`gotthard/v1/item`) is cryptographically separated from chunked sealing
+/// (`gotthard/v1/item-chunk` / `gotthard/v1/item-chunk-key`). Callers must use a new item
+/// version for each revision; the publication layer (S1 item store) owns ensuring at most
+/// one format and object is published per revision and binding [`ItemFormat::SingleShot`]
+/// in the publisher-signed [`TrustedItemRef`].
 pub fn seal_item(
     key: &HistoryKey,
     item: ItemId,
@@ -254,6 +275,38 @@ pub fn open_item_version(
         return Err(CoreError::ItemOpenFailed);
     }
     open_item(s, expected_space, expected_item, chain, crypto)
+}
+
+/// Open a single-shot sealed item against a publisher-signed [`TrustedItemRef`].
+///
+/// Refuses the item before key lookup if `expected.format` is not [`ItemFormat::SingleShot`],
+/// or if protocol version, suite, space, epoch, item ID, revision, or content type disagrees
+/// with `expected`.
+///
+/// The sealing primitives provide cryptographic domain separation (`gotthard/v1/item` vs
+/// `gotthard/v1/item-chunk` / `gotthard/v1/item-chunk-key`); the publication layer (S1 item
+/// store) owns the "one object per revision" invariant.
+pub fn open_item_with_ref(
+    s: &SealedItem,
+    expected: &TrustedItemRef,
+    chain: &HistoryChain,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    if expected.format != ItemFormat::SingleShot {
+        return Err(CoreError::ItemOpenFailed);
+    }
+    check_version(s.header.version_tag)?;
+    let suite = Ciphersuite::try_from(s.header.suite).map_err(|_| CoreError::UnsupportedSuite)?;
+    check_suite(suite)?;
+    if s.header.space != expected.space
+        || s.header.epoch != expected.epoch
+        || s.header.item != expected.item
+        || s.header.item_version != expected.item_version
+        || s.header.content_type != expected.content_type
+    {
+        return Err(CoreError::ItemOpenFailed);
+    }
+    open_item(s, expected.space, expected.item, chain, crypto)
 }
 
 #[cfg(test)]
