@@ -1,7 +1,12 @@
 //! Device-local sealed state. Persist atomically before committing the counter (spec/07).
 use crate::{
-    check_version, events::NoopSink, roster::RosterView, CoreError, DeviceId, SecurityEvent,
-    SecurityEventSink, GOTTHARD_SUITE, PROTOCOL_VERSION,
+    check_version,
+    events::NoopSink,
+    limits,
+    roster::RosterView,
+    wire::{bounded_length, decode_error},
+    CoreError, DeviceId, SecurityEvent, SecurityEventSink, GOTTHARD_SUITE, MAX_DEVICES_PER_ACCOUNT,
+    MAX_SNAPSHOT_BYTES, PROTOCOL_VERSION,
 };
 use openmls::prelude::{OpenMlsCrypto, OpenMlsProvider, OpenMlsRand};
 use openmls_libcrux_crypto::Provider;
@@ -10,18 +15,12 @@ use tls_codec::{Deserialize, Serialize, Size, TlsDeserialize, TlsSerialize, TlsS
 use zeroize::Zeroize;
 pub use zeroize::Zeroizing;
 
-// TODO(A1): move to limits.rs
-pub(crate) const MAX_BYTES: usize = 1_048_576;
-pub(crate) const MAX_DEVICES: usize = 32;
-pub(crate) const MAX_HISTORY: usize = 4096;
-pub(crate) const MAX_FORKS: usize = 64;
-pub(crate) const MAX_SIGNERS: usize = 8;
 const HEADER_LEN: usize = 2 + 2 + 16 + 8;
 const DEK_LEN: usize = 16;
 
 pub const MLS_STORAGE: u16 = 1;
 pub const ROSTER_VIEW: u16 = 2;
-pub const USED_REQUESTS: u16 = 3;
+pub const PENDING_REQUESTS: u16 = 3;
 
 /// One trusted device namespace. Wrap authenticated DEKs with a non-exportable
 /// platform key dedicated to [crate::labels::STATE]. Serialize writers and
@@ -52,7 +51,7 @@ pub struct SealedState<'a> {
 impl<'a> SealedState<'a> {
     /// Parse for persistence bookkeeping only. The header is untrusted until open.
     pub fn from_bytes(mut bytes: &'a [u8], expected_device: DeviceId) -> Result<Self, CoreError> {
-        bound(bytes.len(), MAX_BYTES)?;
+        bound(bytes.len(), MAX_SNAPSHOT_BYTES)?;
         let header: Header = read(&mut bytes)?;
         check_version(header.version_tag)?;
         if header.suite != u16::from(GOTTHARD_SUITE) {
@@ -61,9 +60,9 @@ impl<'a> SealedState<'a> {
         if header.device != expected_device {
             return Err(CoreError::NotInRoster);
         }
-        let wrapped_dek = vector(&mut bytes, MAX_BYTES)?;
+        let wrapped_dek = vector(&mut bytes, MAX_SNAPSHOT_BYTES)?;
         let nonce = read(&mut bytes)?;
-        let ct = vector(&mut bytes, MAX_BYTES)?;
+        let ct = vector(&mut bytes, MAX_SNAPSHOT_BYTES)?;
         if !bytes.is_empty()
             || wrapped_dek.is_empty()
             || ct.len() < GOTTHARD_SUITE.aead_algorithm().tag_size()
@@ -84,26 +83,21 @@ impl<'a> SealedState<'a> {
 }
 
 pub(crate) fn bound(n: usize, max: usize) -> Result<(), CoreError> {
-    if n > max {
-        Err(CoreError::Codec)
-    } else {
-        Ok(())
-    }
+    limits::check(n, max, "device state")
 }
 pub(crate) fn read<T: Deserialize>(bytes: &mut &[u8]) -> Result<T, CoreError> {
-    T::tls_deserialize(bytes).map_err(|_| CoreError::Codec)
+    T::tls_deserialize(bytes).map_err(decode_error)
 }
 pub(crate) fn put(out: &mut Vec<u8>, value: &impl Serialize) -> Result<(), CoreError> {
     bound(
         out.len().saturating_add(value.tls_serialized_len()),
-        MAX_BYTES,
+        MAX_SNAPSHOT_BYTES,
     )?;
     value.tls_serialize(out).map_err(|_| CoreError::Codec)?;
     Ok(())
 }
 pub(crate) fn vector<'a>(input: &mut &'a [u8], max: usize) -> Result<&'a [u8], CoreError> {
-    let (len, _) = tls_codec::vlen::read_length(input).map_err(|_| CoreError::Codec)?;
-    bound(len, max)?;
+    let len = bounded_length(input, max).map_err(decode_error)?;
     let (body, rest) = input.split_at_checked(len).ok_or(CoreError::Codec)?;
     *input = rest;
     Ok(body)
@@ -122,27 +116,36 @@ impl Drop for DeviceSnapshot {
 }
 
 pub struct RestoredState {
+    pub(crate) device: DeviceId,
     pub mls: Zeroizing<Vec<u8>>,
     pub roster: RosterView,
-    pub used_requests: BTreeSet<[u8; 32]>,
+    pub(crate) pending_requests: BTreeSet<[u8; 32]>,
+}
+
+impl RestoredState {
+    /// Only outstanding IDs can authorize a retry. Keep this set read-only
+    /// until the account consumes the authenticated state.
+    pub fn pending_requests(&self) -> &BTreeSet<[u8; 32]> {
+        &self.pending_requests
+    }
 }
 
 impl DeviceSnapshot {
     pub fn new(
         mls: Vec<u8>,
         view: &RosterView,
-        used: &BTreeSet<[u8; 32]>,
+        pending: &BTreeSet<[u8; 32]>,
     ) -> Result<Self, CoreError> {
         let mut mls = Zeroizing::new(mls);
-        bound(mls.len(), MAX_BYTES)?;
-        bound(used.len(), MAX_DEVICES)?;
+        bound(mls.len(), MAX_SNAPSHOT_BYTES)?;
+        bound(pending.len(), MAX_DEVICES_PER_ACCOUNT)?;
         let mut result = Self {
             sections: vec![(MLS_STORAGE, std::mem::take(&mut *mls))],
         };
         result.sections.push((ROSTER_VIEW, view.encode_state()?));
-        let ids: Vec<_> = used.iter().copied().collect();
+        let ids: Vec<_> = pending.iter().copied().collect();
         result.sections.push((
-            USED_REQUESTS,
+            PENDING_REQUESTS,
             ids.tls_serialize_detached().map_err(|_| CoreError::Codec)?,
         ));
         Ok(result)
@@ -153,18 +156,40 @@ impl DeviceSnapshot {
             return Err(CoreError::Codec);
         }
         for (_, bytes) in &self.sections {
-            bound(bytes.len(), MAX_BYTES)?;
+            bound(bytes.len(), MAX_SNAPSHOT_BYTES)?;
         }
-        let size = self.sections.tls_serialized_len();
-        bound(size, MAX_BYTES)?;
-        let mut out = Zeroizing::new(Vec::with_capacity(size));
-        put(&mut out, &self.sections)?;
+        let body: usize = self
+            .sections
+            .iter()
+            .map(|(_, bytes)| 2 + tls_codec::VLByteSlice(bytes).tls_serialized_len())
+            .sum();
+        bound(body, MAX_SNAPSHOT_BYTES)?;
+        let prefix = tls_codec::vlen::write_length(&mut std::io::sink(), body)
+            .map_err(|_| CoreError::Codec)?;
+        bound(body + prefix, MAX_SNAPSHOT_BYTES)?;
+        let mut out = Zeroizing::new(Vec::with_capacity(body + prefix));
+        tls_codec::vlen::write_length(&mut *out, body).map_err(|_| CoreError::Codec)?;
+        for (id, bytes) in &self.sections {
+            put(&mut out, id)?;
+            put(&mut out, &tls_codec::VLByteSlice(bytes))?;
+        }
         Ok(out)
     }
 }
 
-fn restore(mut bytes: &[u8], crypto: &impl OpenMlsCrypto) -> Result<RestoredState, CoreError> {
-    let mut body = vector(&mut bytes, MAX_BYTES)?;
+// Borrow the opaque storage while validating, so sealing large records does
+// not require a second owned copy of the MLS database.
+struct Sections<'a> {
+    mls: &'a [u8],
+    roster: RosterView,
+    pending_requests: BTreeSet<[u8; 32]>,
+}
+
+fn restore<'a>(
+    mut bytes: &'a [u8],
+    crypto: &impl OpenMlsCrypto,
+) -> Result<Sections<'a>, CoreError> {
+    let mut body = vector(&mut bytes, MAX_SNAPSHOT_BYTES)?;
     if !bytes.is_empty() {
         return Err(CoreError::Codec);
     }
@@ -172,26 +197,26 @@ fn restore(mut bytes: &[u8], crypto: &impl OpenMlsCrypto) -> Result<RestoredStat
         if read::<u16>(&mut body)? != expected {
             return Err(CoreError::Codec);
         }
-        vector(&mut body, MAX_BYTES)
+        vector(&mut body, MAX_SNAPSHOT_BYTES)
     };
     let mls = section(MLS_STORAGE)?;
     let roster = section(ROSTER_VIEW)?;
-    let mut requests = section(USED_REQUESTS)?;
-    let mut ids = vector(&mut requests, MAX_DEVICES * 32)?;
+    let mut requests = section(PENDING_REQUESTS)?;
+    let mut ids = vector(&mut requests, MAX_DEVICES_PER_ACCOUNT * 32)?;
     if !body.is_empty() || !requests.is_empty() || !ids.len().is_multiple_of(32) {
         return Err(CoreError::Codec);
     }
-    let mut used_requests = BTreeSet::new();
+    let mut pending_requests = BTreeSet::new();
     while !ids.is_empty() {
-        if !used_requests.insert(read(&mut ids)?) {
+        if !pending_requests.insert(read(&mut ids)?) {
             return Err(CoreError::Codec);
         }
     }
     let roster = RosterView::decode_state(roster, crypto)?;
-    Ok(RestoredState {
-        mls: Zeroizing::new(mls.to_vec()),
+    Ok(Sections {
+        mls,
         roster,
-        used_requests,
+        pending_requests,
     })
 }
 
@@ -226,7 +251,7 @@ pub fn seal_state(
     if wrapped.is_empty() {
         return Err(CoreError::Codec);
     }
-    bound(wrapped.len(), MAX_BYTES)?;
+    bound(wrapped.len(), MAX_SNAPSHOT_BYTES)?;
     let mut out = Vec::new();
     put(&mut out, &header)?;
     let ct = p
@@ -239,9 +264,9 @@ pub fn seal_state(
             &out,
         )
         .map_err(failed)?;
-    put(&mut out, &wrapped)?;
+    put(&mut out, &tls_codec::VLByteSlice(&wrapped))?;
     put(&mut out, &nonce)?;
-    put(&mut out, &ct)?;
+    put(&mut out, &tls_codec::VLByteSlice(&ct))?;
     Ok(out)
 }
 
@@ -305,5 +330,10 @@ pub fn open_state_with_events(
     if found != expected {
         commit_sealed(keystore, found)?;
     }
-    Ok(state)
+    Ok(RestoredState {
+        device: expected_device,
+        mls: Zeroizing::new(state.mls.to_vec()),
+        roster: state.roster,
+        pending_requests: state.pending_requests,
+    })
 }

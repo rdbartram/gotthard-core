@@ -19,7 +19,7 @@ pub(crate) fn bounded_length(
     usize::try_from(len).map_err(|_| TlsError::InvalidInput)
 }
 
-fn decode_error(error: TlsError) -> CoreError {
+pub(crate) fn decode_error(error: TlsError) -> CoreError {
     match error {
         TlsError::DecodingError(reason) if reason == OVER_LIMIT => {
             CoreError::LimitExceeded { what: "TLS vector" }

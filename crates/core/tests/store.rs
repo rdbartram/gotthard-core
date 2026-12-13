@@ -242,17 +242,99 @@ fn restored_snapshot_keeps_veto_and_delay_state() {
 }
 
 #[test]
-fn request_ids_survive() {
+fn approved_request_cannot_be_replayed_after_restore() {
+    use gotthard_core::account::Account;
     let (mut a, k) = fixture();
-    let offer = a.account.start_pairing(&a.p).unwrap();
+    let approved = a.account.start_pairing(&a.p).unwrap();
+    let cancelled = a.account.start_pairing(&a.p).unwrap();
+    let pending = a.account.start_pairing(&a.p).unwrap();
+    let before = seal(&a, &k);
+    commit_sealed(&k, 1).unwrap();
     let new = Device::generate(&a.p, a.device.account).unwrap();
-    let kp = new.key_package(&a.p).unwrap();
-    let sealed = seal_key_package(&a.p, &offer, &kp).unwrap();
+    let sealed = seal_key_package(&a.p, &approved, &new.key_package(&a.p).unwrap()).unwrap();
     a.account
-        .approve_device(&a.p, &offer, &sealed, at(1, 1, 1))
+        .approve_device(&a.p, &approved, &sealed, at(1, 1, 1))
         .unwrap();
-    let state = open_state(&seal(&a, &k), &k, a.device.id).unwrap();
-    assert!(!state.used_requests.contains(&offer.request_id));
+    a.account.cancel_pairing(&cancelled).unwrap();
+    let after = seal(&a, &k);
+    commit_sealed(&k, 2).unwrap();
+    assert!(matches!(
+        open_state(&before, &k, a.device.id),
+        Err(CoreError::StateRollback {
+            found: 1,
+            expected: 2
+        })
+    ));
+    let state = open_state(&after, &k, a.device.id).unwrap();
+    assert_eq!(
+        state.pending_requests(),
+        &BTreeSet::from([pending.request_id])
+    );
+    // The fixture keeps the corresponding MLS storage in the provider.
+    let id = a.account.id();
+    drop(a.account);
+    let mut restored = Account::from_restored(&a.p, &a.device, id, state).unwrap();
+    let next = Device::generate(&a.p, a.device.account).unwrap();
+    let kp = next.key_package(&a.p).unwrap();
+    for offer in [&approved, &cancelled] {
+        let sealed = seal_key_package(&a.p, offer, &kp).unwrap();
+        assert!(matches!(
+            restored.approve_device(&a.p, offer, &sealed, at(2, 2, 1)),
+            Err(CoreError::PairingCodeMismatch)
+        ));
+    }
+    let sealed = seal_key_package(&a.p, &pending, &kp).unwrap();
+    restored
+        .approve_device(&a.p, &pending, &sealed, at(2, 2, 1))
+        .unwrap();
+}
+
+#[test]
+fn local_snapshot_can_exceed_network_limit() {
+    let (a, k) = fixture();
+    let mls = vec![7; gotthard_core::MAX_WIRE_MESSAGE_BYTES + 1];
+    let snapshot = a.account.snapshot(mls.clone()).unwrap();
+    let bytes = seal_state(&a.p, &snapshot, &k, a.device.id).unwrap();
+    assert_eq!(
+        open_state(&bytes, &k, a.device.id).unwrap().mls.as_slice(),
+        mls
+    );
+}
+
+#[test]
+fn snapshot_envelope_limit_includes_framing() {
+    use gotthard_core::MAX_SNAPSHOT_BYTES;
+    let (a, k) = fixture();
+    assert_eq!(MAX_SNAPSHOT_BYTES, 67_108_864);
+    let mut bytes = seal(&a, &k);
+    let mut rest = &bytes[28..];
+    let (wrapped, prefix) = tls_codec::vlen::read_length(&mut rest).unwrap();
+    bytes.truncate(28 + prefix + wrapped + 12);
+    let ct_len = MAX_SNAPSHOT_BYTES - bytes.len() - 4;
+    tls_codec::vlen::write_length(&mut bytes, ct_len).unwrap();
+    bytes.resize(MAX_SNAPSHOT_BYTES, 0);
+    SealedState::from_bytes(&bytes, a.device.id).unwrap();
+    bytes.push(0);
+    assert!(matches!(
+        SealedState::from_bytes(&bytes, a.device.id),
+        Err(CoreError::LimitExceeded { .. })
+    ));
+}
+
+#[test]
+fn pending_section_decode_rejects_33_ids() {
+    use tls_codec::Serialize;
+    let (a, k) = fixture();
+    let mut snap = a.account.snapshot(vec![]).unwrap();
+    snap.sections[2].1 = (0..33)
+        .map(|i| [i; 32])
+        .collect::<Vec<[u8; 32]>>()
+        .tls_serialize_detached()
+        .unwrap();
+    assert!(matches!(
+        seal_state(&a.p, &snap, &k, a.device.id),
+        Err(CoreError::LimitExceeded { .. })
+    ));
 }
 
 #[test]
@@ -289,7 +371,7 @@ fn request_window_is_bounded_and_never_silently_truncated() {
     let snap = DeviceSnapshot::new(vec![], a.account.roster(), &ids).unwrap();
     let msg = seal_state(&a.p, &snap, &k, a.device.id).unwrap();
     let decoded = open_state(&msg, &k, a.device.id).unwrap();
-    assert_eq!(decoded.used_requests, ids);
+    assert_eq!(decoded.pending_requests(), &ids);
     ids.insert([32; 32]);
     assert!(DeviceSnapshot::new(vec![], a.account.roster(), &ids).is_err());
 }

@@ -206,6 +206,47 @@ impl Account {
         crate::store::DeviceSnapshot::new(storage, &self.roster, &requests)
     }
 
+    /// Reopen after importing this snapshot's MLS bytes into the provider.
+    /// Use the corresponding device and account group ID from local storage.
+    /// Outstanding offers require their original, locally retained secrets.
+    pub fn from_restored(
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        id: SpaceId,
+        state: crate::store::RestoredState,
+    ) -> Result<Self, CoreError> {
+        if state.device != device.id || state.roster.tip().roster.account != device.account {
+            return Err(CoreError::NotInRoster);
+        }
+        limits::check(
+            state.pending_requests.len(),
+            crate::MAX_DEVICES_PER_ACCOUNT,
+            "pending approvals",
+        )?;
+        let group = MlsGroup::load(p.storage(), &GroupId::from_slice(&id.0))
+            .map_err(mls)?
+            .ok_or_else(|| mls(()))?;
+        check_suite(group.ciphersuite())?;
+        let own = group.own_leaf().ok_or(CoreError::NotInRoster)?;
+        if identity_of(own.credential())? != (device.account, device.id)
+            || own.signature_key().as_slice() != device.public_key()
+        {
+            return Err(CoreError::NotInRoster);
+        }
+        check_members(group.members(), &state.roster.tip().roster)?;
+        let mut history = HistoryChain::new();
+        history.insert(HistoryKey::current(&group, id, p.crypto())?);
+        Ok(Self {
+            group,
+            id,
+            roster: state.roster,
+            signer: device.shared_signer(),
+            own_device: device.id,
+            pending_requests: Mutex::new(state.pending_requests),
+            history,
+        })
+    }
+
     pub fn roster(&mut self) -> &mut RosterView {
         &mut self.roster
     }

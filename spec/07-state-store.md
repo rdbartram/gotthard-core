@@ -2,7 +2,7 @@
 
 ## Purpose
 
-A backup restore, a sync tool or malware with disk access can replace a device's state. An older but genuine snapshot could restore a removed member, forget a veto or reuse an approval. The local store protects one coherent snapshot of the MLS storage, roster and consumed requests. It uses the existing suite and platform key store. No state-store messages travel between peers.
+A backup restore, a sync tool or malware with disk access can replace a device's state. An older but genuine snapshot could restore a removed member, forget a veto or reuse an approval. The local store protects one coherent snapshot of the MLS storage, roster and outstanding pairing requests. It uses the existing suite and platform key store. No state-store messages travel between peers.
 
 ## Platform boundary
 
@@ -12,7 +12,7 @@ Start the counter at zero. Reads must be trustworthy and advances durable, atomi
 
 ## TLS encoding
 
-Use the [spec/00](00-overview.md) encoding. Integers are unsigned and big-endian. `<V>` denotes a TLS variable-length byte vector. The entire sealed record is at most 1,048,576 bytes. Reject excess sizes, malformed lengths, unknown fields or sections, duplicate sections and trailing bytes.
+Use the [spec/00](00-overview.md) encoding. Integers are unsigned and big-endian. `<V>` denotes a TLS variable-length byte vector. The entire sealed record, including header, wrapped key, framing, nonce and authentication tag, is at most `MAX_SNAPSHOT_BYTES` (67,108,864 bytes or 64 MiB). The 1 MiB network limit applies to wire input. Each local section remains subject to its own count limits. Reject excess sizes, malformed lengths, unknown fields or sections, duplicate sections and trailing bytes.
 
 ```text
 Header = uint16 version_tag || uint16 suite || DeviceId[16] || uint64 counter
@@ -29,9 +29,15 @@ All three sections are required in this order.
 |---|---|
 | 1 | Opaque MLS storage bytes supplied by the platform. |
 | 2 | The authenticated roster view described below. |
-| 3 | TLS vector of distinct 32-byte used request IDs, at most 32. |
+| 3 | TLS vector of distinct 32-byte outstanding request IDs, at most `MAX_DEVICES_PER_ACCOUNT` (32). |
 
 OpenMLS 0.9.2 with the libcrux provider uses `openmls_memory_storage` 0.6.0. Its binary serialize and deserialize helpers require the test-utils feature. Its optional persistence module uses a separate file representation. Neither supplies a stable production snapshot contract for this build. The caller owns the versioning, consistent export and import of section 1. The core returns the bytes only on successful open.
+
+### Restoring the account
+
+Section 3 holds exactly the approving device's `pending_requests` set. Approval and cancellation remove the ID. Only outstanding offers can be retried after restore, and the original locally retained offer secret is still required. Enforce the 32-ID limit before building the set and reject duplicates. After committing a successor snapshot, restoring the older set fails the counter check. Never import a pre-merge draft that encoded consumed IDs in this slot.
+
+Import the authenticated section 1 into the provider first. Call `Account::from_restored` with the corresponding account group ID and device. It checks the device binding, suite, local leaf and effective roster membership before installing the pending set. This reloads the current epoch history key. Older history keys require the usual history recovery path.
 
 ### Roster view
 
@@ -47,7 +53,7 @@ Restore consumes no new time sample. Both high-water marks, raw readings, seen b
 
 ## Save and open
 
-1. Quiesce writes. Capture the MLS bytes and the corresponding roster and used IDs together. Read trusted counter `c` and call `seal_state` for `c + 1`. Refuse counter overflow.
+1. Quiesce writes. Capture the MLS bytes and the corresponding roster and outstanding IDs together. Read trusted counter `c` and call `seal_state` for `c + 1`. Refuse counter overflow.
 2. Atomically replace the saved bytes and make them durable, including the directory update where applicable. Keep the previous durable state until replacement succeeds.
 3. Call `commit_sealed` with the successor counter only after persistence. If the outcome is uncertain, reopen the saved bytes before issuing another save. Never publish two different snapshots with the same counter.
 
@@ -65,4 +71,4 @@ Use `open_state_with_events` to receive alerts. The convenience wrapper discards
 
 A platform without a trusted monotonic counter gets tamper detection only. A counter restored with the disk cannot detect a replay. The counter cannot distinguish two genuine records at the same value. Until the advance commits, the previous snapshot remains acceptable. Deletion, denial of service, compromised running code and misuse of platform privileges remain outside this protection.
 
-Bounds apply to one snapshot. If it cannot fit, fail without truncating history or dropping used IDs. Retain the last durable snapshot and surface the failure. The in-memory test key store uses a public fixture key and a volatile counter and must never protect real state.
+Bounds apply to one snapshot. If it cannot fit, fail without truncating history or dropping pending IDs. Retain the last durable snapshot and surface the failure. The in-memory test key store uses a public fixture key and a volatile counter and must never protect real state.
