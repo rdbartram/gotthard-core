@@ -12,6 +12,10 @@ pub trait DeliveryServer {
     fn take_welcomes(&mut self, device: DeviceId) -> Vec<Vec<u8>>;
     fn publish_roster(&mut self, account: AccountId, r: Vec<u8>);
     fn rosters(&mut self, account: AccountId) -> Vec<Vec<u8>>;
+    /// A recipient-aware read lets test servers model selective withholding.
+    fn rosters_for(&mut self, account: AccountId, _recipient: DeviceId) -> Vec<Vec<u8>> {
+        self.rosters(account)
+    }
     fn publish_key_package(&mut self, device: DeviceId, kp: Vec<u8>);
     fn claim_key_package(&mut self, device: DeviceId) -> Option<Vec<u8>>;
     fn all_stored_bytes(&self) -> Vec<Vec<u8>>;
