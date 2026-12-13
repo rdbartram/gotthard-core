@@ -120,7 +120,16 @@ pub(crate) fn stage_welcome(
         .ratchet_tree()
         .ok_or(CoreError::Codec)?
         .ratchet_tree();
-    limits::check(tree.leaves().take(max + 1).count(), max, "Welcome leaves")?;
+    check_ratchet_tree(tree, max, "Welcome leaves")?;
+    processed.into_staged_welcome(p, None).map_err(failed)
+}
+
+pub(crate) fn check_ratchet_tree(
+    tree: &RatchetTreeIn,
+    max: usize,
+    what: &'static str,
+) -> Result<(), CoreError> {
+    limits::check(tree.leaves().take(max + 1).count(), max, what)?;
     // RatchetTreeIn exposes only nonblank nodes. Its TLS vector has one
     // presence byte per slot, including blanks. Bound the total encoding
     // against those same payloads plus at most 2L-1 presence bytes.
@@ -136,9 +145,36 @@ pub(crate) fn stage_welcome(
     )?;
     let mut budget = crate::policy::MembershipBudget::default();
     for leaf in tree.leaves() {
+        // RUSTSEC-2026-0331: check hybrid encryption key length before OpenMLS touches the tree.
+        let encoded = tls_codec::Serialize::tls_serialize_detached(leaf.encryption_key())
+            .map_err(|_| CoreError::Codec)?;
+        let key = decode_exact::<VLBytes>(&encoded)?;
+        if key.as_slice().len() != crate::account::HYBRID_LEN {
+            return Err(CoreError::Codec);
+        }
         budget.include(leaf.credential())?;
     }
-    processed.into_staged_welcome(p, None).map_err(failed)
+    Ok(())
+}
+
+/// Decode and bounds-check an MLS `GroupInfo` message before external commit processing.
+pub(crate) fn decode_group_info(
+    bytes: &[u8],
+    max_leaves: usize,
+) -> Result<openmls::messages::group_info::VerifiableGroupInfo, CoreError> {
+    limits::wire(bytes.len())?;
+    let MlsMessageBodyIn::GroupInfo(gi) = decode_exact::<MlsMessageIn>(bytes)?.extract() else {
+        return Err(CoreError::Codec);
+    };
+    check_suite(gi.ciphersuite())?;
+    crate::SpaceId::from_group_id(gi.group_id())?;
+    let tree = gi
+        .extensions()
+        .ratchet_tree()
+        .ok_or(CoreError::Codec)?
+        .ratchet_tree();
+    check_ratchet_tree(tree, max_leaves, "GroupInfo leaves")?;
+    Ok(gi)
 }
 
 #[cfg(test)]

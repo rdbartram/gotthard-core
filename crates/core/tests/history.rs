@@ -406,8 +406,19 @@ fn unwrap_chain_of_10k_epochs_completes() {
         wraps.push(wrap(&keys[e], &keys[e + 1], &p).unwrap());
     }
 
+    // Walk in paginated chunks of at most MAX_HISTORY_WALK (4096) edges per call.
     let start = Instant::now();
-    let recovered = unwrap_chain(&keys[N], &wraps, 0, p.crypto()).unwrap();
+    let mut recovered = Vec::with_capacity(N + 1);
+    let mut cur = keys[N].clone();
+    recovered.push(cur.clone());
+    while cur.epoch > 0 {
+        let target = cur
+            .epoch
+            .saturating_sub(gotthard_core::MAX_HISTORY_WALK as u64);
+        let chunk = unwrap_chain(&cur, &wraps, target, p.crypto()).unwrap();
+        cur = chunk.last().unwrap().clone();
+        recovered.extend(chunk.into_iter().skip(1));
+    }
     let elapsed = start.elapsed();
 
     assert_eq!(recovered.len(), N + 1);
@@ -421,10 +432,47 @@ fn unwrap_chain_of_10k_epochs_completes() {
     #[cfg(not(debug_assertions))]
     assert!(
         elapsed.as_secs_f64() < 5.0,
-        "10k-epoch unwrap_chain took {:.3}s (limit: 5s)",
+        "10k-epoch paginated unwrap_chain took {:.3}s (limit: 5s)",
         elapsed.as_secs_f64()
     );
     let _ = elapsed;
+}
+
+#[test]
+fn history_walk_over_limit_in_one_call_rejected() {
+    let p = Provider::new().unwrap();
+    let space = SpaceId::random(p.rand()).unwrap();
+    let max = gotthard_core::MAX_HISTORY_WALK;
+
+    // Exactly MAX_HISTORY_WALK edges fits one call; MAX_HISTORY_WALK + 1 is rejected with LimitExceeded.
+    let newest = HistoryKey::from_bytes(space, max as u64 + 1, [0x42; 32]);
+    assert_eq!(
+        unwrap_chain(&newest, &[], 0, p.crypto()).err(),
+        Some(CoreError::LimitExceeded {
+            what: "history edges"
+        })
+    );
+    // At exactly MAX_HISTORY_WALK edges (from max + 1 down to 1), limit passes and reaches HistoryGap.
+    assert_eq!(
+        unwrap_chain(&newest, &[], 1, p.crypto()).err(),
+        Some(CoreError::HistoryGap { epoch: max as u64 })
+    );
+
+    // MAX_WRAP_CANDIDATES_PER_EDGE (16) candidates on one edge is accepted; 17 is rejected with LimitExceeded.
+    let h0 = HistoryKey::from_bytes(space, 0, [0x10; 32]);
+    let h1 = HistoryKey::from_bytes(space, 1, [0x20; 32]);
+    let w = wrap(&h0, &h1, &p).unwrap();
+    let at_cap = vec![w.clone(); gotthard_core::MAX_WRAP_CANDIDATES_PER_EDGE];
+    let ok = unwrap_chain(&h1, &at_cap, 0, p.crypto()).unwrap();
+    assert_eq!(ok.len(), 2);
+
+    let over_cap = vec![w; gotthard_core::MAX_WRAP_CANDIDATES_PER_EDGE + 1];
+    assert_eq!(
+        unwrap_chain(&h1, &over_cap, 0, p.crypto()).err(),
+        Some(CoreError::LimitExceeded {
+            what: "wrap candidates"
+        })
+    );
 }
 
 #[derive(TlsSerialize, TlsSize)]

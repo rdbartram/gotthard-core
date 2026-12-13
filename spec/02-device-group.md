@@ -184,7 +184,42 @@ This construction is provider-only (Q2.3).
    - `info = TLS(label "gotthard/v1/recovery-bind" as opaque<V>, uint16 version = PROTOCOL_VERSION, account_id)` (encoding per [00-overview.md](00-overview.md) §5);
    - `okm = HKDF-Expand(sk, info, 32)` via `OpenMlsCrypto::hkdf_expand`;
    - `(seal_sk, seal_pk) = derive_hpke_keypair(suite HPKE config, okm)` via `OpenMlsCrypto::derive_hpke_keypair`.
-   `seal_pk` is listed in the roster so devices can `hpke_seal` the account group's latest `H_acct` and GroupInfo to it.
+   `seal_pk` is listed in the roster so devices can `hpke_seal` the account group's latest `H_acct` and GroupInfo to it. The stored recovery seal is:
+
+   ```
+   struct {
+       opaque label<V> = "gotthard/v1/recovery-bind";
+       uint16 version = PROTOCOL_VERSION;
+       opaque account_id[32];
+       opaque account_group[32];
+       uint64 account_epoch;
+   } RecoverySealInfo;
+
+   struct {
+       uint16 version = PROTOCOL_VERSION;
+       opaque account_id[32];
+       opaque account_group[32];
+       uint64 account_epoch;
+   } RecoverySealAad;
+
+   struct {
+       opaque account_group[32];
+       uint64 account_epoch;
+       opaque history_key[32];
+       opaque group_info<V>;
+   } RecoverySealPayload;
+
+   struct {
+       uint16 version_tag;
+       opaque account[32];
+       opaque account_group[32];
+       uint64 account_epoch;
+       opaque kem_output<V>;
+       opaque ciphertext<V>;
+   } RecoverySeal;
+   ```
+
+   Devices seal `tls(RecoverySealPayload)` with `OpenMlsCrypto::hpke_seal` under the roster's `recovery_seal_key`, `info = tls(RecoverySealInfo)`, and `aad = tls(RecoverySealAad)`. Opening verifies `version_tag` (`UnsupportedVersion` on mismatch), `account`, and the decrypted `(account_group, account_epoch)` against the outer fields, rejecting any other mismatch with `RecoveryKeyMismatch`.
 4. The first device lists `pk` (and `seal_pk`) in roster version 0, shows the `GR1-` code once (to print or store in a password manager), and deletes `sk`.
 5. **Using it.** On a new device the user enters the code. The device:
    1. parses the `GR1-` string, checks `c`, and requires version `0x01`;
