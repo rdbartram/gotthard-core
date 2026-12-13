@@ -307,7 +307,8 @@ fn restored_snapshot_keeps_veto_and_delay_state() {
         restored.apply(veto, sample(deadline - 1), a.p.crypto()),
         Ok(RosterChange::RecoveryCancelled)
     );
-    let snap = DeviceSnapshot::new(vec![], &restored, &BTreeSet::new()).unwrap();
+    *a.account.roster() = restored;
+    let snap = a.account.snapshot(vec![]).unwrap();
     let next = store.seal(Some(&bytes), &snap, &a.p).unwrap();
     let mut again = store
         .open(&next, a.p.crypto(), &mut VecSink::default())
@@ -470,14 +471,16 @@ fn request_window_is_bounded_and_never_silently_truncated() {
     let (mut a, mut k) = fixture();
     let mut store = StateStore::new(&mut k, a.device.id);
     let mut ids: BTreeSet<_> = (0..32).map(|i| [i; 32]).collect();
-    let snap = DeviceSnapshot::new(vec![], a.account.roster(), &ids).unwrap();
+    let (id, freshness) = a.account.snapshot(vec![]).unwrap().sections.pop().unwrap();
+    assert_eq!(id, FRESHNESS);
+    let snap = DeviceSnapshot::new(vec![], a.account.roster(), &ids, freshness.clone()).unwrap();
     let msg = store.seal(None, &snap, &a.p).unwrap();
     let decoded = store
         .open(&msg, a.p.crypto(), &mut VecSink::default())
         .unwrap();
     assert_eq!(decoded.pending_requests(), &ids);
     ids.insert([32; 32]);
-    assert!(DeviceSnapshot::new(vec![], a.account.roster(), &ids).is_err());
+    assert!(DeviceSnapshot::new(vec![], a.account.roster(), &ids, freshness).is_err());
 }
 
 fn authenticated_fixture(
@@ -650,4 +653,152 @@ fn failed_advance_then_fresh_seal_requires_reopening_the_persisted_record() {
             .as_slice(),
         [9]
     );
+}
+
+#[test]
+fn restore_preserves_due_freshness_and_warned_period() {
+    use gotthard_core::{account::Account, FRESHNESS_WARN_SECS};
+    let (mut a, mut k) = fixture();
+    let mut store = StateStore::new(&mut k, a.device.id);
+    let due = at(168, 168, 1);
+    // A local send advances the clock but does not count as inbound progress.
+    a.account.heartbeat(&a.p, due).unwrap();
+    let first = seal(&a, &mut store, None);
+    let id = a.account.id();
+    let mut events = VecSink::default();
+    let state = store.open(&first, a.p.crypto(), &mut events).unwrap();
+    a.account = Account::from_restored(&a.p, &a.device, id, state).unwrap();
+    a.account.check_freshness(due, &mut events);
+    assert_eq!(
+        events.0,
+        [SecurityEvent::FreshnessWarning {
+            group: id,
+            last_commit_at: T
+        }]
+    );
+    let second = seal(&a, &mut store, Some(&first));
+    let state = store.open(&second, a.p.crypto(), &mut events).unwrap();
+    a.account = Account::from_restored(&a.p, &a.device, id, state).unwrap();
+    a.account
+        .check_freshness(sample(due.wall_secs + FRESHNESS_WARN_SECS), &mut events);
+    assert_eq!(events.0.len(), 1);
+}
+
+#[test]
+fn restore_keeps_the_last_heartbeat_from_each_sender() {
+    use gotthard_core::{account::Account, FRESHNESS_WARN_SECS};
+    let mut server = HonestServer::default();
+    let mut a = TestClient::first_device(&mut server, sample(T)).0;
+    let mut b = a.add_own_device(&mut server, sample(T + 1));
+    let older = a.account.heartbeat(&a.p, sample(T + 10)).unwrap();
+    let newer = a.account.heartbeat(&a.p, sample(T + 20)).unwrap();
+    b.account.process(&b.p, &newer, sample(T + 30)).unwrap();
+    let mut k = InMemoryKeyStore::new().unwrap();
+    let mut store = StateStore::new(&mut k, b.device.id);
+    let record = seal(&b, &mut store, None);
+    let mut events = VecSink::default();
+    let state = store.open(&record, b.p.crypto(), &mut events).unwrap();
+    let id = b.account.id();
+    b.account = Account::from_restored(&b.p, &b.device, id, state).unwrap();
+    b.account.process(&b.p, &older, sample(T + 40)).unwrap();
+    b.account
+        .check_freshness(sample(T + 30 + FRESHNESS_WARN_SECS), &mut events);
+    assert_eq!(
+        events.0,
+        [SecurityEvent::FreshnessWarning {
+            group: id,
+            last_commit_at: T + 30
+        }]
+    );
+}
+
+#[test]
+fn missing_or_oversized_freshness_fails_before_counter_advance() {
+    let (a, mut k) = fixture();
+    let mut snapshot = a.account.snapshot(vec![]).unwrap();
+    let (id, mut section) = snapshot.sections.pop().unwrap();
+    assert_eq!(id, FRESHNESS);
+    let missing = authenticated_fixture(&a, &k, 1, &snapshot);
+    // A sender count greater than the account limit, with no following entries.
+    let count = section.len() - 2;
+    section[count..].copy_from_slice(&33u16.to_be_bytes());
+    snapshot.sections.push((id, section));
+    let oversized = authenticated_fixture(&a, &k, 1, &snapshot);
+    let mut store = StateStore::new(&mut k, a.device.id);
+    assert!(matches!(
+        store.open(&missing, a.p.crypto(), &mut VecSink::default()),
+        Err(CoreError::Codec)
+    ));
+    assert!(matches!(
+        store.open(&oversized, a.p.crypto(), &mut VecSink::default()),
+        Err(CoreError::LimitExceeded { .. })
+    ));
+    assert_eq!(k.counter().unwrap(), 0);
+}
+
+#[test]
+fn space_freshness_round_trip_requires_every_imported_group() {
+    use gotthard_core::{
+        account::Account,
+        space::{Space, SpaceRule},
+    };
+    let (a, mut k) = fixture();
+    let space = Space::create(&a.p, &a.device, SpaceRule::default(), at(1, 1, 1)).unwrap();
+    let ids = [space.id()];
+    let original = a.account.snapshot_with_spaces(vec![9], &[&space]).unwrap();
+    let mut store = StateStore::new(&mut k, a.device.id);
+    let bytes = store.seal(None, &original, &a.p).unwrap();
+    let mut events = VecSink::default();
+    let state = store.open(&bytes, a.p.crypto(), &mut events).unwrap();
+    let (account, mut spaces) =
+        Account::from_restored_with_spaces(&a.p, &a.device, a.account.id(), state, &ids).unwrap();
+    let restored = spaces.get_mut(&ids[0]).unwrap();
+    let snapshot = account.snapshot_with_spaces(vec![9], &[restored]).unwrap();
+    assert_eq!(original.sections, snapshot.sections);
+    restored.check_freshness(at(169, 169, 1), &mut events);
+    assert_eq!(
+        events.0,
+        [SecurityEvent::FreshnessWarning {
+            group: ids[0],
+            last_commit_at: T + H
+        }]
+    );
+    let incomplete = a.account.snapshot(vec![9]).unwrap();
+    let bytes = store.seal(Some(&bytes), &incomplete, &a.p).unwrap();
+    let state = store.open(&bytes, a.p.crypto(), &mut events).unwrap();
+    assert!(matches!(
+        Account::from_restored_with_spaces(&a.p, &a.device, a.account.id(), state, &ids),
+        Err(CoreError::Codec)
+    ));
+}
+
+#[test]
+fn freshness_group_count_and_space_sender_limit_are_checked_before_allocation() {
+    use gotthard_core::space::{Space, SpaceRule};
+    let (a, mut k) = fixture();
+    let space = Space::create(&a.p, &a.device, SpaceRule::default(), at(1, 1, 1)).unwrap();
+    let mut snapshot = a.account.snapshot_with_spaces(vec![], &[&space]).unwrap();
+    let account_only = a.account.snapshot(vec![]).unwrap();
+    let (_, section) = snapshot.sections.last_mut().unwrap();
+    let count = section.len() - 2;
+    section[count..].copy_from_slice(&4097u16.to_be_bytes());
+    let oversized_senders = authenticated_fixture(&a, &k, 1, &snapshot);
+    let (_, section) = snapshot.sections.last_mut().unwrap();
+    section.truncate(account_only.sections.last().unwrap().1.len());
+    let missing_space = authenticated_fixture(&a, &k, 1, &snapshot);
+    let (_, section) = snapshot.sections.last_mut().unwrap();
+    section[..4].copy_from_slice(&u32::MAX.to_be_bytes());
+    let oversized_groups = authenticated_fixture(&a, &k, 1, &snapshot);
+    let mut store = StateStore::new(&mut k, a.device.id);
+    for oversized in [oversized_senders, oversized_groups] {
+        assert!(matches!(
+            store.open(&oversized, a.p.crypto(), &mut VecSink::default()),
+            Err(CoreError::LimitExceeded { .. })
+        ));
+    }
+    assert!(matches!(
+        store.open(&missing_space, a.p.crypto(), &mut VecSink::default()),
+        Err(CoreError::Codec)
+    ));
+    assert_eq!(k.counter().unwrap(), 0);
 }

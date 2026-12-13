@@ -38,6 +38,32 @@ Any current member may add a person, remove a whole person or change the history
 
 A member may remove a subset of their own account’s leaves. To remove only some of another account’s leaves, each removed device ID and signature key pair must already be absent from that account’s locally effective roster. A pending revocation grants no authority. After an authenticated removal commit passes admission and merges, report one `DevicesRemoved` event per affected account with the space ID, account ID, removed device IDs and committing device ID.
 
+### Freshness
+
+A delivery server can withhold a removal or recovery announcement while serving other traffic. Each device tracks silence separately for each space and its account group. At creation or join, initialise `last_progress` to the local [two-clock observation](02-device-group.md#two-clocks). Only two kinds of inbound progress replace it with the local observation at receipt and re-arm the warning.
+
+- An authenticated commit that passes admission and merges successfully.
+- An authenticated MLS application message from an admitted member carrying a heartbeat. Both the MLS epoch and the embedded epoch must equal the receiver’s current epoch, and the sender time must pass both checks below.
+
+The reserved heartbeat frame is exactly 20 bytes of MLS application plaintext. Encode `GHB1 ‖ uint64 epoch ‖ uint64 sent_at` with the four-byte ASCII tag and both integers in network byte order. The sender sets `sent_at` to its wall clock in Unix seconds. Consume the authenticated frame internally, including when it fails a freshness check.
+
+1. Accept the first timestamp for a sender leaf, then require `sent_at` to strictly exceed the last accepted timestamp for that leaf.
+2. Require `|local_wall − sent_at| ≤ FRESHNESS_WARN_SECS / 2` (3.5 days) at receipt.
+
+Only a heartbeat that passes all checks updates the leaf’s timestamp and resets the warning timer. Keep one timestamp per admitted sender leaf across epochs and discard it when that leaf is removed. The map is bounded by `MAX_GROUP_LEAVES` per space and `MAX_DEVICES_PER_ACCOUNT` per account group. Clients persist the map, elapsed clock, `last_progress` and warning latch together in [snapshot section 4](07-state-store.md#freshness) so silence continues across restarts.
+
+The caller schedules at most one heartbeat per device per group every `FRESHNESS_WARN_SECS / 4` (42 hours). Use normal MLS application encryption. There is no shared control-message padding helper. The cleartext MLS content type lets the server distinguish commits from application messages even with padding.
+
+Local merges and sends give no evidence of delivery. Ordinary application traffic, server metadata, rejected commits and unauthenticated frames also leave the timer running.
+
+Poll `check_freshness` periodically even when offline. At the first check with elapsed credit since `last_progress` **at least** `FRESHNESS_WARN_SECS` (seven days), emit `FreshnessWarning` once for that silence period. Report `last_progress.wall` as `last_commit_at`, including when a heartbeat set it. Within a boot a wall jump adds no credit and rollback cannot suppress the warning. Across boots the A2 credit cap of six hours applies. Privilege changes use `matured()` and require both wall and elapsed time. The warning threshold uses elapsed credit alone. Trusting local wall time to accept or ignore a heartbeat can suppress or allow an advisory warning. It never grants privileges.
+
+The warning measures silence in the member’s local epoch. Consider a member who misses a commit and whose only remaining source of progress is heartbeats sent before that commit. With aligned wall clocks, the last of those heartbeats can count at most 3.5 days after the commit. The warning is due seven days of elapsed credit after its receipt. With continuous elapsed credit, that gives a bound of about 10.5 days from the commit to the warning becoming due. The next poll emits it.
+
+If two or more members miss the same commit, fresh heartbeats from one another can reset each other’s timers indefinitely. From inside that partition, those members have no evidence of the newer epoch. The committer and any other member who received the commit warn at their first poll after seven days of elapsed credit without qualifying inbound progress in their own epoch. If peers at the newer epoch also keep one another fresh, their timers can remain quiet too.
+
+Detecting the split from inside a partition requires independent evidence of the newer epoch, such as out-of-band gossip of epoch authenticators or a transparency log. Both are future work outside S0.
+
 ### History key
 
 ```

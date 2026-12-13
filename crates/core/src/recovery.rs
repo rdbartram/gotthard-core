@@ -423,6 +423,6 @@ pub fn complete_recovery_with_events(
     }
 
     check_members(group.members(), &effective)?;
-    let account = Account::from_recovered(group, id, view.clone(), new_device, history);
+    let account = Account::from_recovered(group, id, view.clone(), new_device, history, now);
     Ok((account, commits))
 }

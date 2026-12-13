@@ -135,9 +135,14 @@ impl ElapsedClock {
 }
 
 impl Observation {
+    /// Elapsed credit alone is suitable for advisory freshness warnings.
+    pub(crate) fn elapsed_since(self, earlier: Self) -> u64 {
+        self.elapsed.saturating_sub(earlier.elapsed)
+    }
+
     pub(crate) fn matured(self, first_seen: Self, delay: u64) -> bool {
         self.wall.saturating_sub(first_seen.wall) >= delay
-            && self.elapsed.saturating_sub(first_seen.elapsed) >= delay
+            && self.elapsed_since(first_seen) >= delay
     }
 }
 

@@ -1,5 +1,4 @@
 //! Shared MLS groups. The history rule travels in the authenticated GroupContext.
-use crate::limits;
 use crate::{
     device::{identity_of, Device},
     events::{NoopSink, SecurityEvent, SecurityEventSink},
@@ -13,6 +12,7 @@ use crate::{
     CoreError::{self, AdmissionDenied},
     DeviceId, SpaceId, TimeSample, GOTTHARD_SUITE,
 };
+use crate::{freshness::Freshness, limits};
 use openmls::prelude::*;
 use openmls_libcrux_crypto::Provider;
 use std::collections::{BTreeMap, BTreeSet};
@@ -99,6 +99,8 @@ pub enum SpaceEvent {
 }
 
 pub struct Space {
+    freshness: Freshness,
+    signer: std::sync::Arc<openmls_basic_credential::SignatureKeyPair>,
     group: MlsGroup,
     id: SpaceId,
     rule: SpaceRule,
@@ -119,7 +121,7 @@ impl Space {
         p: &impl OpenMlsProvider,
         device: &Device,
         rule: SpaceRule,
-        _now: TimeSample,
+        now: TimeSample,
     ) -> Result<Self, CoreError> {
         let id = SpaceId::random(p.rand())?;
         let config = MlsGroupCreateConfig::builder()
@@ -141,12 +143,80 @@ impl Space {
         let mut history = HistoryChain::new();
         history.insert(h0);
         Ok(Self {
+            freshness: Freshness::new(now),
+            signer: device.shared_signer(),
             group,
             id,
             rule,
             history,
             pending_history_key: None,
         })
+    }
+
+    pub(crate) fn encode_freshness(
+        &self,
+        out: &mut Vec<u8>,
+        account: AccountId,
+        device: DeviceId,
+    ) -> Result<(), CoreError> {
+        let own = self.group.own_leaf().ok_or(CoreError::NotInRoster)?;
+        if identity_of(own.credential())? != (account, device) {
+            return Err(CoreError::NotInRoster);
+        }
+        self.freshness
+            .encode_group(out, self.id, self.epoch(), crate::MAX_GROUP_LEAVES)
+    }
+
+    pub(crate) fn from_saved_group(
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        saved: crate::freshness::SavedGroup,
+    ) -> Result<Self, CoreError> {
+        let id = saved.id;
+        let group = MlsGroup::load(p.storage(), &GroupId::from_slice(&id.0))
+            .map_err(mls)?
+            .ok_or(CoreError::Codec)?;
+        crate::check_suite(group.ciphersuite())?;
+        let own = group.own_leaf().ok_or(CoreError::NotInRoster)?;
+        if !group.is_active()
+            || identity_of(own.credential())? != (device.account, device.id)
+            || own.signature_key().as_slice() != device.public_key()
+        {
+            return Err(CoreError::NotInRoster);
+        }
+        MembershipBudget::retained(&group, &BTreeSet::new())?;
+        let rule = SpaceRule::read(group.extensions())?;
+        let freshness = saved.into_freshness(&group)?;
+        let mut history = HistoryChain::new();
+        history.insert(HistoryKey::current(&group, id, p.crypto())?);
+        Ok(Self {
+            group,
+            id,
+            signer: device.shared_signer(),
+            rule,
+            freshness,
+            history,
+            pending_history_key: None,
+        })
+    }
+
+    /// Create an MLS heartbeat. The caller schedules at most one per device
+    /// in this group per `FRESHNESS_WARN_SECS / 4`. Sending never resets silence.
+    pub fn heartbeat(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        now: TimeSample,
+    ) -> Result<Vec<u8>, CoreError> {
+        encode(
+            &self
+                .freshness
+                .send(&mut self.group, p, self.signer.as_ref(), now)?,
+        )
+    }
+
+    /// Poll even when the delivery server sends nothing.
+    pub fn check_freshness(&mut self, now: TimeSample, sink: &mut dyn SecurityEventSink) {
+        self.freshness.check(self.id, now, sink);
     }
 
     pub fn id(&self) -> SpaceId {
@@ -255,6 +325,8 @@ impl Space {
         history.insert(h);
         Ok((
             Self {
+                freshness: Freshness::new(now),
+                signer: device.shared_signer(),
                 group,
                 id,
                 rule,
@@ -298,6 +370,8 @@ impl Space {
         let mut history = HistoryChain::new();
         history.insert(h);
         Ok(Self {
+            freshness: Freshness::new(now),
+            signer: device.shared_signer(),
             group,
             id,
             rule,
@@ -561,19 +635,16 @@ impl Space {
     }
 
     pub fn merge_pending_commit(&mut self, p: &impl OpenMlsProvider) -> Result<(), CoreError> {
-        let pending_epoch = self
-            .group
-            .pending_commit()
-            .ok_or_else(|| mls(()))?
-            .group_context()
-            .epoch()
-            .as_u64();
+        let pending = self.group.pending_commit().ok_or_else(|| mls(()))?;
+        let pending_epoch = pending.group_context().epoch().as_u64();
         if let Some(ref k) = self.pending_history_key {
             if k.epoch != pending_epoch {
                 return Err(CoreError::HistoryWrapInvalid);
             }
         }
+        let removed = Freshness::removed_leaves(pending);
         self.group.merge_pending_commit(p).map_err(mls)?;
+        self.freshness.forget_removed(removed);
         self.rule = SpaceRule::read(self.group.extensions())?;
         let key = match self.pending_history_key.take() {
             Some(k) => k,
@@ -693,8 +764,11 @@ impl Space {
                         p.crypto(),
                     )?)
                 };
+                let removed = Freshness::removed_leaves(&commit);
                 trial.merge_staged_commit(p, *commit).map_err(mls)?;
+                self.freshness.forget_removed(removed);
                 self.group = trial;
+                self.freshness.progress(now);
                 self.rule = rule;
                 self.pending_history_key = None;
                 if let Some(key) = next_key {
@@ -711,7 +785,14 @@ impl Space {
                     .try_into_protocol_message()
                     .map_err(mls)?;
                 self.group.process_message(p, message).map_err(mls)?;
-                Ok(vec![SpaceEvent::Application(data.into_bytes())])
+                let bytes = data.into_bytes();
+                if sender.is_some_and(|member| {
+                    self.freshness
+                        .receive(&bytes, self.group.epoch().as_u64(), member.index, now)
+                }) {
+                    return Ok(Vec::new());
+                }
+                Ok(vec![SpaceEvent::Application(bytes)])
             }
             _ => Err(CoreError::Codec),
         }
