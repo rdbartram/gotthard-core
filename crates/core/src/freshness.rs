@@ -139,3 +139,56 @@ impl Freshness {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::VecSink;
+
+    #[test]
+    fn three_member_partition_warns_only_on_the_silent_view() {
+        const HOUR: u64 = 3600;
+        let sample = |hour| TimeSample {
+            wall_secs: hour * HOUR,
+            mono_secs: hour * HOUR,
+            boot_id: [1; 16],
+        };
+        let group = SpaceId([1; 32]);
+        let mut committer = Freshness::new(sample(0));
+        let mut committer_events = VecSink::default();
+        let mut peers = [
+            (Freshness::new(sample(0)), LeafNodeIndex::new(2)),
+            (Freshness::new(sample(0)), LeafNodeIndex::new(1)),
+        ];
+        let mut peer_events = VecSink::default();
+
+        // Replay the review's local observations over 40 days. Each old-epoch
+        // peer sees an admitted heartbeat from the other every 40 hours.
+        let old_epoch = 1;
+        for hour in (40..=40 * 24).step_by(40) {
+            let now = sample(hour);
+            let heartbeat = Heartbeat {
+                epoch: old_epoch,
+                sent_at: now.wall_secs,
+            }
+            .encode();
+            for (peer, sender) in &mut peers {
+                peer.check(group, now, &mut peer_events);
+                assert!(peer.receive(&heartbeat, old_epoch, *sender, now));
+            }
+            committer.check(group, now, &mut committer_events);
+            if now.mono_secs < FRESHNESS_WARN_SECS {
+                assert!(committer_events.0.is_empty());
+            } else {
+                assert_eq!(
+                    committer_events.0,
+                    [SecurityEvent::FreshnessWarning {
+                        group,
+                        last_commit_at: 0
+                    }]
+                );
+            }
+        }
+        assert!(peer_events.0.is_empty());
+    }
+}

@@ -58,7 +58,11 @@ Local merges and sends give no evidence of delivery. Ordinary application traffi
 
 Poll `check_freshness` periodically even when offline. At the first check with elapsed credit since `last_progress` **at least** `FRESHNESS_WARN_SECS` (seven days), emit `FreshnessWarning` once for that silence period. Report `last_progress.wall` as `last_commit_at`, including when a heartbeat set it. Within a boot a wall jump adds no credit and rollback cannot suppress the warning. Across boots the A2 credit cap of six hours applies. Privilege changes use `matured()` and require both wall and elapsed time. The warning threshold uses elapsed credit alone. Trusting local wall time to accept or ignore a heartbeat can suppress or allow an advisory warning. It never grants privileges.
 
-Complete withholding looks like a quiet group. The warning tells the user how long progress has been absent. It cannot identify the cause or establish complete delivery. With aligned wall clocks, a heartbeat stored before a withheld commit can count for at most another 3.5 days. Without further progress, the warning is due seven days of elapsed credit later, about 10.5 days after the commit at the latest, and appears at the next poll.
+The warning measures silence in the member’s local epoch. Consider a member who misses a commit and whose only remaining source of progress is heartbeats sent before that commit. With aligned wall clocks, the last of those heartbeats can count at most 3.5 days after the commit. The warning is due seven days of elapsed credit after its receipt. With continuous elapsed credit, that gives a bound of about 10.5 days from the commit to the warning becoming due. The next poll emits it.
+
+If two or more members miss the same commit, fresh heartbeats from one another can reset each other’s timers indefinitely. From inside that partition, those members have no evidence of the newer epoch. The committer and any other member who received the commit warn at their first poll after seven days of elapsed credit without qualifying inbound progress in their own epoch. If peers at the newer epoch also keep one another fresh, their timers can remain quiet too.
+
+Detecting the split from inside a partition requires independent evidence of the newer epoch, such as out-of-band gossip of epoch authenticators or a transparency log. Both are future work outside S0.
 
 ### History key
 
