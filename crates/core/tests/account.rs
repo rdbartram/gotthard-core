@@ -5,6 +5,7 @@ use gotthard_core::{
     roster::{RecoverySignerKind, RosterView, SignedRoster, SignerKind},
     AccountId, AdmissionReason, CoreError,
 };
+use gotthard_testkit::sample;
 use gotthard_testkit::{DeliveryServer, HonestServer, TestClient};
 use openmls::prelude::{MlsMessageIn, WireFormat};
 use openmls_libcrux_crypto::Provider;
@@ -21,8 +22,8 @@ fn history(s: &mut HonestServer, id: AccountId) -> Vec<SignedRoster> {
 #[test]
 fn first_device_creates_account_and_genesis_roster() {
     let mut s = HonestServer::default();
-    let (mut a, code) = TestClient::first_device(&mut s, T);
-    let r = a.account.roster().effective(T);
+    let (mut a, code) = TestClient::first_device(&mut s, sample(T));
+    let r = a.account.roster().effective(sample(T));
     assert_eq!(r.version, 0);
     assert_eq!(r.devices.len(), 1);
     assert_eq!(r.devices[0].device, a.device.id);
@@ -42,20 +43,20 @@ fn first_device_creates_account_and_genesis_roster() {
 #[test]
 fn second_device_joins_after_code_confirmation() {
     let mut s = HonestServer::default();
-    let (mut a, _) = TestClient::first_device(&mut s, T);
-    let mut b = a.add_own_device(&mut s, T + 1);
+    let (mut a, _) = TestClient::first_device(&mut s, sample(T));
+    let mut b = a.add_own_device(&mut s, sample(T + 1));
     assert_eq!(a.account.id(), b.account.id());
     assert_eq!(a.account.epoch(), b.account.epoch());
-    let r = a.account.roster().effective(T + 1);
+    let r = a.account.roster().effective(sample(T + 1));
     assert_eq!(r.version, 1);
     assert_eq!(r.devices[1].added_at, T + 1);
-    assert_eq!(b.account.roster().effective(T + 1), r);
+    assert_eq!(b.account.roster().effective(sample(T + 1)), r);
 }
 
 #[test]
 fn wrong_pairing_secret_rejected() {
     let mut s = HonestServer::default();
-    let (mut a, _) = TestClient::first_device(&mut s, T);
+    let (mut a, _) = TestClient::first_device(&mut s, sample(T));
     let p = Provider::new().unwrap();
     let b = Device::generate(&p, a.device.account).unwrap();
     let kp = b.key_package(&p).unwrap();
@@ -67,15 +68,18 @@ fn wrong_pairing_secret_rejected() {
     let wrong = PairingOffer::from_bytes(&wire).unwrap();
     let bad = seal_key_package(&p, &wrong, &kp).unwrap();
     let epoch = a.account.epoch();
-    let before = a.account.roster().effective(T).clone();
+    let before = a.account.roster().effective(sample(T)).clone();
     assert!(matches!(
-        a.account.approve_device(&a.p, &offer, &bad, T),
+        a.account.approve_device(&a.p, &offer, &bad, sample(T)),
         Err(CoreError::PairingCodeMismatch)
     ));
     assert_eq!(a.account.epoch(), epoch);
-    assert_eq!(a.account.roster().effective(T), &before);
+    assert_eq!(a.account.roster().effective(sample(T)), &before);
     let good = seal_key_package(&p, &offer, &kp).unwrap();
-    let approval = a.account.approve_device(&a.p, &offer, &good, T).unwrap();
+    let approval = a
+        .account
+        .approve_device(&a.p, &offer, &good, sample(T))
+        .unwrap();
     assert_eq!(approval.roster.roster.version, 1);
     assert_eq!(a.account.epoch(), epoch + 1);
 }
@@ -83,7 +87,7 @@ fn wrong_pairing_secret_rejected() {
 #[test]
 fn server_substituted_key_package_rejected() {
     let mut s = HonestServer::default();
-    let (mut a, _) = TestClient::first_device(&mut s, T);
+    let (mut a, _) = TestClient::first_device(&mut s, sample(T));
     let p = Provider::new().unwrap();
     let offer = a.account.start_pairing(&a.p).unwrap();
     let attacker = Device::generate(&p, a.device.account).unwrap();
@@ -93,24 +97,25 @@ fn server_substituted_key_package_rejected() {
     let substituted = s.claim_key_package(attacker.id).unwrap();
     let epoch = a.account.epoch();
     assert!(matches!(
-        a.account.approve_device(&a.p, &offer, &substituted, T),
+        a.account
+            .approve_device(&a.p, &offer, &substituted, sample(T)),
         Err(CoreError::PairingCodeMismatch)
     ));
     assert_eq!(a.account.epoch(), epoch);
-    assert_eq!(a.account.roster().effective(T).version, 0);
+    assert_eq!(a.account.roster().effective(sample(T)).version, 0);
 }
 
 #[test]
 fn device_from_other_account_rejected() {
     let mut s = HonestServer::default();
-    let (mut a, _) = TestClient::first_device(&mut s, T);
+    let (mut a, _) = TestClient::first_device(&mut s, sample(T));
     let p = Provider::new().unwrap();
     let b = Device::generate(&p, AccountId::random(p.rand()).unwrap()).unwrap();
     let kp = b.key_package(&p).unwrap();
     let offer = a.account.start_pairing(&a.p).unwrap();
     let sealed = seal_key_package(&p, &offer, &kp).unwrap();
     assert!(matches!(
-        a.account.approve_device(&a.p, &offer, &sealed, T),
+        a.account.approve_device(&a.p, &offer, &sealed, sample(T)),
         Err(CoreError::AdmissionDenied(AdmissionReason::UnknownAccount))
     ));
 }
@@ -118,8 +123,8 @@ fn device_from_other_account_rejected() {
 #[test]
 fn account_group_id_is_random() {
     let mut s = HonestServer::default();
-    let (a, _) = TestClient::first_device(&mut s, T);
-    let (b, _) = TestClient::first_device(&mut s, T);
+    let (a, _) = TestClient::first_device(&mut s, sample(T));
+    let (b, _) = TestClient::first_device(&mut s, sample(T));
     assert_ne!(a.account.id(), b.account.id());
     for client in [a, b] {
         assert_ne!(client.account.id().0, client.device.account.0);
@@ -129,9 +134,9 @@ fn account_group_id_is_random() {
 #[test]
 fn account_commits_are_private_messages() {
     let mut s = HonestServer::default();
-    let (mut a, _) = TestClient::first_device(&mut s, T);
-    let _b = a.add_own_device(&mut s, T + 1);
-    let _c = a.add_own_device(&mut s, T + 2);
+    let (mut a, _) = TestClient::first_device(&mut s, sample(T));
+    let _b = a.add_own_device(&mut s, sample(T + 1));
+    let _c = a.add_own_device(&mut s, sample(T + 2));
     let commits = s.fetch(a.account.id().0, 0);
     assert_eq!(commits.len(), 2);
     for (_, msg) in commits {
@@ -145,9 +150,9 @@ fn account_commits_are_private_messages() {
 #[test]
 fn from_history_accepts_settled_removal_and_rejects_tampering() {
     let mut s = HonestServer::default();
-    let (mut a, _) = TestClient::first_device(&mut s, T);
-    let b = a.add_own_device(&mut s, T + 1);
-    let c = a.add_own_device(&mut s, T + 2);
+    let (mut a, _) = TestClient::first_device(&mut s, sample(T));
+    let b = a.add_own_device(&mut s, sample(T + 1));
+    let c = a.add_own_device(&mut s, sample(T + 2));
     let mut chain = history(&mut s, a.device.account);
     let tip = chain.last().unwrap();
     let mut r = tip.roster.clone();
@@ -156,43 +161,46 @@ fn from_history_accepts_settled_removal_and_rejects_tampering() {
     r.devices.retain(|e| e.device != b.device.id);
     chain.push(r.sign(a.device.signer(), SignerKind::Device).unwrap());
     let now = T + 200_000;
-    assert!(RosterView::from_chain(&chain, now, a.p.crypto()).is_err());
-    let mut v = RosterView::from_history(&chain, now, a.p.crypto()).unwrap();
-    assert!(!v.contains_key(b.device.public_key(), now));
+    assert!(RosterView::from_chain(&chain, sample(now), a.p.crypto()).is_err());
+    let mut v = RosterView::from_history(&chain, sample(now), a.p.crypto()).unwrap();
+    assert!(!v.contains_key(b.device.public_key(), sample(now)));
     for id in [a.device.id, c.device.id] {
-        assert!(v.in_cool_off(id, now + 86399));
-        assert!(!v.in_cool_off(id, now + 86400));
+        assert!(v.in_cool_off(id, sample(now + 86399)));
+        assert!(!v.in_cool_off(id, sample(now + 86400)));
     }
     chain[1].roster.prev[0] ^= 1;
-    assert!(RosterView::from_history(&chain, now, a.p.crypto()).is_err());
+    assert!(RosterView::from_history(&chain, sample(now), a.p.crypto()).is_err());
 }
 
 #[test]
 fn process_maps_add_and_sync_does_not_replay() {
     let mut s = HonestServer::default();
-    let (mut a, _) = TestClient::first_device(&mut s, T);
-    let mut b = a.add_own_device(&mut s, T + 1);
-    let c = a.add_own_device(&mut s, T + 2);
+    let (mut a, _) = TestClient::first_device(&mut s, sample(T));
+    let mut b = a.add_own_device(&mut s, sample(T + 1));
+    let c = a.add_own_device(&mut s, sample(T + 2));
     let next = history(&mut s, a.device.account).pop().unwrap();
-    b.account.roster().apply(next, T + 2, b.p.crypto()).unwrap();
+    b.account
+        .roster()
+        .apply(next, sample(T + 2), b.p.crypto())
+        .unwrap();
     let (_, msg) = s.fetch(a.account.id().0, 1).pop().unwrap();
     assert_eq!(
-        b.account.process(&b.p, &msg, T + 2).unwrap(),
+        b.account.process(&b.p, &msg, sample(T + 2)).unwrap(),
         vec![AccountEvent::DeviceAdded(c.device.id)]
     );
     assert_eq!(a.account.epoch(), b.account.epoch());
-    assert!(a.sync(&mut s, T + 2).unwrap().is_empty());
+    assert!(a.sync(&mut s, sample(T + 2)).unwrap().is_empty());
 }
 
 #[test]
 fn real_removal_then_paired_welcome_uses_settled_history() {
     use openmls::prelude::{tls_codec::Serialize, GroupId, MlsGroup};
     let mut s = HonestServer::default();
-    let (mut a, _) = TestClient::first_device(&mut s, T);
-    let mut b = a.add_own_device(&mut s, T + 1);
-    let c = a.add_own_device(&mut s, T + 2);
-    assert_eq!(b.sync(&mut s, T + 2).unwrap(), ["DeviceAdded"]);
-    assert!(b.sync(&mut s, T + 3).unwrap().is_empty());
+    let (mut a, _) = TestClient::first_device(&mut s, sample(T));
+    let mut b = a.add_own_device(&mut s, sample(T + 1));
+    let c = a.add_own_device(&mut s, sample(T + 2));
+    assert_eq!(b.sync(&mut s, sample(T + 2)).unwrap(), ["DeviceAdded"]);
+    assert!(b.sync(&mut s, sample(T + 3)).unwrap().is_empty());
     // Drive the sender with OpenMLS directly. Task 8 exposes receive-side removals.
     let mut sender = MlsGroup::load(a.p.storage(), &GroupId::from_slice(&a.account.id().0))
         .unwrap()
@@ -214,28 +222,28 @@ fn real_removal_then_paired_welcome_uses_settled_history() {
     let signed = next.sign(a.device.signer(), SignerKind::Device).unwrap();
     b.account
         .roster()
-        .apply(signed.clone(), now, b.p.crypto())
+        .apply(signed.clone(), sample(now), b.p.crypto())
         .unwrap();
     s.publish_roster(a.device.account, signed.tls_serialize_detached().unwrap());
     s.post(a.account.id().0, commit.tls_serialize_detached().unwrap());
     assert_eq!(
         b.account
-            .process(&b.p, &commit.tls_serialize_detached().unwrap(), now)
+            .process(&b.p, &commit.tls_serialize_detached().unwrap(), sample(now))
             .unwrap(),
         vec![AccountEvent::DeviceRemoved(c.device.id)]
     );
-    let mut d = b.add_own_device(&mut s, now + 1);
+    let mut d = b.add_own_device(&mut s, sample(now + 1));
     assert_eq!(d.account.epoch(), b.account.epoch());
     let roster = d.account.roster();
-    assert!(!roster.contains_key(c.device.public_key(), now + 1));
-    assert!(roster.in_cool_off(a.device.id, now + 1));
-    assert_eq!(roster.effective(now + 1).version, 4);
+    assert!(!roster.contains_key(c.device.public_key(), sample(now + 1)));
+    assert!(roster.in_cool_off(a.device.id, sample(now + 1)));
+    assert_eq!(roster.effective(sample(now + 1)).version, 4);
 }
 
 #[test]
 fn join_rejects_signed_history_with_wrong_leaf_identity() {
     let mut s = HonestServer::default();
-    let (mut a, _) = TestClient::first_device(&mut s, T);
+    let (mut a, _) = TestClient::first_device(&mut s, sample(T));
     let p = Provider::new().unwrap();
     let b = Device::generate(&p, a.device.account).unwrap();
     let kp = b.key_package(&p).unwrap();
@@ -243,7 +251,7 @@ fn join_rejects_signed_history_with_wrong_leaf_identity() {
     let sealed = seal_key_package(&p, &offer, &kp).unwrap();
     let approval = a
         .account
-        .approve_device(&a.p, &offer, &sealed, T + 1)
+        .approve_device(&a.p, &offer, &sealed, sample(T + 1))
         .unwrap();
     let mut chain = history(&mut s, a.device.account);
     let mut wrong = approval.roster.roster;
@@ -257,7 +265,7 @@ fn join_rejects_signed_history_with_wrong_leaf_identity() {
             &approval.welcome,
             &chain,
             &approval.confirmation,
-            T + 1
+            sample(T + 1)
         ),
         Err(CoreError::AdmissionDenied(
             AdmissionReason::PairingConfirmation
@@ -268,8 +276,8 @@ fn join_rejects_signed_history_with_wrong_leaf_identity() {
 #[test]
 fn from_history_checks_each_signature_role_and_version() {
     let mut s = HonestServer::default();
-    let (mut a, _) = TestClient::first_device(&mut s, T);
-    let b = a.add_own_device(&mut s, T + 1);
+    let (mut a, _) = TestClient::first_device(&mut s, sample(T));
+    let b = a.add_own_device(&mut s, sample(T + 1));
     let good = history(&mut s, a.device.account);
     let mut skipped = good[1].roster.clone();
     skipped.version = 3;
@@ -289,7 +297,9 @@ fn from_history_checks_each_signature_role_and_version() {
             .sign(a.device.signer(), SignerKind::Recovery)
             .unwrap(),
     ] {
-        assert!(RosterView::from_history(&[good[0].clone(), bad], T + 2, a.p.crypto()).is_err());
+        assert!(
+            RosterView::from_history(&[good[0].clone(), bad], sample(T + 2), a.p.crypto()).is_err()
+        );
     }
 }
 
@@ -318,39 +328,39 @@ fn server_queues_are_isolated_and_one_shot() {
 #[test]
 fn commit_cannot_admit_an_unlisted_device() {
     let mut s = HonestServer::default();
-    let (mut a, _) = TestClient::first_device(&mut s, T);
-    let mut b = a.add_own_device(&mut s, T + 1);
+    let (mut a, _) = TestClient::first_device(&mut s, sample(T));
+    let mut b = a.add_own_device(&mut s, sample(T + 1));
     let epoch = b.account.epoch();
-    let c = a.add_own_device(&mut s, T + 2);
+    let c = a.add_own_device(&mut s, sample(T + 2));
     let (_, msg) = s.fetch(a.account.id().0, 1).pop().unwrap();
     assert!(matches!(
-        b.account.process(&b.p, &msg, T + 2),
+        b.account.process(&b.p, &msg, sample(T + 2)),
         Err(CoreError::AdmissionDenied(AdmissionReason::KeyNotInRoster))
     ));
     assert_eq!(b.account.epoch(), epoch);
     assert!(!b
         .account
         .roster()
-        .contains_key(c.device.public_key(), T + 2));
+        .contains_key(c.device.public_key(), sample(T + 2)));
 }
 
 #[test]
 fn honest_sync_applies_multiple_commits_in_order() {
     let mut s = HonestServer::default();
-    let (mut a, _) = TestClient::first_device(&mut s, T);
-    let mut b = a.add_own_device(&mut s, T + 1);
-    let _c = a.add_own_device(&mut s, T + 2);
-    let _d = a.add_own_device(&mut s, T + 3);
+    let (mut a, _) = TestClient::first_device(&mut s, sample(T));
+    let mut b = a.add_own_device(&mut s, sample(T + 1));
+    let _c = a.add_own_device(&mut s, sample(T + 2));
+    let _d = a.add_own_device(&mut s, sample(T + 3));
     assert_eq!(
-        b.sync(&mut s, T + 4).unwrap(),
+        b.sync(&mut s, sample(T + 4)).unwrap(),
         ["DeviceAdded", "DeviceAdded"]
     );
     assert_eq!(a.account.epoch(), b.account.epoch());
     assert_eq!(
-        a.account.roster().effective(T + 4),
-        b.account.roster().effective(T + 4)
+        a.account.roster().effective(sample(T + 4)),
+        b.account.roster().effective(sample(T + 4))
     );
-    assert!(b.sync(&mut s, T + 5).unwrap().is_empty());
+    assert!(b.sync(&mut s, sample(T + 5)).unwrap().is_empty());
 }
 
 #[test]
@@ -374,7 +384,7 @@ fn create_binds_generated_user_and_tenant_material() {
         pk.clone(),
         seal.clone(),
         Some((signer.clone(), tenant_seal.clone())),
-        T,
+        sample(T),
     )
     .unwrap();
     assert_eq!(first.roster.recovery_signers[0].signature_key, pk);
@@ -386,7 +396,7 @@ fn create_binds_generated_user_and_tenant_material() {
 #[test]
 fn server_fake_account_chain_and_welcome_rejected() {
     let mut s = HonestServer::default();
-    let (mut a, _) = TestClient::first_device(&mut s, T);
+    let (mut a, _) = TestClient::first_device(&mut s, sample(T));
     let id = a.device.account;
     let p = Provider::new().unwrap();
     let b = Device::generate(&p, id).unwrap();
@@ -398,7 +408,7 @@ fn server_fake_account_chain_and_welcome_rejected() {
             &a.p,
             &offer,
             &seal_key_package(&p, &offer, &kp).unwrap(),
-            T + 1,
+            sample(T + 1),
         )
         .unwrap();
 
@@ -413,7 +423,7 @@ fn server_fake_account_chain_and_welcome_rejected() {
         pk,
         code.seal_keypair(id, evil.crypto()).unwrap().public,
         None,
-        T,
+        sample(T),
     )
     .unwrap();
     let other = fake.start_pairing(&evil).unwrap();
@@ -422,14 +432,22 @@ fn server_fake_account_chain_and_welcome_rejected() {
             &evil,
             &other,
             &seal_key_package(&evil, &other, &kp).unwrap(),
-            T + 1,
+            sample(T + 1),
         )
         .unwrap();
     let chain = [genesis, forged.roster];
-    RosterView::from_history(&chain, T + 1, p.crypto()).unwrap();
+    RosterView::from_history(&chain, sample(T + 1), p.crypto()).unwrap();
     for confirmation in [&forged.confirmation, &honest.confirmation] {
         assert!(matches!(
-            Account::join(&p, &b, &offer, &forged.welcome, &chain, confirmation, T + 1),
+            Account::join(
+                &p,
+                &b,
+                &offer,
+                &forged.welcome,
+                &chain,
+                confirmation,
+                sample(T + 1)
+            ),
             Err(CoreError::AdmissionDenied(
                 AdmissionReason::PairingConfirmation
             ))
@@ -443,7 +461,7 @@ fn server_fake_account_chain_and_welcome_rejected() {
         &forged.welcome,
         &chain,
         &forged.confirmation,
-        T + 1,
+        sample(T + 1),
     )
     .unwrap();
     assert_eq!(joined.id(), fake.id());
@@ -452,14 +470,14 @@ fn server_fake_account_chain_and_welcome_rejected() {
 #[test]
 fn replayed_confirmation_for_other_request_rejected() {
     let mut s = HonestServer::default();
-    let (mut a, _) = TestClient::first_device(&mut s, T);
+    let (mut a, _) = TestClient::first_device(&mut s, sample(T));
     let p = Provider::new().unwrap();
     let b = Device::generate(&p, a.device.account).unwrap();
     let offer = a.account.start_pairing(&a.p).unwrap();
     let sealed = seal_key_package(&p, &offer, &b.key_package(&p).unwrap()).unwrap();
     let approval = a
         .account
-        .approve_device(&a.p, &offer, &sealed, T + 1)
+        .approve_device(&a.p, &offer, &sealed, sample(T + 1))
         .unwrap();
     let chain: Vec<_> = a.account.roster().history().cloned().collect();
     let mut bytes = offer.to_bytes();
@@ -473,7 +491,15 @@ fn replayed_confirmation_for_other_request_rejected() {
         (&offer, &approval.welcome, &sealed),
     ] {
         assert!(matches!(
-            Account::join(&p, &b, request, welcome, &chain, confirmation, T + 1),
+            Account::join(
+                &p,
+                &b,
+                request,
+                welcome,
+                &chain,
+                confirmation,
+                sample(T + 1)
+            ),
             Err(CoreError::AdmissionDenied(
                 AdmissionReason::PairingConfirmation
             ))
@@ -486,7 +512,7 @@ fn replayed_confirmation_for_other_request_rejected() {
         &approval.welcome,
         &chain,
         &approval.confirmation,
-        T + 1,
+        sample(T + 1),
     )
     .unwrap();
 }
@@ -524,7 +550,7 @@ fn confirmation_nonce_failure_clears_pending_commit_for_retry() {
         }
     }
     let mut s = HonestServer::default();
-    let (mut a, _) = TestClient::first_device(&mut s, T);
+    let (mut a, _) = TestClient::first_device(&mut s, sample(T));
     let p = Provider::new().unwrap();
     let b = Device::generate(&p, a.device.account).unwrap();
     let offer = a.account.start_pairing(&a.p).unwrap();
@@ -533,12 +559,15 @@ fn confirmation_nonce_failure_clears_pending_commit_for_retry() {
     let epoch = a.account.epoch();
     assert!(a
         .account
-        .approve_device(&failing, &offer, &sealed, T)
+        .approve_device(&failing, &offer, &sealed, sample(T))
         .is_err());
     assert!(failing.1.get());
     assert_eq!(a.account.epoch(), epoch);
-    assert_eq!(a.account.roster().effective(T).version, 0);
-    let approval = a.account.approve_device(&a.p, &offer, &sealed, T).unwrap();
+    assert_eq!(a.account.roster().effective(sample(T)).version, 0);
+    let approval = a
+        .account
+        .approve_device(&a.p, &offer, &sealed, sample(T))
+        .unwrap();
     let chain: Vec<_> = a.account.roster().history().cloned().collect();
     Account::join(
         &p,
@@ -547,7 +576,7 @@ fn confirmation_nonce_failure_clears_pending_commit_for_retry() {
         &approval.welcome,
         &chain,
         &approval.confirmation,
-        T,
+        sample(T),
     )
     .unwrap();
 }
@@ -557,8 +586,8 @@ fn process_reports_each_add_in_a_single_commit() {
     use gotthard_core::roster::RosterEntry;
     use openmls::prelude::{tls_codec::Serialize, GroupId, MlsGroup};
     let mut s = HonestServer::default();
-    let (mut a, _) = TestClient::first_device(&mut s, T);
-    let mut b = a.add_own_device(&mut s, T + 1);
+    let (mut a, _) = TestClient::first_device(&mut s, sample(T));
+    let mut b = a.add_own_device(&mut s, sample(T + 1));
     let mut sender = MlsGroup::load(a.p.storage(), &GroupId::from_slice(&a.account.id().0))
         .unwrap()
         .unwrap();
@@ -587,13 +616,17 @@ fn process_reports_each_add_in_a_single_commit() {
         .roster()
         .apply(
             next.sign(a.device.signer(), SignerKind::Device).unwrap(),
-            T + 2,
+            sample(T + 2),
             b.p.crypto(),
         )
         .unwrap();
     let events = b
         .account
-        .process(&b.p, &commit.tls_serialize_detached().unwrap(), T + 2)
+        .process(
+            &b.p,
+            &commit.tls_serialize_detached().unwrap(),
+            sample(T + 2),
+        )
         .unwrap();
     assert_eq!(events.len(), 2);
     assert!(events.contains(&AccountEvent::DeviceAdded(c.id)));
@@ -608,14 +641,17 @@ fn confirmation_transcript_and_group_id_are_checked_independently() {
         OpenMlsCrypto, OpenMlsRand,
     };
     let mut s = HonestServer::default();
-    let (mut a, _) = TestClient::first_device(&mut s, T);
+    let (mut a, _) = TestClient::first_device(&mut s, sample(T));
     let p = Provider::new().unwrap();
     let b = Device::generate(&p, a.device.account).unwrap();
     let offer = a.account.start_pairing(&a.p).unwrap();
     let kp = b.key_package(&p).unwrap();
     let sealed = seal_key_package(&p, &offer, &kp).unwrap();
     assert_ne!(sealed, seal_key_package(&p, &offer, &kp).unwrap());
-    let approval = a.account.approve_device(&a.p, &offer, &sealed, T).unwrap();
+    let approval = a
+        .account
+        .approve_device(&a.p, &offer, &sealed, sample(T))
+        .unwrap();
     let chain: Vec<_> = a.account.roster().history().cloned().collect();
     let bytes = offer.to_bytes();
     let mut domain = VLByteSlice(b"gotthard/v1/pairing-code")
@@ -678,7 +714,15 @@ fn confirmation_transcript_and_group_id_are_checked_independently() {
         .unwrap();
     altered.extend(ciphertext);
     assert!(matches!(
-        Account::join(&p, &b, &offer, &approval.welcome, &chain, &altered, T + 1),
+        Account::join(
+            &p,
+            &b,
+            &offer,
+            &approval.welcome,
+            &chain,
+            &altered,
+            sample(T + 1)
+        ),
         Err(CoreError::AdmissionDenied(
             AdmissionReason::PairingConfirmation
         ))
@@ -688,37 +732,39 @@ fn confirmation_transcript_and_group_id_are_checked_independently() {
 #[test]
 fn successful_pairing_consumes_offer_even_after_serialization() {
     let mut server = HonestServer::default();
-    let (mut a, _) = TestClient::first_device(&mut server, T);
+    let (mut a, _) = TestClient::first_device(&mut server, sample(T));
     let p = Provider::new().unwrap();
     let b = Device::generate(&p, a.device.account).unwrap();
     let c = Device::generate(&p, a.device.account).unwrap();
     let offer = a.account.start_pairing(&a.p).unwrap();
     let copy = PairingOffer::from_bytes(&offer.to_bytes()).unwrap();
     let first = seal_key_package(&p, &offer, &b.key_package(&p).unwrap()).unwrap();
-    a.account.approve_device(&a.p, &offer, &first, T).unwrap();
+    a.account
+        .approve_device(&a.p, &offer, &first, sample(T))
+        .unwrap();
     let epoch = a.account.epoch();
-    let before = a.account.roster().effective(T).clone();
+    let before = a.account.roster().effective(sample(T)).clone();
     let another = c.key_package(&p).unwrap();
     let second = seal_key_package(&p, &copy, &another).unwrap();
     for used in [&offer, &copy] {
         assert!(matches!(
-            a.account.approve_device(&a.p, used, &second, T + 1),
+            a.account.approve_device(&a.p, used, &second, sample(T + 1)),
             Err(CoreError::PairingCodeMismatch)
         ));
         assert_eq!(a.account.epoch(), epoch);
-        assert_eq!(a.account.roster().effective(T + 1), &before);
+        assert_eq!(a.account.roster().effective(sample(T + 1)), &before);
     }
     let fresh = a.account.start_pairing(&a.p).unwrap();
     let sealed = seal_key_package(&p, &fresh, &another).unwrap();
     a.account
-        .approve_device(&a.p, &fresh, &sealed, T + 2)
+        .approve_device(&a.p, &fresh, &sealed, sample(T + 2))
         .unwrap();
 }
 
 #[test]
 fn pairing_mismatch_leaves_offer_available_for_retry() {
     let mut server = HonestServer::default();
-    let (mut a, _) = TestClient::first_device(&mut server, T);
+    let (mut a, _) = TestClient::first_device(&mut server, sample(T));
     let p = Provider::new().unwrap();
     let b = Device::generate(&p, a.device.account).unwrap();
     let offer = a.account.start_pairing(&a.p).unwrap();
@@ -726,23 +772,26 @@ fn pairing_mismatch_leaves_offer_available_for_retry() {
     let mut damaged = sealed.clone();
     *damaged.last_mut().unwrap() ^= 1;
     assert!(matches!(
-        a.account.approve_device(&a.p, &offer, &damaged, T),
+        a.account.approve_device(&a.p, &offer, &damaged, sample(T)),
         Err(CoreError::PairingCodeMismatch)
     ));
     a.account
-        .approve_device(&a.p, &offer, &sealed, T + 1)
+        .approve_device(&a.p, &offer, &sealed, sample(T + 1))
         .unwrap();
-    assert!(a.account.roster().contains_key(b.public_key(), T + 1));
+    assert!(a
+        .account
+        .roster()
+        .contains_key(b.public_key(), sample(T + 1)));
 }
 
 #[test]
 fn joining_client_uses_delivery_cursor_independent_of_epoch() {
     let mut server = HonestServer::default();
-    let (mut a, _) = TestClient::first_device(&mut server, T);
+    let (mut a, _) = TestClient::first_device(&mut server, sample(T));
     // Earlier queue traffic makes delivery sequence numbers differ from MLS epochs.
     server.post(a.account.id().0, vec![0]);
-    let mut b = a.add_own_device(&mut server, T + 1);
-    assert!(b.sync(&mut server, T + 1).unwrap().is_empty());
-    let _c = a.add_own_device(&mut server, T + 2);
-    assert_eq!(b.sync(&mut server, T + 2).unwrap(), ["DeviceAdded"]);
+    let mut b = a.add_own_device(&mut server, sample(T + 1));
+    assert!(b.sync(&mut server, sample(T + 1)).unwrap().is_empty());
+    let _c = a.add_own_device(&mut server, sample(T + 2));
+    assert_eq!(b.sync(&mut server, sample(T + 2)).unwrap(), ["DeviceAdded"]);
 }

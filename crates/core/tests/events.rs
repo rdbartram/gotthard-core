@@ -2,6 +2,7 @@ use gotthard_core::{
     device::Device, roster::*, AccountId, CoreError, SecurityEvent, SecurityEventSink, VecSink,
     PROTOCOL_VERSION,
 };
+use gotthard_testkit::sample;
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::OpenMlsProvider;
 
@@ -91,7 +92,7 @@ fn pending_recovery_emits_recovery_pending_once() {
     let f = Setup::new();
     let mut v = f.view();
     let mut sink = VecSink::default();
-    v.apply_with_events(f.recovery(), T, f.p.crypto(), &mut sink)
+    v.apply_with_events(f.recovery(), sample(T), f.p.crypto(), &mut sink)
         .unwrap();
     assert_eq!(
         sink.0,
@@ -102,7 +103,7 @@ fn pending_recovery_emits_recovery_pending_once() {
         }]
     );
     // An exact replay of the pending proposal reports nothing new.
-    v.apply_with_events(f.recovery(), T + 1, f.p.crypto(), &mut sink)
+    v.apply_with_events(f.recovery(), sample(T + 1), f.p.crypto(), &mut sink)
         .unwrap();
     assert_eq!(sink.0.len(), 1);
 }
@@ -114,7 +115,7 @@ fn pending_device_change_emits_device_change_pending() {
     let mut sink = VecSink::default();
     let mut n = f.next();
     n.recovery_signers[0].signature_key = f.c.public_key().to_vec();
-    v.apply_with_events(device(n, &f.a), T, f.p.crypto(), &mut sink)
+    v.apply_with_events(device(n, &f.a), sample(T), f.p.crypto(), &mut sink)
         .unwrap();
     assert_eq!(
         sink.0,
@@ -129,10 +130,15 @@ fn pending_device_change_emits_device_change_pending() {
 fn device_veto_emits_recovery_cancelled() {
     let f = Setup::new();
     let mut v = f.view();
-    v.apply(f.recovery(), T, f.p.crypto()).unwrap();
+    v.apply(f.recovery(), sample(T), f.p.crypto()).unwrap();
     let mut sink = VecSink::default();
     assert_eq!(
-        v.apply_with_events(device(f.next(), &f.a), T + 1, f.p.crypto(), &mut sink),
+        v.apply_with_events(
+            device(f.next(), &f.a),
+            sample(T + 1),
+            f.p.crypto(),
+            &mut sink
+        ),
         Ok(RosterChange::RecoveryCancelled)
     );
     assert_eq!(
@@ -145,10 +151,11 @@ fn device_veto_emits_recovery_cancelled() {
 fn competing_version_emits_fork_detected() {
     let f = Setup::new();
     let mut v = f.view();
-    v.apply(device(f.add(), &f.a), T, f.p.crypto()).unwrap();
+    v.apply(device(f.add(), &f.a), sample(T), f.p.crypto())
+        .unwrap();
     let mut sink = VecSink::default();
     assert_eq!(
-        v.apply_with_events(device(f.next(), &f.b), T, f.p.crypto(), &mut sink),
+        v.apply_with_events(device(f.next(), &f.b), sample(T), f.p.crypto(), &mut sink),
         Err(CoreError::RosterFork)
     );
     assert_eq!(
@@ -169,7 +176,7 @@ fn validly_signed_conflicting_roster_emits_fork_detected() {
     forged.prev = [9; 32];
     let mut sink = VecSink::default();
     assert_eq!(
-        v.apply_with_events(device(forged, &f.a), T, f.p.crypto(), &mut sink),
+        v.apply_with_events(device(forged, &f.a), sample(T), f.p.crypto(), &mut sink),
         Err(CoreError::RosterFork)
     );
     assert_eq!(
@@ -180,7 +187,7 @@ fn validly_signed_conflicting_roster_emits_fork_detected() {
         }]
     );
     // The rejected roster added nothing.
-    assert!(!v.contains_key(f.c.public_key(), T));
+    assert!(!v.contains_key(f.c.public_key(), sample(T)));
 }
 
 #[test]
@@ -189,7 +196,7 @@ fn device_addition_emits_added_and_cool_off() {
     let mut v = f.view();
     let mut sink = VecSink::default();
     assert_eq!(
-        v.apply_with_events(device(f.add(), &f.a), T, f.p.crypto(), &mut sink),
+        v.apply_with_events(device(f.add(), &f.a), sample(T), f.p.crypto(), &mut sink),
         Ok(RosterChange::Applied)
     );
     assert_eq!(
@@ -212,12 +219,12 @@ fn device_addition_emits_added_and_cool_off() {
 fn matured_recovery_emits_added_with_cool_off_from_activation() {
     let f = Setup::new();
     let mut v = f.view();
-    v.apply(f.recovery(), T, f.p.crypto()).unwrap();
+    v.apply(f.recovery(), sample(T), f.p.crypto()).unwrap();
     let at = T + RECOVERY_DELAY_SECS;
     let mut sink = VecSink::default();
     // The pending roster activates inside `effective`; the replay itself is then a rollback.
     assert!(matches!(
-        v.apply_with_events(f.recovery(), at, f.p.crypto(), &mut sink),
+        v.apply_with_events(f.recovery(), sample(at), f.p.crypto(), &mut sink),
         Err(CoreError::RosterRollback { .. })
     ));
     assert_eq!(
@@ -242,7 +249,7 @@ fn from_chain_with_events_reports_each_step() {
     let f = Setup::new();
     let chain = [f.g.clone(), device(f.add(), &f.a)];
     let mut sink = VecSink::default();
-    RosterView::from_chain_with_events(&chain, T, f.p.crypto(), &mut sink).unwrap();
+    RosterView::from_chain_with_events(&chain, sample(T), f.p.crypto(), &mut sink).unwrap();
     assert_eq!(
         sink.0,
         vec![
@@ -264,7 +271,7 @@ fn first_timed_apply_does_not_report_genesis_devices_as_added() {
     let f = Setup::new();
     let mut v = f.view();
     let mut sink = VecSink::default();
-    v.apply_with_events(device(f.next(), &f.a), T, f.p.crypto(), &mut sink)
+    v.apply_with_events(device(f.next(), &f.a), sample(T), f.p.crypto(), &mut sink)
         .unwrap();
     assert!(sink.0.is_empty());
 }
@@ -279,14 +286,15 @@ fn junk(mut s: SignedRoster) -> SignedRoster {
 fn unsigned_junk_at_version_n_or_n_plus_1_emits_nothing() {
     let f = Setup::new();
     let mut v = f.view();
-    v.apply(device(f.add(), &f.a), T, f.p.crypto()).unwrap();
+    v.apply(device(f.add(), &f.a), sample(T), f.p.crypto())
+        .unwrap();
     let tip = device(f.add(), &f.a);
     let mut sink = VecSink::default();
     // Version n (1): a competing tip with no valid signature.
     let mut at_n = f.next();
     at_n.recovery_seal_key = vec![2; 1216];
     assert_eq!(
-        v.apply_with_events(junk(device(at_n, &f.a)), T, f.p.crypto(), &mut sink),
+        v.apply_with_events(junk(device(at_n, &f.a)), sample(T), f.p.crypto(), &mut sink),
         Err(CoreError::RosterFork)
     );
     // Version n+1 (2) with a wrong prev and no valid signature.
@@ -294,7 +302,12 @@ fn unsigned_junk_at_version_n_or_n_plus_1_emits_nothing() {
     at_n1.version = 2;
     at_n1.prev = [3; 32];
     assert_eq!(
-        v.apply_with_events(junk(device(at_n1, &f.a)), T, f.p.crypto(), &mut sink),
+        v.apply_with_events(
+            junk(device(at_n1, &f.a)),
+            sample(T),
+            f.p.crypto(),
+            &mut sink
+        ),
         Err(CoreError::RosterFork)
     );
     // Version 0 junk against a fresh view.
@@ -302,7 +315,7 @@ fn unsigned_junk_at_version_n_or_n_plus_1_emits_nothing() {
     let mut at_0 = f.g.clone();
     at_0.roster.recovery_seal_key = vec![2; 1216];
     assert_eq!(
-        fresh.apply_with_events(junk(at_0), T, f.p.crypto(), &mut sink),
+        fresh.apply_with_events(junk(at_0), sample(T), f.p.crypto(), &mut sink),
         Err(CoreError::RosterFork)
     );
     assert!(
@@ -317,7 +330,7 @@ fn matured_recovery_then_new_recovery_reports_both() {
     let f = Setup::new();
     let mut v = f.view();
     let r1 = f.recovery();
-    v.apply(r1.clone(), T, f.p.crypto()).unwrap();
+    v.apply(r1.clone(), sample(T), f.p.crypto()).unwrap();
     let at = T + RECOVERY_DELAY_SECS;
     let mut n = r1.roster.clone();
     n.version = 2;
@@ -326,7 +339,7 @@ fn matured_recovery_then_new_recovery_reports_both() {
     let r2 = n.sign(f.r.signer(), SignerKind::Recovery).unwrap();
     let mut sink = VecSink::default();
     assert_eq!(
-        v.apply_with_events(r2, at, f.p.crypto(), &mut sink),
+        v.apply_with_events(r2, sample(at), f.p.crypto(), &mut sink),
         Ok(RosterChange::PendingRecovery {
             effective_at: at + RECOVERY_DELAY_SECS
         })
@@ -357,7 +370,8 @@ fn matured_recovery_then_new_recovery_reports_both() {
 fn key_change_under_known_device_id_emits_key_changed_and_cool_off() {
     let f = Setup::new();
     let mut v = f.view();
-    v.apply(device(f.add(), &f.a), T, f.p.crypto()).unwrap();
+    v.apply(device(f.add(), &f.a), sample(T), f.p.crypto())
+        .unwrap();
     let parent = device(f.add(), &f.a);
     let later = T + 2 * NEW_DEVICE_COOL_OFF_SECS;
     // Replace c's key while a and b stay: not sensitive, so it applies at once.
@@ -368,7 +382,7 @@ fn key_change_under_known_device_id_emits_key_changed_and_cool_off() {
     n.devices[2].signature_key = d.public_key().to_vec();
     let mut sink = VecSink::default();
     assert_eq!(
-        v.apply_with_events(device(n, &f.a), later, f.p.crypto(), &mut sink),
+        v.apply_with_events(device(n, &f.a), sample(later), f.p.crypto(), &mut sink),
         Ok(RosterChange::Applied)
     );
     assert_eq!(
@@ -391,11 +405,11 @@ fn key_change_under_known_device_id_emits_key_changed_and_cool_off() {
 fn effective_with_events_reports_a_matured_recovery() {
     let f = Setup::new();
     let mut v = f.view();
-    v.apply(f.recovery(), T, f.p.crypto()).unwrap();
+    v.apply(f.recovery(), sample(T), f.p.crypto()).unwrap();
     let at = T + RECOVERY_DELAY_SECS;
     let mut sink = VecSink::default();
     assert!(v
-        .effective_with_events(at, f.p.crypto(), &mut sink)
+        .effective_with_events(sample(at), f.p.crypto(), &mut sink)
         .devices
         .iter()
         .any(|d| d.device == f.c.id));
@@ -422,7 +436,7 @@ fn failed_chain_reports_nothing() {
     let chain = [f.g.clone(), f.recovery()];
     let mut sink = VecSink::default();
     assert!(matches!(
-        RosterView::from_chain_with_events(&chain, T, f.p.crypto(), &mut sink),
+        RosterView::from_chain_with_events(&chain, sample(T), f.p.crypto(), &mut sink),
         Err(CoreError::RecoveryNotYetEffective { .. })
     ));
     assert!(sink.0.is_empty());
@@ -431,7 +445,7 @@ fn failed_chain_reports_nothing() {
 /// Applies, at R1's deadline, a harmless device-signed child of R1 and returns the events.
 fn child_at_deadline(f: &Setup, r1: SignedRoster) -> Vec<SecurityEvent> {
     let mut v = f.view();
-    v.apply(r1.clone(), T, f.p.crypto()).unwrap();
+    v.apply(r1.clone(), sample(T), f.p.crypto()).unwrap();
     let at = T + RECOVERY_DELAY_SECS;
     let mut n = r1.roster.clone();
     n.version = 2;
@@ -439,7 +453,7 @@ fn child_at_deadline(f: &Setup, r1: SignedRoster) -> Vec<SecurityEvent> {
     n.devices[0].added_at = T + 5;
     let mut sink = VecSink::default();
     assert_eq!(
-        v.apply_with_events(device(n, &f.a), at, f.p.crypto(), &mut sink),
+        v.apply_with_events(device(n, &f.a), sample(at), f.p.crypto(), &mut sink),
         Ok(RosterChange::Applied)
     );
     sink.0
@@ -485,28 +499,33 @@ impl SecurityEventSink for Refusing {
 fn sink_that_wants_no_events_is_never_called() {
     let f = Setup::new();
     let mut v = f.view();
-    v.apply_with_events(f.recovery(), T, f.p.crypto(), &mut Refusing)
+    v.apply_with_events(f.recovery(), sample(T), f.p.crypto(), &mut Refusing)
         .unwrap();
-    v.effective_with_events(T + RECOVERY_DELAY_SECS, f.p.crypto(), &mut Refusing);
+    v.effective_with_events(sample(T + RECOVERY_DELAY_SECS), f.p.crypto(), &mut Refusing);
     let chain = [f.g.clone(), device(f.add(), &f.a)];
-    RosterView::from_chain_with_events(&chain, T, f.p.crypto(), &mut Refusing).unwrap();
+    RosterView::from_chain_with_events(&chain, sample(T), f.p.crypto(), &mut Refusing).unwrap();
 }
 
 #[test]
 fn replaying_the_cancelled_recovery_never_reports_a_fork() {
     let f = Setup::new();
     let mut v = f.view();
-    v.apply(f.recovery(), T, f.p.crypto()).unwrap();
+    v.apply(f.recovery(), sample(T), f.p.crypto()).unwrap();
     let mut sink = VecSink::default();
-    v.apply_with_events(device(f.next(), &f.a), T + 1, f.p.crypto(), &mut sink)
-        .unwrap();
+    v.apply_with_events(
+        device(f.next(), &f.a),
+        sample(T + 1),
+        f.p.crypto(),
+        &mut sink,
+    )
+    .unwrap();
     assert_eq!(
         sink.0,
         vec![SecurityEvent::RecoveryCancelled { account: f.account }]
     );
     for i in 0..3 {
         assert_eq!(
-            v.apply_with_events(f.recovery(), T + 2 + i, f.p.crypto(), &mut sink),
+            v.apply_with_events(f.recovery(), sample(T + 2 + i), f.p.crypto(), &mut sink),
             Err(CoreError::RosterFork)
         );
     }
@@ -522,7 +541,8 @@ fn replaying_the_cancelled_recovery_never_reports_a_fork() {
 fn each_distinct_conflict_is_reported_once() {
     let f = Setup::new();
     let mut v = f.view();
-    v.apply(device(f.add(), &f.a), T, f.p.crypto()).unwrap();
+    v.apply(device(f.add(), &f.a), sample(T), f.p.crypto())
+        .unwrap();
     let mut sink = VecSink::default();
     let competing = device(f.next(), &f.b);
     let mut other = f.next();
@@ -530,7 +550,7 @@ fn each_distinct_conflict_is_reported_once() {
     let other = device(other, &f.b);
     for r in [&competing, &competing, &other, &other] {
         assert_eq!(
-            v.apply_with_events(r.clone(), T, f.p.crypto(), &mut sink),
+            v.apply_with_events(r.clone(), sample(T), f.p.crypto(), &mut sink),
             Err(CoreError::RosterFork)
         );
     }
@@ -546,7 +566,7 @@ fn from_history_with_events_reports_every_device_only_on_success() {
     let f = Setup::new();
     let chain = [f.g.clone(), device(f.add(), &f.a)];
     let mut sink = VecSink::default();
-    RosterView::from_history_with_events(&chain, T, f.p.crypto(), &mut sink).unwrap();
+    RosterView::from_history_with_events(&chain, sample(T), f.p.crypto(), &mut sink).unwrap();
     for d in [&f.a, &f.b, &f.c] {
         assert!(sink.0.contains(&SecurityEvent::DeviceAdded {
             account: f.account,
@@ -565,7 +585,7 @@ fn from_history_with_events_reports_every_device_only_on_success() {
     let mut none = VecSink::default();
     assert!(RosterView::from_history_with_events(
         &[f.g.clone(), device(broken, &f.a)],
-        T,
+        sample(T),
         f.p.crypto(),
         &mut none
     )

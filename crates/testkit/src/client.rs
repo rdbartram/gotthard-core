@@ -9,7 +9,8 @@ use gotthard_core::{
     policy::RosterDirectory,
     roster::{RosterChange, RosterView, SignedRoster},
     space::{Space, SpaceEvent, SpaceRule},
-    AccountId, AdmissionReason, CoreError, DeviceId, RecoveryCode, SpaceId, GOTTHARD_SUITE,
+    AccountId, AdmissionReason, CoreError, DeviceId, RecoveryCode, SpaceId, TimeSample,
+    GOTTHARD_SUITE,
 };
 use openmls::prelude::{
     tls_codec::Serialize, KeyPackageIn, OpenMlsCrypto, OpenMlsProvider, ProtocolVersion,
@@ -20,7 +21,7 @@ use std::collections::BTreeMap;
 
 pub struct TestClient {
     pub spaces: BTreeMap<SpaceId, Space>,
-    now: u64,
+    now: TimeSample,
     pub p: Provider,
     pub device: Device,
     pub account: Account,
@@ -85,7 +86,7 @@ fn load_wraps(
 
 impl TestClient {
     /// Infallible convenience for trusted test fixture setup only.
-    pub fn first_device(s: &mut dyn DeliveryServer, now: u64) -> (Self, RecoveryCode) {
+    pub fn first_device(s: &mut dyn DeliveryServer, now: TimeSample) -> (Self, RecoveryCode) {
         match Self::try_first_device(s, now) {
             Ok(pair) => pair,
             Err(_) => panic!("first-device test fixture failed"),
@@ -94,7 +95,7 @@ impl TestClient {
 
     pub fn try_first_device(
         s: &mut dyn DeliveryServer,
-        now: u64,
+        now: TimeSample,
     ) -> Result<(Self, RecoveryCode), CoreError> {
         let p = provider()?;
         let id = AccountId::random(p.rand())?;
@@ -119,7 +120,7 @@ impl TestClient {
 
     /// Convenience for an honest test fixture. Use `try_add_own_device`
     /// when exercising failed or adversarial deliveries.
-    pub fn add_own_device(&mut self, s: &mut dyn DeliveryServer, now: u64) -> Self {
+    pub fn add_own_device(&mut self, s: &mut dyn DeliveryServer, now: TimeSample) -> Self {
         match self.try_add_own_device(s, now) {
             Ok(client) => client,
             Err(_) => panic!("device pairing test fixture failed"),
@@ -129,7 +130,7 @@ impl TestClient {
     pub fn try_add_own_device(
         &mut self,
         s: &mut dyn DeliveryServer,
-        now: u64,
+        now: TimeSample,
     ) -> Result<Self, CoreError> {
         // Simulate the QR scan. This is the only out-of-band transfer.
         let offer = self.account.start_pairing(&self.p)?;
@@ -201,7 +202,11 @@ impl TestClient {
     }
 
     /// Honest pairing publishes one signed successor per account commit.
-    pub fn sync(&mut self, s: &mut dyn DeliveryServer, now: u64) -> Result<Vec<String>, CoreError> {
+    pub fn sync(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+    ) -> Result<Vec<String>, CoreError> {
         self.now = now;
         let rosters = s.rosters_for(self.device.account, self.device.id);
         let mut events = Vec::new();
@@ -358,7 +363,7 @@ fn load_roster(
     p: &Provider,
     id: AccountId,
     recipient: DeviceId,
-    now: u64,
+    now: TimeSample,
 ) -> Result<RosterView, CoreError> {
     let chain = s
         .rosters_for(id, recipient)
@@ -376,7 +381,7 @@ struct Directory<'a> {
     server: &'a mut dyn DeliveryServer,
     p: &'a Provider,
     recipient: DeviceId,
-    now: u64,
+    now: TimeSample,
     views: BTreeMap<AccountId, RosterView>,
 }
 impl<'a> Directory<'a> {
@@ -384,7 +389,7 @@ impl<'a> Directory<'a> {
         server: &'a mut dyn DeliveryServer,
         p: &'a Provider,
         recipient: DeviceId,
-        now: u64,
+        now: TimeSample,
     ) -> Self {
         Self {
             server,

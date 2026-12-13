@@ -1,6 +1,7 @@
 //! Gotthard core: the open-source crypto core (key model, MLS glue, recovery code).
 
 pub mod account;
+mod clock;
 mod crockford;
 pub mod device;
 pub mod error;
@@ -15,6 +16,7 @@ pub mod space;
 pub mod suite;
 pub mod wire;
 
+pub use clock::{TimeSample, REBOOT_CREDIT_CAP_SECS};
 pub use error::{AdmissionReason, CoreError};
 pub use events::{SecurityEvent, SecurityEventSink, VecSink};
 pub use ids::{AccountId, DeviceId, ItemId, SpaceId};

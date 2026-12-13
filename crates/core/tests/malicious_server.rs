@@ -7,6 +7,7 @@ use gotthard_core::{
     AdmissionReason::{KeyNotInRoster, PendingDevice},
     CoreError, RecoveryCode, SpaceId,
 };
+use gotthard_testkit::sample;
 use gotthard_testkit::{Attack, DeliveryServer, MaliciousServer, TestClient};
 use openmls::prelude::{
     tls_codec::Serialize, GroupId, MlsGroup, MlsMessageBodyIn, MlsMessageIn, OpenMlsProvider,
@@ -16,7 +17,7 @@ use openmls::prelude::{
 const T: u64 = 100_000;
 
 fn client(s: &mut MaliciousServer) -> TestClient {
-    TestClient::first_device(s, T).0
+    TestClient::first_device(s, sample(T)).0
 }
 
 // Read the effective signed tip without advancing a pending timer.
@@ -54,7 +55,7 @@ fn pair() -> (MaliciousServer, TestClient, TestClient, SpaceId) {
     let mut b = client(&mut s);
     let id = a.create_space(&mut s, SpaceRule::default());
     a.add_person(&mut s, id, b.device.account).unwrap();
-    b.sync(&mut s, T).unwrap();
+    b.sync(&mut s, sample(T)).unwrap();
     (s, a, b, id)
 }
 fn update(s: &mut MaliciousServer, a: &mut TestClient, id: SpaceId) -> u64 {
@@ -83,8 +84,8 @@ fn post_unlisted(s: &mut MaliciousServer, a: &TestClient, id: SpaceId, d: &Devic
 fn a_substituted_roster_is_rejected() {
     let mut s = MaliciousServer::default();
     let mut a = client(&mut s);
-    let mut b = a.add_own_device(&mut s, T);
-    a.add_own_device(&mut s, T + 1);
+    let mut b = a.add_own_device(&mut s, sample(T));
+    a.add_own_device(&mut s, sample(T + 1));
     let account = a.device.account;
     let mut forged: SignedRoster = decode_exact(s.rosters(account).last().unwrap()).unwrap();
     forged.signature[0] ^= 1;
@@ -93,10 +94,13 @@ fn a_substituted_roster_is_rejected() {
         with: forged.tls_serialize_detached().unwrap(),
     });
     let before = state(&mut b);
-    assert_eq!(b.sync(&mut s, T + 2), Err(CoreError::RosterBadSignature));
+    assert_eq!(
+        b.sync(&mut s, sample(T + 2)),
+        Err(CoreError::RosterBadSignature)
+    );
     assert!(state(&mut b) == before);
     s.clear_attacks();
-    b.sync(&mut s, T + 2).unwrap();
+    b.sync(&mut s, sample(T + 2)).unwrap();
     assert_eq!(b.account.epoch(), a.account.epoch());
 }
 
@@ -107,7 +111,7 @@ fn a_commit_adding_unlisted_key_is_rejected() {
     post_unlisted(&mut s, &a, id, &d);
     let before = state(&mut b);
     assert_eq!(
-        b.sync(&mut s, T),
+        b.sync(&mut s, sample(T)),
         Err(CoreError::AdmissionDenied(KeyNotInRoster))
     );
     assert!(state(&mut b) == before);
@@ -117,10 +121,10 @@ fn a_commit_adding_unlisted_key_is_rejected() {
 fn b_replayed_commit_is_rejected() {
     let (mut s, mut a, mut b, id) = pair();
     let seq = update(&mut s, &mut a, id);
-    b.sync(&mut s, T).unwrap();
+    b.sync(&mut s, sample(T)).unwrap();
     let before = state(&mut b);
     s.attack(Attack::Replay { group: id.0, seq });
-    assert!(b.sync(&mut s, T).is_err());
+    assert!(b.sync(&mut s, sample(T)).is_err());
     assert!(state(&mut b) == before);
 }
 
@@ -131,10 +135,10 @@ fn b_reordered_commits_do_not_fork_state() {
     update(&mut s, &mut a, id);
     let before = state(&mut b);
     s.attack(Attack::Reorder { group: id.0 });
-    assert!(b.sync(&mut s, T).is_err());
+    assert!(b.sync(&mut s, sample(T)).is_err());
     assert!(state(&mut b) == before);
     s.clear_attacks();
-    b.sync(&mut s, T).unwrap();
+    b.sync(&mut s, sample(T)).unwrap();
     assert_eq!(b.spaces[&id].epoch(), a.spaces[&id].epoch());
     assert!(b.spaces[&id].epoch_authenticator() == a.spaces[&id].epoch_authenticator());
 }
@@ -148,10 +152,10 @@ fn b_withheld_commits_leave_client_at_last_good_epoch() {
         group: id.0,
         from_seq: seq,
     });
-    assert!(b.sync(&mut s, T).unwrap().is_empty());
+    assert!(b.sync(&mut s, sample(T)).unwrap().is_empty());
     assert!(state(&mut b) == before);
     s.clear_attacks();
-    b.sync(&mut s, T).unwrap();
+    b.sync(&mut s, sample(T)).unwrap();
     assert_eq!(b.spaces[&id].epoch(), seq);
 }
 
@@ -164,7 +168,7 @@ fn c_downgraded_suite_welcome_is_refused() {
     a.add_person(&mut s, id, b.device.account).unwrap();
     let before = state(&mut b);
     s.attack(Attack::DowngradeWelcome);
-    assert_eq!(b.sync(&mut s, T), Err(CoreError::UnsupportedSuite));
+    assert_eq!(b.sync(&mut s, sample(T)), Err(CoreError::UnsupportedSuite));
     assert!(state(&mut b) == before);
 }
 
@@ -172,7 +176,7 @@ fn c_downgraded_suite_welcome_is_refused() {
 fn d_rolled_back_roster_is_rejected() {
     let mut s = MaliciousServer::default();
     let mut a = client(&mut s);
-    let mut b = a.add_own_device(&mut s, T);
+    let mut b = a.add_own_device(&mut s, sample(T));
     let account = b.device.account;
     let before = state(&mut b);
     s.attack(Attack::RollbackRoster {
@@ -181,7 +185,7 @@ fn d_rolled_back_roster_is_rejected() {
     });
     let old = decode_exact(s.rosters(account).last().unwrap()).unwrap();
     assert_eq!(
-        b.account.roster().apply(old, T, b.p.crypto()),
+        b.account.roster().apply(old, sample(T), b.p.crypto()),
         Err(CoreError::RosterRollback { have: 1, got: 0 })
     );
     assert!(state(&mut b) == before);
@@ -209,7 +213,7 @@ fn recovery(s: &mut MaliciousServer, a: &mut TestClient, code: &RecoveryCode) ->
 #[test]
 fn d_suppressed_veto_still_blocks_join_at_honest_devices() {
     let mut s = MaliciousServer::default();
-    let (mut a, code) = TestClient::first_device(&mut s, T);
+    let (mut a, code) = TestClient::first_device(&mut s, sample(T));
     let mut b = client(&mut s);
     let mut c = client(&mut s);
     let account = a.device.account;
@@ -218,7 +222,7 @@ fn d_suppressed_veto_still_blocks_join_at_honest_devices() {
         a.add_person(&mut s, id, m.device.account).unwrap();
     }
     for m in [&mut b, &mut c] {
-        m.sync(&mut s, T).unwrap();
+        m.sync(&mut s, sample(T)).unwrap();
     }
     let d = recovery(&mut s, &mut a, &code);
     // Both readers saw the recovery before the cancellation was published.
@@ -230,7 +234,11 @@ fn d_suppressed_veto_still_blocks_join_at_honest_devices() {
         let mut view =
             RosterView::genesis(decode_exact(genesis).unwrap(), reader.p.crypto()).unwrap();
         assert!(matches!(
-            view.apply(decode_exact(proposal).unwrap(), T, reader.p.crypto()),
+            view.apply(
+                decode_exact(proposal).unwrap(),
+                sample(T),
+                reader.p.crypto()
+            ),
             Ok(RosterChange::PendingRecovery { .. })
         ));
         view
@@ -255,7 +263,7 @@ fn d_suppressed_veto_still_blocks_join_at_honest_devices() {
     assert_eq!(
         seen.apply(
             decode_exact(visible.last().unwrap()).unwrap(),
-            T + 1,
+            sample(T + 1),
             b.p.crypto()
         ),
         Ok(RosterChange::RecoveryCancelled)
@@ -274,7 +282,7 @@ fn d_suppressed_veto_still_blocks_join_at_honest_devices() {
         let msgs = s.fetch(id.0, space.epoch());
         assert_eq!(msgs.len(), 1);
         assert_eq!(
-            space.process(&m.p, &msgs[0].1, &mut dir, now),
+            space.process(&m.p, &msgs[0].1, &mut dir, sample(now)),
             Err(CoreError::AdmissionDenied(reason))
         );
         assert!(state(m) == before);
@@ -285,8 +293,8 @@ fn d_suppressed_veto_still_blocks_join_at_honest_devices() {
 #[test]
 fn d_recovery_delay_starts_when_device_first_sees_it() {
     let mut s = MaliciousServer::default();
-    let (mut a, code) = TestClient::first_device(&mut s, T);
-    let mut b = a.add_own_device(&mut s, T);
+    let (mut a, code) = TestClient::first_device(&mut s, sample(T));
+    let mut b = a.add_own_device(&mut s, sample(T));
     recovery(&mut s, &mut a, &code);
     let account = a.device.account;
     let before = state(&mut b);
@@ -300,14 +308,16 @@ fn d_recovery_delay_starts_when_device_first_sees_it() {
     let delivered = s.rosters_for(account, b.device.id);
     let pending = decode_exact(delivered.last().unwrap()).unwrap();
     assert_eq!(
-        b.account.roster().apply(pending, T + 200_000, b.p.crypto()),
+        b.account
+            .roster()
+            .apply(pending, sample(T + 200_000), b.p.crypto()),
         Ok(RosterChange::PendingRecovery {
             effective_at: T + 459_200
         })
     );
-    assert_eq!(b.account.roster().effective(T + 459_199).version, 1);
+    assert_eq!(b.account.roster().effective(sample(T + 459_199)).version, 1);
     assert!(state(&mut b) == before);
-    assert_eq!(b.account.roster().effective(T + 459_200).version, 2);
+    assert_eq!(b.account.roster().effective(sample(T + 459_200)).version, 2);
 }
 
 #[test]

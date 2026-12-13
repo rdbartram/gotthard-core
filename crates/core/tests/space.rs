@@ -7,6 +7,7 @@ use gotthard_core::{
     CoreError::AdmissionDenied,
     SecurityEvent, VecSink,
 };
+use gotthard_testkit::sample;
 use gotthard_testkit::{HonestServer, TestClient};
 use openmls::prelude::{tls_codec::Serialize, GroupId, MlsGroup, OpenMlsProvider};
 use std::collections::BTreeMap;
@@ -18,10 +19,10 @@ const DENY: SpaceRule = SpaceRule {
 type Directory = BTreeMap<AccountId, RosterView>;
 
 fn client() -> TestClient {
-    TestClient::first_device(&mut HonestServer::default(), T).0
+    TestClient::first_device(&mut HonestServer::default(), sample(T)).0
 }
 fn create(a: &TestClient) -> Space {
-    Space::create(&a.p, &a.device, SpaceRule::default(), T).unwrap()
+    Space::create(&a.p, &a.device, SpaceRule::default(), sample(T)).unwrap()
 }
 fn directory(a: &mut TestClient, b: &mut TestClient) -> Directory {
     [
@@ -31,7 +32,7 @@ fn directory(a: &mut TestClient, b: &mut TestClient) -> Directory {
     .into()
 }
 fn join(b: &TestClient, w: &[u8], dir: &mut Directory) -> Space {
-    Space::join(&b.p, &b.device, w, dir, T).unwrap()
+    Space::join(&b.p, &b.device, w, dir, sample(T)).unwrap()
 }
 fn pair() -> (TestClient, Space, TestClient, Space, Directory) {
     let mut a = client();
@@ -43,7 +44,7 @@ fn pair() -> (TestClient, Space, TestClient, Space, Directory) {
             &a.device,
             b.account.roster(),
             vec![b.device.key_package(&b.p).unwrap()],
-            T,
+            sample(T),
         )
         .unwrap()
         .welcome
@@ -68,11 +69,11 @@ fn add_person_adds_all_roster_devices() {
     let mut s = HonestServer::default();
     let mut a = client();
     let mut x = create(&a);
-    let mut b = TestClient::first_device(&mut s, T).0;
-    let c = b.add_own_device(&mut s, T);
+    let mut b = TestClient::first_device(&mut s, sample(T)).0;
+    let c = b.add_own_device(&mut s, sample(T));
     let kps = [&b, &c].map(|m| m.device.key_package(&m.p).unwrap());
     let w = x
-        .add_person(&a.p, &a.device, b.account.roster(), kps.into(), T)
+        .add_person(&a.p, &a.device, b.account.roster(), kps.into(), sample(T))
         .unwrap()
         .welcome
         .unwrap();
@@ -89,11 +90,11 @@ fn add_person_missing_device_kp_rejected() {
     let mut s = HonestServer::default();
     let a = client();
     let mut x = create(&a);
-    let mut b = TestClient::first_device(&mut s, T).0;
-    b.add_own_device(&mut s, T);
+    let mut b = TestClient::first_device(&mut s, sample(T)).0;
+    b.add_own_device(&mut s, sample(T));
     let kp = b.device.key_package(&b.p).unwrap();
     assert!(matches!(
-        x.add_person(&a.p, &a.device, b.account.roster(), vec![kp], T),
+        x.add_person(&a.p, &a.device, b.account.roster(), vec![kp], sample(T)),
         Err(AdmissionDenied(IncompleteDeviceSet))
     ));
     assert_eq!(x.epoch(), 0);
@@ -103,9 +104,9 @@ fn add_person_missing_device_kp_rejected() {
 fn commit_adding_key_not_in_roster_rejected_by_members() {
     let (a, x, b, mut y, mut dir) = pair();
     let mut s = HonestServer::default();
-    let mut c = TestClient::first_device(&mut s, T).0;
+    let mut c = TestClient::first_device(&mut s, sample(T)).0;
     dir.insert(c.device.account, c.account.roster().clone());
-    let d = c.add_own_device(&mut s, T);
+    let d = c.add_own_device(&mut s, sample(T));
     // B has only seen C's genesis. B must reject even a valid MLS commit.
     let mut raw = MlsGroup::load(a.p.storage(), &GroupId::from_slice(&x.id().0))
         .unwrap()
@@ -119,14 +120,14 @@ fn commit_adding_key_not_in_roster_rejected_by_members() {
         .unwrap();
     let e = y.epoch();
     assert_eq!(
-        y.process(&b.p, &msg, &mut dir, T),
+        y.process(&b.p, &msg, &mut dir, sample(T)),
         Err(AdmissionDenied(KeyNotInRoster))
     );
     assert_eq!(y.epoch(), e);
     assert_eq!(x.epoch_authenticator(), y.epoch_authenticator());
     dir.insert(c.device.account, c.account.roster().clone());
     assert_eq!(
-        y.process(&b.p, &msg, &mut dir, T).unwrap(),
+        y.process(&b.p, &msg, &mut dir, sample(T)).unwrap(),
         vec![SpaceEvent::PersonAdded(c.device.account)]
     );
 }
@@ -135,7 +136,7 @@ fn commit_adding_key_not_in_roster_rejected_by_members() {
 fn pending_recovery_device_not_admitted_before_delay() {
     let a = client();
     let mut x = create(&a);
-    let (mut b, code) = TestClient::first_device(&mut HonestServer::default(), T);
+    let (mut b, code) = TestClient::first_device(&mut HonestServer::default(), sample(T));
     let d = Device::generate(&b.p, b.device.account).unwrap();
     let view = b.account.roster();
     let tip = view.history().last().unwrap();
@@ -152,7 +153,7 @@ fn pending_recovery_device_not_admitted_before_delay() {
     });
     view.apply(
         next.sign(&signer, SignerKind::Recovery).unwrap(),
-        T,
+        sample(T),
         b.p.crypto(),
     )
     .unwrap();
@@ -161,10 +162,10 @@ fn pending_recovery_device_not_admitted_before_delay() {
         d.key_package(&b.p).unwrap(),
     ];
     assert!(matches!(
-        x.add_person(&a.p, &a.device, view, kps.clone(), T),
+        x.add_person(&a.p, &a.device, view, kps.clone(), sample(T)),
         Err(AdmissionDenied(PendingDevice))
     ));
-    x.add_person(&a.p, &a.device, view, kps, T + RECOVERY_DELAY_SECS)
+    x.add_person(&a.p, &a.device, view, kps, sample(T + RECOVERY_DELAY_SECS))
         .unwrap();
 }
 
@@ -173,11 +174,11 @@ fn removed_person_cannot_process_post_removal_commit() {
     let (a, mut x, b, mut y, mut dir) = pair();
     let r = x.remove_person(&a.p, &a.device, b.device.account).unwrap();
     assert_eq!(
-        y.process(&b.p, &r.commit, &mut dir, T).unwrap(),
+        y.process(&b.p, &r.commit, &mut dir, sample(T)).unwrap(),
         vec![SpaceEvent::PersonRemoved(b.device.account)]
     );
     let m = x.change_rule(&a.p, &a.device, DENY).unwrap();
-    assert!(y.process(&b.p, &m.commit, &mut dir, T).is_err());
+    assert!(y.process(&b.p, &m.commit, &mut dir, sample(T)).is_err());
 }
 
 #[test]
@@ -186,9 +187,9 @@ fn space_rule_change_is_authenticated() {
     let m = x.change_rule(&a.p, &a.device, DENY).unwrap();
     let mut bad = m.commit.clone();
     *bad.last_mut().unwrap() ^= 1;
-    assert!(y.process(&b.p, &bad, &mut dir, T).is_err());
+    assert!(y.process(&b.p, &bad, &mut dir, sample(T)).is_err());
     assert_eq!(
-        y.process(&b.p, &m.commit, &mut dir, T).unwrap(),
+        y.process(&b.p, &m.commit, &mut dir, sample(T)).unwrap(),
         vec![SpaceEvent::RuleChanged]
     );
     assert_eq!(y.rule(), DENY);
@@ -202,10 +203,10 @@ fn concurrent_commits_loser_clears_pending_and_retries() {
     y.stage_update(&b.p, &b.device).unwrap();
     x.merge_pending_commit(&a.p).unwrap();
     y.clear_pending_commit(&b.p).unwrap();
-    y.process(&b.p, &first.commit, &mut dir, T).unwrap();
+    y.process(&b.p, &first.commit, &mut dir, sample(T)).unwrap();
     let retry = y.stage_update(&b.p, &b.device).unwrap();
     y.merge_pending_commit(&b.p).unwrap();
-    x.process(&a.p, &retry.commit, &mut dir, T).unwrap();
+    x.process(&a.p, &retry.commit, &mut dir, sample(T)).unwrap();
     assert_eq!((x.epoch(), y.epoch()), (e + 2, e + 2));
     assert_eq!(x.epoch_authenticator(), y.epoch_authenticator());
 }
@@ -213,13 +214,13 @@ fn concurrent_commits_loser_clears_pending_and_retries() {
 #[test]
 fn test_clients_deliver_welcomes_through_server() {
     let mut s = HonestServer::default();
-    let mut a = TestClient::first_device(&mut s, T).0;
-    let mut b = TestClient::first_device(&mut s, T).0;
-    let mut c = b.add_own_device(&mut s, T);
+    let mut a = TestClient::first_device(&mut s, sample(T)).0;
+    let mut b = TestClient::first_device(&mut s, sample(T)).0;
+    let mut c = b.add_own_device(&mut s, sample(T));
     let id = a.create_space(&mut s, DENY);
     a.add_person(&mut s, id, b.device.account).unwrap();
     for member in [&mut b, &mut c] {
-        member.sync(&mut s, T).unwrap();
+        member.sync(&mut s, sample(T)).unwrap();
         let space = &member.spaces[&id];
         assert_eq!(space.rule(), DENY);
         assert_eq!(
@@ -271,24 +272,24 @@ fn external(a: &TestClient, x: &Space, b: &TestClient) -> Vec<u8> {
 #[test]
 fn external_join_requires_existing_account_and_effective_device() {
     let mut s = HonestServer::default();
-    let mut a = TestClient::first_device(&mut s, T).0;
+    let mut a = TestClient::first_device(&mut s, sample(T)).0;
     let mut x = create(&a);
     let mut b = client();
     let mut dir = directory(&mut a, &mut b);
     let outsider = external(&a, &x, &b);
     assert_eq!(
-        x.process(&a.p, &outsider, &mut dir, T),
+        x.process(&a.p, &outsider, &mut dir, sample(T)),
         Err(AdmissionDenied(ExternalJoinNotAllowed))
     );
-    let c = a.add_own_device(&mut s, T);
+    let c = a.add_own_device(&mut s, sample(T));
     let msg = external(&a, &x, &c);
     assert_eq!(
-        x.process(&a.p, &msg, &mut dir, T),
+        x.process(&a.p, &msg, &mut dir, sample(T)),
         Err(AdmissionDenied(ExternalJoinNotAllowed))
     );
     assert_eq!(x.epoch(), 0);
     dir.insert(a.device.account, a.account.roster().clone());
-    x.process(&a.p, &msg, &mut dir, T).unwrap();
+    x.process(&a.p, &msg, &mut dir, sample(T)).unwrap();
     assert_eq!(x.epoch(), 1);
 }
 
@@ -309,22 +310,30 @@ fn sync_replaces_a_dropped_device_in_one_commit() {
     }];
     view.apply(
         next.sign(b.device.signer(), SignerKind::Device).unwrap(),
-        T,
+        sample(T),
         b.p.crypto(),
     )
     .unwrap();
     let now = T + RECOVERY_DELAY_SECS;
     let kp = replacement.key_package(&p).unwrap();
     let sync = x
-        .sync_person(&a.p, &a.device, view, vec![kp], now)
+        .sync_person(&a.p, &a.device, view, vec![kp], sample(now))
         .unwrap()
         .unwrap();
     assert!(x
-        .sync_person(&a.p, &a.device, view, vec![], now)
+        .sync_person(&a.p, &a.device, view, vec![], sample(now))
         .unwrap()
         .is_none());
-    y.process(&b.p, &sync.commit, &mut dir, now).unwrap();
-    let z = Space::join(&p, &replacement, &sync.welcome.unwrap(), &mut dir, now).unwrap();
+    y.process(&b.p, &sync.commit, &mut dir, sample(now))
+        .unwrap();
+    let z = Space::join(
+        &p,
+        &replacement,
+        &sync.welcome.unwrap(),
+        &mut dir,
+        sample(now),
+    )
+    .unwrap();
     assert_eq!(x.epoch_authenticator(), z.epoch_authenticator());
 }
 
@@ -341,15 +350,15 @@ fn application_requires_effective_sender_without_consuming_ratchet_on_denial() {
         .unwrap();
     let view = dir.remove(&a.device.account).unwrap();
     assert_eq!(
-        y.process(&b.p, &msg, &mut dir, T),
+        y.process(&b.p, &msg, &mut dir, sample(T)),
         Err(AdmissionDenied(UnknownAccount))
     );
     dir.insert(a.device.account, view);
     assert_eq!(
-        y.process(&b.p, &msg, &mut dir, T).unwrap(),
+        y.process(&b.p, &msg, &mut dir, sample(T)).unwrap(),
         vec![SpaceEvent::Application(b"hello".to_vec())]
     );
-    assert!(y.process(&b.p, &msg, &mut dir, T).is_err());
+    assert!(y.process(&b.p, &msg, &mut dir, sample(T)).is_err());
 }
 
 fn raw(c: &TestClient, space: &Space) -> MlsGroup {
@@ -404,7 +413,7 @@ fn extra_unknown_extension_is_not_a_rule_change() {
         group.pending_commit().unwrap(),
         &group,
         &mut Directory::new(),
-        T
+        sample(T)
     )
     .is_err());
 }
@@ -428,21 +437,21 @@ fn extra_external_sender_is_rejected_before_merge() {
         .0
         .tls_serialize_detached()
         .unwrap();
-    assert!(y.process(&b.p, &msg, &mut dir, T).is_err());
+    assert!(y.process(&b.p, &msg, &mut dir, sample(T)).is_err());
     assert_eq!(y.epoch(), x.epoch());
 }
 
 #[test]
 fn external_join_cannot_leave_an_effective_device_out() {
     let mut s = HonestServer::default();
-    let mut a = TestClient::first_device(&mut s, T).0;
+    let mut a = TestClient::first_device(&mut s, sample(T)).0;
     let mut x = create(&a);
-    let b = a.add_own_device(&mut s, T);
+    let b = a.add_own_device(&mut s, sample(T));
     let msg = external(&a, &x, &b);
-    a.add_own_device(&mut s, T);
+    a.add_own_device(&mut s, sample(T));
     let mut dir = Directory::from([(a.device.account, a.account.roster().clone())]);
     assert_eq!(
-        x.process(&a.p, &msg, &mut dir, T),
+        x.process(&a.p, &msg, &mut dir, sample(T)),
         Err(AdmissionDenied(IncompleteDeviceSet))
     );
     assert_eq!(x.epoch(), 0);
@@ -451,9 +460,9 @@ fn external_join_cannot_leave_an_effective_device_out() {
 #[test]
 fn welcome_cannot_omit_an_inviters_effective_device() {
     let mut s = HonestServer::default();
-    let mut a = TestClient::first_device(&mut s, T).0;
+    let mut a = TestClient::first_device(&mut s, sample(T)).0;
     let mut x = create(&a);
-    a.add_own_device(&mut s, T);
+    a.add_own_device(&mut s, sample(T));
     let mut b = client();
     let w = x
         .add_person(
@@ -461,14 +470,14 @@ fn welcome_cannot_omit_an_inviters_effective_device() {
             &a.device,
             b.account.roster(),
             vec![b.device.key_package(&b.p).unwrap()],
-            T,
+            sample(T),
         )
         .unwrap()
         .welcome
         .unwrap();
     let mut dir = directory(&mut a, &mut b);
     assert!(matches!(
-        Space::join(&b.p, &b.device, &w, &mut dir, T),
+        Space::join(&b.p, &b.device, &w, &mut dir, sample(T)),
         Err(AdmissionDenied(IncompleteDeviceSet))
     ));
 }
@@ -477,11 +486,11 @@ fn two_devices() -> (TestClient, Space, TestClient, Space, TestClient, Directory
     let mut s = HonestServer::default();
     let mut a = client();
     let mut x = create(&a);
-    let mut b = TestClient::first_device(&mut s, T).0;
-    let c = b.add_own_device(&mut s, T);
+    let mut b = TestClient::first_device(&mut s, sample(T)).0;
+    let c = b.add_own_device(&mut s, sample(T));
     let kps = [&b, &c].map(|m| m.device.key_package(&m.p).unwrap());
     let w = x
-        .add_person(&a.p, &a.device, b.account.roster(), kps.into(), T)
+        .add_person(&a.p, &a.device, b.account.roster(), kps.into(), sample(T))
         .unwrap()
         .welcome
         .unwrap();
@@ -511,7 +520,7 @@ fn partial_removal_of_another_persons_effective_device_fails() {
     let msg = partial(&a, &x, &c);
     let mut sink = VecSink::default();
     assert_eq!(
-        y.process_with_events(&b.p, &msg, &mut dir, T, &mut sink),
+        y.process_with_events(&b.p, &msg, &mut dir, sample(T), &mut sink),
         Err(AdmissionDenied(IncompleteDeviceSet))
     );
     assert!(sink.0.is_empty());
@@ -530,13 +539,13 @@ fn whole_person_removal_emits_once_after_authentication() {
     let mut forged = msg.clone();
     *forged.last_mut().unwrap() ^= 1;
     assert!(y
-        .process_with_events(&b.p, &forged, &mut dir, T, &mut sink)
+        .process_with_events(&b.p, &forged, &mut dir, sample(T), &mut sink)
         .is_err());
     assert!(sink.0.is_empty());
-    y.process_with_events(&b.p, &msg, &mut dir, T, &mut sink)
+    y.process_with_events(&b.p, &msg, &mut dir, sample(T), &mut sink)
         .unwrap();
     assert!(y
-        .process_with_events(&b.p, &msg, &mut dir, T, &mut sink)
+        .process_with_events(&b.p, &msg, &mut dir, sample(T), &mut sink)
         .is_err());
     let mut devices = vec![b.device.id, c.device.id];
     devices.sort();
@@ -563,7 +572,7 @@ fn removal_of_revoked_peer_is_admitted_and_reported() {
     next.devices.retain(|d| d.device != c.device.id);
     view.apply(
         next.sign(b.device.signer(), SignerKind::Device).unwrap(),
-        T,
+        sample(T),
         b.p.crypto(),
     )
     .unwrap();
@@ -573,19 +582,26 @@ fn removal_of_revoked_peer_is_admitted_and_reported() {
     let now = T + RECOVERY_DELAY_SECS;
     let mut local = VecSink::default();
     let msg = x
-        .sync_person_with_events(&a.p, &a.device, &mut sender_view, vec![], now, &mut local)
+        .sync_person_with_events(
+            &a.p,
+            &a.device,
+            &mut sender_view,
+            vec![],
+            sample(now),
+            &mut local,
+        )
         .unwrap()
         .unwrap()
         .commit;
     let mut sink = VecSink::default();
     let epoch = y.epoch();
     assert_eq!(
-        y.process_with_events(&b.p, &msg, &mut dir, now - 1, &mut sink),
+        y.process_with_events(&b.p, &msg, &mut dir, sample(now - 1), &mut sink),
         Err(AdmissionDenied(IncompleteDeviceSet))
     );
     assert_eq!(y.epoch(), epoch);
     assert!(sink.0.is_empty());
-    y.process_with_events(&b.p, &msg, &mut dir, now, &mut sink)
+    y.process_with_events(&b.p, &msg, &mut dir, sample(now), &mut sink)
         .unwrap();
     assert_eq!(
         sink.0,
@@ -605,7 +621,7 @@ fn member_may_remove_an_effective_device_of_their_own_account() {
     let (a, mut x, b, y, c, mut dir) = two_devices();
     let msg = partial(&b, &y, &c);
     let mut sink = VecSink::default();
-    x.process_with_events(&a.p, &msg, &mut dir, T, &mut sink)
+    x.process_with_events(&a.p, &msg, &mut dir, sample(T), &mut sink)
         .unwrap();
     assert_eq!(
         sink.0,
@@ -621,11 +637,11 @@ fn member_may_remove_an_effective_device_of_their_own_account() {
 #[test]
 fn external_join_rejects_a_stale_retained_leaf_even_at_equal_count() {
     let mut s = HonestServer::default();
-    let mut a = TestClient::first_device(&mut s, T).0;
+    let mut a = TestClient::first_device(&mut s, sample(T)).0;
     let mut x = create(&a);
-    let b = a.add_own_device(&mut s, T);
+    let b = a.add_own_device(&mut s, sample(T));
     let msg = external(&a, &x, &b);
-    let c = a.add_own_device(&mut s, T);
+    let c = a.add_own_device(&mut s, sample(T));
     // Space would contain A,B while the effective roster now says B,C.
     let mut view = a.account.roster().clone();
     let tip = view.history().last().unwrap();
@@ -635,13 +651,13 @@ fn external_join_rejects_a_stale_retained_leaf_even_at_equal_count() {
     next.devices.retain(|d| d.device != a.device.id);
     view.apply(
         next.sign(c.device.signer(), SignerKind::Device).unwrap(),
-        T,
+        sample(T),
         a.p.crypto(),
     )
     .unwrap();
     let mut dir = Directory::from([(a.device.account, view)]);
     assert_eq!(
-        x.process(&a.p, &msg, &mut dir, T + RECOVERY_DELAY_SECS),
+        x.process(&a.p, &msg, &mut dir, sample(T + RECOVERY_DELAY_SECS)),
         Err(AdmissionDenied(KeyNotInRoster))
     );
     assert_eq!(x.epoch(), 0);

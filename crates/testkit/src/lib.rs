@@ -5,3 +5,13 @@ pub mod server;
 pub use client::{archive_blob_key, wrap_blob_key, wrap_edge_prefix, TestClient};
 pub use malicious::{Attack, MaliciousServer};
 pub use server::{DeliveryServer, HonestServer};
+
+/// Deterministic single-boot fixture with both clocks advancing together.
+/// Tests involving skew or reboots supply explicit samples instead.
+pub const fn sample(seconds: u64) -> gotthard_core::TimeSample {
+    gotthard_core::TimeSample {
+        wall_secs: seconds,
+        mono_secs: seconds,
+        boot_id: [1; 16],
+    }
+}
