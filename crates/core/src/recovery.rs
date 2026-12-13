@@ -291,7 +291,7 @@ pub fn observe_recovery(
         RosterChange::PendingRecovery { .. } => Ok(view),
         RosterChange::BroadcastPendingVeto(_) => Err(CoreError::PendingVetoed),
         RosterChange::RecoveryCancelled => Err(CoreError::RecoveryCancelled),
-        RosterChange::Applied => Err(CoreError::RosterFork),
+        RosterChange::Applied | RosterChange::AppliedDespiteVeto => Err(CoreError::RosterFork),
     }
 }
 
@@ -355,6 +355,7 @@ pub fn complete_recovery_with_events(
         match view.apply_with_events(update.clone(), now, p.crypto(), sink) {
             Ok(RosterChange::BroadcastPendingVeto(_)) => return Err(CoreError::PendingVetoed),
             Ok(RosterChange::RecoveryCancelled) => return Err(CoreError::RecoveryCancelled),
+            Ok(RosterChange::AppliedDespiteVeto) => return Err(CoreError::RosterFork),
             Ok(RosterChange::PendingRecovery { .. }) => {}
             Ok(RosterChange::Applied) => {}
             Err(CoreError::RosterRollback { .. }) => {}

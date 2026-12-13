@@ -110,6 +110,22 @@ fn broadcast_veto(
     Ok(())
 }
 
+/// Errors that identify an unauthenticated, malformed, or inapplicable remote veto blob.
+/// Genuine authenticated conflicts (`RosterFork`) and local errors (e.g. `LimitExceeded`,
+/// provider errors) are never classified as invalid input and MUST propagate to the caller.
+fn is_invalid_pending_veto_input(err: &CoreError) -> bool {
+    matches!(
+        err,
+        CoreError::Codec
+            | CoreError::UnsupportedVersion { .. }
+            | CoreError::UnsupportedSuite
+            | CoreError::RosterChainMissing
+            | CoreError::RosterUnauthorisedSigner
+            | CoreError::RosterBadSignature
+            | CoreError::PendingVetoInvalid
+    )
+}
+
 fn load_wraps(
     s: &mut dyn DeliveryServer,
     space: SpaceId,
@@ -257,8 +273,13 @@ impl TestClient {
             return Err(CoreError::Codec);
         };
         let (cursor, (welcome, confirmation)): (u64, (Vec<u8>, Vec<u8>)) = decode_exact(envelope)?;
-        let all = s
-            .rosters_for(device.account, device.id)
+        let raw_rosters = s.rosters_for(device.account, device.id);
+        if raw_rosters.len() > gotthard_core::MAX_WRAP_SLICE_PER_CALL {
+            return Err(CoreError::LimitExceeded {
+                what: "history edges",
+            });
+        }
+        let all = raw_rosters
             .iter()
             .map(|raw| decode_exact(raw))
             .collect::<Result<Vec<SignedRoster>, _>>()?;
@@ -358,6 +379,16 @@ impl TestClient {
         now: TimeSample,
         sink: &mut dyn gotthard_core::SecurityEventSink,
     ) -> Result<(), CoreError> {
+        self.poll_pending_vetoes(s, now, sink, None)
+    }
+
+    fn poll_pending_vetoes(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+        sink: &mut dyn gotthard_core::SecurityEventSink,
+        min_version: Option<u64>,
+    ) -> Result<(), CoreError> {
         self.retry_pending_vetoes(s)?;
         let prefix = format!("pending-veto/{}/", hex(&self.device.account.0));
         for key in s.list_blobs_for(prefix.as_bytes(), self.device.id) {
@@ -372,16 +403,19 @@ impl TestClient {
                     continue;
                 }
             };
+            if min_version.is_some_and(|min| message.proposal.roster.version < min) {
+                continue;
+            }
             match self
                 .account
                 .roster()
                 .apply_pending_veto(&message, now, self.p.crypto(), sink)
             {
                 Ok(()) => {}
-                Err(CoreError::RosterFork) => return Err(CoreError::RosterFork),
-                Err(err) => {
+                Err(err) if is_invalid_pending_veto_input(&err) => {
                     eprintln!("testkit: skipping invalid pending-veto blob: {err}");
                 }
+                Err(err) => return Err(err),
             }
         }
         Ok(())
@@ -394,6 +428,7 @@ impl TestClient {
         now: TimeSample,
     ) -> Result<Vec<String>, CoreError> {
         self.now = now;
+        let initial_version = self.account.roster().effective(now).version;
         // Poll the veto channel up front whether or not a roster is pending.
         self.sync_pending_vetoes(s, now, &mut gotthard_core::VecSink::default())?;
         let rosters = s.rosters_for(self.device.account, self.device.id);
@@ -412,8 +447,8 @@ impl TestClient {
                 .last()
                 .ok_or(CoreError::RosterChainMissing)?
                 .hash(self.p.crypto())?;
-            let mut chosen: Option<RosterView> = None;
-            let mut auto_veto: Option<(RosterView, Box<PendingVetoMessage>)> = None;
+            let mut chosen: Option<(RosterView, bool)> = None;
+            let mut auto_veto: Option<RosterView> = None;
             let mut pending_at: Option<u64> = None;
             let mut first_err: Option<CoreError> = None;
             let mut saw_vetoed = false;
@@ -430,25 +465,38 @@ impl TestClient {
                 if next.roster.version != next_version {
                     continue;
                 }
-                let mut view = self.account.roster().clone();
+                let mut view = auto_veto
+                    .as_ref()
+                    .unwrap_or_else(|| self.account.roster())
+                    .clone();
                 match view.apply(next.clone(), now, self.p.crypto()) {
                     Ok(RosterChange::Applied | RosterChange::RecoveryCancelled)
                         if next.roster.prev == parent_hash =>
                     {
-                        chosen = Some(view);
-                        break;
+                        if chosen.is_none() {
+                            chosen = Some((view, false));
+                        }
+                    }
+                    Ok(RosterChange::AppliedDespiteVeto) if next.roster.prev == parent_hash => {
+                        if chosen.is_none() {
+                            chosen = Some((view, true));
+                        }
                     }
                     Ok(RosterChange::BroadcastPendingVeto(message)) => {
-                        if auto_veto.is_none() {
-                            auto_veto = Some((view, message));
-                        }
+                        broadcast_veto(s, &message)?;
+                        events.push("PendingVeto".into());
+                        auto_veto = Some(view);
                     }
                     Ok(RosterChange::PendingRecovery { effective_at }) => {
                         if pending_at.is_none() {
                             pending_at = Some(effective_at);
                         }
                     }
-                    Ok(RosterChange::Applied | RosterChange::RecoveryCancelled) => {}
+                    Ok(
+                        RosterChange::Applied
+                        | RosterChange::AppliedDespiteVeto
+                        | RosterChange::RecoveryCancelled,
+                    ) => {}
                     Err(CoreError::PendingVetoed) => {
                         saw_vetoed = true;
                     }
@@ -459,11 +507,10 @@ impl TestClient {
                     }
                 }
             }
-            let view = if let Some(view) = chosen {
-                view
-            } else if let Some((view, message)) = auto_veto {
+            let (view, despite_veto) = if let Some(pair) = chosen {
+                pair
+            } else if let Some(view) = auto_veto {
                 *self.account.roster() = view;
-                broadcast_veto(s, &message)?;
                 return Err(CoreError::PendingVetoed);
             } else if let Some(at) = pending_at {
                 return Err(CoreError::RecoveryNotYetEffective { at });
@@ -478,7 +525,7 @@ impl TestClient {
             let changes = match self.receive_account_message(s, &msg, now) {
                 Ok(event) => event,
                 Err(e) => {
-                    *self.account.roster() = old;
+                    *self.account.roster() = auto_veto.unwrap_or(old);
                     return Err(e);
                 }
             };
@@ -486,12 +533,49 @@ impl TestClient {
             if self.account.current_history_key().is_some() {
                 self.publish_account_recovery_state(s)?;
             }
+            if despite_veto {
+                events.push("AppliedDespiteVeto".into());
+            }
             for event in changes {
                 match event {
                     AccountEvent::DeviceAdded(_) => events.push("DeviceAdded".into()),
                     AccountEvent::DeviceRemoved(_) => events.push("DeviceRemoved".into()),
                     AccountEvent::BroadcastPendingVeto(_) => events.push("PendingVeto".into()),
                     AccountEvent::Other => {}
+                }
+            }
+        }
+        // Observe any published delayed proposals or self-targeted expiries at next_version
+        // even when no account MLS commit is queued yet.
+        let version = self.account.roster().effective(now).version;
+        if let Some(next_version) = version.checked_add(1) {
+            let parent_hash = self
+                .account
+                .roster()
+                .history()
+                .last()
+                .ok_or(CoreError::RosterChainMissing)?
+                .hash(self.p.crypto())?;
+            for raw in &rosters {
+                let Ok(next) = decode_exact::<SignedRoster>(raw) else {
+                    continue;
+                };
+                if next.roster.version != next_version || next.roster.prev != parent_hash {
+                    continue;
+                }
+                let mut view = self.account.roster().clone();
+                match view.apply(next, now, self.p.crypto()) {
+                    Ok(RosterChange::BroadcastPendingVeto(message)) => {
+                        *self.account.roster() = view;
+                        broadcast_veto(s, &message)?;
+                        events.push("PendingVeto".into());
+                    }
+                    Ok(RosterChange::PendingRecovery { .. })
+                        if self.account.roster().pending().is_none() =>
+                    {
+                        *self.account.roster() = view;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -544,7 +628,19 @@ impl TestClient {
                 }
             }
         }
-        self.sync_pending_vetoes(s, now, &mut gotthard_core::VecSink::default())?;
+        let current_version = self.account.roster().effective(now).version;
+        if current_version > initial_version {
+            // Poll vetoes targeting the newly advanced tip without re-triggering a conflict
+            // that was already reported via `AppliedDespiteVeto` in this sync call.
+            self.poll_pending_vetoes(
+                s,
+                now,
+                &mut gotthard_core::VecSink::default(),
+                current_version.checked_add(1),
+            )?;
+        } else {
+            self.retry_pending_vetoes(s)?;
+        }
         Ok(events)
     }
 
@@ -956,8 +1052,8 @@ impl TestClient {
             };
             match view.apply_pending_veto(&msg, complete, p.crypto(), &mut sink) {
                 Ok(()) => {}
-                Err(CoreError::RosterFork) => return Err(CoreError::RosterFork),
-                Err(_) => {}
+                Err(err) if is_invalid_pending_veto_input(&err) => {}
+                Err(err) => return Err(err),
             }
         }
 
@@ -1074,39 +1170,82 @@ impl TestClient {
     }
 }
 
-// When the append-only roster log contains both a vetoed proposal and a later
-// successor at the same version, reconstruct the hash-linked chain ending at the
-// latest entry. Preserve single-entry-per-version logs verbatim so tamper tests
-// reach Account::join unmodified.
-fn select_settled_chain(
+/// Reconstruct the hash-linked chain ending at the latest entry when an append-only
+/// roster log contains both a vetoed proposal and a later successor at the same version.
+/// Bounds total entries and walked history edges before indexing, indexes candidate
+/// parents once, and moves winning entries without cloning. Preserves linear
+/// single-entry-per-version logs verbatim so tamper tests reach `Account::join` unmodified.
+pub fn select_settled_chain(
     all: Vec<SignedRoster>,
     crypto: &impl OpenMlsCrypto,
 ) -> Result<Vec<SignedRoster>, CoreError> {
+    if all.is_empty() {
+        return Ok(all);
+    }
+    if all.len() > gotthard_core::MAX_WRAP_SLICE_PER_CALL {
+        return Err(CoreError::LimitExceeded {
+            what: "history edges",
+        });
+    }
     let linear = all
         .iter()
         .enumerate()
         .all(|(i, r)| r.roster.version == i as u64);
-    if linear || all.is_empty() {
+    if linear {
+        if all.len().saturating_sub(1) > gotthard_core::MAX_HISTORY_WALK {
+            return Err(CoreError::LimitExceeded {
+                what: "history edges",
+            });
+        }
         return Ok(all);
     }
-    let Some(tip) = all.last().cloned() else {
-        return Ok(all);
-    };
-    let mut chain = vec![tip];
-    while let Some(cur) = chain.last() {
-        if cur.roster.version == 0 {
-            break;
+    let tip_idx = all.len() - 1;
+    let tip_version = all[tip_idx].roster.version;
+    if tip_version > gotthard_core::MAX_HISTORY_WALK as u64 {
+        return Err(CoreError::LimitExceeded {
+            what: "history edges",
+        });
+    }
+    // Index candidate parents once in O(n log n) with no SignedRoster cloning.
+    let mut index: BTreeMap<(u64, [u8; 32]), usize> = BTreeMap::new();
+    for (idx, entry) in all.iter().enumerate() {
+        if entry.roster.version >= tip_version {
+            continue;
         }
-        let parent_version = cur.roster.version - 1;
-        let parent_prev = cur.roster.prev;
-        let Some(parent) = all.iter().find(|r| {
-            r.roster.version == parent_version && r.hash(crypto).ok() == Some(parent_prev)
-        }) else {
+        if let Ok(hash) = entry.hash(crypto) {
+            index.entry((entry.roster.version, hash)).or_insert(idx);
+        }
+    }
+    let mut indices = Vec::with_capacity(usize::try_from(tip_version).unwrap_or(0) + 1);
+    let mut cur_idx = tip_idx;
+    indices.push(cur_idx);
+    while all[cur_idx].roster.version > 0 {
+        if indices.len() > gotthard_core::MAX_HISTORY_WALK {
+            return Err(CoreError::LimitExceeded {
+                what: "history edges",
+            });
+        }
+        let parent_version = all[cur_idx].roster.version - 1;
+        let parent_prev = all[cur_idx].roster.prev;
+        let Some(&parent_idx) = index.get(&(parent_version, parent_prev)) else {
+            if all.len().saturating_sub(1) > gotthard_core::MAX_HISTORY_WALK {
+                return Err(CoreError::LimitExceeded {
+                    what: "history edges",
+                });
+            }
             return Ok(all);
         };
-        chain.push(parent.clone());
+        cur_idx = parent_idx;
+        indices.push(cur_idx);
     }
-    chain.reverse();
+    indices.reverse();
+    let mut slots: Vec<Option<SignedRoster>> = all.into_iter().map(Some).collect();
+    let mut chain = Vec::with_capacity(indices.len());
+    for idx in indices {
+        if let Some(item) = slots[idx].take() {
+            chain.push(item);
+        }
+    }
     Ok(chain)
 }
 

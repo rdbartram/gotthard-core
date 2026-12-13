@@ -433,7 +433,7 @@ fn b_partial_withhold_leaves_client_at_last_good_epoch() {
 }
 
 #[test]
-fn d_per_entry_suppressed_veto_still_blocks_join_at_honest_devices() {
+fn d_per_entry_suppressed_supersession_still_blocks_join_at_honest_devices() {
     let mut s = MaliciousServer::default();
     let (mut a, code) = TestClient::first_device(&mut s, sample(T));
     let mut b = client(&mut s);
@@ -477,8 +477,8 @@ fn d_per_entry_suppressed_veto_still_blocks_join_at_honest_devices() {
     assert_eq!(partial, visible[..2]);
     assert_eq!(s.rosters(account).len(), 3);
 
-    // Cold read AFTER both proposal and veto are published:
-    // c receives [v0, v1-recovery] (veto suppressed) and sees a pending recovery.
+    // Cold read AFTER both proposal and superseding update are published:
+    // c receives [v0, v1-recovery] (superseding update suppressed) and sees a pending recovery.
     let [genesis_c, proposal_c] = partial.as_slice() else {
         panic!("expected genesis and recovery proposal for c");
     };
@@ -488,9 +488,9 @@ fn d_per_entry_suppressed_veto_still_blocks_join_at_honest_devices() {
         Ok(RosterChange::PendingRecovery { .. })
     ));
 
-    // b receives [v0, v1-recovery, v1-veto] and records the cancellation.
-    let [genesis_b, proposal_b, veto_b] = visible.as_slice() else {
-        panic!("expected genesis, recovery proposal, and veto for b");
+    // b receives [v0, v1-recovery, v1-supersede] and records the cancellation.
+    let [genesis_b, proposal_b, supersede_b] = visible.as_slice() else {
+        panic!("expected genesis, recovery proposal, and superseding update for b");
     };
     let mut view_b = RosterView::genesis(decode_exact(genesis_b).unwrap(), b.p.crypto()).unwrap();
     assert!(matches!(
@@ -498,14 +498,18 @@ fn d_per_entry_suppressed_veto_still_blocks_join_at_honest_devices() {
         Ok(RosterChange::PendingRecovery { .. })
     ));
     assert_eq!(
-        view_b.apply(decode_exact(veto_b).unwrap(), sample(T + 1), b.p.crypto()),
+        view_b.apply(
+            decode_exact(supersede_b).unwrap(),
+            sample(T + 1),
+            b.p.crypto()
+        ),
         Ok(RosterChange::RecoveryCancelled)
     );
 
     post_unlisted(&mut s, &a, id, &d);
 
-    // Isolated c (missing only the veto) refuses during the 72 h delay, while honest b
-    // (which received the veto) refuses even after it.
+    // Isolated c (missing only the superseding update) refuses during the 72 h delay, while
+    // honest b (which received the superseding update) refuses even after it.
     let mut dir_c = std::collections::BTreeMap::from([(account, view_c)]);
     {
         let before = state(&mut c);
