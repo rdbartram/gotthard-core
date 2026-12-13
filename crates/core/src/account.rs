@@ -10,7 +10,8 @@ use crate::{
         DeviceRoster, RecoverySigner, RecoverySignerKind, RosterChange, RosterEntry, RosterView,
         SignedRoster, SignerKind,
     },
-    AccountId, AdmissionReason, CoreError, DeviceId, SpaceId, GOTTHARD_SUITE, PROTOCOL_VERSION,
+    AccountId, AdmissionReason, CoreError, DeviceId, SpaceId, TimeSample, GOTTHARD_SUITE,
+    PROTOCOL_VERSION,
 };
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
@@ -123,7 +124,7 @@ impl Account {
         recovery_public: Vec<u8>,
         recovery_seal_key: Vec<u8>,
         tenant: Option<(RecoverySigner, Vec<u8>)>,
-        now: u64,
+        now: TimeSample,
     ) -> Result<(Self, SignedRoster), CoreError> {
         let mut recovery_signers = vec![RecoverySigner {
             kind: RecoverySignerKind::UserRecovery,
@@ -142,7 +143,7 @@ impl Account {
             devices: vec![RosterEntry {
                 device: device.id,
                 signature_key: device.public_key().to_vec(),
-                added_at: now,
+                added_at: now.wall_secs,
             }],
             recovery_signers,
             recovery_seal_key,
@@ -267,7 +268,7 @@ impl Account {
         p: &impl OpenMlsProvider,
         offer: &PairingOffer,
         sealed_kp: &[u8],
-        now: u64,
+        now: TimeSample,
     ) -> Result<DeviceApproval, CoreError> {
         if offer.account != self.roster.tip().roster.account
             || self.used_requests.contains(&offer.request_id)
@@ -299,7 +300,7 @@ impl Account {
         next.devices.push(RosterEntry {
             device: id,
             signature_key: leaf.signature_key().as_slice().to_vec(),
-            added_at: now,
+            added_at: now.wall_secs,
         });
         let roster = next.sign(self.signer.as_ref(), SignerKind::Device)?;
         if candidate.apply(roster.clone(), now, p.crypto())? != RosterChange::Applied {
@@ -372,7 +373,7 @@ impl Account {
         welcome: &[u8],
         chain: &[SignedRoster],
         confirmation: &[u8],
-        now: u64,
+        now: TimeSample,
     ) -> Result<Self, CoreError> {
         let mismatch = || deny(AdmissionReason::PairingConfirmation);
         let binding = offer
@@ -439,7 +440,7 @@ impl Account {
         &mut self,
         p: &impl OpenMlsProvider,
         msg: &[u8],
-        now: u64,
+        now: TimeSample,
     ) -> Result<Vec<AccountEvent>, CoreError> {
         let wire = decode_exact::<MlsMessageIn>(msg)?;
         if wire.wire_format() != WireFormat::PrivateMessage {

@@ -6,7 +6,8 @@ use crate::roster::SignerKind;
 use crate::{AccountId, DeviceId, SpaceId};
 
 /// An event the apps surface to the user or to monitoring. Times are trusted
-/// local seconds, as in [`crate::roster::RosterView`].
+/// local wall seconds. `effective_at` and `until` are earliest wall bounds.
+/// Consult [`crate::roster::RosterView`] for actual two-clock maturity.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecurityEvent {

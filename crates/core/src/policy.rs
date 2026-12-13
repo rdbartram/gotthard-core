@@ -7,7 +7,7 @@ use crate::{
     AccountId,
     AdmissionReason::*,
     CoreError::{self, AdmissionDenied},
-    DeviceId,
+    DeviceId, TimeSample,
 };
 use openmls::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,7 +38,7 @@ fn check(
     account: AccountId,
     id: DeviceId,
     key: &[u8],
-    now: u64,
+    now: TimeSample,
 ) -> Result<(), CoreError> {
     let roster = view.effective(now);
     if roster.account != account {
@@ -59,7 +59,7 @@ fn check(
 pub(crate) fn check_member(
     m: &Member,
     dir: &mut dyn RosterDirectory,
-    now: u64,
+    now: TimeSample,
 ) -> Result<(AccountId, DeviceId), CoreError> {
     if m.encryption_key.len() != HYBRID_LEN {
         return Err(CoreError::Codec);
@@ -73,7 +73,7 @@ pub(crate) fn check_member(
 pub(crate) fn check_add(
     kp: &KeyPackage,
     view: &mut RosterView,
-    now: u64,
+    now: TimeSample,
 ) -> Result<DeviceId, CoreError> {
     check_package(kp)?;
     let leaf = kp.leaf_node();
@@ -88,7 +88,7 @@ pub(crate) fn check_cover(
     account: AccountId,
     devices: &BTreeSet<DeviceId>,
     dir: &mut dyn RosterDirectory,
-    now: u64,
+    now: TimeSample,
 ) -> Result<(), CoreError> {
     let roster = dir
         .view(&account)
@@ -105,7 +105,7 @@ fn check_removals(
     removed: &BTreeSet<LeafNodeIndex>,
     staged: &StagedCommit,
     dir: &mut dyn RosterDirectory,
-    now: u64,
+    now: TimeSample,
 ) -> Result<(), CoreError> {
     if removed.is_empty() {
         return Ok(());
@@ -144,7 +144,7 @@ pub fn admit(
     staged: &StagedCommit,
     group: &MlsGroup,
     dir: &mut dyn RosterDirectory,
-    now: u64,
+    now: TimeSample,
 ) -> Result<(), CoreError> {
     let mut added: BTreeMap<AccountId, BTreeSet<DeviceId>> = BTreeMap::new();
     let mut removed = BTreeSet::new();

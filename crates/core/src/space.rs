@@ -9,7 +9,7 @@ use crate::{
     AccountId,
     AdmissionReason::*,
     CoreError::{self, AdmissionDenied},
-    DeviceId, SpaceId, GOTTHARD_SUITE,
+    DeviceId, SpaceId, TimeSample, GOTTHARD_SUITE,
 };
 use openmls::prelude::*;
 use openmls_libcrux_crypto::Provider;
@@ -112,7 +112,7 @@ impl Space {
         p: &impl OpenMlsProvider,
         device: &Device,
         rule: SpaceRule,
-        _now: u64,
+        _now: TimeSample,
     ) -> Result<Self, CoreError> {
         let id = SpaceId::random(p.rand())?;
         let config = MlsGroupCreateConfig::builder()
@@ -180,7 +180,7 @@ impl Space {
         device: &Device,
         welcome: &[u8],
         dir: &mut dyn RosterDirectory,
-        now: u64,
+        now: TimeSample,
     ) -> Result<Self, CoreError> {
         let MlsMessageBodyIn::Welcome(w) = decode_exact::<MlsMessageIn>(welcome)?.extract() else {
             return Err(CoreError::Codec);
@@ -230,7 +230,7 @@ impl Space {
         device: &Device,
         person: &mut RosterView,
         kps: Vec<KeyPackage>,
-        now: u64,
+        now: TimeSample,
     ) -> Result<SpaceCommit, CoreError> {
         let account = person.effective(now).account;
         for m in self.group.members() {
@@ -248,7 +248,7 @@ impl Space {
     fn validate_packages(
         person: &mut RosterView,
         kps: &[KeyPackage],
-        now: u64,
+        now: TimeSample,
     ) -> Result<BTreeSet<crate::DeviceId>, CoreError> {
         let mut ids = BTreeSet::new();
         for kp in kps {
@@ -294,7 +294,7 @@ impl Space {
         device: &Device,
         person: &mut RosterView,
         kps: Vec<KeyPackage>,
-        now: u64,
+        now: TimeSample,
     ) -> Result<Option<SpaceCommit>, CoreError> {
         self.sync_person_with_events(p, device, person, kps, now, &mut NoopSink)
     }
@@ -306,7 +306,7 @@ impl Space {
         device: &Device,
         person: &mut RosterView,
         kps: Vec<KeyPackage>,
-        now: u64,
+        now: TimeSample,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<Option<SpaceCommit>, CoreError> {
         let mut supplied = Self::validate_packages(person, &kps, now)?;
@@ -499,7 +499,7 @@ impl Space {
         p: &Provider,
         msg: &[u8],
         dir: &mut dyn RosterDirectory,
-        now: u64,
+        now: TimeSample,
     ) -> Result<Vec<SpaceEvent>, CoreError> {
         self.process_with_events(p, msg, dir, now, &mut NoopSink)
     }
@@ -510,7 +510,7 @@ impl Space {
         p: &Provider,
         msg: &[u8],
         dir: &mut dyn RosterDirectory,
-        now: u64,
+        now: TimeSample,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<Vec<SpaceEvent>, CoreError> {
         let message = decode_exact::<MlsMessageIn>(msg)?

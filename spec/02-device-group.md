@@ -79,7 +79,7 @@ struct {
 
 Each device maintains an **append-only effective chain** starting at an authenticated version 0 (zero previous hash, self-signed by a listed device). It holds at most one pending successor. A pending signer or a competing branch never supplies authority for the next update.
 
-Use the local clock. `first_seen` is the time this device first observed the exact valid proposal. Neither a server timestamp nor repeated delivery can advance or reset the deadline. Before processing an update, promote the pending version if `now >= first_seen + RECOVERY_DELAY_SECS` (259 200 seconds). A cancellation must arrive before this boundary.
+Record the first local observation of each valid proposal. Neither server timestamps nor repeated delivery can advance or reset its timer. Before processing an update, promote a pending version only when both clocks below have advanced by `RECOVERY_DELAY_SECS` (259 200 seconds). A cancellation may arrive until then, even after the displayed wall deadline.
 
 Check against the resulting effective version `n` in this order.
 
@@ -103,6 +103,19 @@ A device update is **sensitive** if it changes recovery signers, changes either 
 On `RosterFork`, alert the user. Never store the competing proposal, demote the tip, or accept a successor through a rejected branch. To make a sensitive change while another proposal is pending, first cancel with an ordinary update, then sign a new successor.
 
 `from_chain` replays only consecutive effective versions starting at genesis. Missing genesis gives `RosterChainMissing`. A signed history cannot establish elapsed local time. A step requiring a fresh delay gives `RecoveryNotYetEffective` instead of accepting a pending entry or a successor through it. The persistence task must save and restore the authenticated effective tip, pending proposal and local first-seen times for proposals and device memberships. Cold replay treats every device as newly observed at `now`. No peer has completed cool-off, so a history containing a peer removal fails safe with `RecoveryNotYetEffective`. To restore a real account, use persisted local `first_seen` state instead of `from_chain`.
+
+#### Two clocks
+
+The platform supplies a local `TimeSample` with Unix seconds (`wall_secs`), monotonic seconds since boot (`mono_secs`) and a 16-byte boot session identifier (`boot_id`). The core reads no clocks. The first sample sets the baseline with zero elapsed seconds. For each subsequent sample, add the following credit to `elapsed_secs` with saturating arithmetic.
+
+- Same boot ID — credit `mono_secs.saturating_sub(last_mono)`.
+- Different boot ID — credit `min(wall_secs.saturating_sub(last_wall), REBOOT_CREDIT_CAP_SECS)`, capped at 21 600 seconds (6 hours).
+
+Always replace `last_mono`, `last_boot` and `last_wall` with the latest sample. Neither clock moving backwards subtracts elapsed time. Persist this `ElapsedClock` and both coordinates of every timer start together with the roster view (A6). They are local state and never part of the signed roster.
+
+A timer of duration `D` matures only when **both** `wall_secs.saturating_sub(first_seen_wall) >= D` and `elapsed_secs.saturating_sub(first_seen_elapsed) >= D`. This applies to recovery and Q2.4 changes (72 hours) and to device cool-off (24 hours), including peer eligibility. Recovered devices start their full cool-off at the sample that activates recovery. The wall times `effective_at` and `until` are earliest possible deadlines. Callers must consult the roster view for actual maturity.
+
+A forward wall jump alone cannot shorten a delay. An attacker controlling wall time and forcing reboots can gain at most six hours per observed reboot. Honest gaps longer than the cap can extend a delay. The A7 event sink reports `RecoveryPending` immediately on accepting a new pending recovery so the owner can act during the delay.
 
 ### Ordinary device addition (Q2.12)
 
@@ -225,7 +238,7 @@ For `NEW_DEVICE_COOL_OFF_SECS` (24 h) after a device is added to the roster, the
 - **A stolen, unlocked device.** It is a device of the current roster and can sign updates that take effect at once, including cancelling recoveries (Q2.4).
 - **An attacker who waits out cool-off.** A stolen device can add an attacker-controlled device, wait until its 24-hour cool-off ends and then remove the last legitimate device immediately. The new-device notification gives the user those 24 hours to spot the addition and act.
 - **A stolen recovery code with no device left to cancel.** After the delay, the thief controls the account.
-- **Time.** The delay uses the device's clock; a device whose clock is moved forward shortens its own delay.
+- **Time.** The platform must supply a trustworthy monotonic clock and boot ID. Forced reboots combined with a manipulated wall clock can accumulate the bounded credit described in [Two clocks](#two-clocks).
 - **Key transparency itself** (the next S0 plan) and the akd encoding of the roster.
 
 ## Open questions

@@ -1,4 +1,6 @@
 //! Signed roster chain and device-local delay state (spec 02).
+use crate::clock::{ElapsedClock, Observation};
+pub use crate::clock::{TimeSample, REBOOT_CREDIT_CAP_SECS};
 use crate::events::{NoopSink, SecurityEvent, SecurityEventSink, VecSink};
 use crate::{check_version, labels, AccountId, CoreError, DeviceId, PROTOCOL_VERSION};
 use openmls_basic_credential::SignatureKeyPair;
@@ -202,7 +204,10 @@ impl SignedRoster {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RosterChange {
     Applied,
-    PendingRecovery { effective_at: u64 },
+    /// Earliest wall time only. Call `effective` to check both clocks.
+    PendingRecovery {
+        effective_at: u64,
+    },
     RecoveryCancelled,
 }
 
@@ -216,7 +221,7 @@ struct Snapshot {
 #[derive(Clone)]
 struct Pending {
     signed: SignedRoster,
-    first_seen: u64,
+    first_seen: Observation,
     effective_at: u64,
 }
 
@@ -226,7 +231,9 @@ pub struct RosterView {
     current: SignedRoster,
     history: Vec<SignedRoster>,
     // Track the original observation for each uninterrupted device/key pair.
-    starts: BTreeMap<DeviceId, (Vec<u8>, u64)>,
+    starts: BTreeMap<DeviceId, (Vec<u8>, Observation)>,
+    // Genesis has no timestamp until the first local observation.
+    clock: Option<ElapsedClock>,
     pending: Option<Pending>,
     // Conflicting roster hashes already reported or just cancelled (S0a A7).
     quiet_forks: BTreeSet<[u8; 32]>,
@@ -250,6 +257,7 @@ impl RosterView {
             current: first,
             history: Vec::new(),
             starts: BTreeMap::new(),
+            clock: None,
             pending: None,
             quiet_forks: BTreeSet::new(),
         })
@@ -262,7 +270,7 @@ impl RosterView {
     /// Restore real accounts from persisted local `first_seen` state instead.
     pub fn from_chain(
         chain: &[SignedRoster],
-        now: u64,
+        now: TimeSample,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<Self, CoreError> {
         Self::from_chain_with_events(chain, now, crypto, &mut NoopSink)
@@ -271,7 +279,7 @@ impl RosterView {
     /// [`Self::from_chain`], reporting each step to `sink` (S0a A7).
     pub fn from_chain_with_events(
         chain: &[SignedRoster],
-        now: u64,
+        now: TimeSample,
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<Self, CoreError> {
@@ -304,7 +312,7 @@ impl RosterView {
     /// Decode wire inputs with [`crate::decode_exact`] before calling.
     pub fn from_history(
         chain: &[SignedRoster],
-        now: u64,
+        now: TimeSample,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<Self, CoreError> {
         let (first, rest) = chain.split_first().ok_or(CoreError::RosterChainMissing)?;
@@ -314,7 +322,7 @@ impl RosterView {
             view.history
                 .push(std::mem::replace(&mut view.current, next.clone()));
         }
-        view.observe_devices(now);
+        view.effective(now);
         Ok(view)
     }
 
@@ -322,7 +330,7 @@ impl RosterView {
     /// added and in cool-off from `now` (S0a A7). Nothing is reported on error.
     pub fn from_history_with_events(
         chain: &[SignedRoster],
-        now: u64,
+        now: TimeSample,
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<Self, CoreError> {
@@ -333,7 +341,7 @@ impl RosterView {
                 pending: None,
                 history_len: view.history.len(),
             };
-            view.emit_transitions(&before, now, crypto, sink);
+            view.emit_transitions(&before, crypto, sink);
         }
         Ok(view)
     }
@@ -347,7 +355,7 @@ impl RosterView {
         &self.current
     }
 
-    fn observe_devices(&mut self, start: u64) {
+    fn observe_devices(&mut self, start: Observation) {
         let mut previous = std::mem::take(&mut self.starts);
         for d in &self.current.roster.devices {
             // Signed added_at is capped at first observation. Neither backdating
@@ -360,44 +368,58 @@ impl RosterView {
         }
     }
 
-    fn install(&mut self, next: SignedRoster, start: u64) {
+    fn install(&mut self, next: SignedRoster, start: Observation) {
         self.history
             .push(std::mem::replace(&mut self.current, next));
         self.observe_devices(start);
     }
 
-    pub fn effective(&mut self, now: u64) -> &DeviceRoster {
+    fn advance(&mut self, sample: TimeSample) -> Observation {
+        let now = self
+            .clock
+            .get_or_insert_with(|| ElapsedClock::new(sample))
+            .advance(sample);
         if self.starts.is_empty() {
             self.observe_devices(now);
         }
-        if let Some(p) = self.pending.take_if(|p| now >= p.effective_at) {
-            // Q2.14 starts a recovered device's full cool-off at activation.
+        if let Some(p) = self
+            .pending
+            .take_if(|p| now.matured(p.first_seen, RECOVERY_DELAY_SECS))
+        {
+            // Q2.14 gives recovered devices a full cool-off from observed
+            // activation, even if the wall deadline passed much earlier.
             let start = if p.signed.signer_kind == SignerKind::Recovery {
-                p.effective_at
+                now
             } else {
                 p.first_seen
             };
             self.install(p.signed, start);
         }
+        now
+    }
+
+    pub fn effective(&mut self, now: TimeSample) -> &DeviceRoster {
+        self.advance(now);
         &self.current.roster
     }
 
-    pub fn contains_key(&mut self, key: &[u8], now: u64) -> bool {
+    pub fn contains_key(&mut self, key: &[u8], now: TimeSample) -> bool {
         self.effective(now).has_key(key)
     }
 
+    /// The returned wall-clock bound alone never authorizes promotion.
     pub fn pending(&self) -> Option<(&SignedRoster, u64)> {
         self.pending.as_ref().map(|p| (&p.signed, p.effective_at))
     }
 
-    pub fn in_cool_off(&mut self, device: DeviceId, now: u64) -> bool {
-        self.effective(now);
+    pub fn in_cool_off(&mut self, device: DeviceId, now: TimeSample) -> bool {
+        let now = self.advance(now);
         self.starts
             .get(&device)
-            .is_some_and(|(_, start)| now.saturating_sub(*start) < NEW_DEVICE_COOL_OFF_SECS)
+            .is_some_and(|(_, start)| !now.matured(*start, NEW_DEVICE_COOL_OFF_SECS))
     }
 
-    fn sensitive(&self, next: &SignedRoster, now: u64) -> bool {
+    fn sensitive(&self, next: &SignedRoster, now: Observation) -> bool {
         let old = &self.current.roster;
         let new = &next.roster;
         if new.recovery_signers != old.recovery_signers
@@ -417,7 +439,7 @@ impl RosterView {
                 .devices
                 .iter()
                 .any(|d| d.device == *id && d.signature_key == *key);
-            if retained && now.saturating_sub(*start) >= NEW_DEVICE_COOL_OFF_SECS {
+            if retained && now.matured(*start, NEW_DEVICE_COOL_OFF_SECS) {
                 return false;
             }
             removed |= !retained;
@@ -431,7 +453,7 @@ impl RosterView {
     pub fn apply(
         &mut self,
         next: SignedRoster,
-        now: u64,
+        now: TimeSample,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<RosterChange, CoreError> {
         self.apply_with_events(next, now, crypto, &mut NoopSink)
@@ -444,7 +466,7 @@ impl RosterView {
     pub fn apply_with_events(
         &mut self,
         next: SignedRoster,
-        now: u64,
+        now: TimeSample,
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<RosterChange, CoreError> {
@@ -456,7 +478,7 @@ impl RosterView {
         let result = self.apply_inner(next, now, crypto);
         let account = self.current.roster.account;
         // A matured pending version is reported before what this call staged.
-        self.emit_transitions(&before, now, crypto, sink);
+        self.emit_transitions(&before, crypto, sink);
         match &result {
             Ok(RosterChange::PendingRecovery { effective_at }) => {
                 // Newly staged means the pending proposal changed in this call; an
@@ -503,7 +525,7 @@ impl RosterView {
     /// [`Self::effective`], reporting a pending version that matures (S0a A7).
     pub fn effective_with_events(
         &mut self,
-        now: u64,
+        now: TimeSample,
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> &DeviceRoster {
@@ -512,7 +534,7 @@ impl RosterView {
         }
         let before = self.snapshot(crypto);
         self.effective(now);
-        self.emit_transitions(&before, now, crypto, sink);
+        self.emit_transitions(&before, crypto, sink);
         &self.current.roster
     }
 
@@ -566,7 +588,6 @@ impl RosterView {
     fn emit_transitions(
         &self,
         before: &Snapshot,
-        now: u64,
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) {
@@ -601,8 +622,11 @@ impl RosterView {
                     device: *device,
                 }
             });
-            let until = start.saturating_add(NEW_DEVICE_COOL_OFF_SECS);
-            if now < until {
+            let until = start.wall.saturating_add(NEW_DEVICE_COOL_OFF_SECS);
+            if self
+                .clock
+                .is_some_and(|clock| !clock.current().matured(*start, NEW_DEVICE_COOL_OFF_SECS))
+            {
                 sink.emit(SecurityEvent::DeviceInCoolOff {
                     account,
                     device: *device,
@@ -615,10 +639,10 @@ impl RosterView {
     fn apply_inner(
         &mut self,
         next: SignedRoster,
-        now: u64,
+        now: TimeSample,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<RosterChange, CoreError> {
-        self.effective(now);
+        let now = self.advance(now);
         let have = self.current.roster.version;
         let got = next.roster.version;
         if got < have || next == self.current {
@@ -645,6 +669,7 @@ impl RosterView {
         }
         if delayed {
             let effective_at = now
+                .wall
                 .checked_add(RECOVERY_DELAY_SECS)
                 .ok_or_else(|| CoreError::Mls("roster delay timestamp overflow".into()))?;
             self.pending = Some(Pending {

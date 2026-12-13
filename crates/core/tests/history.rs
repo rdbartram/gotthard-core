@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 use tls_codec::{Serialize as _, TlsSerialize, TlsSize, VLByteSlice};
 
-const T: u64 = 100_000;
+const T: gotthard_core::TimeSample = gotthard_testkit::sample(100_000);
 const ALLOW: SpaceRule = SpaceRule {
     history_for_new_people: HistoryAccess::Allow,
 };

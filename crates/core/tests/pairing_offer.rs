@@ -1,11 +1,12 @@
 use gotthard_core::{account::PairingOffer, CoreError};
+use gotthard_testkit::sample;
 use gotthard_testkit::{HonestServer, TestClient};
 
 const GP1: &str = include_str!("../../../fuzz/seeds/pairing_offer_parse/valid_offer.txt");
 
 #[test]
 fn printable_offer_round_trip() {
-    let (a, _) = TestClient::first_device(&mut HonestServer::default(), 0);
+    let (a, _) = TestClient::first_device(&mut HonestServer::default(), sample(0));
     let offer = a.account.start_pairing(&a.p).unwrap();
     let printable = offer.to_printable().unwrap();
     let parsed = PairingOffer::from_printable(&printable).unwrap();
