@@ -5,6 +5,8 @@ use openmls::prelude::*;
 use tls_codec::Serialize as _;
 use zeroize::Zeroizing;
 
+mod printable;
+
 pub struct PairingOffer {
     pub account: AccountId,
     pub request_id: [u8; 32],

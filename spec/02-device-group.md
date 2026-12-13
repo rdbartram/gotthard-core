@@ -143,7 +143,20 @@ The approving device transfers an offer in person and keeps its own copy. The QR
 
 The confirmation authenticates the approving device's choice of history and Welcome to the holder of the in-person offer. A server cannot substitute its own self-signed genesis and matching group. The approver remains responsible for observing settlement delays. `from_history` verifies genesis, ordering, account, links, roles, membership and signatures, then starts a fresh local cool-off for all current devices. Only use this settled-history path with a confirmed tip. Account restoration requires persisted local state. Key transparency in the next plan adds an independent check.
 
-When [03](03-admin-assisted-recovery.md) is implemented in the next plan, its pairing AAD should include the same direction byte.
+#### Printable and QR offer (GP1)
+
+The text and QR payload are identical. Treat both as bearer secrets. Transfer them in person and never log them or send them to the server. A successful approval consumes the request. A failed pairing-code check permits a retry with the same offer.
+
+```
+body = 0x01 ‖ account_id[32] ‖ request_id[32] ‖ secret[32]
+raw  = body ‖ SHA-256(body)[0..2]
+```
+
+The first byte is the GP1 format version. The checksum is the first two digest bytes in order, computed through the provider over the 97-byte body. It detects typing errors and does not authenticate the sender.
+
+Encode the 99 bytes most-significant bit first in uppercase Crockford base32 without `=` padding. The last symbol has three zero low bits. Prefix the result with `GP1-` and separate groups with hyphens. The 159 symbols form 39 groups of four and a final group of three. The app can encode the resulting 202 characters directly in QR alphanumeric mode.
+
+Ignore case, whitespace and hyphens on input. Read `I` and `L` as `1` and `O` as `0`. Reject any other prefix, invalid symbol, incorrect symbol count or nonzero padding bits with `Codec`. Verify the checksum (`PairingCodeMismatch` on failure), then reject any format version other than 1 with `UnsupportedVersion`. The decoded offer bytes are the same 96 bytes used in step 1.
 
 ### Recovery code
 

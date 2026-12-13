@@ -168,3 +168,11 @@ fn seal_keypair_is_deterministic_and_account_bound() {
     assert_ne!(kp_a1.public, kp_b.public);
     assert_ne!(&*kp_a1.private, &*kp_b.private);
 }
+
+#[test]
+fn pre_gp1_recovery_seed_is_unchanged() {
+    let seed = include_str!("../../../fuzz/seeds/recovery_code_parse/valid_code.txt");
+    let p = Provider::new().unwrap();
+    let code = RecoveryCode::parse(seed, p.crypto()).unwrap();
+    assert!(code.to_printable(p.crypto()).unwrap().as_str() == seed);
+}
