@@ -1,7 +1,10 @@
 use gotthard_core::{
     decode_exact,
     history::{HistoryChain, HistoryKey},
-    item::{open_item, seal_item, ContentType, ItemHeader, SealedItem, MAX_SINGLE_ITEM_BYTES},
+    item::{
+        open_item, open_item_version, seal_item, ContentType, ItemHeader, SealedItem,
+        MAX_SINGLE_ITEM_BYTES,
+    },
     labels,
     space::{HistoryAccess, SpaceRule},
     CoreError, ItemId, SpaceId, GOTTHARD_SUITE, PROTOCOL_VERSION,
@@ -587,5 +590,57 @@ fn read_item_reports_history_failure() {
     assert_eq!(
         a.read_item(&mut s, sp, item),
         Err(CoreError::HistoryWrapInvalid)
+    );
+}
+
+#[test]
+fn open_item_version_rejects_old_or_mismatched_revision() {
+    let p = Provider::new().unwrap();
+    let space = SpaceId::random(p.rand()).unwrap();
+    let key = test_key(&p, space, 1, 0x88);
+    let mut chain = HistoryChain::new();
+    chain.insert(key.clone());
+    let item_id = ItemId::random(p.rand()).unwrap();
+
+    let v1 = seal_item(&key, item_id, 1, ContentType::Mail, b"rev 1", &p).unwrap();
+    let v2 = seal_item(&key, item_id, 2, ContentType::Mail, b"rev 2", &p).unwrap();
+
+    assert_eq!(
+        open_item_version(&v1, space, item_id, 1, &chain, p.crypto())
+            .unwrap()
+            .as_slice(),
+        b"rev 1"
+    );
+    assert_eq!(
+        open_item_version(&v2, space, item_id, 2, &chain, p.crypto())
+            .unwrap()
+            .as_slice(),
+        b"rev 2"
+    );
+    // Serving genuine v1 when v2 is expected fails.
+    assert_eq!(
+        open_item_version(&v1, space, item_id, 2, &chain, p.crypto()).unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+    // Rewriting header version on v1 to 2 also fails AEAD.
+    let mut forged = v1.clone();
+    forged.header.item_version = 2;
+    assert_eq!(
+        open_item_version(&forged, space, item_id, 2, &chain, p.crypto()).unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+    // Protocol version and suite checks still run before item_version and key lookup.
+    let empty = HistoryChain::new();
+    let mut bad_proto = v1.clone();
+    bad_proto.header.version_tag = PROTOCOL_VERSION + 1;
+    assert_eq!(
+        open_item_version(&bad_proto, space, item_id, 2, &empty, p.crypto()).unwrap_err(),
+        CoreError::UnsupportedVersion(PROTOCOL_VERSION + 1)
+    );
+    let mut bad_suite = v1;
+    bad_suite.header.suite = u16::from(Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519);
+    assert_eq!(
+        open_item_version(&bad_suite, space, item_id, 2, &empty, p.crypto()).unwrap_err(),
+        CoreError::UnsupportedSuite
     );
 }

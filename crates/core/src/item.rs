@@ -234,6 +234,28 @@ pub fn open_item(
     unpad(padded)
 }
 
+/// Open a sealed item expecting a specific authenticated `item_version`.
+///
+/// Checks the protocol version, suite, requested IDs and `item_version` before key lookup.
+/// Any ID, revision, key lookup, AEAD authentication, or padding failure returns
+/// [`CoreError::ItemOpenFailed`] without revealing which check failed.
+pub fn open_item_version(
+    s: &SealedItem,
+    expected_space: SpaceId,
+    expected_item: ItemId,
+    expected_item_version: u32,
+    chain: &HistoryChain,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    check_version(s.header.version_tag)?;
+    let suite = Ciphersuite::try_from(s.header.suite).map_err(|_| CoreError::UnsupportedSuite)?;
+    check_suite(suite)?;
+    if s.header.item_version != expected_item_version {
+        return Err(CoreError::ItemOpenFailed);
+    }
+    open_item(s, expected_space, expected_item, chain, crypto)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
