@@ -11,6 +11,12 @@ use crate::{AccountId, DeviceId, SpaceId};
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecurityEvent {
+    /// Authenticated snapshot outside the trusted counter window.
+    StateRollbackRefused {
+        device: DeviceId,
+        found: u64,
+        expected: u64,
+    },
     /// A recovery-signed roster is pending until `effective_at`.
     RecoveryPending {
         account: AccountId,

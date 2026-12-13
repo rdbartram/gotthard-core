@@ -1,5 +1,6 @@
 //! Label registry. Every label is listed in spec/00-overview.md section 6.
 
+pub const STATE: &str = "gotthard/v1/state";
 pub const HISTORY: &str = "gotthard/v1/history";
 pub const HISTORY_WRAP: &str = "gotthard/v1/history-wrap";
 pub const ITEM: &str = "gotthard/v1/item";
@@ -17,6 +18,7 @@ pub const ITEM_SIG: &str = "gotthard/v1/item-sig";
 
 /// Every label, for uniqueness and prefix checks.
 pub const ALL: &[&str] = &[
+    STATE,
     HISTORY,
     HISTORY_WRAP,
     ITEM,

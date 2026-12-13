@@ -1,5 +1,6 @@
 //! Signed roster chain and device-local delay state (spec 02).
 mod decode;
+mod state;
 use crate::clock::{ElapsedClock, Observation};
 pub use crate::clock::{TimeSample, REBOOT_CREDIT_CAP_SECS};
 use crate::events::{NoopSink, SecurityEvent, SecurityEventSink, VecSink};

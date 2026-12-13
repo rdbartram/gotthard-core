@@ -1,0 +1,68 @@
+# 07 Sealed device state
+
+## Purpose
+
+A backup restore, a sync tool or malware with disk access can replace a device's state. An older but genuine snapshot could restore a removed member, forget a veto or reuse an approval. The local store protects one coherent snapshot of the MLS storage, roster and consumed requests. It uses the existing suite and platform key store. No state-store messages travel between peers.
+
+## Platform boundary
+
+Provision a separate `KeyStore` namespace per device. Keep a wrapping key dedicated to `gotthard/v1/state`, non-exportable where the platform permits. The platform must authenticate wrapped keys, protect access to wrap and unwrap operations and keep the trusted counter outside the replaceable snapshot. The wrapping key never enters the core. Only the per-save data encryption key (DEK) crosses this boundary.
+
+Start the counter at zero. Reads must be trustworthy and advances durable, atomic and monotonic. Refuse backwards movement and fail closed on platform errors. Serialize all opens and saves for this namespace, including across processes. A new installation must not silently recreate a missing key or reset a lost counter for existing state.
+
+## TLS encoding
+
+Use the [spec/00](00-overview.md) encoding. Integers are unsigned and big-endian. `<V>` denotes a TLS variable-length byte vector. The entire sealed record is at most 1,048,576 bytes. Reject excess sizes, malformed lengths, unknown fields or sections, duplicate sections and trailing bytes.
+
+```text
+Header = uint16 version_tag || uint16 suite || DeviceId[16] || uint64 counter
+SealedState = Header || wrapped_dek<V> || nonce[12] || ct<V>
+DeviceSnapshot = Section<V>
+Section = uint16 section_id || body<V>
+```
+
+Use protocol version 1 and the numeric ID of GOTTHARD_SUITE. Generate a fresh 16-byte DEK and a fresh 12-byte nonce for every seal using the provider RNG. Wrap the DEK through the platform. Encrypt the TLS snapshot with the provider's AES-128-GCM. The AAD is exactly the 28 encoded header bytes. The ciphertext includes the authentication tag. The state label scopes the wrapping operation. It adds no bytes to the AAD.
+
+All three sections are required in this order.
+
+| ID | Contents |
+|---|---|
+| 1 | Opaque MLS storage bytes supplied by the platform. |
+| 2 | The authenticated roster view described below. |
+| 3 | TLS vector of distinct 32-byte used request IDs, at most 32. |
+
+OpenMLS 0.9.2 with the libcrux provider uses `openmls_memory_storage` 0.6.0. Its binary serialize and deserialize helpers require the test-utils feature. Its optional persistence module uses a separate file representation. Neither supplies a stable production snapshot contract for this build. The caller owns the versioning, consistent export and import of section 1. The core returns the bytes only on successful open.
+
+### Roster view
+
+Encode these fields in sequence. A presence byte is zero or one. Each observation is two uint64 values, raw wall seconds followed by accumulated elapsed seconds.
+
+1. A uint16 edge count (at most 4,096), then the signed genesis and that many effective successors in [spec/02](02-device-group.md) format. Bound each roster to 32 devices and eight recovery signers before decoding its vectors. Check the signatures, ordering, signer roles and links. The snapshot authenticates the local anchor.
+2. A clock presence byte, then the clock if present. Store uint64 elapsed seconds, uint64 monotonic high-water mark, current boot ID (16 bytes), uint64 raw last wall reading, uint64 wall high-water mark, uint8 boot count and the distinct boot IDs in FIFO order. The last of the 1–64 IDs must be the current boot.
+3. A uint8 start count and up to 32 pairs of DeviceId and observation. Require one per effective device when a clock exists. Recover each signature key from its matching signed entry. An unobserved genesis has no clock or starts.
+4. A pending presence byte, then the pending signed successor and its original first-seen observation if present. Recompute the earliest wall deadline with checked addition. Verify the pending signature and link. Preserve its delay and veto eligibility.
+5. A uint8 count and up to 64 distinct 32-byte fork or cancellation hashes.
+
+Restore consumes no new time sample. Both high-water marks, raw readings, seen boots and timer starts survive unchanged. Only later local observations advance [the two clocks](02-device-group.md#two-clocks). Never use a cold history replay as a substitute for restoring the local state.
+
+## Save and open
+
+1. Quiesce writes. Capture the MLS bytes and the corresponding roster and used IDs together. Read trusted counter `c` and call `seal_state` for `c + 1`. Refuse counter overflow.
+2. Atomically replace the saved bytes and make them durable, including the directory update where applicable. Keep the previous durable state until replacement succeeds.
+3. Call `commit_sealed` with the successor counter only after persistence. If the outcome is uncertain, reopen the saved bytes before issuing another save. Never publish two different snapshots with the same counter.
+
+On open, check the version, suite and expected device before unwrapping. Authenticate the header and ciphertext before using the counter for a decision or event. Let `s` be the trusted platform value.
+
+| Authenticated counter | Action |
+|---|---|
+| `s` | Validate the sections and return the restored state. |
+| `s + 1` | The save may have reached disk just before a crash. Validate the sections, durably advance once and only then release state. A failed advance releases nothing. A later open sees equality. |
+| Less than `s` or more than one ahead | Refuse with `StateRollback` and emit `StateRollbackRefused` through the event sink. Leave the counter unchanged. |
+
+Use `open_state_with_events` to receive alerts. The convenience wrapper discards events. An unauthenticated edit cannot generate a rollback alert.
+
+## Honest limits
+
+A platform without a trusted monotonic counter gets tamper detection only. A counter restored with the disk cannot detect a replay. The counter cannot distinguish two genuine records at the same value. Until the advance commits, the previous snapshot remains acceptable. Deletion, denial of service, compromised running code and misuse of platform privileges remain outside this protection.
+
+Bounds apply to one snapshot. If it cannot fit, fail without truncating history or dropping used IDs. Retain the last durable snapshot and surface the failure. The in-memory test key store uses a public fixture key and a volatile counter and must never protect real state.

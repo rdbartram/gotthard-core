@@ -1,7 +1,12 @@
 //! Platform-supplied time for local roster delays. No clock I/O in the core.
 
 use crate::MAX_SEEN_BOOTS;
+use crate::{
+    store::{bound, put, read},
+    CoreError,
+};
 use std::collections::VecDeque;
+use tls_codec::{TlsDeserialize, TlsSerialize, TlsSize};
 
 /// One observation from the local platform. Never take these values from a peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,13 +33,60 @@ pub(crate) struct ElapsedClock {
 }
 
 /// A point on both local timelines. The elapsed coordinate spans boots.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, TlsDeserialize, TlsSerialize, TlsSize)]
 pub(crate) struct Observation {
     pub(crate) wall: u64,
     elapsed: u64,
 }
 
 impl ElapsedClock {
+    pub(crate) fn encode_state(&self, out: &mut Vec<u8>) -> Result<(), CoreError> {
+        bound(self.seen_boots.len(), MAX_SEEN_BOOTS)?;
+        put(out, &self.elapsed_secs)?;
+        put(out, &self.last_mono)?;
+        put(out, &self.last_boot)?;
+        put(out, &self.last_wall)?;
+        put(out, &self.max_wall)?;
+        put(out, &(self.seen_boots.len() as u8))?;
+        for boot in &self.seen_boots {
+            put(out, boot)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode_state(bytes: &mut &[u8]) -> Result<Self, CoreError> {
+        let elapsed_secs = read(bytes)?;
+        let last_mono = read(bytes)?;
+        let last_boot = read(bytes)?;
+        let last_wall = read(bytes)?;
+        let max_wall = read(bytes)?;
+        let n = usize::from(read::<u8>(bytes)?);
+        bound(n, MAX_SEEN_BOOTS)?;
+        let mut seen_boots = VecDeque::new();
+        for _ in 0..n {
+            let boot = read(bytes)?;
+            if seen_boots.contains(&boot) {
+                return Err(CoreError::Codec);
+            }
+            seen_boots.push_back(boot);
+        }
+        if seen_boots.back() != Some(&last_boot) {
+            return Err(CoreError::Codec);
+        }
+        Ok(Self {
+            elapsed_secs,
+            last_mono,
+            last_boot,
+            last_wall,
+            max_wall,
+            seen_boots,
+        })
+    }
+
+    pub(crate) fn has_observed(&self, start: Observation) -> bool {
+        start.elapsed <= self.elapsed_secs
+    }
+
     pub(crate) fn new(sample: TimeSample) -> Self {
         Self {
             elapsed_secs: 0,

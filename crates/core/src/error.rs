@@ -23,6 +23,8 @@ pub enum AdmissionReason {
 pub enum CoreError {
     #[error("input limit exceeded: {what}")]
     LimitExceeded { what: &'static str },
+    #[error("device state counter refused: found {found}, expected {expected} or its successor")]
+    StateRollback { found: u64, expected: u64 },
     #[error("unsupported ciphersuite")]
     UnsupportedSuite,
     #[error("unsupported protocol version {0}")]

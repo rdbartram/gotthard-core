@@ -199,6 +199,13 @@ impl Account {
         self.group.epoch().as_u64()
     }
 
+    /// Capture the local view and pending pairing IDs alongside a consistent
+    /// platform export of this account's MLS storage.
+    pub fn snapshot(&self, storage: Vec<u8>) -> Result<crate::store::DeviceSnapshot, CoreError> {
+        let requests = self.pending_requests.lock().map_err(mls)?;
+        crate::store::DeviceSnapshot::new(storage, &self.roster, &requests)
+    }
+
     pub fn roster(&mut self) -> &mut RosterView {
         &mut self.roster
     }

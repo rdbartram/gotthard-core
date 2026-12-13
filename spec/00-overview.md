@@ -150,6 +150,7 @@ Every implemented label is a constant in `crates/core/src/labels.rs`. This regis
 
 | Label | Use |
 |---|---|
+| `gotthard/v1/state` | Platform key-wrapping context for [sealed device state](07-state-store.md) |
 | `gotthard/v1/history` | MLS exporter label for history keys |
 | `gotthard/v1/history-wrap` | Wrapping a history key under the next epoch's |
 | `gotthard/v1/item` | Item keys |
@@ -164,7 +165,7 @@ Every implemented label is a constant in `crates/core/src/labels.rs`. This regis
 | `gotthard/v1/index-manifest` | Manifest signatures (search index) |
 | `gotthard/v1/item-sig` | Author signatures on items |
 
-G0 (2026-12-12, see spec/README.md, G0 decisions 4) adopted two labels, `gotthard/v1/index-manifest` (manifest signatures, 04 Q4.2) and `gotthard/v1/item-sig` (author signatures on items, 01 Q1.7), bringing the G0 registry to 12 labels. D-024 proposes the additional item-chunk label for review.
+G0 (2026-12-12, see spec/README.md, G0 decisions 4) adopted two labels, `gotthard/v1/index-manifest` (manifest signatures, 04 Q4.2) and `gotthard/v1/item-sig` (author signatures on items, 01 Q1.7), bringing the G0 registry to 12 labels. The local state store adds `gotthard/v1/state`. D-024 proposes the additional item-chunk label for review.
 
 A signature label for wraps, if one is needed, is still open and is decided in Task 10. The recovery seal of 02 Q2.1(A) reuses `recovery-bind`.
 
@@ -180,6 +181,7 @@ A signature label for wraps, if one is needed, is still open and is decided in T
 
 | Event | Emitted when |
 |---|---|
+| `StateRollbackRefused { device, found, expected }` | An authenticated local snapshot has a counter below the trusted value or more than one ahead. No snapshot is released. |
 | `RecoveryPending { account, effective_at, signer_kind }` | A recovery-signed roster is accepted as pending (spec/02). |
 | `DeviceChangePending { account, effective_at }` | A sensitive device-signed change is pending (Q2.4). |
 | `RecoveryCancelled { account }` | A device-signed version cancels the pending one. |
@@ -196,7 +198,7 @@ The wall times `effective_at` and `until` are earliest bounds. Consult the local
 
 Rules:
 
-- **No event carries key material, signatures or message content.** Events hold identifiers and trusted local timestamps only, so they may be logged.
+- **No event carries key material, signatures or message content.** Events hold identifiers, roles, protocol versions, counters and trusted local timestamps only, so they may be logged.
 - **Events are emitted only for authenticated input.** An unsigned or unauthorised roster is rejected silently, so a server cannot raise alerts at will.
 - A pending event fires when the pending proposal changes in that call (compared by hash), so an exact replay does not repeat it, and a new proposal staged right after an earlier one matures is still reported.
 - A pending version that matures is reported by whichever call notices it: `apply_with_events` or `effective_with_events`. Apps that only poll must call `effective_with_events`.

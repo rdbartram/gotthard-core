@@ -15,6 +15,7 @@ pub mod policy;
 pub mod recovery_code;
 pub mod roster;
 pub mod space;
+pub mod store;
 pub mod suite;
 pub mod wire;
 

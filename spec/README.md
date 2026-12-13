@@ -15,6 +15,7 @@ Changes to `spec/` need the maintainer's review (`CODEOWNERS`). After G0, any ch
 | [04-index-segment.md](04-index-segment.md) | 4. Search index segment format | `index_segment.pv` (Task 3) | Draft v0.1, G0 approved 2026-12-12 |
 | [05-share-links.md](05-share-links.md) | 5. Share links | `share_link.pv` (Task 3) | Draft v0.1, G0 approved 2026-12-12 |
 | [06-chunked-sealing.md](06-chunked-sealing.md) | 6. Chunked item sealing | `chunked_sealing.pv` | Phase 1 draft, pending review |
+| [07-state-store.md](07-state-store.md) | Local device persistence | n/a | Draft for maintainer review |
 
 Every stub has the same sections: Purpose, Components used, Construction, Security goals (malicious server), Non-goals, Open questions, Model. `scripts/check-spec.sh` checks them and the label registry.
 
