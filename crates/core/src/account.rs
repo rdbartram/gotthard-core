@@ -687,8 +687,12 @@ impl Account {
         let commit = match processed.into_content() {
             ProcessedMessageContent::StagedCommitMessage(commit) => commit,
             ProcessedMessageContent::ApplicationMessage(data) if current => {
-                self.freshness
-                    .receive(&data.into_bytes(), self.group.epoch().as_u64(), now);
+                self.freshness.receive(
+                    &data.into_bytes(),
+                    self.group.epoch().as_u64(),
+                    sender,
+                    now,
+                );
                 return Ok(Vec::new());
             }
             _ => return Ok(Vec::new()),
@@ -705,7 +709,9 @@ impl Account {
                 p.crypto(),
             )?)
         };
+        let removed = Freshness::removed_leaves(&commit);
         self.group.merge_staged_commit(p, *commit).map_err(mls)?;
+        self.freshness.forget_removed(removed);
         self.freshness.progress(now);
         if let Some(key) = next_key {
             self.history.insert(key);

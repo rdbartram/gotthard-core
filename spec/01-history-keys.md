@@ -43,15 +43,22 @@ A member may remove a subset of their own account’s leaves. To remove only som
 A delivery server can withhold a removal or recovery announcement while serving other traffic. Each device tracks silence separately for each space and its account group. At creation or join, initialise `last_progress` to the local [two-clock observation](02-device-group.md#two-clocks). Only two kinds of inbound progress replace it with the local observation at receipt and re-arm the warning.
 
 - An authenticated commit that passes admission and merges successfully.
-- An authenticated MLS application message from an admitted member carrying a heartbeat. Both the MLS epoch and the embedded epoch must equal the receiver’s current epoch.
+- An authenticated MLS application message from an admitted member carrying a heartbeat. Both the MLS epoch and the embedded epoch must equal the receiver’s current epoch, and the sender time must pass both checks below.
 
-Reserve exactly 12 bytes of application plaintext for the heartbeat frame, ASCII `GHB1` followed by `Heartbeat { uint64 epoch; }` in network byte order. Consume the frame internally. Ignore a stale embedded epoch. The caller schedules at most one heartbeat per device per group every `FRESHNESS_WARN_SECS / 4` (42 hours). Use normal MLS application encryption. There is no shared control-message padding helper, so no extra padding is added.
+The reserved heartbeat frame is exactly 20 bytes of MLS application plaintext. Encode `GHB1 ‖ uint64 epoch ‖ uint64 sent_at` with the four-byte ASCII tag and both integers in network byte order. The sender sets `sent_at` to its wall clock in Unix seconds. Consume the authenticated frame internally, including when it fails a freshness check.
+
+1. Accept the first timestamp for a sender leaf, then require `sent_at` to strictly exceed the last accepted timestamp for that leaf.
+2. Require `|local_wall − sent_at| ≤ FRESHNESS_WARN_SECS / 2` (3.5 days) at receipt.
+
+Only a heartbeat that passes all checks updates the leaf’s timestamp and resets the warning timer. Keep one timestamp per admitted sender leaf across epochs and discard it when that leaf is removed. The map is bounded by `MAX_GROUP_LEAVES` per space and `MAX_DEVICES_PER_ACCOUNT` per account group. Before release, clients must persist the map, elapsed clock, `last_progress` and warning latch together in snapshot section 4 so silence continues across restarts.
+
+The caller schedules at most one heartbeat per device per group every `FRESHNESS_WARN_SECS / 4` (42 hours). Use normal MLS application encryption. There is no shared control-message padding helper. The cleartext MLS content type lets the server distinguish commits from application messages even with padding.
 
 Local merges and sends give no evidence of delivery. Ordinary application traffic, server metadata, rejected commits and unauthenticated frames also leave the timer running.
 
-Poll `check_freshness` periodically even when offline. At the first check with elapsed credit since `last_progress` **at least** `FRESHNESS_WARN_SECS` (seven days), emit `FreshnessWarning` once for that silence period. Report `last_progress.wall` as `last_commit_at`, including when a heartbeat set it. Within a boot a wall jump adds no credit and rollback cannot suppress the warning. Across boots the A2 credit cap of six hours applies. Privilege changes use `matured()` and require both wall and elapsed time. This advisory warning uses elapsed credit alone.
+Poll `check_freshness` periodically even when offline. At the first check with elapsed credit since `last_progress` **at least** `FRESHNESS_WARN_SECS` (seven days), emit `FreshnessWarning` once for that silence period. Report `last_progress.wall` as `last_commit_at`, including when a heartbeat set it. Within a boot a wall jump adds no credit and rollback cannot suppress the warning. Across boots the A2 credit cap of six hours applies. Privilege changes use `matured()` and require both wall and elapsed time. The warning threshold uses elapsed credit alone. Trusting local wall time to accept or ignore a heartbeat can suppress or allow an advisory warning. It never grants privileges.
 
-Complete withholding looks like a quiet group. The warning tells the user how long progress has been absent. It cannot identify the cause or establish complete delivery. Selective forwarding of valid heartbeats can still mask missing commits.
+Complete withholding looks like a quiet group. The warning tells the user how long progress has been absent. It cannot identify the cause or establish complete delivery. With aligned wall clocks, a heartbeat stored before a withheld commit can count for at most another 3.5 days. Without further progress, the warning is due seven days of elapsed credit later, about 10.5 days after the commit at the latest, and appears at the next poll.
 
 ### History key
 

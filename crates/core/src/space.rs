@@ -586,19 +586,16 @@ impl Space {
     }
 
     pub fn merge_pending_commit(&mut self, p: &impl OpenMlsProvider) -> Result<(), CoreError> {
-        let pending_epoch = self
-            .group
-            .pending_commit()
-            .ok_or_else(|| mls(()))?
-            .group_context()
-            .epoch()
-            .as_u64();
+        let pending = self.group.pending_commit().ok_or_else(|| mls(()))?;
+        let pending_epoch = pending.group_context().epoch().as_u64();
         if let Some(ref k) = self.pending_history_key {
             if k.epoch != pending_epoch {
                 return Err(CoreError::HistoryWrapInvalid);
             }
         }
+        let removed = Freshness::removed_leaves(pending);
         self.group.merge_pending_commit(p).map_err(mls)?;
+        self.freshness.forget_removed(removed);
         self.rule = SpaceRule::read(self.group.extensions())?;
         let key = match self.pending_history_key.take() {
             Some(k) => k,
@@ -718,7 +715,9 @@ impl Space {
                         p.crypto(),
                     )?)
                 };
+                let removed = Freshness::removed_leaves(&commit);
                 trial.merge_staged_commit(p, *commit).map_err(mls)?;
+                self.freshness.forget_removed(removed);
                 self.group = trial;
                 self.freshness.progress(now);
                 self.rule = rule;
@@ -738,11 +737,10 @@ impl Space {
                     .map_err(mls)?;
                 self.group.process_message(p, message).map_err(mls)?;
                 let bytes = data.into_bytes();
-                if sender.is_some()
-                    && self
-                        .freshness
-                        .receive(&bytes, self.group.epoch().as_u64(), now)
-                {
+                if sender.is_some_and(|member| {
+                    self.freshness
+                        .receive(&bytes, self.group.epoch().as_u64(), member.index, now)
+                }) {
                     return Ok(Vec::new());
                 }
                 Ok(vec![SpaceEvent::Application(bytes)])

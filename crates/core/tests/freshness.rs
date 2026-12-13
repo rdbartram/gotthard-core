@@ -110,7 +110,9 @@ fn commit_resets_freshness() {
 fn heartbeat_resets_freshness() {
     let (a, mut x, b, mut y, mut dir) = pair();
     let epoch = x.epoch();
-    let msg = x.heartbeat(&a.p, sample(T + 10)).unwrap();
+    let mut sent = sample(10);
+    sent.wall_secs = T + 10;
+    let msg = x.heartbeat(&a.p, sent).unwrap();
     assert!(y
         .process(&b.p, &msg, &mut dir, sample(T + 30))
         .unwrap()
@@ -123,11 +125,118 @@ fn heartbeat_resets_freshness() {
 }
 
 #[test]
+fn stored_heartbeats_allow_warning_at_ten_and_a_half_days() {
+    let (a, mut x, b, mut y, mut dir) = pair();
+    // Two distinct messages with increasing sender times from the old epoch.
+    let first = x.heartbeat(&a.p, sample(T)).unwrap();
+    let last = x.heartbeat(&a.p, sample(T + 1)).unwrap();
+    x.stage_update(&a.p, &a.device).unwrap();
+    x.merge_pending_commit(&a.p).unwrap();
+    assert_ne!(x.epoch(), y.epoch());
+
+    let boundary = T + D / 2;
+    for (msg, at) in [(first, boundary), (last, boundary + 2)] {
+        assert!(y
+            .process(&b.p, &msg, &mut dir, sample(at))
+            .unwrap()
+            .is_empty());
+    }
+    assert!(check(&mut y, boundary + D - 1).is_empty());
+    assert_eq!(check(&mut y, boundary + D), [warning(y.id(), boundary)]);
+}
+
+#[test]
+fn future_heartbeat_does_not_reset_or_advance_sender_time() {
+    let (a, mut x, b, mut y, mut dir) = pair();
+    let future = x.heartbeat(&a.p, sample(T + D / 2 + 2)).unwrap();
+    assert!(y
+        .process(&b.p, &future, &mut dir, sample(T + 1))
+        .unwrap()
+        .is_empty());
+    assert_eq!(check(&mut y, T + D), [warning(y.id(), T)]);
+
+    // The rejected timestamp must leave room for this earlier, fresh one.
+    let sent = T + D / 2 + 1;
+    let fresh = x.heartbeat(&a.p, sample(sent)).unwrap();
+    y.process(&b.p, &fresh, &mut dir, sample(T + D + 1))
+        .unwrap();
+    assert_eq!(check(&mut y, T + 2 * D + 1), [warning(y.id(), T + D + 1)]);
+}
+
+#[test]
+fn account_heartbeat_requires_increasing_time_per_sender_leaf() {
+    let mut server = HonestServer::default();
+    let mut a = TestClient::first_device(&mut server, sample(T)).0;
+    let mut b = a.add_own_device(&mut server, sample(T + 10));
+    let mut c = a.add_own_device(&mut server, sample(T + 20));
+    b.sync(&mut server, sample(T + 20)).unwrap();
+
+    // Equal times on distinct leaves count independently. Equal or decreasing
+    // times in fresh MLS messages from the same leaf leave the timer running.
+    for (sender, sent, received) in [(&mut a, T + 50, T + 50), (&mut b, T + 50, T + 60)] {
+        let msg = sender.account.heartbeat(&sender.p, sample(sent)).unwrap();
+        c.account.process(&c.p, &msg, sample(received)).unwrap();
+    }
+    for (sent, received) in [(T + 50, T + 70), (T + 49, T + 80)] {
+        let msg = b.account.heartbeat(&b.p, sample(sent)).unwrap();
+        c.account.process(&c.p, &msg, sample(received)).unwrap();
+    }
+    let mut sink = VecSink::default();
+    c.account.check_freshness(sample(T + 60 + D - 1), &mut sink);
+    assert!(sink.0.is_empty());
+    c.account.check_freshness(sample(T + 60 + D), &mut sink);
+    assert_eq!(sink.0, [warning(c.account.id(), T + 60)]);
+}
+
+#[test]
+fn surviving_leaf_keeps_its_timestamp_after_a_commit() {
+    let (a, mut x, b, mut y, mut dir) = pair();
+    let sent = sample(T + 10);
+    let first = x.heartbeat(&a.p, sent).unwrap();
+    y.process(&b.p, &first, &mut dir, sent).unwrap();
+    let commit = x.stage_update(&a.p, &a.device).unwrap().commit;
+    x.merge_pending_commit(&a.p).unwrap();
+    y.process(&b.p, &commit, &mut dir, sample(T + 20)).unwrap();
+    let second = x.heartbeat(&a.p, sent).unwrap();
+    y.process(&b.p, &second, &mut dir, sample(T + 30)).unwrap();
+    assert_eq!(check(&mut y, T + 20 + D), [warning(y.id(), T + 20)]);
+}
+
+#[test]
+fn replacement_leaf_can_start_with_an_earlier_timestamp() {
+    let (a, mut x, b, mut y, mut dir) = pair();
+    let first = y.heartbeat(&b.p, sample(T + 100)).unwrap();
+    x.process(&a.p, &first, &mut dir, sample(T + 10)).unwrap();
+    x.remove_person(&a.p, &a.device, b.device.account).unwrap();
+
+    let mut c = client();
+    let welcome = x
+        .add_person(
+            &a.p,
+            &a.device,
+            c.account.roster(),
+            vec![c.device.key_package(&c.p).unwrap()],
+            sample(T + 20),
+        )
+        .unwrap()
+        .welcome
+        .unwrap();
+    dir.insert(c.device.account, c.account.roster().clone());
+    let mut z = Space::join(&c.p, &c.device, &welcome, &mut dir, sample(T + 20)).unwrap();
+    let replacement = z.heartbeat(&c.p, sample(T + 30)).unwrap();
+    x.process(&a.p, &replacement, &mut dir, sample(T + 30))
+        .unwrap();
+    assert!(check(&mut x, T + 30 + D - 1).is_empty());
+    assert_eq!(check(&mut x, T + 30 + D), [warning(x.id(), T + 30)]);
+}
+
+#[test]
 fn stale_epoch_heartbeat_ignored() {
     let (a, x, b, mut y, mut dir) = pair();
     // Authenticated at the current MLS epoch, with a stale inner epoch.
     let mut payload = b"GHB1".to_vec();
     payload.extend((x.epoch() - 1).to_be_bytes());
+    payload.extend(T.to_be_bytes());
     let msg = application(&a, &x, &payload);
     assert!(y
         .process(&b.p, &msg, &mut dir, sample(T + 100))
