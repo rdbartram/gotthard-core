@@ -334,6 +334,14 @@ pub fn unwrap_chain(
         return Err(CoreError::HistoryWrapInvalid);
     }
 
+    // Enforce MAX_HISTORY_WALK per call before scanning or allocating (spec/00 §4).
+    // Callers walking further step `down_to` in chunks of at most MAX_HISTORY_WALK.
+    let span = newest.epoch - down_to;
+    let span_usize = usize::try_from(span).map_err(|_| CoreError::LimitExceeded {
+        what: "history edges",
+    })?;
+    crate::limits::history_walk(span_usize)?;
+
     let mut by_to_epoch: HashMap<u64, Vec<&WrappedHistoryKey>> = HashMap::new();
     for w in wraps {
         if w.space != newest.space
@@ -343,16 +351,14 @@ pub fn unwrap_chain(
         {
             continue;
         }
-        by_to_epoch.entry(w.to_epoch).or_default().push(w);
+        let bucket = by_to_epoch.entry(w.to_epoch).or_default();
+        crate::limits::wrap_candidates(bucket.len() + 1)?;
+        bucket.push(w);
     }
 
     // Bound pre-allocation by the number of relevant wraps so a large epoch span with
     // missing wraps cannot trigger unbounded allocation.
-    let span = newest.epoch - down_to;
-    let initial_cap = usize::try_from(span)
-        .unwrap_or(usize::MAX)
-        .min(by_to_epoch.len())
-        .saturating_add(1);
+    let initial_cap = span_usize.min(by_to_epoch.len()).saturating_add(1);
     let mut out = Vec::with_capacity(initial_cap);
     out.push(newest.clone());
 
@@ -430,6 +436,7 @@ pub(crate) fn seal_archive_with_key(
     space_key: &HistoryKey,
     group_info: &[u8],
 ) -> Result<ArchiveEntry, CoreError> {
+    crate::limits::wire(group_info.len())?;
     if account_key.key.len() != HISTORY_KEY_LEN || space_key.key.len() != HISTORY_KEY_LEN {
         return Err(CoreError::HistoryWrapInvalid);
     }
@@ -495,6 +502,7 @@ pub(crate) fn open_archive_with_key(
     entry: &ArchiveEntry,
 ) -> Result<(HistoryKey, Vec<u8>), CoreError> {
     check_version(entry.version_tag)?;
+    crate::limits::wire(entry.ct.len())?;
     if account_key.epoch != entry.account_epoch
         || account_key.key.len() != HISTORY_KEY_LEN
         || entry.ct.len() < GOTTHARD_SUITE.aead_algorithm().tag_size()
@@ -599,6 +607,12 @@ mod tests {
         let huge = HistoryKey::from_bytes(space, u64::MAX, [0x99; 32]);
         assert_eq!(
             unwrap_chain(&huge, &[], 0, p.crypto()).err(),
+            Some(CoreError::LimitExceeded {
+                what: "history edges"
+            })
+        );
+        assert_eq!(
+            unwrap_chain(&huge, &[], u64::MAX - 10, p.crypto()).err(),
             Some(CoreError::HistoryGap {
                 epoch: u64::MAX - 1
             })

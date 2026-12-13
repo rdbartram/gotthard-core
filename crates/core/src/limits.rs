@@ -46,7 +46,6 @@ pub(crate) fn single_item(n: usize) -> Result<(), CoreError> {
     check(n, MAX_SINGLE_ITEM_BYTES, "item")
 }
 
-#[cfg(test)]
 pub(crate) fn wrap_candidates(n: usize) -> Result<(), CoreError> {
     check(n, MAX_WRAP_CANDIDATES_PER_EDGE, "wrap candidates")
 }

@@ -84,7 +84,7 @@ pub(crate) fn check_package(kp: &KeyPackage) -> Result<(), CoreError> {
     check_leaf(kp.leaf_node())
 }
 
-fn entry_for(
+pub(crate) fn entry_for(
     credential: &Credential,
     key: &[u8],
     roster: &DeviceRoster,
@@ -103,7 +103,7 @@ fn entry_for(
     Ok(id)
 }
 
-fn check_members(
+pub(crate) fn check_members(
     members: impl Iterator<Item = Member>,
     roster: &DeviceRoster,
 ) -> Result<(), CoreError> {
@@ -209,6 +209,123 @@ impl Account {
 
     pub fn history_mut(&mut self) -> &mut HistoryChain {
         &mut self.history
+    }
+
+    pub(crate) fn from_recovered(
+        group: MlsGroup,
+        id: SpaceId,
+        roster: RosterView,
+        device: &Device,
+        history: HistoryChain,
+    ) -> Self {
+        Self {
+            group,
+            id,
+            roster,
+            signer: device.shared_signer(),
+            own_device: device.id,
+            pending_requests: Mutex::default(),
+            history,
+        }
+    }
+
+    /// Export this account group's signed `GroupInfo` (with ratchet tree) for recovery.
+    pub fn export_group_info(&self, p: &impl OpenMlsProvider) -> Result<Vec<u8>, CoreError> {
+        let info = self
+            .group
+            .export_group_info(p.crypto(), self.signer.as_ref(), true)
+            .map_err(mls)?;
+        encode(&info)
+    }
+
+    /// Device IDs currently listed as members of the account MLS group.
+    pub fn member_devices(&self) -> Vec<DeviceId> {
+        self.group
+            .members()
+            .filter_map(|m| identity_of(&m.credential).ok().map(|(_, d)| d))
+            .collect()
+    }
+
+    /// Seal the account group's current `H_acct` and `GroupInfo` to the roster's
+    /// Q2.1(A) `recovery_seal_key` so data survives losing every device.
+    pub fn seal_recovery(
+        &self,
+        p: &impl OpenMlsProvider,
+    ) -> Result<crate::recovery::RecoverySeal, CoreError> {
+        let account_epoch = self.epoch();
+        let account_key =
+            self.history
+                .get(self.id, account_epoch)
+                .ok_or(CoreError::HistoryGap {
+                    epoch: account_epoch,
+                })?;
+        let tip = &self.roster.tip().roster;
+        let group_info = self.export_group_info(p)?;
+        crate::recovery::seal_account_for_recovery(
+            p.crypto(),
+            tip.account,
+            &tip.recovery_seal_key,
+            account_key,
+            &group_info,
+        )
+    }
+
+    /// Open every archive entry in `entries` under this account's recovered `HistoryChain`.
+    ///
+    /// Bounds `entries.len()` by `MAX_HISTORY_WALK` before allocating.
+    pub fn open_all_archives(
+        &self,
+        entries: &[ArchiveEntry],
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<Vec<(SpaceId, HistoryKey, Vec<u8>)>, CoreError> {
+        limits::history_walk(entries.len())?;
+        let account_id = self.roster.tip().roster.account;
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let (key, group_info) = self.open_archive(
+                entry,
+                account_id,
+                entry.account_epoch,
+                entry.space,
+                entry.space_epoch,
+                crypto,
+            )?;
+            out.push((entry.space, key, group_info));
+        }
+        Ok(out)
+    }
+
+    /// Return the latest verified archive entry per space for rejoining after recovery.
+    ///
+    /// Rejects conflicting entries for the same `(space, epoch)` with [`CoreError::HistoryWrapInvalid`].
+    pub fn archives_to_rejoin(
+        &self,
+        entries: &[ArchiveEntry],
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<Vec<(SpaceId, HistoryKey, Vec<u8>)>, CoreError> {
+        let opened = self.open_all_archives(entries, crypto)?;
+        let mut latest: std::collections::BTreeMap<SpaceId, (HistoryKey, Vec<u8>)> =
+            std::collections::BTreeMap::new();
+        for (space, key, group_info) in opened {
+            match latest.get(&space) {
+                Some((existing, _)) if existing.epoch > key.epoch => {}
+                Some((existing, _)) if existing.epoch == key.epoch => {
+                    if existing.as_bytes() != key.as_bytes() {
+                        return Err(CoreError::HistoryWrapInvalid);
+                    }
+                }
+                _ => {
+                    if !latest.contains_key(&space) {
+                        limits::space_accounts(latest.len() + 1)?;
+                    }
+                    latest.insert(space, (key, group_info));
+                }
+            }
+        }
+        Ok(latest
+            .into_iter()
+            .map(|(space, (key, gi))| (space, key, gi))
+            .collect())
     }
 
     pub fn current_history_key(&self) -> Option<&HistoryKey> {

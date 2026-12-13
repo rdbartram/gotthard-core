@@ -182,6 +182,89 @@ impl Space {
         encode(&info)
     }
 
+    /// Device IDs currently listed as members of this space's MLS group.
+    pub fn member_devices(&self) -> Vec<DeviceId> {
+        self.group
+            .members()
+            .filter_map(|m| identity_of(&m.credential).ok().map(|(_, d)| d))
+            .collect()
+    }
+
+    /// Rejoin a space by MLS external commit from an archived `GroupInfo` (spec/02).
+    ///
+    /// Requires `device` to be in `dir`'s effective roster for `device.account` at `now`,
+    /// and `device.account` to already have a leaf in the archived group's ratchet tree.
+    pub fn rejoin_external(
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        group_info: &[u8],
+        dir: &mut dyn RosterDirectory,
+        now: TimeSample,
+    ) -> Result<(Space, Vec<u8>), CoreError> {
+        let gi = crate::wire::decode_group_info(group_info, crate::MAX_GROUP_LEAVES)?;
+        let id = SpaceId::from_group_id(gi.group_id())?;
+        let rule = SpaceRule::read(gi.group_context().extensions())?;
+
+        let denied = AdmissionDenied(ExternalJoinNotAllowed);
+        let view = dir.view(&device.account).ok_or_else(|| denied.clone())?;
+        let effective = view.effective(now);
+        if effective.account != device.account || !listed(effective, device.id, device.public_key())
+        {
+            return Err(denied);
+        }
+
+        let tree = gi
+            .extensions()
+            .ratchet_tree()
+            .ok_or(CoreError::Codec)?
+            .ratchet_tree();
+        let mut account_present = false;
+        for leaf in tree.leaves() {
+            let (owner, _) = identity_of(leaf.credential())?;
+            if owner == device.account {
+                account_present = true;
+                break;
+            }
+        }
+        if !account_present {
+            return Err(denied);
+        }
+
+        let config = MlsGroupJoinConfig::builder()
+            .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
+            .use_ratchet_tree_extension(true)
+            .build();
+        let params = LeafNodeParameters::builder()
+            .with_capabilities(capabilities())
+            .build();
+        let (group, bundle) = MlsGroup::external_commit_builder()
+            .with_config(config)
+            .build_group(p, gi, device.credential_with_key())
+            .map_err(mls)?
+            .leaf_node_parameters(params)
+            .load_psks(p.storage())
+            .map_err(mls)?
+            .build(p.rand(), p.crypto(), device.signer(), |_| true)
+            .map_err(mls)?
+            .finalize(p)
+            .map_err(mls)?;
+
+        let commit = encode(bundle.commit())?;
+        let h = HistoryKey::current(&group, id, p.crypto())?;
+        let mut history = HistoryChain::new();
+        history.insert(h);
+        Ok((
+            Self {
+                group,
+                id,
+                rule,
+                history,
+                pending_history_key: None,
+            },
+            commit,
+        ))
+    }
+
     pub fn join(
         p: &impl OpenMlsProvider,
         device: &Device,
