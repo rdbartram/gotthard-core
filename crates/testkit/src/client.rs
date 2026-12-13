@@ -10,7 +10,7 @@ use gotthard_core::{
     device::Device,
     generate_recovery_key,
     history::{unwrap_chain, wrap, ArchiveEntry, HistoryKey, WrappedHistoryKey},
-    item::{open_item, seal_item, ContentType, SealedItem},
+    item::{open_item_with_ref, seal_item, ContentType, SealedItem},
     policy::RosterDirectory,
     recovery::{
         complete_recovery, is_single_account_group_info, observe_recovery, open_recovery_seal,
@@ -638,7 +638,8 @@ impl TestClient {
         }
     }
 
-    /// Fetch `item/<space>/<item>`, unwrap earlier history keys if needed, and open the item.
+    /// Fetch `item/<space>/<item>`, unwrap earlier history keys if needed, and open the item
+    /// through [`open_item_with_ref`].
     pub fn read_item(
         &mut self,
         s: &mut dyn DeliveryServer,
@@ -649,25 +650,93 @@ impl TestClient {
             .get_blob(&item_blob_key(space, item))
             .ok_or(CoreError::ItemOpenFailed)?;
         let sealed: SealedItem = decode_exact(&raw)?;
-        if sealed.header.space != space || sealed.header.item != item {
+        let mut expected = sealed.trusted_ref();
+        expected.space = space;
+        expected.item = item;
+        self.open_decoded_item(s, &sealed, &expected)
+    }
+
+    /// Fetch `item/<space>/<item>`, require the authenticated `expected_item_version`, unwrap
+    /// earlier history keys if needed, and open the item through [`open_item_with_ref`].
+    pub fn read_item_version(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        space: SpaceId,
+        item: ItemId,
+        expected_item_version: u32,
+    ) -> Result<Vec<u8>, CoreError> {
+        let raw = s
+            .get_blob(&item_blob_key(space, item))
+            .ok_or(CoreError::ItemOpenFailed)?;
+        let sealed: SealedItem = decode_exact(&raw)?;
+        let mut expected = sealed.trusted_ref();
+        expected.space = space;
+        expected.item = item;
+        expected.item_version = expected_item_version;
+        self.open_decoded_item(s, &sealed, &expected)
+    }
+
+    /// Fetch `item/<space>/<item>`, validate the header against an authenticated single-shot
+    /// [`TrustedItemRef`] before touching history wraps, unwrap earlier history keys if needed,
+    /// and open the item through [`open_item_with_ref`].
+    pub fn read_item_with_ref(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        expected: &TrustedItemRef,
+    ) -> Result<Vec<u8>, CoreError> {
+        if expected.format != ItemFormat::SingleShot {
             return Err(CoreError::ItemOpenFailed);
         }
-        let target_epoch = sealed.header.epoch;
+        let raw = s
+            .get_blob(&item_blob_key(expected.space, expected.item))
+            .ok_or(CoreError::ItemOpenFailed)?;
+        let sealed: SealedItem = decode_exact(&raw)?;
+        self.open_decoded_item(s, &sealed, expected)
+    }
+
+    fn open_decoded_item(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        sealed: &SealedItem,
+        expected: &TrustedItemRef,
+    ) -> Result<Vec<u8>, CoreError> {
+        if expected.format != ItemFormat::SingleShot {
+            return Err(CoreError::ItemOpenFailed);
+        }
+        gotthard_core::check_version(sealed.header.version_tag)?;
+        let suite = openmls::prelude::Ciphersuite::try_from(sealed.header.suite)
+            .map_err(|_| CoreError::UnsupportedSuite)?;
+        gotthard_core::check_suite(suite)?;
+        if sealed.header.space != expected.space
+            || sealed.header.epoch != expected.epoch
+            || sealed.header.item != expected.item
+            || sealed.header.item_version != expected.item_version
+            || sealed.header.content_type != expected.content_type
+        {
+            return Err(CoreError::ItemOpenFailed);
+        }
+        let target_epoch = expected.epoch;
         let need_unwrap = {
-            let sp = self.spaces.get(&space).ok_or(CoreError::ItemOpenFailed)?;
-            sp.history().get(space, target_epoch).is_none() && target_epoch < sp.epoch()
-        };
-        if need_unwrap {
-            let wraps = load_wraps(s, space)?;
             let sp = self
                 .spaces
-                .get_mut(&space)
+                .get(&expected.space)
+                .ok_or(CoreError::ItemOpenFailed)?;
+            sp.history().get(expected.space, target_epoch).is_none() && target_epoch < sp.epoch()
+        };
+        if need_unwrap {
+            let wraps = load_wraps(s, expected.space)?;
+            let sp = self
+                .spaces
+                .get_mut(&expected.space)
                 .ok_or(CoreError::ItemOpenFailed)?;
             let start_epoch = sp.epoch();
             unwrap_space_history(sp, &wraps, start_epoch, target_epoch, self.p.crypto())?;
         }
-        let sp = self.spaces.get(&space).ok_or(CoreError::ItemOpenFailed)?;
-        open_item(&sealed, space, item, sp.history(), self.p.crypto()).map(|pt| pt.to_vec())
+        let sp = self
+            .spaces
+            .get(&expected.space)
+            .ok_or(CoreError::ItemOpenFailed)?;
+        open_item_with_ref(sealed, expected, sp.history(), self.p.crypto()).map(|pt| pt.to_vec())
     }
 
     /// Seal `pt` as a chunked object under the space's current history key and store it at `chunked/<space>/<item>`.

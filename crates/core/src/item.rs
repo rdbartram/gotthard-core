@@ -1,4 +1,7 @@
 //! Single-shot item sealing with exporter-derived history keys and A4 padding (spec 01).
+//!
+//! Use [`seal_item`] to seal single-shot items and [`open_item_with_ref`] to open them against
+//! an authenticated [`TrustedItemRef`].
 
 use crate::{
     check_suite, check_version,
@@ -208,13 +211,18 @@ pub fn seal_item(
     })
 }
 
-/// Open a sealed item using the matching epoch history key from `chain` and strip A4 padding.
+/// Low-level single-shot item opener without a [`TrustedItemRef`].
+///
+/// Prefer [`open_item_with_ref`] as the single-shot entry point: this helper does not check
+/// [`ItemFormat::SingleShot`] or an expected `item_version`, and is kept hidden for low-level
+/// unit tests and fuzz harnesses.
 ///
 /// Supply the requested space and item independently of the server response.
 /// Checks the protocol version, suite and requested IDs before key lookup.
 /// Any ID mismatch, key lookup,
 /// AEAD authentication, or padding failure returns [`CoreError::ItemOpenFailed`] without
 /// revealing which check failed.
+#[doc(hidden)]
 pub fn open_item(
     s: &SealedItem,
     expected_space: SpaceId,
@@ -257,6 +265,14 @@ pub fn open_item(
 
 /// Open a sealed item expecting a specific authenticated `item_version`.
 ///
+/// `expected_item_version` must come from an authenticated reference—such as the `spec/04`
+/// manifest or an MLS announcement—never from an untrusted server listing. This function checks
+/// exact equality against `expected_item_version` only; it does not track "no lower than last
+/// seen" state across reads.
+///
+/// Callers that have a publisher-signed [`TrustedItemRef`] should prefer [`open_item_with_ref`],
+/// which also enforces [`ItemFormat::SingleShot`] exclusivity against chunked objects.
+///
 /// Checks the protocol version, suite, requested IDs and `item_version` before key lookup.
 /// Any ID, revision, key lookup, AEAD authentication, or padding failure returns
 /// [`CoreError::ItemOpenFailed`] without revealing which check failed.
@@ -277,7 +293,13 @@ pub fn open_item_version(
     open_item(s, expected_space, expected_item, chain, crypto)
 }
 
-/// Open a single-shot sealed item against a publisher-signed [`TrustedItemRef`].
+/// Primary entry point to open a single-shot sealed item against an authenticated
+/// [`TrustedItemRef`].
+///
+/// `expected` (including `expected.item_version` and `expected.format`) must come from an
+/// authenticated, publisher-signed reference—such as the `spec/04` manifest or an MLS
+/// announcement—never from an untrusted server listing. This function checks exact equality
+/// against `expected`; it does not track "no lower than last seen" state across reads.
 ///
 /// Refuses the item before key lookup if `expected.format` is not [`ItemFormat::SingleShot`],
 /// or if protocol version, suite, space, epoch, item ID, revision, or content type disagrees

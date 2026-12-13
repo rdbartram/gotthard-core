@@ -10,11 +10,12 @@ const OVER_LIMIT: &str = "gotthard: vector exceeds limit";
 
 /// Read a canonical TLS variable-length integer while retrying `ErrorKind::Interrupted`
 /// and preserving partial reads.
+///
+/// End-of-stream maps to [`TlsError::EndOfStream`]; other I/O errors are preserved via
+/// `TlsError::from(std::io::Error)` as [`TlsError::DecodingError`].
 pub(crate) fn read_varint(input: &mut impl std::io::Read) -> Result<u64, TlsError> {
     let mut buf = [0u8; 8];
-    input
-        .read_exact(&mut buf[..1])
-        .map_err(|_| TlsError::EndOfStream)?;
+    input.read_exact(&mut buf[..1])?;
     let width = match buf[0] >> 6 {
         0 => 1,
         1 => 2,
@@ -22,9 +23,7 @@ pub(crate) fn read_varint(input: &mut impl std::io::Read) -> Result<u64, TlsErro
         _ => 8,
     };
     if width > 1 {
-        input
-            .read_exact(&mut buf[1..width])
-            .map_err(|_| TlsError::EndOfStream)?;
+        input.read_exact(&mut buf[1..width])?;
     }
     let mut slice = &buf[..width];
     let value = TlsVarInt::tls_deserialize(&mut slice)?.value();
@@ -234,5 +233,84 @@ mod tests {
                 Err(CoreError::LimitExceeded { .. })
             ));
         }
+    }
+
+    struct FaultyReader<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+        fail_at: Option<(usize, std::io::ErrorKind)>,
+        interrupt_at: Option<usize>,
+    }
+
+    impl std::io::Read for FaultyReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.interrupt_at == Some(self.pos) {
+                self.interrupt_at = None;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "retry",
+                ));
+            }
+            if let Some((at, kind)) = self.fail_at {
+                if self.pos == at {
+                    return Err(std::io::Error::new(kind, "injected io error"));
+                }
+            }
+            if self.pos >= self.bytes.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(1).min(self.bytes.len() - self.pos);
+            buf[..n].copy_from_slice(&self.bytes[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn read_varint_distinguishes_io_errors_from_eof() {
+        // EOF on first byte and on continuation byte both produce EndOfStream.
+        assert_eq!(read_varint(&mut &[][..]), Err(TlsError::EndOfStream));
+        assert_eq!(read_varint(&mut &[0x40][..]), Err(TlsError::EndOfStream));
+        assert_eq!(
+            bounded_length(&mut &[0x40][..], 1024),
+            Err(TlsError::EndOfStream)
+        );
+
+        // Real I/O error on first byte stays DecodingError, not EndOfStream.
+        let mut fail_first = FaultyReader {
+            bytes: &[0x41, 0x00],
+            pos: 0,
+            fail_at: Some((0, std::io::ErrorKind::BrokenPipe)),
+            interrupt_at: None,
+        };
+        let err = read_varint(&mut fail_first).unwrap_err();
+        assert!(
+            matches!(err, TlsError::DecodingError(ref msg) if msg.contains("BrokenPipe")),
+            "expected DecodingError(BrokenPipe), got {err:?}"
+        );
+        assert_eq!(decode_error(err), CoreError::Codec);
+
+        // Real I/O error on continuation byte also stays DecodingError, not EndOfStream.
+        let mut fail_cont = FaultyReader {
+            bytes: &[0x41, 0x00],
+            pos: 0,
+            fail_at: Some((1, std::io::ErrorKind::PermissionDenied)),
+            interrupt_at: None,
+        };
+        let err = bounded_length(&mut fail_cont, 1024).unwrap_err();
+        assert!(
+            matches!(err, TlsError::DecodingError(ref msg) if msg.contains("PermissionDenied")),
+            "expected DecodingError(PermissionDenied), got {err:?}"
+        );
+        assert_eq!(decode_error(err), CoreError::Codec);
+
+        // Interrupted is still retried and preserves partial prefix reads.
+        let mut interrupted = FaultyReader {
+            bytes: &[0x41, 0x00],
+            pos: 0,
+            fail_at: None,
+            interrupt_at: Some(1),
+        };
+        assert_eq!(read_varint(&mut interrupted), Ok(256));
     }
 }

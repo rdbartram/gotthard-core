@@ -644,3 +644,51 @@ fn open_item_version_rejects_old_or_mismatched_revision() {
         CoreError::UnsupportedSuite
     );
 }
+
+#[test]
+fn read_item_with_ref_and_version_client_paths() {
+    use gotthard_core::chunked::{ItemFormat, ObjectId};
+    use gotthard_testkit::{item_blob_key, DeliveryServer};
+
+    let mut s = HonestServer::default();
+    let mut a = TestClient::first_device(&mut s, sample(1)).0;
+    let sp = a.create_space(&mut s, SpaceRule::default());
+    let item = a.post_item(&mut s, sp, b"trusted ref payload");
+    let sealed: SealedItem = decode_exact(&s.get_blob(&item_blob_key(sp, item)).unwrap()).unwrap();
+    let single_ref = sealed.trusted_ref();
+
+    // Advance one epoch and drop the older epoch key so opening must unwrap history.
+    a.update_space(&mut s, sp).unwrap();
+    let group = a.spaces.get_mut(&sp).unwrap();
+    let newest = group.current_history_key().unwrap().clone();
+    *group.history_mut() = HistoryChain::new();
+    group.history_mut().insert(newest);
+
+    // A chunked TrustedItemRef is rejected before any history unwrap or decrypt.
+    let mut chunked_ref = single_ref;
+    chunked_ref.format = ItemFormat::Chunked {
+        object_id: ObjectId([0xAB; 32]),
+    };
+    assert_eq!(
+        a.read_item_with_ref(&mut s, &chunked_ref),
+        Err(CoreError::ItemOpenFailed)
+    );
+    assert!(a.spaces[&sp].history().get(sp, single_ref.epoch).is_none());
+
+    // A mismatched expected version is also rejected before any history unwrap.
+    assert_eq!(
+        a.read_item_version(&mut s, sp, item, 2),
+        Err(CoreError::ItemOpenFailed)
+    );
+    assert!(a.spaces[&sp].history().get(sp, single_ref.epoch).is_none());
+
+    // Matching single-shot TrustedItemRef unwraps history and opens the item.
+    assert_eq!(
+        a.read_item_with_ref(&mut s, &single_ref).unwrap(),
+        b"trusted ref payload"
+    );
+    assert_eq!(
+        a.read_item_version(&mut s, sp, item, 1).unwrap(),
+        b"trusted ref payload"
+    );
+}

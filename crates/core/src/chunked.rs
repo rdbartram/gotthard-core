@@ -116,9 +116,7 @@ impl Deserialize for ChunkRecord {
             return Err(TlsError::InvalidInput);
         }
         let mut ct = vec![0u8; len];
-        bytes
-            .read_exact(&mut ct)
-            .map_err(|_| TlsError::EndOfStream)?;
+        bytes.read_exact(&mut ct)?;
         Ok(Self { ct })
     }
 }

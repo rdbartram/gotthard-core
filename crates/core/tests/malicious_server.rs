@@ -488,23 +488,51 @@ fn d_per_entry_suppressed_veto_still_blocks_join_at_honest_devices() {
 
     post_unlisted(&mut s, &a, id, &d);
 
-    // Isolated c (missing only the veto) refuses during the 72 h delay; honest b refuses even after it.
-    for (m, view, now, reason) in [
-        (&mut c, view_c, T + 259_199, PendingDevice),
-        (&mut b, view_b, T + 300_000, KeyNotInRoster),
-    ] {
-        let before = state(m);
-        let prior = tip(m, &view);
-        let mut dir = std::collections::BTreeMap::from([(account, view)]);
-        let space = m.spaces.get_mut(&id).unwrap();
+    // Isolated c (missing only the veto) refuses during the 72 h delay, while honest b
+    // (which received the veto) refuses even after it.
+    let mut dir_c = std::collections::BTreeMap::from([(account, view_c)]);
+    {
+        let before = state(&mut c);
+        let prior = tip(&c, &dir_c[&account]);
+        let space = c.spaces.get_mut(&id).unwrap();
         let msgs = s.fetch(id.0, space.epoch());
         assert_eq!(msgs.len(), 1);
         assert_eq!(
-            space.process(&m.p, &msgs[0].1, &mut dir, sample(now)),
-            Err(CoreError::AdmissionDenied(reason))
+            space.process(&c.p, &msgs[0].1, &mut dir_c, sample(T + 259_199)),
+            Err(CoreError::AdmissionDenied(PendingDevice))
         );
-        assert!(state(m) == before);
-        assert_eq!(tip(m, &dir[&account]), prior);
+        assert!(state(&mut c) == before);
+        assert_eq!(tip(&c, &dir_c[&account]), prior);
+    }
+
+    // Expected Q2.2 withholding limitation: if the server keeps suppressing the veto from
+    // isolated device c past the 72 h delay, c's pending recovery timer elapses and c admits
+    // the recovered device. Honest devices that see the veto (like b below) still block the join.
+    {
+        let space = c.spaces.get_mut(&id).unwrap();
+        let msgs = s.fetch(id.0, space.epoch());
+        assert_eq!(msgs.len(), 1);
+        assert!(
+            space
+                .process(&c.p, &msgs[0].1, &mut dir_c, sample(T + 259_200))
+                .is_ok(),
+            "under spec/02 Q2.2, an isolated device whose veto is suppressed admits after 72 h"
+        );
+    }
+
+    {
+        let before = state(&mut b);
+        let prior = tip(&b, &view_b);
+        let mut dir_b = std::collections::BTreeMap::from([(account, view_b)]);
+        let space = b.spaces.get_mut(&id).unwrap();
+        let msgs = s.fetch(id.0, space.epoch());
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(
+            space.process(&b.p, &msgs[0].1, &mut dir_b, sample(T + 300_000)),
+            Err(CoreError::AdmissionDenied(KeyNotInRoster))
+        );
+        assert!(state(&mut b) == before);
+        assert_eq!(tip(&b, &dir_b[&account]), prior);
     }
 }
 
@@ -625,6 +653,7 @@ fn c_item_with_old_version_is_refused() {
         v1.tls_serialize_detached().unwrap(),
     );
     let v2 = seal_item(key, item, 2, ContentType::Mail, b"final v2", &a.p).unwrap();
+    let v2_ref = v2.trusted_ref();
     s.put_blob(
         item_blob_key(id, item),
         v2.tls_serialize_detached().unwrap(),
@@ -639,21 +668,36 @@ fn c_item_with_old_version_is_refused() {
     let raw = s.get_blob(&item_blob_key(id, item)).unwrap();
     let served: SealedItem = decode_exact(&raw).unwrap();
     assert_eq!(served.header.item_version, 1);
-    // Confirm the server delivered the genuine v1 revision, not corrupted bytes.
+    // Confirm through the client read path that the server delivered the genuine v1 revision.
     assert_eq!(
-        open_item_version(&served, id, item, 1, b.spaces[&id].history(), b.p.crypto())
-            .unwrap()
-            .as_slice(),
+        b.read_item_version(&mut s, id, item, 1).unwrap(),
         b"draft v1"
     );
-    // Requesting revision 2 must reject the older genuine revision.
+    // Requesting authenticated revision 2 through the client read path must reject the older genuine revision.
     assert_eq!(
-        open_item_version(&served, id, item, 2, b.spaces[&id].history(), b.p.crypto()).unwrap_err(),
-        CoreError::ItemOpenFailed
+        b.read_item_version(&mut s, id, item, 2),
+        Err(CoreError::ItemOpenFailed)
     );
-    // Rewriting the unencrypted header version from 1 to 2 also fails AEAD authentication.
+    assert_eq!(
+        b.read_item_with_ref(&mut s, &v2_ref),
+        Err(CoreError::ItemOpenFailed)
+    );
+    // Rewriting the unencrypted header version from 1 to 2 also fails AEAD authentication on the client read path.
     let mut forged = served;
     forged.header.item_version = 2;
+    let mut forged_server = MaliciousServer::default();
+    forged_server.put_blob(
+        item_blob_key(id, item),
+        forged.tls_serialize_detached().unwrap(),
+    );
+    assert_eq!(
+        b.read_item_version(&mut forged_server, id, item, 2),
+        Err(CoreError::ItemOpenFailed)
+    );
+    assert_eq!(
+        b.read_item_with_ref(&mut forged_server, &v2_ref),
+        Err(CoreError::ItemOpenFailed)
+    );
     assert_eq!(
         open_item_version(&forged, id, item, 2, b.spaces[&id].history(), b.p.crypto()).unwrap_err(),
         CoreError::ItemOpenFailed
@@ -665,11 +709,10 @@ fn c_item_with_old_version_is_refused() {
     let latest: SealedItem = decode_exact(&latest_raw).unwrap();
     assert_eq!(latest.header.item_version, 2);
     assert_eq!(
-        open_item_version(&latest, id, item, 2, b.spaces[&id].history(), b.p.crypto())
-            .unwrap()
-            .as_slice(),
+        b.read_item_version(&mut s, id, item, 2).unwrap(),
         b"final v2"
     );
+    assert_eq!(b.read_item_with_ref(&mut s, &v2_ref).unwrap(), b"final v2");
 }
 
 #[derive(TlsSerialize, TlsSize)]
