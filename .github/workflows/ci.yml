@@ -68,8 +68,8 @@ jobs:
         env:
           RUSTFLAGS: "--cfg fuzzing"
         run: |
-          cargo check --target-dir target/fuzz-cfg -p gotthard-core --all-targets
-          cargo check --manifest-path fuzz/Cargo.toml --locked --target-dir target/fuzz-cfg-bins --bins
+          cargo check --target-dir "${CARGO_TARGET_DIR:-target}/fuzz-cfg" -p gotthard-core --all-targets
+          cargo check --manifest-path fuzz/Cargo.toml --locked --target-dir "${CARGO_TARGET_DIR:-target}/fuzz-cfg-bins" --bins
 
   deny:
     name: Cargo deny
@@ -156,7 +156,7 @@ jobs:
       - name: Compile cfg(fuzzing) code
         env:
           RUSTFLAGS: "--cfg fuzzing"
-        run: cargo +"$FUZZ_NIGHTLY" check --target-dir target/fuzz-cfg -p gotthard-core --all-targets
+        run: cargo +"$FUZZ_NIGHTLY" check --target-dir "${CARGO_TARGET_DIR:-target}/fuzz-cfg" -p gotthard-core --all-targets
       - name: Build all fuzz targets
         run: cargo +"$FUZZ_NIGHTLY" fuzz build
       - name: Run each fuzz target for 60 s
