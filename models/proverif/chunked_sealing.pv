@@ -1,0 +1,123 @@
+(* Construction 06, spec/06-chunked-sealing.md, D-024.
+   c is the attacker's store and network. Every descriptor and ciphertext is
+   public and every read (including framing and EOF) is attacker supplied.
+   A nested pair is a sequence of records; eof is its exact end.
+
+   Bound: one, two or three chunks. The store schedules writes and reads for
+   any number of objects at revisions 0 and 1, including repeated writes;
+   the test deliberately reuses the object ID across revisions and one item key
+   across ALL objects and revisions. This exercises the header binding even if
+   the parent KDF does not separate revisions. Real writers mint new object IDs.
+   Prefixes are fresh names. Tuples model canonical encoding; plaintext names
+   stand for chunk contents after successful local size/padding checks.
+   Ideal AEAD checks key, full nonce and full AAD. No compromise, byte parsing,
+   rollback protection or authorship signature is modelled. *)
+
+free c: channel.
+type key.
+const version_tag, suite, label_item_chunk, eof: bitstring.
+
+fun hkdf(key, bitstring): key.
+fun seal(key, bitstring, bitstring, bitstring): bitstring.
+reduc forall k: key, nonce: bitstring, aad: bitstring, m: bitstring;
+  open_chunk(k, nonce, aad, seal(k, nonce, aad, m)) = m.
+
+letfun chunk_key(ik: key, obj: bitstring) =
+  hkdf(ik, (label_item_chunk, version_tag, obj)).
+letfun header(space: bitstring, epoch: nat, item: bitstring, rev: nat, obj: bitstring, n: nat) =
+  (version_tag, suite, space, epoch, item, rev, obj, n).
+letfun nonce(p: bitstring, i: nat, n: nat) =
+  (p, i, i + 1 = n).
+
+(* Whole-object events bind the descriptor, ordered plaintexts and the entire received
+   record sequence. Ignoring trailing records would violate the correspondence.
+   A non-injective correspondence intentionally permits identical rereads. *)
+event ObjectWritten(bitstring, bitstring, bitstring, bitstring).
+event ObjectAccepted(bitstring, bitstring, bitstring, bitstring).
+event ChunkWritten(bitstring, bitstring, nat, bool, bitstring).
+event ChunkAccepted(bitstring, bitstring, nat, bool, bitstring).
+
+query attacker(new first_chunk).
+query attacker(new second_chunk).
+query attacker(new third_chunk).
+query h: bitstring, p: bitstring, i: nat, last: bool, m: bitstring;
+  event(ChunkAccepted(h,p,i,last,m)) ==> event(ChunkWritten(h,p,i,last,m)).
+query h: bitstring, p: bitstring, contents: bitstring, frames: bitstring;
+  event(ObjectAccepted(h,p,contents,frames)) ==> event(ObjectWritten(h,p,contents,frames)).
+
+query h: bitstring, p: bitstring, a: bitstring, f: bitstring; event(ObjectAccepted(h,p,(a,eof),f)). (* sanity *)
+query h: bitstring, p: bitstring, a: bitstring, b: bitstring, f: bitstring; event(ObjectAccepted(h,p,(a,(b,eof)),f)). (* sanity *)
+query h: bitstring, p: bitstring, a: bitstring, b: bitstring, d: bitstring, f: bitstring; event(ObjectAccepted(h,p,(a,(b,(d,eof))),f)). (* sanity *)
+query h: bitstring, p: bitstring, m: bitstring; event(ChunkAccepted(h,p,1,false,m)). (* sanity *)
+
+letfun pack(n: nat, a: bitstring, b: bitstring, d: bitstring) =
+  if n = 1 then (a,eof) else if n = 2 then (a,(b,eof)) else (a,(b,(d,eof))).
+
+let Writer(ik: key, space: bitstring, epoch: nat, item: bitstring, rev: nat, obj: bitstring) =
+  in(c, n: nat);
+  if 1 <= n && n <= 3 then
+  new p: bitstring;
+  new first_chunk: bitstring;
+  new second_chunk: bitstring;
+  new third_chunk: bitstring;
+  let k = chunk_key(ik,obj) in
+  let h = header(space,epoch,item,rev,obj,n) in
+  let contents = pack(n,first_chunk,second_chunk,third_chunk) in
+  let frames = pack(n,seal(k,nonce(p,0,n),h,first_chunk),
+                      seal(k,nonce(p,1,n),h,second_chunk),
+                      seal(k,nonce(p,2,n),h,third_chunk)) in
+  event ObjectWritten(h,p,contents,frames);
+  event ChunkWritten(h,p,0,n = 1,first_chunk);
+  if n = 1 then out(c,(h,p,frames))
+  else (
+    event ChunkWritten(h,p,1,n = 2,second_chunk);
+    if n = 2 then out(c,(h,p,frames))
+    else (event ChunkWritten(h,p,2,true,third_chunk); out(c,(h,p,frames)))
+  ).
+
+(* Read one record at a requested offset, independently of the other records. *)
+let RangeRead(k: key, h: bitstring, p: bitstring, n: nat) =
+  in(c, (i: nat, ct: bitstring));
+  if i < n then
+  let m = open_chunk(k, nonce(p,i,n), h, ct) in
+  event ChunkAccepted(h,p,i,i + 1 = n,m).
+
+(* Each branch consumes the complete attacker-chosen sequence, including eof.
+   Indices and final flags come from the reader's position and declared count. *)
+let FullRead(k: key, h: bitstring, p: bitstring, n: nat) =
+  in(c, frames: bitstring);
+  let (ct0: bitstring, tail: bitstring) = frames in
+  let a = open_chunk(k, nonce(p,0,n), h, ct0) in
+  if n = 1 then (
+    if tail = eof then event ObjectAccepted(h,p,(a,eof),frames)
+  ) else (
+    let (ct1: bitstring, tail2: bitstring) = tail in
+    let b = open_chunk(k, nonce(p,1,n), h, ct1) in
+    if n = 2 then (
+      if tail2 = eof then event ObjectAccepted(h,p,(a,(b,eof)),frames)
+    ) else (
+      let (ct2: bitstring, =eof) = tail2 in
+      let d = open_chunk(k, nonce(p,2,n), h, ct2) in
+      event ObjectAccepted(h,p,(a,(b,(d,eof))),frames)
+    )
+  ).
+
+let Reader(ik: key, space: bitstring, epoch: nat, item: bitstring, rev: nat, obj: bitstring) =
+  in(c, (h: bitstring, p: bitstring));
+  let (=version_tag, =suite, =space, =epoch, =item, =rev, =obj, n: nat) = h in
+  if 1 <= n && n <= 3 then
+  let k = chunk_key(ik,obj) in
+  (RangeRead(k,h,p,n) | FullRead(k,h,p,n)).
+
+let Object(ik: key, space: bitstring, item: bitstring) =
+  new obj: bitstring;
+  out(c,obj);
+  ( (! in(c, rev: nat); if rev <= 1 then Writer(ik,space,0,item,rev,obj))
+  | (! in(c, target: nat); if target <= 1 then Reader(ik,space,0,item,target,obj)) ).
+
+process
+  new item_key: key;
+  new space: bitstring;
+  new item: bitstring;
+  out(c,(space,item));
+  ! Object(item_key,space,item)

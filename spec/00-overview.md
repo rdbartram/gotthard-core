@@ -2,13 +2,13 @@
 
 Status: **draft v0.1, awaiting G0 review.** Nothing in `spec/` is final until it passes G0.
 
-This file fixes the rules that every construction in `spec/01`-`05` shares.
+This file fixes the rules that every construction in `spec/01`-`06` shares.
 
 > **Any change to this file is a new protocol version.** That covers the threat model, the suite, the version rules, the wire encoding, the constants and the label table. A change bumps `PROTOCOL_VERSION`. (Proposal, not in the sources: every label prefix then moves from `gotthard/v1/` to the new version.) There is no in-place edit after G0. Before G0, edits are drafts and go through the review log in [README.md](README.md).
 
-## 1. Scope: five constructions, nothing else
+## 1. Scope: six constructions
 
-gotthard-core designs no protocols. It wires audited components together, and only five custom constructions exist:
+gotthard-core designs no protocols. It wires audited components together. D-024 adds chunked item sealing to the five G0 constructions.
 
 | # | Construction | Stub |
 |---|---|---|
@@ -17,8 +17,9 @@ gotthard-core designs no protocols. It wires audited components together, and on
 | 3 | Admin-assisted recovery | [03-admin-assisted-recovery.md](03-admin-assisted-recovery.md) |
 | 4 | The search index segment format | [04-index-segment.md](04-index-segment.md) |
 | 5 | Share links | [05-share-links.md](05-share-links.md) |
+| 6 | Chunked item sealing (D-024) | [06-chunked-sealing.md](06-chunked-sealing.md) |
 
-Anything beyond these is cut. The recovery code is part of construction 2, not a sixth construction. Each construction gets a spec stub and a ProVerif model (`models/proverif/`) before any glue code.
+Anything beyond these is cut. The recovery code remains part of construction 2. Each construction gets a spec stub and a ProVerif model (`models/proverif/`) before any glue code.
 
 ## 2. Threat model: a fully malicious server
 
@@ -145,13 +146,14 @@ Length-prefixing matters because `gotthard/v1/history` is a prefix of `gotthard/
 
 ## 6. Label registry
 
-Every label is a constant in `crates/core/src/labels.rs` and is listed here. No label exists outside it.
+Every implemented label is a constant in `crates/core/src/labels.rs`. This registry also records labels reserved by a spec before implementation.
 
 | Label | Use |
 |---|---|
 | `gotthard/v1/history` | MLS exporter label for history keys |
 | `gotthard/v1/history-wrap` | Wrapping a history key under the next epoch's |
 | `gotthard/v1/item` | Item keys |
+| `gotthard/v1/item-chunk` | Per-object chunk key (D-024, reserved for phase 2) |
 | `gotthard/v1/account-archive` | Archive entries in the account group |
 | `gotthard/v1/roster` | Roster signatures |
 | `gotthard/v1/pairing-code` | Device pairing codes |
@@ -162,7 +164,7 @@ Every label is a constant in `crates/core/src/labels.rs` and is listed here. No 
 | `gotthard/v1/index-manifest` | Manifest signatures (search index) |
 | `gotthard/v1/item-sig` | Author signatures on items |
 
-G0 (2026-12-12, see spec/README.md, G0 decisions 4) adopted two labels, `gotthard/v1/index-manifest` (manifest signatures, 04 Q4.2) and `gotthard/v1/item-sig` (author signatures on items, 01 Q1.7), so the table holds 12 labels.
+G0 (2026-12-12, see spec/README.md, G0 decisions 4) adopted two labels, `gotthard/v1/index-manifest` (manifest signatures, 04 Q4.2) and `gotthard/v1/item-sig` (author signatures on items, 01 Q1.7), bringing the G0 registry to 12 labels. D-024 proposes the additional item-chunk label for review.
 
 A signature label for wraps, if one is needed, is still open and is decided in Task 10. The recovery seal of 02 Q2.1(A) reuses `recovery-bind`.
 
@@ -206,5 +208,5 @@ Rules:
 
 - **O1. Hash and RNG as components.** The briefs name four components; hash chains and secrets also need the provider's hash and RNG. **Recommendation:** allow `OpenMlsCrypto::hash` and `OpenMlsRand` explicitly. Both are the suite's own, through the same provider, and neither adds a primitive crate.
 - **O2. Encoding of `‖`.** Raw concatenation is ambiguous when a label is a prefix of another. **Recommendation:** the TLS-struct reading in §5, with a length-prefixed label and `PROTOCOL_VERSION` in every info string.
-- **O3. AEAD nonces.** The stubs need one nonce rule. **Recommendation:** a fresh 12-byte nonce from `OpenMlsRand` for every encryption, stored next to the ciphertext and covered by nothing else (AES-GCM's random-nonce bound is far above our per-key message counts). Where a key is provably single-use, a fixed nonce would also be safe, but one rule is easier to review.
+- **O3. AEAD nonces.** The stubs need one nonce rule. **Recommendation:** a fresh 12-byte nonce from `OpenMlsRand` for every encryption, stored next to the ciphertext and covered by nothing else (AES-GCM's random-nonce bound is far above our per-key message counts). Where a key is provably single-use, a fixed nonce would also be safe, but one rule is easier to review. D-024 specifies the per-object prefix and indexed nonce for construction 6.
 - **O4. Version floor storage.** "A client never accepts a lower version" needs the highest seen version stored per device. **Recommendation:** store it with the device state; a fresh device learns it from its account group.
