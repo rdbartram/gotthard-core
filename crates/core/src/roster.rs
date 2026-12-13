@@ -625,6 +625,7 @@ impl RosterView {
             let until = start.wall.saturating_add(NEW_DEVICE_COOL_OFF_SECS);
             if self
                 .clock
+                .as_ref()
                 .is_some_and(|clock| !clock.current().matured(*start, NEW_DEVICE_COOL_OFF_SECS))
             {
                 sink.emit(SecurityEvent::DeviceInCoolOff {

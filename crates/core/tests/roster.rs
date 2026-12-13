@@ -835,23 +835,47 @@ mod two_clock {
     }
 
     #[test]
-    fn monotonic_regression_credits_zero_then_uses_latest_sample() {
+    fn monotonic_regression_only_credits_excess_above_peak() {
         let f = Setup::new();
         let mut v = pending(&f);
         assert_eq!(v.effective(clocks(T + 71 * H, 71 * H, 1)).version, 0);
         assert_eq!(v.effective(clocks(T + 72 * H, 10, 1)).version, 0);
-        assert_eq!(v.effective(clocks(T + 72 * H, 10 + H - 1, 1)).version, 0);
-        assert_eq!(v.effective(clocks(T + 72 * H, 10 + H, 1)).version, 1);
+        assert_eq!(v.effective(clocks(T + 72 * H, 72 * H - 1, 1)).version, 0);
+        assert_eq!(v.effective(clocks(T + 72 * H, 72 * H, 1)).version, 1);
     }
 
     #[test]
-    fn reboot_with_backward_wall_credits_zero_and_records_new_baseline() {
+    fn reboot_back_to_original_wall_credits_zero() {
         let f = Setup::new();
         let mut v = pending(&f);
         v.effective(clocks(T - H, 999, 2));
         v.effective(clocks(T, 0, 3));
-        assert_eq!(v.effective(clocks(T + 72 * H, 71 * H - 1, 3)).version, 0);
-        assert_eq!(v.effective(clocks(T + 72 * H, 71 * H, 3)).version, 1);
+        assert_eq!(v.effective(clocks(T + 72 * H, 72 * H - 1, 3)).version, 0);
+        assert_eq!(v.effective(clocks(T + 72 * H, 72 * H, 3)).version, 1);
+    }
+
+    #[test]
+    fn alternating_six_hour_wall_steps_earn_no_reboot_credit() {
+        let f = Setup::new();
+        let mut v = pending(&f);
+        for boot in (2..=24).step_by(2) {
+            v.effective(clocks(T - 6 * H, 0, boot));
+            v.effective(clocks(T, 0, boot + 1));
+        }
+        assert_eq!(v.effective(clocks(T + 72 * H, 72 * H - 1, 25)).version, 0);
+        assert_eq!(v.effective(clocks(T + 72 * H, 72 * H, 25)).version, 1);
+    }
+
+    #[test]
+    fn replayed_boot_does_not_restart_reboot_or_monotonic_credit() {
+        let f = Setup::new();
+        let mut v = pending(&f);
+        v.effective(clocks(T + 6 * H, H, 2));
+        v.effective(clocks(T + 12 * H, 0, 1));
+        v.effective(clocks(T + 18 * H, H, 2));
+        // Only the first reboot earned six hours. Boot 2 started at mono = H.
+        assert_eq!(v.effective(clocks(T + 72 * H, 67 * H - 1, 2)).version, 0);
+        assert_eq!(v.effective(clocks(T + 72 * H, 67 * H, 2)).version, 1);
     }
 
     #[test]

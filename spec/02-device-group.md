@@ -88,7 +88,7 @@ Check against the resulting effective version `n` in this order.
 3. For `n+1`, a different account or a previous hash other than `RosterHash(n)` gives `RosterFork`. Reject unsupported protocol versions with `UnsupportedVersion` and invalid roster shapes with `Codec`.
 4. A device signature requires a device key from version `n`. A recovery signature requires either listed recovery key from version `n`. A key outside its claimed role gives `RosterUnauthorisedSigner`. A failed signature check gives `RosterBadSignature`.
 
-A device update is **sensitive** if it changes recovery signers, changes either seal key, or removes a peer and leaves no established peer. A peer is a device of `n` other than the signer. Count a retained peer only if the same device ID and signature key remain and its local 86 400 second cool-off has ended by `now`. Adding a fresh key and immediately removing the last established peer therefore incurs the delay. Adding a device without removing a peer does not by itself incur a delay.
+A device update is **sensitive** if it changes recovery signers, changes either seal key, or removes a peer and leaves no established peer. A peer is a device of `n` other than the signer. Count a retained peer only if the same device ID and signature key remain and its local 86 400 second cool-off has ended by `now` under [Two clocks](#two-clocks). Adding a fresh key and immediately removing the last established peer therefore incurs the delay. Adding a device without removing a peer does not by itself incur a delay.
 
 | Pending before delivery | Valid signer and proposal for n+1 | Result |
 |---|---|---|
@@ -108,10 +108,11 @@ On `RosterFork`, alert the user. Never store the competing proposal, demote the 
 
 The platform supplies a local `TimeSample` with Unix seconds (`wall_secs`), monotonic seconds since boot (`mono_secs`) and a 16-byte boot session identifier (`boot_id`). The core reads no clocks. The first sample sets the baseline with zero elapsed seconds. For each subsequent sample, add the following credit to `elapsed_secs` with saturating arithmetic.
 
-- Same boot ID — credit `mono_secs.saturating_sub(last_mono)`.
-- Different boot ID — credit `min(wall_secs.saturating_sub(last_wall), REBOOT_CREDIT_CAP_SECS)`, capped at 21 600 seconds (6 hours).
+- Current boot — credit `mono_secs.saturating_sub(last_mono)`. Keep the highest monotonic value seen in this boot as `last_mono`, so a dip and return cannot earn time twice.
+- New boot — credit `min(wall_secs.saturating_sub(max_wall), REBOOT_CREDIT_CAP_SECS)`, capped at 21 600 seconds (6 hours). Switch `last_boot` and reset `last_mono` to the new boot's reading. Remember the most recent `MAX_SEEN_BOOTS` (64) accepted boot IDs, including the current one, evicting the oldest first.
+- Previously seen boot other than the current one — credit zero. Leave the boot list, current boot and both high-water marks unchanged. An ID outside the retained window counts as new.
 
-Always replace `last_mono`, `last_boot` and `last_wall` with the latest sample. Neither clock moving backwards subtracts elapsed time. Persist this `ElapsedClock` and both coordinates of every timer start together with the roster view (A6). They are local state and never part of the signed roster.
+Initialise `max_wall` with the first wall reading and raise it only when a current or new boot reports a higher reading. Keep the raw `last_wall` for every observation, including a backward step, so the wall condition can still delay maturity. Persist this `ElapsedClock` and both coordinates of every timer start together with the roster view (A6). They are local state and never part of the signed roster.
 
 A timer of duration `D` matures only when **both** `wall_secs.saturating_sub(first_seen_wall) >= D` and `elapsed_secs.saturating_sub(first_seen_elapsed) >= D`. This applies to recovery and Q2.4 changes (72 hours) and to device cool-off (24 hours), including peer eligibility. Recovered devices start their full cool-off at the sample that activates recovery. The wall times `effective_at` and `until` are earliest possible deadlines. Callers must consult the roster view for actual maturity.
 
