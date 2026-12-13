@@ -1,10 +1,12 @@
 //! Shared MLS groups. The history rule travels in the authenticated GroupContext.
+use crate::limits;
 use crate::{
-    check_suite, decode_exact,
     device::{identity_of, Device},
     events::{NoopSink, SecurityEvent, SecurityEventSink},
     history::{wrap, HistoryChain, HistoryKey, WrappedHistoryKey},
-    policy::{admit, check_add, check_cover, check_member, listed, RosterDirectory},
+    policy::{
+        admit, check_add, check_cover, check_member, listed, MembershipBudget, RosterDirectory,
+    },
     roster::RosterView,
     AccountId,
     AdmissionReason::*,
@@ -53,6 +55,9 @@ impl SpaceRule {
         .map_err(mls)
     }
     pub(crate) fn read(ctx: &Extensions<GroupContext>) -> Result<Self, CoreError> {
+        if ctx.iter().take(3).count() != 2 {
+            return Err(CoreError::Codec);
+        }
         let ext = ctx.unknown(RULE).ok_or(CoreError::Codec)?;
         let history_for_new_people = match ext.0.as_slice() {
             [1] => HistoryAccess::Allow,
@@ -65,8 +70,9 @@ impl SpaceRule {
         // Check the complete set, including RequiredCapabilities. Only the
         // rule byte may vary, even when MLS supports additional extensions.
         let allowed = rule.extensions()?;
-        if ctx.iter().count() != allowed.iter().count()
-            || !ctx.iter().all(|ext| allowed.iter().any(|a| a == ext))
+        if !allowed
+            .iter()
+            .all(|expected| ctx.iter().any(|ext| ext == expected))
         {
             return Err(CoreError::Codec);
         }
@@ -104,6 +110,7 @@ fn mls<E>(_: E) -> CoreError {
     CoreError::Mls("space group operation failed".into())
 }
 fn encode(msg: &impl Serialize) -> Result<Vec<u8>, CoreError> {
+    limits::wire(tls_codec::Size::tls_serialized_len(msg))?;
     msg.tls_serialize_detached().map_err(|_| CoreError::Codec)
 }
 
@@ -182,15 +189,7 @@ impl Space {
         dir: &mut dyn RosterDirectory,
         now: TimeSample,
     ) -> Result<Self, CoreError> {
-        let MlsMessageBodyIn::Welcome(w) = decode_exact::<MlsMessageIn>(welcome)?.extract() else {
-            return Err(CoreError::Codec);
-        };
-        check_suite(w.ciphersuite())?;
-        let config = MlsGroupJoinConfig::builder()
-            .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
-            .use_ratchet_tree_extension(true)
-            .build();
-        let staged = StagedWelcome::new_from_welcome(p, &config, w, None).map_err(mls)?;
+        let staged = crate::wire::stage_welcome(p, welcome, crate::MAX_GROUP_LEAVES)?;
         let id = SpaceId::from_group_id(staged.group_context().group_id())?;
         let rule = SpaceRule::read(staged.group_context().extensions())?;
         let mut devices = BTreeMap::<AccountId, BTreeSet<DeviceId>>::new();
@@ -232,6 +231,7 @@ impl Space {
         kps: Vec<KeyPackage>,
         now: TimeSample,
     ) -> Result<SpaceCommit, CoreError> {
+        limits::devices(kps.len())?;
         let account = person.effective(now).account;
         for m in self.group.members() {
             if identity_of(&m.credential)?.0 == account {
@@ -250,6 +250,7 @@ impl Space {
         kps: &[KeyPackage],
         now: TimeSample,
     ) -> Result<BTreeSet<crate::DeviceId>, CoreError> {
+        limits::devices(kps.len())?;
         let mut ids = BTreeSet::new();
         for kp in kps {
             if !ids.insert(check_add(kp, person, now)?) {
@@ -396,6 +397,13 @@ impl Space {
         {
             return Err(CoreError::NotInRoster);
         }
+        limits::devices(add.len())?;
+        limits::devices(remove.len())?;
+        let mut budget =
+            MembershipBudget::retained(&self.group, &remove.iter().copied().collect())?;
+        for kp in &add {
+            budget.include(kp.leaf_node().credential())?;
+        }
         let h_prev = match self.current_history_key() {
             Some(k) => k.clone(),
             None => HistoryKey::current(&self.group, self.id, p.crypto())?,
@@ -505,6 +513,9 @@ impl Space {
     }
 
     /// Report device removals only after authenticating, admitting and merging the commit.
+    /// Before calling `admit`, authenticate the commit in the trial group,
+    /// admit the member sender and resolve trusted rosters through `dir`.
+    /// For an external commit, `admit` checks the joining leaf itself.
     pub fn process_with_events(
         &mut self,
         p: &Provider,
@@ -513,7 +524,14 @@ impl Space {
         now: TimeSample,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<Vec<SpaceEvent>, CoreError> {
-        let message = decode_exact::<MlsMessageIn>(msg)?
+        limits::wire(msg.len())?;
+        limits::group_leaves(
+            self.group
+                .members()
+                .take(crate::MAX_GROUP_LEAVES + 1)
+                .count(),
+        )?;
+        let message = crate::wire::protocol(msg)?
             .try_into_protocol_message()
             .map_err(mls)?;
         if message.wire_format() != WireFormat::PrivateMessage && !message.is_external() {
@@ -600,7 +618,7 @@ impl Space {
             }
             ProcessedMessageContent::ApplicationMessage(data) => {
                 // Persist the authenticated application's receive ratchet.
-                let message = decode_exact::<MlsMessageIn>(msg)?
+                let message = crate::wire::protocol(msg)?
                     .try_into_protocol_message()
                     .map_err(mls)?;
                 self.group.process_message(p, message).map_err(mls)?;
@@ -703,5 +721,26 @@ impl Drop for Trial {
                 value.zeroize()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod rule_tests {
+    use super::*;
+    #[test]
+    fn exact_extension_set() {
+        let valid = SpaceRule::default().extensions().unwrap();
+        let mut entries: Vec<_> = valid.iter().cloned().collect();
+        entries.reverse();
+        SpaceRule::read(&Extensions::from_vec(entries.clone()).unwrap()).unwrap();
+        entries.push(Extension::Unknown(RULE + 1, UnknownExtension(vec![1])));
+        assert_eq!(
+            SpaceRule::read(&Extensions::from_vec(entries).unwrap()),
+            Err(CoreError::Codec)
+        );
+        let missing =
+            Extensions::from_vec(vec![Extension::Unknown(RULE, UnknownExtension(vec![1]))])
+                .unwrap();
+        assert_eq!(SpaceRule::read(&missing), Err(CoreError::Codec));
     }
 }

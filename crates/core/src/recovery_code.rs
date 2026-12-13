@@ -74,6 +74,7 @@ impl RecoveryCode {
     ///
     /// Ignores case, spaces, and hyphens, and maps `O` to `0` and `I`/`L` to `1`.
     pub fn parse(s: &str, crypto: &impl OpenMlsCrypto) -> Result<RecoveryCode, CoreError> {
+        crate::limits::wire(s.len())?;
         let raw = crate::crockford::decode::<RAW_LEN>(b"GR1", s.bytes())
             .ok_or(CoreError::RecoveryCodeFormat)?;
         let version = raw[0];
@@ -107,6 +108,7 @@ impl RecoveryCode {
         expected_public: &[u8],
         crypto: &impl OpenMlsCrypto,
     ) -> Result<SignatureKeyPair, CoreError> {
+        crate::limits::wire(expected_public.len())?;
         let sig = crypto
             .sign(
                 SignatureScheme::ED25519,

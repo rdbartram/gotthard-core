@@ -1,14 +1,113 @@
 //! Canonical decoding.
 
-use crate::error::CoreError;
+use crate::{check_suite, limits, CoreError};
+use openmls::prelude::*;
+use tls_codec::Size;
 
 /// Decode `T` from exactly `bytes`; trailing bytes are an error.
 pub fn decode_exact<T: tls_codec::Deserialize>(bytes: &[u8]) -> Result<T, CoreError> {
+    crate::limits::wire(bytes.len())?;
     let mut rest = bytes;
-    let value = T::tls_deserialize(&mut rest).map_err(|_| CoreError::Codec)?;
+    let value = T::tls_deserialize(&mut rest).map_err(|e| match e {
+        tls_codec::Error::InvalidVectorLength => CoreError::LimitExceeded { what: "TLS vector" },
+        _ => CoreError::Codec,
+    })?;
     if rest.is_empty() {
         Ok(value)
     } else {
         Err(CoreError::Codec)
     }
+}
+
+fn vector<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], CoreError> {
+    let (len, _) = tls_codec::vlen::read_length(input).map_err(|_| CoreError::Codec)?;
+    limits::wire(len)?;
+    let (body, rest) = input.split_at_checked(len).ok_or(CoreError::Codec)?;
+    *input = rest;
+    Ok(body)
+}
+
+/// Reject misrouted Welcome/GroupInfo frames before invoking the MLS decoder.
+/// In a private message all fields after the fixed header are opaque vectors.
+pub(crate) fn protocol(bytes: &[u8]) -> Result<MlsMessageIn, CoreError> {
+    limits::wire(bytes.len())?;
+    let [0, 1, 0, format @ (1 | 2), body @ ..] = bytes else {
+        return Err(CoreError::Codec);
+    };
+    let mut rest = body;
+    vector(&mut rest)?; // group ID
+    if *format == 2 {
+        rest = rest.get(9..).ok_or(CoreError::Codec)?; // epoch and content type
+        vector(&mut rest)?; // authenticated data
+        vector(&mut rest)?; // encrypted sender data
+        vector(&mut rest)?; // ciphertext
+        if !rest.is_empty() {
+            return Err(CoreError::Codec);
+        }
+    }
+    decode_exact(bytes)
+}
+
+// RFC 9420 Welcome: version, format, suite, then a vector of triples
+// (KeyPackageRef, KEM output, ciphertext). Walk borrowed slices so the TLS
+// decoder never constructs a recipient list beyond the admission budget.
+pub(crate) fn stage_welcome(
+    p: &impl OpenMlsProvider,
+    bytes: &[u8],
+    max: usize,
+) -> Result<StagedWelcome, CoreError> {
+    limits::wire(bytes.len())?;
+    let [0, 1, 0, 3, _, _, body @ ..] = bytes else {
+        return Err(CoreError::Codec);
+    };
+    let mut rest = body;
+    let mut secrets = vector(&mut rest)?;
+    let mut count = 0;
+    while !secrets.is_empty() {
+        count += 1;
+        limits::check(count, max, "Welcome recipients")?;
+        vector(&mut secrets)?;
+        vector(&mut secrets)?;
+        vector(&mut secrets)?;
+    }
+    vector(&mut rest)?;
+    if !rest.is_empty() {
+        return Err(CoreError::Codec);
+    }
+    let MlsMessageBodyIn::Welcome(w) = decode_exact::<MlsMessageIn>(bytes)?.extract() else {
+        return Err(CoreError::Codec);
+    };
+    check_suite(w.ciphersuite())?;
+    let config = MlsGroupJoinConfig::builder()
+        .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
+        .use_ratchet_tree_extension(true)
+        .build();
+    let failed = |_| CoreError::Mls("Welcome processing failed".into());
+    let processed = ProcessedWelcome::new_from_welcome(p, &config, w).map_err(failed)?;
+    // This tree was encrypted. Check it before tree verification and group construction.
+    let tree = processed
+        .unverified_group_info()
+        .extensions()
+        .ratchet_tree()
+        .ok_or(CoreError::Codec)?
+        .ratchet_tree();
+    limits::check(tree.leaves().take(max + 1).count(), max, "Welcome leaves")?;
+    // RatchetTreeIn exposes only nonblank nodes. Its TLS vector has one
+    // presence byte per slot, including blanks. Bound the total encoding
+    // against those same payloads plus at most 2L-1 presence bytes.
+    let max_slots = 2 * crate::MAX_GROUP_LEAVES - 1;
+    let payload: usize = tree.nodes().map(Size::tls_serialized_len).sum();
+    let max_body = payload + max_slots;
+    let prefix = tls_codec::vlen::write_length(&mut std::io::sink(), max_body)
+        .map_err(|_| CoreError::Codec)?;
+    limits::check(
+        tree.tls_serialized_len(),
+        max_body + prefix,
+        "ratchet tree slots",
+    )?;
+    let mut budget = crate::policy::MembershipBudget::default();
+    for leaf in tree.leaves() {
+        budget.include(leaf.credential())?;
+    }
+    processed.into_staged_welcome(p, None).map_err(failed)
 }

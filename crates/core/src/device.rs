@@ -69,6 +69,7 @@ impl Device {
 }
 
 pub fn identity_of(c: &Credential) -> Result<(AccountId, DeviceId), CoreError> {
+    crate::limits::wire(c.serialized_content().len())?;
     if c.credential_type() != CredentialType::Basic {
         return Err(CoreError::Codec);
     }

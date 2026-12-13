@@ -21,6 +21,8 @@ pub enum AdmissionReason {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CoreError {
+    #[error("input limit exceeded: {what}")]
+    LimitExceeded { what: &'static str },
     #[error("unsupported ciphersuite")]
     UnsupportedSuite,
     #[error("unsupported protocol version {0}")]

@@ -1,4 +1,5 @@
 //! Per-person MLS account group and in-person device approval (spec 02).
+use crate::limits;
 use crate::{
     check_suite, decode_exact,
     device::{identity_of, Device},
@@ -15,7 +16,10 @@ use crate::{
 };
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
+};
 mod pairing;
 pub use pairing::{seal_key_package, PairingOffer};
 use pairing::{welcome_hash, Confirmation};
@@ -24,7 +28,7 @@ pub struct Account {
     group: MlsGroup,
     signer: Arc<SignatureKeyPair>,
     own_device: DeviceId,
-    used_requests: BTreeSet<[u8; 32]>,
+    pending_requests: Mutex<BTreeSet<[u8; 32]>>,
     id: SpaceId,
     roster: RosterView,
     history: HistoryChain,
@@ -54,6 +58,7 @@ fn deny(reason: AdmissionReason) -> CoreError {
 }
 
 fn encode(value: &impl tls_codec::Serialize) -> Result<Vec<u8>, CoreError> {
+    limits::wire(value.tls_serialized_len())?;
     value.tls_serialize_detached().map_err(|_| CoreError::Codec)
 }
 
@@ -69,6 +74,7 @@ pub(crate) fn check_leaf(leaf: &LeafNode) -> Result<(), CoreError> {
 }
 
 pub(crate) fn check_package(kp: &KeyPackage) -> Result<(), CoreError> {
+    limits::wire(tls_codec::Size::tls_serialized_len(kp))?;
     check_suite(kp.ciphersuite())?;
     if kp.hpke_init_key().as_slice().len() != HYBRID_LEN {
         return Err(CoreError::Codec);
@@ -176,7 +182,7 @@ impl Account {
                 roster,
                 signer: device.shared_signer(),
                 own_device: device.id,
-                used_requests: BTreeSet::new(),
+                pending_requests: Mutex::default(),
                 history,
             },
             first,
@@ -256,7 +262,30 @@ impl Account {
 
     /// Retain this locally and show its bytes to the new device in person.
     pub fn start_pairing(&self, p: &impl OpenMlsProvider) -> Result<PairingOffer, CoreError> {
-        PairingOffer::new(p, self.roster.tip().roster.account)
+        let mut requests = self.pending_requests.lock().map_err(mls)?;
+        limits::check(
+            requests.len() + 1,
+            crate::MAX_DEVICES_PER_ACCOUNT,
+            "pending approvals",
+        )?;
+        let offer = PairingOffer::new(p, self.roster.tip().roster.account)?;
+        if !requests.insert(offer.request_id) {
+            return Err(CoreError::PairingCodeMismatch);
+        }
+        Ok(offer)
+    }
+
+    /// Release an abandoned request. Copies of the offer can no longer be approved.
+    pub fn cancel_pairing(&self, offer: &PairingOffer) -> Result<(), CoreError> {
+        if !self
+            .pending_requests
+            .lock()
+            .map_err(mls)?
+            .remove(&offer.request_id)
+        {
+            return Err(CoreError::PairingCodeMismatch);
+        }
+        Ok(())
     }
 
     /// Only the locally generated offer may be used here. Never accept an
@@ -270,8 +299,10 @@ impl Account {
         sealed_kp: &[u8],
         now: TimeSample,
     ) -> Result<DeviceApproval, CoreError> {
+        limits::wire(sealed_kp.len())?;
+        let requests = self.pending_requests.get_mut().map_err(mls)?;
         if offer.account != self.roster.tip().roster.account
-            || self.used_requests.contains(&offer.request_id)
+            || !requests.contains(&offer.request_id)
         {
             return Err(CoreError::PairingCodeMismatch);
         }
@@ -297,6 +328,7 @@ impl Account {
             .checked_add(1)
             .ok_or(CoreError::RosterChainMissing)?;
         next.prev = candidate.tip().hash(p.crypto())?;
+        limits::devices(next.devices.len() + 1)?;
         next.devices.push(RosterEntry {
             device: id,
             signature_key: leaf.signature_key().as_slice().to_vec(),
@@ -307,7 +339,7 @@ impl Account {
             return Err(deny(AdmissionReason::PendingDevice));
         }
         let tip = roster.hash(p.crypto())?;
-        let h_prev = match self.current_history_key() {
+        let h_prev = match self.history.get(self.id, self.group.epoch().as_u64()) {
             Some(k) => k.clone(),
             None => HistoryKey::current(&self.group, self.id, p.crypto())?,
         };
@@ -345,7 +377,7 @@ impl Account {
         })();
         match result {
             Ok((approval, h_next)) => {
-                self.used_requests.insert(offer.request_id);
+                requests.remove(&offer.request_id);
                 self.roster = candidate;
                 self.history.insert(h_next);
                 Ok(approval)
@@ -375,6 +407,8 @@ impl Account {
         confirmation: &[u8],
         now: TimeSample,
     ) -> Result<Self, CoreError> {
+        limits::wire(welcome.len())?;
+        limits::wire(confirmation.len())?;
         let mismatch = || deny(AdmissionReason::PairingConfirmation);
         let binding = offer
             .open_confirmation(p, confirmation)
@@ -384,8 +418,10 @@ impl Account {
         {
             return Err(mismatch());
         }
-        let mut roster =
-            RosterView::from_history(chain, now, p.crypto()).map_err(|_| mismatch())?;
+        let mut roster = RosterView::from_history(chain, now, p.crypto()).map_err(|e| match e {
+            CoreError::LimitExceeded { .. } => e,
+            _ => mismatch(),
+        })?;
         if binding.tip != roster.tip().hash(p.crypto())?
             || roster.tip().roster.account != offer.account
         {
@@ -398,15 +434,7 @@ impl Account {
             effective,
         )?;
 
-        let MlsMessageBodyIn::Welcome(w) = decode_exact::<MlsMessageIn>(welcome)?.extract() else {
-            return Err(CoreError::Codec);
-        };
-        check_suite(w.ciphersuite())?;
-        let config = MlsGroupJoinConfig::builder()
-            .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
-            .use_ratchet_tree_extension(true)
-            .build();
-        let staged = StagedWelcome::new_from_welcome(p, &config, w, None).map_err(mls)?;
+        let staged = crate::wire::stage_welcome(p, welcome, crate::MAX_DEVICES_PER_ACCOUNT)?;
         let id =
             SpaceId::from_group_id(staged.group_context().group_id()).map_err(|_| mismatch())?;
         if id.0 != binding.group_id {
@@ -429,7 +457,7 @@ impl Account {
             roster,
             signer: device.shared_signer(),
             own_device: device.id,
-            used_requests: BTreeSet::new(),
+            pending_requests: Mutex::default(),
             history,
         })
     }
@@ -442,7 +470,14 @@ impl Account {
         msg: &[u8],
         now: TimeSample,
     ) -> Result<Vec<AccountEvent>, CoreError> {
-        let wire = decode_exact::<MlsMessageIn>(msg)?;
+        limits::wire(msg.len())?;
+        limits::devices(
+            self.group
+                .members()
+                .take(crate::MAX_DEVICES_PER_ACCOUNT + 1)
+                .count(),
+        )?;
+        let wire = crate::wire::protocol(msg)?;
         if wire.wire_format() != WireFormat::PrivateMessage {
             return Err(deny(AdmissionReason::ExternalJoinNotAllowed));
         }
@@ -484,6 +519,12 @@ fn check_commit(
     roster: &DeviceRoster,
     sender: &Member,
 ) -> Result<Vec<AccountEvent>, CoreError> {
+    let cap = crate::MAX_DEVICES_PER_ACCOUNT;
+    let adds = commit.add_proposals().take(cap + 1).count();
+    let removes = commit.remove_proposals().take(cap + 1).count();
+    limits::devices(adds)?;
+    limits::devices(removes)?;
+    limits::devices(group.members().count().saturating_sub(removes) + adds)?;
     if let Some(path) = commit.update_path_leaf_node() {
         check_leaf(path)?;
         if path.signature_key().as_slice() != sender.signature_key

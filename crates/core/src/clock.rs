@@ -1,5 +1,6 @@
 //! Platform-supplied time for local roster delays. No clock I/O in the core.
 
+use crate::MAX_SEEN_BOOTS;
 use std::collections::VecDeque;
 
 /// One observation from the local platform. Never take these values from a peer.
@@ -14,7 +15,6 @@ pub struct TimeSample {
 }
 
 pub const REBOOT_CREDIT_CAP_SECS: u64 = 6 * 3600;
-pub const MAX_SEEN_BOOTS: usize = 64;
 
 /// Local state to persist together with the roster's timer starts (A6).
 #[derive(Clone)]
