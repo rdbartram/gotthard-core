@@ -24,9 +24,9 @@ fn fixture() -> (TestClient, InMemoryKeyStore) {
     (a, InMemoryKeyStore::new().unwrap())
 }
 
-fn seal(a: &TestClient, k: &InMemoryKeyStore) -> Vec<u8> {
+fn seal(a: &TestClient, k: &InMemoryKeyStore, prev_counter: u64) -> Vec<u8> {
     let snapshot = a.account.snapshot(vec![1, 2, 3]).unwrap();
-    seal_state(&a.p, &snapshot, k, a.device.id).unwrap()
+    seal_state(&a.p, &snapshot, k, a.device.id, prev_counter).unwrap()
 }
 
 #[test]
@@ -38,10 +38,10 @@ fn seal_open_roundtrip_restores_roster_view_and_clock() {
     v.effective(at(11, 0, 2));
     v.effective(at(12, 1, 2));
     v.effective(at(11, 0, 2)); // both clocks regress
-    let bytes = seal(&a, &k);
+    let bytes = seal(&a, &k, 0);
     assert_eq!(k.counter().unwrap(), 0);
     commit_sealed(&k, 1).unwrap();
-    let mut state = open_state(&bytes, &k, id).unwrap();
+    let mut state = open_state(&bytes, &k, id, a.p.crypto()).unwrap();
     assert_eq!(state.mls.as_slice(), [1, 2, 3]);
     let r = &mut state.roster;
     r.effective(at(30, 0, 1)); // stale boot must not earn six hours
@@ -54,13 +54,13 @@ fn seal_open_roundtrip_restores_roster_view_and_clock() {
 #[test]
 fn older_snapshot_is_refused_with_state_rollback() {
     let (a, k) = fixture();
-    let one = seal(&a, &k);
+    let one = seal(&a, &k, 0);
     commit_sealed(&k, 1).unwrap();
-    let two = seal(&a, &k);
+    let two = seal(&a, &k, 1);
     commit_sealed(&k, 2).unwrap();
     let mut sink = VecSink::default();
     assert!(matches!(
-        open_state_with_events(&one, &k, a.device.id, &mut sink),
+        open_state_with_events(&one, &k, a.device.id, a.p.crypto(), &mut sink),
         Err(CoreError::StateRollback {
             found: 1,
             expected: 2
@@ -74,7 +74,7 @@ fn older_snapshot_is_refused_with_state_rollback() {
             expected: 2
         }]
     );
-    open_state(&two, &k, a.device.id).unwrap();
+    open_state(&two, &k, a.device.id, a.p.crypto()).unwrap();
     assert!(k.advance_counter(1).is_err());
     assert_eq!(k.counter().unwrap(), 2);
 }
@@ -82,16 +82,16 @@ fn older_snapshot_is_refused_with_state_rollback() {
 #[test]
 fn crash_between_persist_and_advance_is_accepted_once() {
     let (a, k) = fixture();
-    let bytes = seal(&a, &k);
+    let bytes = seal(&a, &k, 0);
     k.fail_next_advance();
     assert!(commit_sealed(&k, 1).is_err());
     assert_eq!(k.counter().unwrap(), 0);
     k.fail_next_advance();
-    assert!(open_state(&bytes, &k, a.device.id).is_err());
-    open_state(&bytes, &k, a.device.id).unwrap();
+    assert!(open_state(&bytes, &k, a.device.id, a.p.crypto()).is_err());
+    open_state(&bytes, &k, a.device.id, a.p.crypto()).unwrap();
     assert_eq!(k.counter().unwrap(), 1);
     k.fail_next_advance();
-    open_state(&bytes, &k, a.device.id).unwrap();
+    open_state(&bytes, &k, a.device.id, a.p.crypto()).unwrap();
     assert!(commit_sealed(&k, 2).is_err());
 }
 
@@ -100,9 +100,9 @@ fn counter_skip_ahead_rejected() {
     let (a, k) = fixture();
     let other = InMemoryKeyStore::new().unwrap();
     commit_sealed(&k, 1).unwrap();
-    let two = seal(&a, &k);
+    let two = seal(&a, &k, 1);
     assert!(matches!(
-        open_state(&two, &other, a.device.id),
+        open_state(&two, &other, a.device.id, a.p.crypto()),
         Err(CoreError::StateRollback {
             found: 2,
             expected: 0
@@ -115,12 +115,12 @@ fn counter_skip_ahead_rejected() {
 #[test]
 fn tampered_header_or_ct_fails() {
     let (a, k) = fixture();
-    let bytes = seal(&a, &k);
+    let bytes = seal(&a, &k, 0);
     let mut sink = VecSink::default();
     for index in [1, 3, 4, 27, 30, bytes.len() - 1] {
         let mut bad = bytes.clone();
         bad[index] ^= 1;
-        assert!(open_state_with_events(&bad, &k, a.device.id, &mut sink).is_err());
+        assert!(open_state_with_events(&bad, &k, a.device.id, a.p.crypto(), &mut sink).is_err());
     }
     assert!(sink.0.is_empty());
     assert_eq!(k.counter().unwrap(), 0);
@@ -129,15 +129,16 @@ fn tampered_header_or_ct_fails() {
     let mut switched = bytes.clone();
     switched[4] ^= 1;
     // Matching the changed ID gets past routing. Header authentication must still fail.
-    assert!(open_state(&switched, &k, other).is_err());
+    assert!(open_state(&switched, &k, other, a.p.crypto()).is_err());
     let mut oversized = bytes[..28].to_vec();
     oversized.extend([0xbf, 0xff, 0xff, 0xff]);
-    assert!(open_state(&oversized, &k, a.device.id).is_err());
+    assert!(open_state(&oversized, &k, a.device.id, a.p.crypto()).is_err());
     let mut trailing = bytes.clone();
     trailing.push(0);
-    assert!(open_state(&trailing, &k, a.device.id).is_err());
+    assert!(open_state(&trailing, &k, a.device.id, a.p.crypto()).is_err());
     assert_eq!(k.counter().unwrap(), 0);
-    assert_ne!(bytes, seal(&a, &k));
+    commit_sealed(&k, 1).unwrap();
+    assert_ne!(bytes, seal(&a, &k, 1));
 }
 
 #[test]
@@ -145,7 +146,7 @@ fn other_device_snapshot_rejected() {
     let (a, k) = fixture();
     let mut other = a.device.id;
     other.0[0] ^= 1;
-    assert!(open_state(&seal(&a, &k), &k, other).is_err());
+    assert!(open_state(&seal(&a, &k, 0), &k, other, a.p.crypto()).is_err());
     assert_eq!(k.counter().unwrap(), 0);
 }
 
@@ -155,7 +156,7 @@ fn unknown_section_rejected() {
     for id in [4, 1, 0] {
         let mut snap = a.account.snapshot(vec![]).unwrap();
         snap.sections[1].0 = id;
-        assert!(seal_state(&a.p, &snap, &k, a.device.id).is_err());
+        assert!(seal_state(&a.p, &snap, &k, a.device.id, 0).is_err());
     }
     assert_eq!(k.counter().unwrap(), 0);
 }
@@ -213,8 +214,10 @@ fn restored_snapshot_keeps_veto_and_delay_state() {
     v.apply(proposal.clone(), sample(started), a.p.crypto())
         .unwrap();
     v.effective(sample(started + H));
-    let bytes = seal(&a, &k);
-    let mut restored = open_state(&bytes, &k, a.device.id).unwrap().roster;
+    let bytes = seal(&a, &k, 0);
+    let mut restored = open_state(&bytes, &k, a.device.id, a.p.crypto())
+        .unwrap()
+        .roster;
     let deadline = started + RECOVERY_DELAY_SECS;
     assert_eq!(restored.pending().unwrap().1, deadline);
     assert_eq!(
@@ -231,8 +234,10 @@ fn restored_snapshot_keeps_veto_and_delay_state() {
         Ok(RosterChange::RecoveryCancelled)
     );
     let snap = DeviceSnapshot::new(vec![], &restored, &BTreeSet::new()).unwrap();
-    let next = seal_state(&a.p, &snap, &k, a.device.id).unwrap();
-    let mut again = open_state(&next, &k, a.device.id).unwrap().roster;
+    let next = seal_state(&a.p, &snap, &k, a.device.id, 1).unwrap();
+    let mut again = open_state(&next, &k, a.device.id, a.p.crypto())
+        .unwrap()
+        .roster;
     assert!(again.pending().is_none());
     assert_eq!(
         again.apply(proposal, sample(deadline), a.p.crypto()),
@@ -248,7 +253,7 @@ fn approved_request_cannot_be_replayed_after_restore() {
     let approved = a.account.start_pairing(&a.p).unwrap();
     let cancelled = a.account.start_pairing(&a.p).unwrap();
     let pending = a.account.start_pairing(&a.p).unwrap();
-    let before = seal(&a, &k);
+    let before = seal(&a, &k, 0);
     commit_sealed(&k, 1).unwrap();
     let new = Device::generate(&a.p, a.device.account).unwrap();
     let sealed = seal_key_package(&a.p, &approved, &new.key_package(&a.p).unwrap()).unwrap();
@@ -256,16 +261,16 @@ fn approved_request_cannot_be_replayed_after_restore() {
         .approve_device(&a.p, &approved, &sealed, at(1, 1, 1))
         .unwrap();
     a.account.cancel_pairing(&cancelled).unwrap();
-    let after = seal(&a, &k);
+    let after = seal(&a, &k, 1);
     commit_sealed(&k, 2).unwrap();
     assert!(matches!(
-        open_state(&before, &k, a.device.id),
+        open_state(&before, &k, a.device.id, a.p.crypto()),
         Err(CoreError::StateRollback {
             found: 1,
             expected: 2
         })
     ));
-    let state = open_state(&after, &k, a.device.id).unwrap();
+    let state = open_state(&after, &k, a.device.id, a.p.crypto()).unwrap();
     assert_eq!(
         state.pending_requests(),
         &BTreeSet::from([pending.request_id])
@@ -294,9 +299,12 @@ fn local_snapshot_can_exceed_network_limit() {
     let (a, k) = fixture();
     let mls = vec![7; gotthard_core::MAX_WIRE_MESSAGE_BYTES + 1];
     let snapshot = a.account.snapshot(mls.clone()).unwrap();
-    let bytes = seal_state(&a.p, &snapshot, &k, a.device.id).unwrap();
+    let bytes = seal_state(&a.p, &snapshot, &k, a.device.id, 0).unwrap();
     assert_eq!(
-        open_state(&bytes, &k, a.device.id).unwrap().mls.as_slice(),
+        open_state(&bytes, &k, a.device.id, a.p.crypto())
+            .unwrap()
+            .mls
+            .as_slice(),
         mls
     );
 }
@@ -306,7 +314,7 @@ fn snapshot_envelope_limit_includes_framing() {
     use gotthard_core::MAX_SNAPSHOT_BYTES;
     let (a, k) = fixture();
     assert_eq!(MAX_SNAPSHOT_BYTES, 67_108_864);
-    let mut bytes = seal(&a, &k);
+    let mut bytes = seal(&a, &k, 0);
     let mut rest = &bytes[28..];
     let (wrapped, prefix) = tls_codec::vlen::read_length(&mut rest).unwrap();
     bytes.truncate(28 + prefix + wrapped + 12);
@@ -332,7 +340,7 @@ fn pending_section_decode_rejects_33_ids() {
         .tls_serialize_detached()
         .unwrap();
     assert!(matches!(
-        seal_state(&a.p, &snap, &k, a.device.id),
+        seal_state(&a.p, &snap, &k, a.device.id, 0),
         Err(CoreError::LimitExceeded { .. })
     ));
 }
@@ -342,7 +350,7 @@ fn counter_exhaustion_never_wraps() {
     let (a, k) = fixture();
     k.advance_counter(u64::MAX).unwrap();
     let snap = a.account.snapshot(Vec::new()).unwrap();
-    assert!(seal_state(&a.p, &snap, &k, a.device.id).is_err());
+    assert!(seal_state(&a.p, &snap, &k, a.device.id, u64::MAX).is_err());
     assert!(commit_sealed(&k, 0).is_err());
     assert_eq!(k.counter().unwrap(), u64::MAX);
 }
@@ -354,11 +362,15 @@ fn restored_clock_keeps_both_high_water_marks() {
     let view = a.account.roster();
     view.effective(at(10, 10, 1));
     view.effective(at(4, 4, 1));
-    let mut view = open_state(&seal(&a, &k), &k, id).unwrap().roster;
+    let mut view = open_state(&seal(&a, &k, 0), &k, id, a.p.crypto())
+        .unwrap()
+        .roster;
     view.effective(at(10, 10, 1));
     assert!(view.in_cool_off(id, at(24, 23, 1)));
     assert!(!view.in_cool_off(id, at(24, 24, 1)));
-    let mut reboot = open_state(&seal(&a, &k), &k, id).unwrap().roster;
+    let mut reboot = open_state(&seal(&a, &k, 1), &k, id, a.p.crypto())
+        .unwrap()
+        .roster;
     reboot.effective(at(10, 0, 2));
     assert!(reboot.in_cool_off(id, at(24, 13, 2)));
     assert!(!reboot.in_cool_off(id, at(24, 14, 2)));
@@ -369,8 +381,8 @@ fn request_window_is_bounded_and_never_silently_truncated() {
     let (mut a, k) = fixture();
     let mut ids: BTreeSet<_> = (0..32).map(|i| [i; 32]).collect();
     let snap = DeviceSnapshot::new(vec![], a.account.roster(), &ids).unwrap();
-    let msg = seal_state(&a.p, &snap, &k, a.device.id).unwrap();
-    let decoded = open_state(&msg, &k, a.device.id).unwrap();
+    let msg = seal_state(&a.p, &snap, &k, a.device.id, 0).unwrap();
+    let decoded = open_state(&msg, &k, a.device.id, a.p.crypto()).unwrap();
     assert_eq!(decoded.pending_requests(), &ids);
     ids.insert([32; 32]);
     assert!(DeviceSnapshot::new(vec![], a.account.roster(), &ids).is_err());
@@ -415,7 +427,7 @@ fn invalid_authenticated_section_cannot_commit_a_crash_recovery() {
         1
     );
     assert!(matches!(
-        open_state(&bytes, &k, a.device.id),
+        open_state(&bytes, &k, a.device.id, a.p.crypto()),
         Err(CoreError::Codec)
     ));
     assert_eq!(k.counter().unwrap(), 0);
@@ -424,23 +436,74 @@ fn invalid_authenticated_section_cannot_commit_a_crash_recovery() {
 #[test]
 fn version_and_suite_precede_device_and_unwrap() {
     let (a, k) = fixture();
-    let mut bytes = seal(&a, &k);
+    let mut bytes = seal(&a, &k, 0);
     bytes[4] ^= 1;
     bytes[3] ^= 1;
     bytes[1] = 2;
     assert!(matches!(
-        open_state(&bytes, &k, a.device.id),
+        open_state(&bytes, &k, a.device.id, a.p.crypto()),
         Err(CoreError::UnsupportedVersion(2))
     ));
     bytes[1] = 1;
     assert!(matches!(
-        open_state(&bytes, &k, a.device.id),
+        open_state(&bytes, &k, a.device.id, a.p.crypto()),
         Err(CoreError::UnsupportedSuite)
     ));
     bytes[3] ^= 1;
     assert!(matches!(
-        open_state(&bytes, &k, a.device.id),
+        open_state(&bytes, &k, a.device.id, a.p.crypto()),
         Err(CoreError::NotInRoster)
     ));
     assert_eq!(k.counter().unwrap(), 0);
+}
+
+#[test]
+fn failed_advance_requires_reopen_before_another_seal() {
+    let (a, k) = fixture();
+    let id = a.device.id;
+    let first = seal(&a, &k, 0);
+    let persisted = SealedState::from_bytes(&first, id).unwrap().counter();
+    k.fail_next_advance();
+    assert!(commit_sealed(&k, persisted).is_err());
+    let newer = a.account.snapshot(vec![9, 9, 9]).unwrap();
+    assert!(matches!(
+        seal_state(&a.p, &newer, &k, id, persisted),
+        Err(CoreError::StateRollback {
+            found: 1,
+            expected: 0
+        })
+    ));
+    assert_eq!(k.counter().unwrap(), 0);
+    assert_eq!(
+        open_state(&first, &k, id, a.p.crypto())
+            .unwrap()
+            .mls
+            .as_slice(),
+        [1, 2, 3]
+    );
+    assert_eq!(k.counter().unwrap(), 1);
+    // A stale persisted counter must also fail in the opposite direction.
+    assert!(matches!(
+        seal_state(&a.p, &newer, &k, id, 0),
+        Err(CoreError::StateRollback {
+            found: 0,
+            expected: 1
+        })
+    ));
+    let second = seal_state(&a.p, &newer, &k, id, persisted).unwrap();
+    commit_sealed(&k, 2).unwrap();
+    assert_eq!(
+        open_state(&second, &k, id, a.p.crypto())
+            .unwrap()
+            .mls
+            .as_slice(),
+        [9, 9, 9]
+    );
+    assert!(matches!(
+        open_state(&first, &k, id, a.p.crypto()),
+        Err(CoreError::StateRollback {
+            found: 1,
+            expected: 2
+        })
+    ));
 }

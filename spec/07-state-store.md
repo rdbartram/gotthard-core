@@ -6,7 +6,7 @@ A backup restore, a sync tool or malware with disk access can replace a device's
 
 ## Platform boundary
 
-Provision a separate `KeyStore` namespace per device. Keep a wrapping key dedicated to `gotthard/v1/state`, non-exportable where the platform permits. The platform must authenticate wrapped keys, protect access to wrap and unwrap operations and keep the trusted counter outside the replaceable snapshot. The wrapping key never enters the core. Only the per-save data encryption key (DEK) crosses this boundary.
+Provision a separate `KeyStore` namespace per device. Keep a wrapping key dedicated to `gotthard/v1/state`, using a non-exportable platform secret. Both wrapping and unwrapping must require that secret. Public-key-only wrapping, including ECIES to an enclave public key, is unacceptable. Anyone with that public key could wrap a chosen DEK and forge a snapshot at the current counter. The platform must authenticate wrapped keys, protect access to wrap and unwrap operations and keep the trusted counter outside the replaceable snapshot. The wrapping key never enters the core. Only the per-save data encryption key (DEK) crosses this boundary.
 
 Start the counter at zero. Reads must be trustworthy and advances durable, atomic and monotonic. Refuse backwards movement and fail closed on platform errors. Serialize all opens and saves for this namespace, including across processes. A new installation must not silently recreate a missing key or reset a lost counter for existing state.
 
@@ -37,7 +37,7 @@ OpenMLS 0.9.2 with the libcrux provider uses `openmls_memory_storage` 0.6.0. Its
 
 Section 3 holds exactly the approving device's `pending_requests` set. Approval and cancellation remove the ID. Only outstanding offers can be retried after restore, and the original locally retained offer secret is still required. Enforce the 32-ID limit before building the set and reject duplicates. After committing a successor snapshot, restoring the older set fails the counter check. Never import a pre-merge draft that encoded consumed IDs in this slot.
 
-Import the authenticated section 1 into the provider first. Call `Account::from_restored` with the corresponding account group ID and device. It checks the device binding, suite, local leaf and effective roster membership before installing the pending set. This reloads the current epoch history key. Older history keys require the usual history recovery path.
+Import the authenticated section 1 into the provider first. Call `Account::from_restored` with the corresponding account group ID and device. It checks the device binding, suite, local leaf and effective roster membership before installing the pending set. This reloads the current account epoch history key. The snapshot omits account and space `HistoryChain` caches, keys previously recovered across a Deny break, and the security event cursor. Re-derive current keys from the restored MLS groups and recover earlier keys through authenticated wraps or the account archive. A Deny break requires the archive path. The caller must reconstruct its event cursor separately when replaying events.
 
 ### Roster view
 
@@ -53,11 +53,11 @@ Restore consumes no new time sample. Both high-water marks, raw readings, seen b
 
 ## Save and open
 
-1. Quiesce writes. Capture the MLS bytes and the corresponding roster and outstanding IDs together. Read trusted counter `c` and call `seal_state` for `c + 1`. Refuse counter overflow.
+1. Quiesce writes. Capture the MLS bytes and the corresponding roster and outstanding IDs together. Pass the counter of the persisted record as `prev_counter` to `seal_state`. Use zero only for the first save. Never substitute a fresh keystore reading for this argument. The core reads trusted counter `c` and returns `StateRollback` if `prev_counter != c`. Only equality permits sealing for `c + 1`. Refuse counter overflow.
 2. Atomically replace the saved bytes and make them durable, including the directory update where applicable. Keep the previous durable state until replacement succeeds.
-3. Call `commit_sealed` with the successor counter only after persistence. If the outcome is uncertain, reopen the saved bytes before issuing another save. Never publish two different snapshots with the same counter.
+3. Call `commit_sealed` with the successor counter only after persistence. If advancement fails or its outcome is uncertain, call `open_state` on the persisted bytes and require success before another save. This completes a pending advance for a valid successor. Never publish two different snapshots with the same counter.
 
-On open, check the version, suite and expected device before unwrapping. Authenticate the header and ciphertext before using the counter for a decision or event. Let `s` be the trusted platform value.
+Both open APIs take the caller’s `OpenMlsCrypto` for payload authentication and roster verification. On open, check the version, suite and expected device before unwrapping. Authenticate the header and ciphertext before using the counter for a decision or event. Let `s` be the trusted platform value.
 
 | Authenticated counter | Action |
 |---|---|
@@ -70,5 +70,7 @@ Use `open_state_with_events` to receive alerts. The convenience wrapper discards
 ## Honest limits
 
 A platform without a trusted monotonic counter gets tamper detection only. A counter restored with the disk cannot detect a replay. The counter cannot distinguish two genuine records at the same value. Until the advance commits, the previous snapshot remains acceptable. Deletion, denial of service, compromised running code and misuse of platform privileges remain outside this protection.
+
+The authenticated lifetime roster history is append-only and uncapped. The current snapshot encoder must include the entire chain and fails closed above `MAX_HISTORY_WALK` (4,096 edges after genesis). Once this limit is exceeded the device cannot save again with this format. Checkpointing is planned.
 
 Bounds apply to one snapshot. If it cannot fit, fail without truncating history or dropping pending IDs. Retain the last durable snapshot and surface the failure. The in-memory test key store uses a public fixture key and a volatile counter and must never protect real state.

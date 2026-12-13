@@ -9,7 +9,6 @@ use crate::{
     MAX_SNAPSHOT_BYTES, PROTOCOL_VERSION,
 };
 use openmls::prelude::{OpenMlsCrypto, OpenMlsProvider, OpenMlsRand};
-use openmls_libcrux_crypto::Provider;
 use std::collections::BTreeSet;
 use tls_codec::{Deserialize, Serialize, Size, TlsDeserialize, TlsSerialize, TlsSize};
 use zeroize::Zeroize;
@@ -23,7 +22,8 @@ pub const ROSTER_VIEW: u16 = 2;
 pub const PENDING_REQUESTS: u16 = 3;
 
 /// One trusted device namespace. Wrap authenticated DEKs with a non-exportable
-/// platform key dedicated to [crate::labels::STATE]. Serialize writers and
+/// platform key dedicated to [crate::labels::STATE]. Both wrap and unwrap
+/// must require that secret. Serialize writers and
 /// make advancement atomic and durable. Never allow the counter to decrease.
 pub trait KeyStore {
     fn wrap(&self, dek: &[u8]) -> Result<Vec<u8>, CoreError>;
@@ -224,18 +224,25 @@ fn failed<E>(_: E) -> CoreError {
     CoreError::Mls("device state operation failed".into())
 }
 
-/// Seal for the successor counter. Persist these bytes durably before
-/// calling [commit_sealed]. Never issue two different snapshots at one counter.
+/// Pass the counter of the persisted record as `prev_counter` (zero on first save).
+/// Never substitute a fresh keystore reading. Serialize saves, persist the
+/// successor durably, then call [commit_sealed]. After a failed or uncertain
+/// advance, reopen the persisted bytes with [open_state] before sealing again.
 pub fn seal_state(
     p: &impl OpenMlsProvider,
     snapshot: &DeviceSnapshot,
     keystore: &dyn KeyStore,
     device: DeviceId,
+    prev_counter: u64,
 ) -> Result<Vec<u8>, CoreError> {
-    let counter = keystore
-        .counter()?
-        .checked_add(1)
-        .ok_or_else(|| failed(()))?;
+    let expected = keystore.counter()?;
+    if prev_counter != expected {
+        return Err(CoreError::StateRollback {
+            found: prev_counter,
+            expected,
+        });
+    }
+    let counter = expected.checked_add(1).ok_or_else(|| failed(()))?;
     let header = Header {
         version_tag: PROTOCOL_VERSION,
         suite: u16::from(GOTTHARD_SUITE),
@@ -288,14 +295,16 @@ pub fn open_state(
     bytes: &[u8],
     keystore: &dyn KeyStore,
     expected_device: DeviceId,
+    crypto: &impl OpenMlsCrypto,
 ) -> Result<RestoredState, CoreError> {
-    open_state_with_events(bytes, keystore, expected_device, &mut NoopSink)
+    open_state_with_events(bytes, keystore, expected_device, crypto, &mut NoopSink)
 }
 
 pub fn open_state_with_events(
     bytes: &[u8],
     keystore: &dyn KeyStore,
     expected_device: DeviceId,
+    crypto: &impl OpenMlsCrypto,
     sink: &mut dyn SecurityEventSink,
 ) -> Result<RestoredState, CoreError> {
     let sealed = SealedState::from_bytes(bytes, expected_device)?;
@@ -303,10 +312,9 @@ pub fn open_state_with_events(
     if dek.len() != DEK_LEN {
         return Err(CoreError::Codec);
     }
-    let p = Provider::new().map_err(failed)?;
     let aad = bytes.get(..HEADER_LEN).ok_or(CoreError::Codec)?;
     let pt = Zeroizing::new(
-        p.crypto()
+        crypto
             .aead_decrypt(
                 GOTTHARD_SUITE.aead_algorithm(),
                 &dek,
@@ -326,7 +334,7 @@ pub fn open_state_with_events(
         });
         return Err(CoreError::StateRollback { found, expected });
     }
-    let state = restore(&pt, p.crypto())?;
+    let state = restore(&pt, crypto)?;
     if found != expected {
         commit_sealed(keystore, found)?;
     }
