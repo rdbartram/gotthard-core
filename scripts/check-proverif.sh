@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs ProVerif on the five construction models in models/proverif/.
+# Runs ProVerif on the construction models in models/proverif/.
 #
 # Conventions in the models:
 #   - every query is its own `query ... .` statement, and the statement starts
@@ -15,7 +15,7 @@
 # source order. The i-th RESULT line is paired with the i-th query statement.
 #
 # Fails if:
-#   - any of the five models is missing, or a model has no sanity query;
+#   - any of the models is missing, or a model has no sanity query;
 #   - a model uses `axiom` or `restriction` (assumptions, not proofs), weakens
 #     the attacker with `set attacker`, adds `not` (secrecy assumptions), or
 #     declares a private free channel;
@@ -33,7 +33,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-models=(history_keys device_group admin_recovery index_segment share_link)
+models=(history_keys device_group admin_recovery index_segment share_link chunked_sealing)
 
 if [ -n "${PROVERIF:-}" ]; then
   pv() { $PROVERIF "$@"; }

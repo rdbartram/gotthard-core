@@ -1,0 +1,94 @@
+# 06 Chunked item sealing
+
+Status: draft for review under D-024. This specifies construction 6 for phase 1.
+
+## Purpose
+
+A client can seal a large file, attachment or backup in bounded memory, fetch one authenticated chunk by index, or verify the entire object. A complete read must detect missing, extra, reordered, duplicated and substituted chunks even when the storage server chooses every byte returned.
+
+## Components used
+
+Use the exporter-derived item key from spec/01, including its content type and revision in `ItemKeyInfo`. Use the suite's HKDF-Expand and AES-128-GCM through `OpenMlsCrypto`, and `OpenMlsRand` for the object ID and nonce prefix. D-024 adopts the STREAM nonce layout. [Item sealing](01-history-keys.md) · [Tink's description of the nonce layout](https://developers.google.com/tink/streaming-aead/aes_gcm_hkdf_streaming)
+
+## Construction
+
+### Seal an immutable object
+
+1. Obtain the plaintext length `L` before sealing. Require `0 ≤ L ≤ MAX_ITEM_BYTES = 4,294,967,296` (4 GiB). Use `CHUNK_BYTES = 65,536` and `total_chunks = max(1, ceil(L / CHUNK_BYTES))`, hence 1 through 65,536 chunks. Count plaintext bytes with checked arithmetic wide enough for 4 GiB. Abort publication if the stream length differs from the declared length.
+2. Assign the revision as in spec/01. For each new encryption, draw a fresh 32-byte opaque `object_id` and an independent, uniformly random seven-byte `prefix` from the provider. Derive the key once. Each object ID under an item key names one immutable encryption. To retry an upload, send the previously sealed bytes. To restart encryption, including after a crash, generate a new ID and prefix. Never rewrite a chunk under its old key and nonce.
+3. For zero-based index `i`, set `last = 1` exactly when `i = total_chunks − 1`, otherwise `last = 0`. Split the raw plaintext into full 65,536-byte chunks followed by one final chunk. Only an empty object has an empty final chunk. An exact multiple has a full final chunk.
+4. Seal each chunk with the following inputs. The HKDF infix `‖` uses the TLS struct convention of overview §5. The nonce uses literal fixed-width bytes in network order.
+
+```text
+item_key  = HKDF-Expand(H(epoch), tls(ItemKeyInfo), Nk)       // spec/01
+chunk_key = HKDF-Expand(item_key, "gotthard/v1/item-chunk" ‖ object_id, Nk)
+// HKDF info fields in order: opaque label<V>, uint16 version_tag, opaque object_id[32]
+nonce_i   = prefix[7] || uint32(i) || uint8(last)
+aad       = tls(ChunkHeader)
+ct_i      = AEAD-Seal(chunk_key, nonce_i, payload_i, aad)
+```
+
+Here `Nk = 16`. The 12-byte suite nonce leaves seven bytes after the four-byte index and one-byte final flag. The prefix is public and sampled once per object. Indices give distinct nonces within an object. Fresh object IDs separate keys across encryptions, including concurrent writers. The 56-bit prefix alone is insufficient as a long-lived key's object identifier.
+
+### Final-chunk padding
+
+Non-final payloads are exactly 65,536 unpadded plaintext bytes. For the final payload, append `0x80`, then zeros to the smallest A4 bucket that holds the delimiter. The buckets are 256, 1,024, 4,096, 16,384, 65,536 bytes and subsequent multiples of 65,536. An empty object seals one 256-byte payload. A 65,535-byte tail pads to 65,536. A 65,536-byte tail pads to 131,072 **within the same final record**, including at the 4 GiB limit.
+
+After AEAD verification, strip trailing zeros and require the delimiter. Check that the decoded final length lies in `1..=65,536` (also allow zero for a one-chunk object) and recomputing the smallest bucket gives exactly the received padded length. Reject malformed or noncanonical padding with the same open failure as a failed tag.
+
+### Wire format
+
+All structures use overview §5 TLS encoding. The object consists of a descriptor followed by exactly `total_chunks` records in index order. Storage may serve the descriptor and records separately. They are individually bounded messages. Stream their concatenation incrementally.
+
+```text
+struct {
+    uint16 version_tag = PROTOCOL_VERSION;
+    uint16 suite = GOTTHARD_SUITE;
+    opaque space[32];
+    uint64 epoch;
+    opaque item[16];
+    uint32 item_version;
+    opaque object_id[32];
+    uint32 total_chunks;
+} ChunkHeader;
+
+struct {
+    ChunkHeader header;
+    opaque prefix[7];
+} ChunkDescriptor;
+
+struct {
+    opaque ct<V>;  /* ciphertext followed by the suite's 16-byte tag */
+} ChunkRecord;
+```
+
+The index comes from the requested position and the final flag from the count. Neither is read from a server-supplied record field. Use minimal MLS vector lengths, consume each record exactly and reject trailing bytes. Before allocating, check the per-message wire cap and the declared ciphertext length. Non-final ciphertext is exactly 65,552 bytes. Final ciphertext length must be a permitted final bucket plus 16, at most 131,088 bytes. The 4 GiB cap counts unpadded plaintext and excludes framing, padding and tags.
+
+### Read one chunk or the whole object
+
+Start from a trusted item reference specifying the expected space, epoch, item, revision, content type and object ID. Check the descriptor against that reference, the supported version and suite, and the count bounds before key lookup or allocation. Obtain the item key with the expected content type. The prefix and count can come from untrusted storage. Successful AEAD verification binds them through the nonce and AAD respectively.
+
+For random access, require `0 ≤ i < total_chunks`, fetch record `i` and reconstruct its nonce and AAD. Validate the size, tag and (for the final record) padding before releasing that chunk. In a concatenated stream, each preceding non-final record occupies 65,556 bytes including its four-byte vector length. Compute offsets with checked wide arithmetic. One successful read authenticates only that position.
+
+For a complete read, pin the same descriptor throughout. Consume and verify indices zero through `total_chunks − 1` exactly once, in order, and require the exact end of the object. Early EOF, a trailing record or byte, a missing response, or any failed check prevents completion. In indexed storage, unrelated data outside the named object has no bearing on the read. A streaming consumer can use individually authenticated chunks provisionally and must wait for successful completion before committing a whole-object result.
+
+## Security goals (malicious server)
+
+- The server learns no chunk plaintext or item or chunk key from stored records.
+- A verified chunk came from a holder of the key for the requested object, revision, index and final status. Changing the prefix, count, context or ciphertext invalidates verification.
+- Full acceptance authenticates the ordered sequence and its length. Dropping the tail, extending the object, permuting positions, duplicating a chunk in a different slot or splicing another object or revision cannot produce a different accepted sequence. Replaying the identical authentic record at its original position gives the original bytes.
+
+## Non-goals
+
+- The server sees the chunk count, final A4 bucket, timing and requested offsets. Hiding size beyond the A4 buckets and deduplication are outside scope.
+- The server can deny service, withhold an update or replay an entire authentic object. Detecting rollback needs a current trusted reference. A key holder can create valid records. Device authorship requires the item-signature layer agreed at G0 (spec/01 Q1.7).
+
+## Open questions
+
+- **Q6.1.** Which upper-layer authenticated item reference will carry the expected object ID and revision, and how will a new reader establish its latest value?
+- **Q6.2.** How will the G0 item author signature cover the chunked object while supporting random access? Until specified and reviewed, this construction authenticates key possession only.
+- **Q6.3.** D-024 specifies a v1 label. How will its adoption satisfy the overview’s post-G0 version rule? Resolve this before implementing the format.
+
+## Model
+
+[chunked_sealing.pv](../models/proverif/chunked_sealing.pv) gives an active storage attacker all descriptors and ciphertexts. It models one to three chunks, ideal HKDF and AEAD, and repeated reads. Objects and two revisions share an item key to exercise both splice boundaries. The reader uses a trusted target and accepts the count, prefix and records from the network. Correspondences bind individual reads and completed objects to the writer's exact header, prefix and content. Reachability checks exercise honest completion at each length. Byte encoding, padding, limits, nonce collision probabilities, reference freshness and author signatures are outside the symbolic proof.
