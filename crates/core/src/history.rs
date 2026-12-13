@@ -1,0 +1,657 @@
+//! Epoch history keys, backward wrap chains, and account archive entries (spec 01 and 02).
+
+use crate::{
+    check_suite, check_version, decode_exact, labels, AccountId, CoreError, SpaceId,
+    GOTTHARD_SUITE, PROTOCOL_VERSION,
+};
+use openmls::prelude::{MlsGroup, StagedCommit};
+use openmls_traits::{crypto::OpenMlsCrypto, random::OpenMlsRand, OpenMlsProvider};
+use std::collections::{BTreeMap, HashMap};
+use tls_codec::{TlsDeserialize, TlsSerialize, TlsSize, VLByteSlice};
+use zeroize::{Zeroize, Zeroizing};
+
+/// Length of an exported epoch history key (`Nh = 32` in spec/00 and spec/01).
+pub const HISTORY_KEY_LEN: usize = 32;
+
+/// Per-epoch history key exported from an MLS group (`H(e)`).
+///
+/// Intentionally does not implement `Debug` so key material cannot leak in logs or panic messages.
+#[derive(Clone)]
+pub struct HistoryKey {
+    pub space: SpaceId,
+    pub epoch: u64,
+    key: Zeroizing<Vec<u8>>,
+}
+
+impl HistoryKey {
+    /// Export the current epoch's history key from an active MLS group.
+    pub fn current(
+        group: &MlsGroup,
+        space: SpaceId,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<HistoryKey, CoreError> {
+        check_suite(group.ciphersuite())?;
+        if SpaceId::from_group_id(group.group_id())? != space {
+            return Err(CoreError::HistoryWrapInvalid);
+        }
+        let exported = Zeroizing::new(
+            group
+                .export_secret(crypto, labels::HISTORY, &space.0, HISTORY_KEY_LEN)
+                .map_err(|_| CoreError::Mls("history key export failed".into()))?,
+        );
+        if exported.len() != HISTORY_KEY_LEN {
+            return Err(CoreError::HistoryWrapInvalid);
+        }
+        Ok(Self {
+            space,
+            epoch: group.epoch().as_u64(),
+            key: exported,
+        })
+    }
+
+    /// Export the next epoch's history key from an accepted `StagedCommit` before merging.
+    pub fn from_staged(
+        staged: &StagedCommit,
+        space: SpaceId,
+        epoch: u64,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<HistoryKey, CoreError> {
+        let ctx = staged.group_context();
+        check_suite(ctx.ciphersuite())?;
+        if SpaceId::from_group_id(ctx.group_id())? != space || ctx.epoch().as_u64() != epoch {
+            return Err(CoreError::HistoryWrapInvalid);
+        }
+        let exported = Zeroizing::new(
+            staged
+                .export_secret(crypto, labels::HISTORY, &space.0, HISTORY_KEY_LEN)
+                .map_err(|_| CoreError::Mls("staged history key export failed".into()))?,
+        );
+        if exported.len() != HISTORY_KEY_LEN {
+            return Err(CoreError::HistoryWrapInvalid);
+        }
+        Ok(Self {
+            space,
+            epoch,
+            key: exported,
+        })
+    }
+
+    /// Construct a `HistoryKey` from persisted or synthetic 32-byte key material.
+    pub fn from_bytes(space: SpaceId, epoch: u64, mut bytes: [u8; HISTORY_KEY_LEN]) -> Self {
+        let key = Zeroizing::new(bytes.to_vec());
+        bytes.zeroize();
+        Self { space, epoch, key }
+    }
+
+    /// Read the raw 32-byte history key. Treat the returned slice as secret key material.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.key
+    }
+}
+
+/// Authenticated wrap of `H(from_epoch)` sealed under a key derived from `H(to_epoch)` (spec 01).
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub struct WrappedHistoryKey {
+    pub version_tag: u16,
+    pub space: SpaceId,
+    pub from_epoch: u64,
+    pub to_epoch: u64,
+    pub nonce: [u8; 12],
+    pub ct: Vec<u8>,
+}
+
+/// Local in-memory store of recovered and exported history keys, keyed by `(SpaceId, epoch)`.
+///
+/// Intentionally does not implement `Debug`.
+#[derive(Default)]
+pub struct HistoryChain {
+    keys: BTreeMap<(SpaceId, u64), HistoryKey>,
+}
+
+impl HistoryChain {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, key: HistoryKey) {
+        self.keys.insert((key.space, key.epoch), key);
+    }
+
+    pub fn get(&self, space: SpaceId, epoch: u64) -> Option<&HistoryKey> {
+        self.keys.get(&(space, epoch))
+    }
+
+    pub fn extend(&mut self, keys: impl IntoIterator<Item = HistoryKey>) {
+        for key in keys {
+            self.insert(key);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+}
+
+/// Sealed space `HistoryKey` plus `GroupInfo` stored in a person's account archive (spec 02).
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub struct ArchiveEntry {
+    pub version_tag: u16,
+    pub space: SpaceId,
+    pub space_epoch: u64,
+    pub account_epoch: u64,
+    pub nonce: [u8; 12],
+    pub ct: Vec<u8>,
+}
+
+#[derive(TlsSerialize, TlsSize)]
+struct HistoryWrapInfo<'a> {
+    label: VLByteSlice<'a>,
+    version: u16,
+    space_id: SpaceId,
+    from_epoch: u64,
+    to_epoch: u64,
+}
+
+#[derive(TlsSerialize, TlsSize)]
+struct HistoryWrapAad {
+    version: u16,
+    space_id: SpaceId,
+    from_epoch: u64,
+    to_epoch: u64,
+}
+
+#[derive(TlsSerialize, TlsSize)]
+struct ArchiveInfo<'a> {
+    label: VLByteSlice<'a>,
+    version: u16,
+    account_id: AccountId,
+    account_epoch: u64,
+    space_id: SpaceId,
+    space_epoch: u64,
+}
+
+#[derive(TlsSerialize, TlsSize)]
+struct ArchiveAad {
+    version: u16,
+    account_id: AccountId,
+    account_epoch: u64,
+    space_id: SpaceId,
+    space_epoch: u64,
+}
+
+#[derive(TlsSerialize, TlsDeserialize, TlsSize)]
+struct ArchivePayload {
+    space_id: SpaceId,
+    epoch: u64,
+    history_key: [u8; HISTORY_KEY_LEN],
+    group_info: Vec<u8>,
+}
+
+fn encode(value: &impl tls_codec::Serialize) -> Result<Vec<u8>, CoreError> {
+    value.tls_serialize_detached().map_err(|_| CoreError::Codec)
+}
+
+fn wrap_info_and_aad(
+    space: SpaceId,
+    from_epoch: u64,
+    to_epoch: u64,
+) -> Result<(Vec<u8>, Vec<u8>), CoreError> {
+    let info = encode(&HistoryWrapInfo {
+        label: VLByteSlice(labels::HISTORY_WRAP.as_bytes()),
+        version: PROTOCOL_VERSION,
+        space_id: space,
+        from_epoch,
+        to_epoch,
+    })?;
+    let aad = encode(&HistoryWrapAad {
+        version: PROTOCOL_VERSION,
+        space_id: space,
+        from_epoch,
+        to_epoch,
+    })?;
+    Ok((info, aad))
+}
+
+/// Seal `older` (`H(e)`) under a wrap key derived from `newer` (`H(e+1)`).
+///
+/// Requires `older.space == newer.space` and `newer.epoch == older.epoch + 1`.
+// TODO(m1): no wrap-repair path exists yet; any future Q1.2 wrap-repair helper must
+// refuse Deny break edges computed by receivers.
+pub fn wrap(
+    older: &HistoryKey,
+    newer: &HistoryKey,
+    p: &impl OpenMlsProvider,
+) -> Result<WrappedHistoryKey, CoreError> {
+    if older.space != newer.space
+        || older.epoch.checked_add(1) != Some(newer.epoch)
+        || older.key.len() != HISTORY_KEY_LEN
+        || newer.key.len() != HISTORY_KEY_LEN
+    {
+        return Err(CoreError::HistoryWrapInvalid);
+    }
+
+    let (info, aad) = wrap_info_and_aad(newer.space, older.epoch, newer.epoch)?;
+    let k_wrap = p
+        .crypto()
+        .hkdf_expand(
+            GOTTHARD_SUITE.hash_algorithm(),
+            newer.as_bytes(),
+            &info,
+            GOTTHARD_SUITE.aead_key_length(),
+        )
+        .map_err(|_| CoreError::Mls("history wrap hkdf_expand failed".into()))?;
+    let nonce: [u8; 12] = p
+        .rand()
+        .random_array()
+        .map_err(|_| CoreError::Mls("history wrap nonce generation failed".into()))?;
+    let ct = p
+        .crypto()
+        .aead_encrypt(
+            GOTTHARD_SUITE.aead_algorithm(),
+            k_wrap.as_slice(),
+            older.as_bytes(),
+            &nonce,
+            &aad,
+        )
+        .map_err(|_| CoreError::Mls("history wrap encryption failed".into()))?;
+
+    Ok(WrappedHistoryKey {
+        version_tag: PROTOCOL_VERSION,
+        space: newer.space,
+        from_epoch: older.epoch,
+        to_epoch: newer.epoch,
+        nonce,
+        ct,
+    })
+}
+
+fn unwrap_one(
+    newer: &HistoryKey,
+    w: &WrappedHistoryKey,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<HistoryKey, CoreError> {
+    check_version(w.version_tag)?;
+    if w.space != newer.space
+        || w.to_epoch != newer.epoch
+        || w.from_epoch.checked_add(1) != Some(w.to_epoch)
+        || newer.key.len() != HISTORY_KEY_LEN
+        || w.ct.len() < GOTTHARD_SUITE.aead_algorithm().tag_size()
+    {
+        return Err(CoreError::HistoryWrapInvalid);
+    }
+
+    let (info, aad) = wrap_info_and_aad(w.space, w.from_epoch, w.to_epoch)?;
+    let k_wrap = crypto
+        .hkdf_expand(
+            GOTTHARD_SUITE.hash_algorithm(),
+            newer.as_bytes(),
+            &info,
+            GOTTHARD_SUITE.aead_key_length(),
+        )
+        .map_err(|_| CoreError::HistoryWrapInvalid)?;
+    let plaintext = Zeroizing::new(
+        crypto
+            .aead_decrypt(
+                GOTTHARD_SUITE.aead_algorithm(),
+                k_wrap.as_slice(),
+                &w.ct,
+                &w.nonce,
+                &aad,
+            )
+            .map_err(|_| CoreError::HistoryWrapInvalid)?,
+    );
+    if plaintext.len() != HISTORY_KEY_LEN {
+        return Err(CoreError::HistoryWrapInvalid);
+    }
+
+    Ok(HistoryKey {
+        space: w.space,
+        epoch: w.from_epoch,
+        key: plaintext,
+    })
+}
+
+/// Iteratively walk backward from `newest` down to `down_to` (inclusive) using `wraps`.
+///
+/// Returns `[H(newest.epoch), H(newest.epoch - 1), ..., H(down_to)]`.
+/// Filters `wraps` to `newest.space` and valid `(e, e+1)` edges within `(down_to, newest.epoch]`;
+/// foreign-space, malformed, or out-of-range wraps are ignored rather than failing the walk.
+/// On each visited edge, candidates that fail to open (for example from a losing concurrent
+/// commit branch) are skipped; if two candidates both open to different keys (a fork), returns
+/// [`CoreError::HistoryWrapInvalid`]. If an edge has matching candidates and none open, returns
+/// the last failure; if no candidate matches the edge, returns [`CoreError::HistoryGap`].
+pub fn unwrap_chain(
+    newest: &HistoryKey,
+    wraps: &[WrappedHistoryKey],
+    down_to: u64,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<Vec<HistoryKey>, CoreError> {
+    if newest.key.len() != HISTORY_KEY_LEN || down_to > newest.epoch {
+        return Err(CoreError::HistoryWrapInvalid);
+    }
+
+    let mut by_to_epoch: HashMap<u64, Vec<&WrappedHistoryKey>> = HashMap::new();
+    for w in wraps {
+        if w.space != newest.space
+            || w.from_epoch.checked_add(1) != Some(w.to_epoch)
+            || w.to_epoch <= down_to
+            || w.to_epoch > newest.epoch
+        {
+            continue;
+        }
+        by_to_epoch.entry(w.to_epoch).or_default().push(w);
+    }
+
+    // Bound pre-allocation by the number of relevant wraps so a large epoch span with
+    // missing wraps cannot trigger unbounded allocation.
+    let span = newest.epoch - down_to;
+    let initial_cap = usize::try_from(span)
+        .unwrap_or(usize::MAX)
+        .min(by_to_epoch.len())
+        .saturating_add(1);
+    let mut out = Vec::with_capacity(initial_cap);
+    out.push(newest.clone());
+
+    let mut cur_epoch = newest.epoch;
+    while cur_epoch > down_to {
+        let target_epoch = cur_epoch - 1;
+        let candidates = by_to_epoch.get(&cur_epoch).ok_or(CoreError::HistoryGap {
+            epoch: target_epoch,
+        })?;
+        let cur = out.last().ok_or(CoreError::HistoryWrapInvalid)?;
+
+        // Open every candidate on this edge: skip failed candidates (e.g. losing-branch wraps),
+        // and reject as a fork if two candidates both open to different keys.
+        let mut recovered: Option<HistoryKey> = None;
+        let mut last_err: Option<CoreError> = None;
+        for w in candidates {
+            match unwrap_one(cur, w, crypto) {
+                Ok(candidate) => {
+                    if let Some(prev) = &recovered {
+                        if prev.as_bytes() != candidate.as_bytes() {
+                            return Err(CoreError::HistoryWrapInvalid);
+                        }
+                    } else {
+                        recovered = Some(candidate);
+                    }
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        let next_key = match recovered {
+            Some(key) => key,
+            None => {
+                return Err(last_err.unwrap_or(CoreError::HistoryGap {
+                    epoch: target_epoch,
+                }))
+            }
+        };
+        cur_epoch = next_key.epoch;
+        out.push(next_key);
+    }
+
+    Ok(out)
+}
+
+fn archive_info_and_aad(
+    account_id: AccountId,
+    account_epoch: u64,
+    space: SpaceId,
+    space_epoch: u64,
+) -> Result<(Vec<u8>, Vec<u8>), CoreError> {
+    let info = encode(&ArchiveInfo {
+        label: VLByteSlice(labels::ACCOUNT_ARCHIVE.as_bytes()),
+        version: PROTOCOL_VERSION,
+        account_id,
+        account_epoch,
+        space_id: space,
+        space_epoch,
+    })?;
+    let aad = encode(&ArchiveAad {
+        version: PROTOCOL_VERSION,
+        account_id,
+        account_epoch,
+        space_id: space,
+        space_epoch,
+    })?;
+    Ok((info, aad))
+}
+
+pub(crate) fn seal_archive_with_key(
+    p: &impl OpenMlsProvider,
+    account_id: AccountId,
+    account_key: &HistoryKey,
+    space_key: &HistoryKey,
+    group_info: &[u8],
+) -> Result<ArchiveEntry, CoreError> {
+    if account_key.key.len() != HISTORY_KEY_LEN || space_key.key.len() != HISTORY_KEY_LEN {
+        return Err(CoreError::HistoryWrapInvalid);
+    }
+    let mut key_arr: [u8; HISTORY_KEY_LEN] = space_key
+        .as_bytes()
+        .try_into()
+        .map_err(|_| CoreError::HistoryWrapInvalid)?;
+    let mut payload = ArchivePayload {
+        space_id: space_key.space,
+        epoch: space_key.epoch,
+        history_key: key_arr,
+        group_info: group_info.to_vec(),
+    };
+    key_arr.zeroize();
+    let encoded = encode(&payload);
+    payload.history_key.zeroize();
+    let pt = Zeroizing::new(encoded?);
+
+    let (info, aad) = archive_info_and_aad(
+        account_id,
+        account_key.epoch,
+        space_key.space,
+        space_key.epoch,
+    )?;
+    let k_arch = p
+        .crypto()
+        .hkdf_expand(
+            GOTTHARD_SUITE.hash_algorithm(),
+            account_key.as_bytes(),
+            &info,
+            GOTTHARD_SUITE.aead_key_length(),
+        )
+        .map_err(|_| CoreError::Mls("archive hkdf_expand failed".into()))?;
+    let nonce: [u8; 12] = p
+        .rand()
+        .random_array()
+        .map_err(|_| CoreError::Mls("archive nonce generation failed".into()))?;
+    let ct = p
+        .crypto()
+        .aead_encrypt(
+            GOTTHARD_SUITE.aead_algorithm(),
+            k_arch.as_slice(),
+            &pt,
+            &nonce,
+            &aad,
+        )
+        .map_err(|_| CoreError::Mls("archive encryption failed".into()))?;
+
+    Ok(ArchiveEntry {
+        version_tag: PROTOCOL_VERSION,
+        space: space_key.space,
+        space_epoch: space_key.epoch,
+        account_epoch: account_key.epoch,
+        nonce,
+        ct,
+    })
+}
+
+pub(crate) fn open_archive_with_key(
+    crypto: &impl OpenMlsCrypto,
+    account_id: AccountId,
+    account_key: &HistoryKey,
+    entry: &ArchiveEntry,
+) -> Result<(HistoryKey, Vec<u8>), CoreError> {
+    check_version(entry.version_tag)?;
+    if account_key.epoch != entry.account_epoch
+        || account_key.key.len() != HISTORY_KEY_LEN
+        || entry.ct.len() < GOTTHARD_SUITE.aead_algorithm().tag_size()
+    {
+        return Err(CoreError::HistoryWrapInvalid);
+    }
+
+    let (info, aad) = archive_info_and_aad(
+        account_id,
+        entry.account_epoch,
+        entry.space,
+        entry.space_epoch,
+    )?;
+    let k_arch = crypto
+        .hkdf_expand(
+            GOTTHARD_SUITE.hash_algorithm(),
+            account_key.as_bytes(),
+            &info,
+            GOTTHARD_SUITE.aead_key_length(),
+        )
+        .map_err(|_| CoreError::HistoryWrapInvalid)?;
+    let pt = Zeroizing::new(
+        crypto
+            .aead_decrypt(
+                GOTTHARD_SUITE.aead_algorithm(),
+                k_arch.as_slice(),
+                &entry.ct,
+                &entry.nonce,
+                &aad,
+            )
+            .map_err(|_| CoreError::HistoryWrapInvalid)?,
+    );
+    let mut payload: ArchivePayload =
+        decode_exact(&pt).map_err(|_| CoreError::HistoryWrapInvalid)?;
+    if payload.space_id != entry.space || payload.epoch != entry.space_epoch {
+        payload.history_key.zeroize();
+        return Err(CoreError::HistoryWrapInvalid);
+    }
+    let key = HistoryKey::from_bytes(payload.space_id, payload.epoch, payload.history_key);
+    payload.history_key.zeroize();
+    Ok((key, payload.group_info))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openmls_libcrux_crypto::Provider;
+
+    #[test]
+    fn duplicate_consistent_wraps_succeed_and_conflicting_wraps_fail() {
+        let p = Provider::new().unwrap();
+        let space = SpaceId::random(p.rand()).unwrap();
+        let h0 = HistoryKey::from_bytes(space, 0, [0x11; 32]);
+        let h0_fork = HistoryKey::from_bytes(space, 0, [0x22; 32]);
+        let h1 = HistoryKey::from_bytes(space, 1, [0x33; 32]);
+
+        let w_a = wrap(&h0, &h1, &p).unwrap();
+        let w_b = wrap(&h0, &h1, &p).unwrap();
+        assert_ne!(w_a.nonce, w_b.nonce);
+
+        // Two honest wraps for the same edge (distinct nonces, same plaintext) succeed.
+        let ok = unwrap_chain(&h1, &[w_a.clone(), w_b], 0, p.crypto()).unwrap();
+        assert_eq!(ok.len(), 2);
+        assert!(ok[1].as_bytes() == h0.as_bytes());
+
+        // Two valid wraps opening to different keys on the same edge are a fork (spec/01 Q1.2).
+        let w_fork = wrap(&h0_fork, &h1, &p).unwrap();
+        assert_eq!(
+            unwrap_chain(&h1, &[w_a.clone(), w_fork], 0, p.crypto()).err(),
+            Some(CoreError::HistoryWrapInvalid)
+        );
+
+        // A tampered or losing-branch wrap alongside a valid wrap on the same edge is skipped.
+        let mut w_bad = w_a.clone();
+        w_bad.ct[0] ^= 1;
+        let ok_with_bad = unwrap_chain(&h1, &[w_bad.clone(), w_a], 0, p.crypto()).unwrap();
+        assert_eq!(ok_with_bad.len(), 2);
+        assert!(ok_with_bad[1].as_bytes() == h0.as_bytes());
+
+        // When no valid wrap exists on the edge, the failed candidate reports HistoryWrapInvalid.
+        assert_eq!(
+            unwrap_chain(&h1, &[w_bad], 0, p.crypto()).err(),
+            Some(CoreError::HistoryWrapInvalid)
+        );
+    }
+
+    #[test]
+    fn unwrap_chain_bounds_and_huge_epoch_gap_no_oom() {
+        let p = Provider::new().unwrap();
+        let space = SpaceId::random(p.rand()).unwrap();
+
+        let h0 = HistoryKey::from_bytes(space, 5, [0x55; 32]);
+        let same = unwrap_chain(&h0, &[], 5, p.crypto()).unwrap();
+        assert_eq!(same.len(), 1);
+        assert!(same[0].as_bytes() == h0.as_bytes());
+
+        assert_eq!(
+            unwrap_chain(&h0, &[], 6, p.crypto()).err(),
+            Some(CoreError::HistoryWrapInvalid)
+        );
+
+        let huge = HistoryKey::from_bytes(space, u64::MAX, [0x99; 32]);
+        assert_eq!(
+            unwrap_chain(&huge, &[], 0, p.crypto()).err(),
+            Some(CoreError::HistoryGap {
+                epoch: u64::MAX - 1
+            })
+        );
+    }
+
+    #[test]
+    fn wrapped_history_key_and_archive_entry_tls_roundtrip_and_tamper() {
+        let p = Provider::new().unwrap();
+        let account = AccountId::random(p.rand()).unwrap();
+        let space = SpaceId::random(p.rand()).unwrap();
+        let acct_key = HistoryKey::from_bytes(SpaceId::random(p.rand()).unwrap(), 3, [0xAA; 32]);
+        let space_key = HistoryKey::from_bytes(space, 7, [0xBB; 32]);
+
+        let entry = seal_archive_with_key(&p, account, &acct_key, &space_key, b"gi-bytes").unwrap();
+        let wire = encode(&entry).unwrap();
+        let decoded: ArchiveEntry = decode_exact(&wire).unwrap();
+        assert_eq!(decoded, entry);
+
+        let (k, gi) = open_archive_with_key(p.crypto(), account, &acct_key, &decoded).unwrap();
+        assert_eq!((k.space, k.epoch), (space, 7));
+        assert!(k.as_bytes() == space_key.as_bytes());
+        assert_eq!(gi, b"gi-bytes");
+
+        // Wrong version tag -> UnsupportedVersion
+        let mut bad_ver = decoded.clone();
+        bad_ver.version_tag = PROTOCOL_VERSION + 1;
+        assert_eq!(
+            open_archive_with_key(p.crypto(), account, &acct_key, &bad_ver).err(),
+            Some(CoreError::UnsupportedVersion(PROTOCOL_VERSION + 1))
+        );
+
+        // Tampered space_epoch -> HistoryWrapInvalid
+        let mut bad_ep = decoded.clone();
+        bad_ep.space_epoch = 8;
+        assert_eq!(
+            open_archive_with_key(p.crypto(), account, &acct_key, &bad_ep).err(),
+            Some(CoreError::HistoryWrapInvalid)
+        );
+
+        // Wrong account -> HistoryWrapInvalid
+        let other_account = AccountId::random(p.rand()).unwrap();
+        assert_eq!(
+            open_archive_with_key(p.crypto(), other_account, &acct_key, &decoded).err(),
+            Some(CoreError::HistoryWrapInvalid)
+        );
+
+        // WrappedHistoryKey TLS roundtrip
+        let h0 = HistoryKey::from_bytes(space, 0, [0x01; 32]);
+        let h1 = HistoryKey::from_bytes(space, 1, [0x02; 32]);
+        let w = wrap(&h0, &h1, &p).unwrap();
+        let w_wire = encode(&w).unwrap();
+        let w_dec: WrappedHistoryKey = decode_exact(&w_wire).unwrap();
+        assert_eq!(w_dec, w);
+    }
+}

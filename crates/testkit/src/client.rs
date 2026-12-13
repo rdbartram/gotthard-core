@@ -5,12 +5,15 @@ use gotthard_core::{
     decode_exact,
     device::Device,
     generate_recovery_key,
+    history::{unwrap_chain, WrappedHistoryKey},
     policy::RosterDirectory,
     roster::{RosterChange, RosterView, SignedRoster},
     space::{Space, SpaceEvent, SpaceRule},
-    AccountId, AdmissionReason, CoreError, DeviceId, RecoveryCode, SpaceId,
+    AccountId, AdmissionReason, CoreError, DeviceId, RecoveryCode, SpaceId, GOTTHARD_SUITE,
 };
-use openmls::prelude::{tls_codec::Serialize, KeyPackageIn, OpenMlsProvider, ProtocolVersion};
+use openmls::prelude::{
+    tls_codec::Serialize, KeyPackageIn, OpenMlsCrypto, OpenMlsProvider, ProtocolVersion,
+};
 use openmls_libcrux_crypto::Provider;
 
 use std::collections::BTreeMap;
@@ -30,6 +33,54 @@ fn provider() -> Result<Provider, CoreError> {
 
 fn bytes(value: &impl Serialize) -> Result<Vec<u8>, CoreError> {
     value.tls_serialize_detached().map_err(|_| CoreError::Codec)
+}
+
+fn hex(raw: &[u8]) -> String {
+    let mut out = String::with_capacity(raw.len() * 2);
+    for b in raw {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Blob key for a member device's account archive entry: `archive/<account id>/<space id>/<epoch>`.
+pub fn archive_blob_key(account: AccountId, space: SpaceId, epoch: u64) -> Vec<u8> {
+    format!("archive/{}/{}/{}", hex(&account.0), hex(&space.0), epoch).into_bytes()
+}
+
+/// Blob key prefix for all history wraps targeting `(space, to_epoch)`: `wrap/<space id>/<to_epoch>/`.
+pub fn wrap_edge_prefix(space: SpaceId, to_epoch: u64) -> Vec<u8> {
+    format!("wrap/{}/{}/", hex(&space.0), to_epoch).into_bytes()
+}
+
+/// Content-addressed blob key for a history wrap: `wrap/<space id>/<to_epoch>/<sha256>`.
+///
+/// Keying by the wrap hash ensures a losing-branch wrap cannot overwrite the winning wrap.
+pub fn wrap_blob_key(
+    space: SpaceId,
+    to_epoch: u64,
+    wrap_bytes: &[u8],
+    crypto: &impl OpenMlsCrypto,
+) -> Result<Vec<u8>, CoreError> {
+    let digest = crypto
+        .hash(GOTTHARD_SUITE.hash_algorithm(), wrap_bytes)
+        .map_err(|_| CoreError::Mls("wrap hash failed".into()))?;
+    Ok(format!("wrap/{}/{}/{}", hex(&space.0), to_epoch, hex(&digest)).into_bytes())
+}
+
+fn load_wraps(
+    s: &mut dyn DeliveryServer,
+    space: SpaceId,
+) -> Result<Vec<WrappedHistoryKey>, CoreError> {
+    let prefix = format!("wrap/{}/", hex(&space.0)).into_bytes();
+    let mut wraps = Vec::new();
+    for key in s.list_blobs(&prefix) {
+        if let Some(raw) = s.get_blob(&key) {
+            wraps.push(decode_exact(&raw)?);
+        }
+    }
+    Ok(wraps)
 }
 
 impl TestClient {
@@ -93,6 +144,16 @@ impl TestClient {
         let approval = self
             .account
             .approve_device(&self.p, &offer, &incoming, now)?;
+        let wrap_bytes = bytes(&approval.history_wrap)?;
+        s.put_blob(
+            wrap_blob_key(
+                self.account.id(),
+                approval.history_wrap.to_epoch,
+                &wrap_bytes,
+                self.p.crypto(),
+            )?,
+            wrap_bytes,
+        );
         s.publish_roster(self.device.account, bytes(&approval.roster)?);
         self.cursor = s.post(self.account.id().0, approval.commit);
         // Carry the delivery cursor as queue metadata alongside the paired response.
@@ -110,7 +171,23 @@ impl TestClient {
             .iter()
             .map(|raw| decode_exact(raw))
             .collect::<Result<Vec<SignedRoster>, _>>()?;
-        let account = Account::join(&p, &device, &scanned, &welcome, &chain, &confirmation, now)?;
+        let mut account =
+            Account::join(&p, &device, &scanned, &welcome, &chain, &confirmation, now)?;
+        if account.epoch() > 0 {
+            let wraps = load_wraps(s, account.id())?;
+            if let Some(newest) = account.current_history_key().cloned() {
+                match unwrap_chain(&newest, &wraps, 0, p.crypto()) {
+                    Ok(recovered) => account.history_mut().extend(recovered),
+                    Err(CoreError::HistoryGap { epoch }) => {
+                        if epoch < newest.epoch {
+                            let partial = unwrap_chain(&newest, &wraps, epoch + 1, p.crypto())?;
+                            account.history_mut().extend(partial);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         s.publish_key_package(device.id, bytes(&device.key_package(&p)?)?);
         self.now = now;
         Ok(Self {
@@ -163,14 +240,29 @@ impl TestClient {
         for welcome in s.take_welcomes(self.device.id) {
             let mut dir = Directory::new(s, &self.p, self.device.id, now);
             let space = Space::join(&self.p, &self.device, &welcome, &mut dir, now)?;
+            self.write_archive(s, &space)?;
             self.spaces.insert(space.id(), space);
             s.publish_key_package(self.device.id, bytes(&self.device.key_package(&self.p)?)?);
         }
         // Honest space queues, like account queues, carry one commit per epoch.
-        for space in self.spaces.values_mut() {
-            for (_, msg) in s.fetch(space.id().0, space.epoch()) {
+        let space_ids: Vec<SpaceId> = self.spaces.keys().copied().collect();
+        for space_id in space_ids {
+            let since = self.spaces[&space_id].epoch();
+            for (_, msg) in s.fetch(space_id.0, since) {
                 let mut dir = Directory::new(s, &self.p, self.device.id, now);
-                for event in space.process(&self.p, &msg, &mut dir, now)? {
+                let space = self
+                    .spaces
+                    .get_mut(&space_id)
+                    .ok_or(CoreError::NotInRoster)?;
+                let epoch_before = space.epoch();
+                let changes = space.process(&self.p, &msg, &mut dir, now)?;
+                let epoch_after = space.epoch();
+                let has_key = space.current_history_key().is_some();
+                if epoch_after > epoch_before && has_key {
+                    let space = &self.spaces[&space_id];
+                    self.write_archive(s, space)?;
+                }
+                for event in changes {
                     events.push(
                         match event {
                             SpaceEvent::PersonAdded(_) => "PersonAdded",
@@ -187,11 +279,27 @@ impl TestClient {
         Ok(events)
     }
 
+    fn write_archive(&self, s: &mut dyn DeliveryServer, space: &Space) -> Result<(), CoreError> {
+        let Some(key) = space.current_history_key() else {
+            return Ok(());
+        };
+        let group_info = space.export_group_info(&self.p, &self.device)?;
+        let entry = self.account.seal_archive(&self.p, key, &group_info)?;
+        s.put_blob(
+            archive_blob_key(self.device.account, space.id(), space.epoch()),
+            bytes(&entry)?,
+        );
+        Ok(())
+    }
+
     /// Infallible setup for honest fixtures, like first_device.
-    pub fn create_space(&mut self, _s: &mut dyn DeliveryServer, rule: SpaceRule) -> SpaceId {
+    pub fn create_space(&mut self, s: &mut dyn DeliveryServer, rule: SpaceRule) -> SpaceId {
         let Ok(space) = Space::create(&self.p, &self.device, rule, self.now) else {
             panic!("space fixture creation failed")
         };
+        if self.write_archive(s, &space).is_err() {
+            panic!("space fixture archive failed")
+        }
         let id = space.id();
         self.spaces.insert(id, space);
         id
@@ -203,7 +311,6 @@ impl TestClient {
         id: SpaceId,
         other: AccountId,
     ) -> Result<(), CoreError> {
-        let space = self.spaces.get_mut(&id).ok_or(CoreError::NotInRoster)?;
         let mut person = load_roster(s, &self.p, other, self.device.id, self.now)?;
         let devices: Vec<_> = person
             .effective(self.now)
@@ -223,8 +330,19 @@ impl TestClient {
                 .map_err(|_| CoreError::Codec)?;
             kps.push(kp);
         }
-        let result = space.add_person(&self.p, &self.device, &mut person, kps, self.now)?;
+        let result = {
+            let space = self.spaces.get_mut(&id).ok_or(CoreError::NotInRoster)?;
+            space.add_person(&self.p, &self.device, &mut person, kps, self.now)?
+        };
         let welcome = result.welcome.ok_or(CoreError::Codec)?;
+        if let Some(wrap) = &result.history_wrap {
+            let wrap_bytes = bytes(wrap)?;
+            s.put_blob(
+                wrap_blob_key(id, wrap.to_epoch, &wrap_bytes, self.p.crypto())?,
+                wrap_bytes,
+            );
+        }
+        self.write_archive(s, &self.spaces[&id])?;
         s.post(id.0, result.commit);
         for device in devices {
             s.send_welcome(device, welcome.clone())

@@ -5,6 +5,7 @@ mod crockford;
 pub mod device;
 pub mod error;
 pub mod events;
+pub mod history;
 pub mod ids;
 pub mod labels;
 pub mod policy;

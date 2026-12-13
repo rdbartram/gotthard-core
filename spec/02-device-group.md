@@ -22,7 +22,7 @@ The roster is what the next S0 plan publishes to key transparency (akd). Admin-a
 - Provider AEAD: pairing messages and archive entries.
 - Signatures (Ed25519, through `Signer` and `OpenMlsCrypto::verify_signature`): roster signatures.
 - Provider hash (SHA-256): the roster hash chain, Welcome binding and recovery-code checksum.
-- Provider RNG: pairing offers, recovery-code entropy, archive entry IDs, nonces.
+- Provider RNG: pairing offers, recovery-code entropy, nonces.
 
 ## Construction
 
@@ -187,11 +187,11 @@ Each device of the person seals, into the account group's storage:
 - after a ReInit ([01](01-history-keys.md) Q1.6): the old group's last `H(e)`.
 
 ```
-K_arch = HKDF-Expand(H_acct(a), "gotthard/v1/account-archive" ‖ account_id ‖ a ‖ entry_id, Nk)
+K_arch = HKDF-Expand(H_acct(a), "gotthard/v1/account-archive" ‖ account_id ‖ a ‖ space_id ‖ space_epoch, Nk)
 entry  = AEAD(K_arch, ArchivePayload)
 ```
 
-where `a` is the account group's current epoch, `entry_id` is 32 random bytes, the associated data is `struct { uint16 version; opaque account_id[32]; uint64 a; opaque entry_id[32]; }`, and `ArchivePayload` is `struct { opaque space_id[32]; uint64 epoch; opaque history_key[32]; opaque group_info<V>; }`. How often entries are written is Q2.6.
+where `a` is the account group's current epoch (`account_epoch`), the associated data is `struct { uint16 version; opaque account_id[32]; uint64 account_epoch; opaque space_id[32]; uint64 space_epoch; }`, the stored object is `struct { uint16 version_tag; opaque space[32]; uint64 space_epoch; uint64 account_epoch; opaque nonce[12]; opaque ct<V>; }`, and `ArchivePayload` is `struct { opaque space_id[32]; uint64 epoch; opaque history_key[32]; opaque group_info<V>; }`. Callers pass the expected `(account_id, account_epoch, space_id, space_epoch)` when opening an entry and reject any mismatch. How often entries are written is Q2.6.
 
 ### Rejoining spaces with a new device
 
