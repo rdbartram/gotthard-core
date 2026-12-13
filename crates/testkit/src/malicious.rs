@@ -1,7 +1,13 @@
 //! Deterministic delivery faults. Writes always go to the honest store.
 //! Reads apply matching faults in order, leaving the original log intact.
-use crate::{DeliveryServer, HonestServer};
-use gotthard_core::{decode_exact, roster::SignedRoster, AccountId, DeviceId, ItemId, SpaceId};
+use crate::{item_blob_key, DeliveryServer, HonestServer};
+use gotthard_core::{
+    decode_exact,
+    history::WrappedHistoryKey,
+    item::{ContentType, SealedItem},
+    roster::SignedRoster,
+    AccountId, DeviceId, ItemId, SpaceId,
+};
 use openmls::prelude::{tls_codec::Serialize, Ciphersuite, MlsMessageIn, WireFormat};
 
 pub enum Attack {
@@ -42,6 +48,13 @@ pub enum Attack {
     RewriteItemEpoch {
         item: ItemId,
         epoch: u64,
+    },
+    SwapItem {
+        item: ItemId,
+        with: ItemId,
+    },
+    FlipContentType {
+        item: ItemId,
     },
     DowngradeWelcome,
 }
@@ -145,34 +158,67 @@ impl DeliveryServer for MaliciousServer {
 
     fn get_blob(&mut self, key: &[u8]) -> Option<Vec<u8>> {
         let mut blob = self.inner.get_blob(key)?;
-        // Spec 01 TLS AAD prefixes. Match metadata independently of the opaque
-        // storage key. Preserve all ciphertext, signature and tag bytes.
-        for attack in &self.attacks {
-            match *attack {
-                Attack::SwapHistoryWrap { from, to } if blob.get(2..34) == Some(&to.0) => {
-                    // Substitute the source space's wrap for this exact epoch pair.
-                    if let Some(pair) = wrap_epochs(&blob) {
-                        let source = self
+        // ArchiveEntry and WrappedHistoryKey have identical wire layouts.
+        // Select the storage namespace before decoding either type.
+        if key.starts_with(b"wrap/") {
+            for attack in &self.attacks {
+                let Attack::SwapHistoryWrap { from, to } = *attack else {
+                    continue;
+                };
+                let Ok(dst) = decode_exact::<WrappedHistoryKey>(&blob) else {
+                    continue;
+                };
+                if dst.space != to || dst.from_epoch.checked_add(1) != Some(dst.to_epoch) {
+                    continue;
+                }
+                let source = self
+                    .inner
+                    .list_blobs(b"wrap/")
+                    .into_iter()
+                    .filter_map(|k| self.inner.get_blob(&k))
+                    .find(|raw| {
+                        decode_exact::<WrappedHistoryKey>(raw).is_ok_and(|src| {
+                            src.space == from
+                                && src.from_epoch == dst.from_epoch
+                                && src.to_epoch == dst.to_epoch
+                        })
+                    });
+                if let Some(other) = source {
+                    blob = other;
+                }
+            }
+        } else if key.starts_with(b"item/") && !self.attacks.is_empty() {
+            let Ok(mut sealed) = decode_exact::<SealedItem>(&blob) else {
+                return Some(blob);
+            };
+            for attack in &self.attacks {
+                let header = &mut sealed.header;
+                match *attack {
+                    Attack::RelabelItem { item, to_space } if header.item == item => {
+                        header.space = to_space
+                    }
+                    Attack::RewriteItemEpoch { item, epoch } if header.item == item => {
+                        header.epoch = epoch
+                    }
+                    Attack::FlipContentType { item } if header.item == item => {
+                        header.content_type = match header.content_type {
+                            ContentType::Mail => ContentType::File,
+                            _ => ContentType::Mail,
+                        };
+                    }
+                    Attack::SwapItem { item, with } if header.item == item => {
+                        if let Some(other) = self
                             .inner
-                            .list_blobs(&[])
-                            .into_iter()
-                            .filter_map(|k| self.inner.get_blob(&k))
-                            .find(|b| {
-                                b.get(2..34) == Some(&from.0) && wrap_epochs(b) == Some(pair)
-                            });
-                        if let Some(other) = source {
-                            blob = other
+                            .get_blob(&item_blob_key(header.space, with))
+                            .and_then(|raw| decode_exact::<SealedItem>(&raw).ok())
+                        {
+                            sealed = other;
                         }
                     }
+                    _ => {}
                 }
-                Attack::RelabelItem { item, to_space } if item_matches(&blob, item) => {
-                    blob.get_mut(2..34)?.copy_from_slice(&to_space.0);
-                }
-                Attack::RewriteItemEpoch { item, epoch } if item_matches(&blob, item) => {
-                    blob.get_mut(34..42)?.copy_from_slice(&epoch.to_be_bytes());
-                }
-                _ => {}
             }
+            blob = sealed.tls_serialize_detached().ok()?;
         }
         Some(blob)
     }
@@ -234,48 +280,51 @@ impl DeliveryServer for MaliciousServer {
     }
 }
 
-// uint16 version, SpaceId, uint64 from, uint64 to
-fn wrap_epochs(raw: &[u8]) -> Option<(u64, u64)> {
-    let from = decode_exact::<u64>(raw.get(34..42)?).ok()?;
-    let to = decode_exact::<u64>(raw.get(42..50)?).ok()?;
-    (from.checked_add(1)? == to).then_some((from, to))
-}
-
-// uint16 version, SpaceId, uint64 epoch, ItemId, uint64 item version
-fn item_matches(raw: &[u8], item: ItemId) -> bool {
-    raw.len() >= 66 && raw.get(42..58) == Some(&item.0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gotthard_core::{
+        history::ArchiveEntry, item::ItemHeader, GOTTHARD_SUITE, PROTOCOL_VERSION,
+    };
 
-    // Exercise only the transport rewrites against spec 01 field order.
-    // Authentication of real history and item ciphertexts belongs to 13B.
     #[test]
     fn a_wrap_substitution_matches_both_epochs_and_preserves_storage() {
         let mut s = MaliciousServer::default();
         let from = SpaceId([1; 32]);
         let to = SpaceId([2; 32]);
         let wrap = |space: SpaceId, epoch: u64, body: u8| {
-            [
-                1u16.to_be_bytes().as_slice(),
-                &space.0,
-                &epoch.to_be_bytes(),
-                &(epoch + 1).to_be_bytes(),
-                &[body],
-            ]
-            .concat()
+            WrappedHistoryKey {
+                version_tag: PROTOCOL_VERSION,
+                space,
+                from_epoch: epoch,
+                to_epoch: epoch + 1,
+                nonce: [0; 12],
+                ct: vec![body],
+            }
+            .tls_serialize_detached()
+            .unwrap()
         };
-        s.put_blob(vec![0], wrap(from, 3, 10));
-        s.put_blob(vec![1], wrap(from, 4, 11));
-        s.put_blob(vec![2], wrap(to, 4, 12));
-        s.put_blob(vec![3], wrap(to, 5, 13));
+        s.put_blob(b"wrap/0".to_vec(), wrap(from, 3, 10));
+        s.put_blob(b"wrap/1".to_vec(), wrap(from, 4, 11));
+        s.put_blob(b"wrap/2".to_vec(), wrap(to, 4, 12));
+        s.put_blob(b"wrap/3".to_vec(), wrap(to, 5, 13));
+        let archive = ArchiveEntry {
+            version_tag: PROTOCOL_VERSION,
+            space: to,
+            space_epoch: 4,
+            account_epoch: 5,
+            nonce: [0; 12],
+            ct: vec![12],
+        }
+        .tls_serialize_detached()
+        .unwrap();
+        s.put_blob(b"archive/0".to_vec(), archive.clone());
         s.attack(Attack::SwapHistoryWrap { from, to });
-        assert_eq!(s.get_blob(&[2]), Some(wrap(from, 4, 11)));
-        assert_eq!(s.get_blob(&[3]), Some(wrap(to, 5, 13)));
+        assert_eq!(s.get_blob(b"archive/0"), Some(archive));
+        assert_eq!(s.get_blob(b"wrap/2"), Some(wrap(from, 4, 11)));
+        assert_eq!(s.get_blob(b"wrap/3"), Some(wrap(to, 5, 13)));
         s.clear_attacks();
-        assert_eq!(s.get_blob(&[2]), Some(wrap(to, 4, 12)));
+        assert_eq!(s.get_blob(b"wrap/2"), Some(wrap(to, 4, 12)));
     }
 
     #[test]
@@ -284,26 +333,32 @@ mod tests {
         let item = ItemId([1; 16]);
         let other = ItemId([2; 16]);
         let record = |space: u8, epoch: u64, id: ItemId| {
-            [
-                1u16.to_be_bytes().as_slice(),
-                &[space; 32],
-                &epoch.to_be_bytes(),
-                &id.0,
-                &5u64.to_be_bytes(),
-                b"payload",
-            ]
-            .concat()
+            SealedItem {
+                header: ItemHeader {
+                    version_tag: PROTOCOL_VERSION,
+                    suite: u16::from(GOTTHARD_SUITE),
+                    space: SpaceId([space; 32]),
+                    epoch,
+                    item: id,
+                    item_version: 5,
+                    content_type: ContentType::Mail,
+                },
+                nonce: [0; 12],
+                ct: b"payload".to_vec(),
+            }
+            .tls_serialize_detached()
+            .unwrap()
         };
-        s.put_blob(vec![0], record(1, 4, item));
-        s.put_blob(vec![1], record(1, 4, other));
+        s.put_blob(b"item/0".to_vec(), record(1, 4, item));
+        s.put_blob(b"item/1".to_vec(), record(1, 4, other));
         s.attack(Attack::RelabelItem {
             item,
             to_space: SpaceId([3; 32]),
         });
         s.attack(Attack::RewriteItemEpoch { item, epoch: 8 });
-        assert_eq!(s.get_blob(&[0]), Some(record(3, 8, item)));
-        assert_eq!(s.get_blob(&[1]), Some(record(1, 4, other)));
+        assert_eq!(s.get_blob(b"item/0"), Some(record(3, 8, item)));
+        assert_eq!(s.get_blob(b"item/1"), Some(record(1, 4, other)));
         s.clear_attacks();
-        assert_eq!(s.get_blob(&[0]), Some(record(1, 4, item)));
+        assert_eq!(s.get_blob(b"item/0"), Some(record(1, 4, item)));
     }
 }

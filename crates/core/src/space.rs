@@ -478,16 +478,22 @@ impl Space {
     }
 
     pub fn merge_pending_commit(&mut self, p: &impl OpenMlsProvider) -> Result<(), CoreError> {
+        let pending_epoch = self
+            .group
+            .pending_commit()
+            .ok_or_else(|| mls(()))?
+            .group_context()
+            .epoch()
+            .as_u64();
+        if let Some(ref k) = self.pending_history_key {
+            if k.epoch != pending_epoch {
+                return Err(CoreError::HistoryWrapInvalid);
+            }
+        }
         self.group.merge_pending_commit(p).map_err(mls)?;
         self.rule = SpaceRule::read(self.group.extensions())?;
-        let new_epoch = self.epoch();
         let key = match self.pending_history_key.take() {
-            Some(k) => {
-                if k.epoch != new_epoch {
-                    return Err(CoreError::HistoryWrapInvalid);
-                }
-                k
-            }
+            Some(k) => k,
             None => HistoryKey::current(&self.group, self.id, p.crypto())?,
         };
         self.history.insert(key);
@@ -723,7 +729,6 @@ impl Drop for Trial {
         }
     }
 }
-
 #[cfg(test)]
 mod rule_tests {
     use super::*;
@@ -742,5 +747,36 @@ mod rule_tests {
             Extensions::from_vec(vec![Extension::Unknown(RULE, UnknownExtension(vec![1]))])
                 .unwrap();
         assert_eq!(SpaceRule::read(&missing), Err(CoreError::Codec));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_pending_commit_epoch_mismatch_does_not_merge() {
+        let p = Provider::new().unwrap();
+        let account = AccountId::random(p.rand()).unwrap();
+        let device = Device::generate(&p, account).unwrap();
+        let now = TimeSample {
+            wall_secs: 1,
+            mono_secs: 0,
+            boot_id: [1; 16],
+        };
+        let mut space = Space::create(&p, &device, SpaceRule::default(), now).unwrap();
+        assert_eq!(space.epoch(), 0);
+
+        space.stage_update(&p, &device).unwrap();
+        assert_eq!(space.pending_history_key.as_ref().map(|k| k.epoch), Some(1));
+        // Simulate a desynced pending_history_key epoch: merge must reject before merging the group.
+        space.pending_history_key = Some(HistoryKey::from_bytes(space.id(), 99, [0x11; 32]));
+
+        assert_eq!(
+            space.merge_pending_commit(&p).unwrap_err(),
+            CoreError::HistoryWrapInvalid
+        );
+        assert_eq!(space.epoch(), 0);
+        assert!(space.group.pending_commit().is_some());
     }
 }
