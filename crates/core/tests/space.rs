@@ -5,6 +5,7 @@ use gotthard_core::{
     AccountId,
     AdmissionReason::*,
     CoreError::AdmissionDenied,
+    SecurityEvent, VecSink,
 };
 use gotthard_testkit::{HonestServer, TestClient};
 use openmls::prelude::{tls_codec::Serialize, GroupId, MlsGroup, OpenMlsProvider};
@@ -349,4 +350,299 @@ fn application_requires_effective_sender_without_consuming_ratchet_on_denial() {
         vec![SpaceEvent::Application(b"hello".to_vec())]
     );
     assert!(y.process(&b.p, &msg, &mut dir, T).is_err());
+}
+
+fn raw(c: &TestClient, space: &Space) -> MlsGroup {
+    MlsGroup::load(c.p.storage(), &GroupId::from_slice(&space.id().0))
+        .unwrap()
+        .unwrap()
+}
+
+// Give the raw group both capabilities so OpenMLS itself can stage the
+// unknown extension. The rejection must come from Gotthard policy.
+#[test]
+fn extra_unknown_extension_is_not_a_rule_change() {
+    use openmls::prelude::*;
+    let a = client();
+    let rule = ExtensionType::Unknown(0xF0A1);
+    let extra = ExtensionType::Unknown(0xF0A2);
+    let initial = Extensions::from_vec(vec![
+        Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(&[rule], &[], &[])),
+        Extension::Unknown(0xF0A1, UnknownExtension(vec![1])),
+    ])
+    .unwrap();
+    let config = MlsGroupCreateConfig::builder()
+        .ciphersuite(gotthard_core::GOTTHARD_SUITE)
+        .capabilities(
+            Capabilities::builder()
+                .extensions(vec![rule, extra])
+                .build(),
+        )
+        .with_group_context_extensions(initial)
+        .build();
+    let mut group = MlsGroup::new(
+        &a.p,
+        a.device.signer(),
+        &config,
+        a.device.credential_with_key(),
+    )
+    .unwrap();
+    let proposed = Extensions::from_vec(vec![
+        Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
+            &[rule, extra],
+            &[],
+            &[],
+        )),
+        Extension::Unknown(0xF0A1, UnknownExtension(vec![1])),
+        Extension::Unknown(0xF0A2, UnknownExtension(vec![2])),
+    ])
+    .unwrap();
+    group
+        .update_group_context_extensions(&a.p, proposed, a.device.signer())
+        .unwrap();
+    assert!(gotthard_core::policy::admit(
+        group.pending_commit().unwrap(),
+        &group,
+        &mut Directory::new(),
+        T
+    )
+    .is_err());
+}
+
+#[test]
+fn extra_external_sender_is_rejected_before_merge() {
+    use openmls::prelude::{Extension, ExternalSender};
+    let (a, x, b, mut y, mut dir) = pair();
+    let mut group = raw(&a, &x);
+    let mut proposed = group.extensions().clone();
+    let key = client().device.credential_with_key();
+    proposed
+        .add(Extension::ExternalSenders(vec![ExternalSender::new(
+            key.signature_key,
+            key.credential,
+        )]))
+        .unwrap();
+    let msg = group
+        .update_group_context_extensions(&a.p, proposed, a.device.signer())
+        .unwrap()
+        .0
+        .tls_serialize_detached()
+        .unwrap();
+    assert!(y.process(&b.p, &msg, &mut dir, T).is_err());
+    assert_eq!(y.epoch(), x.epoch());
+}
+
+#[test]
+fn external_join_cannot_leave_an_effective_device_out() {
+    let mut s = HonestServer::default();
+    let mut a = TestClient::first_device(&mut s, T).0;
+    let mut x = create(&a);
+    let b = a.add_own_device(&mut s, T);
+    let msg = external(&a, &x, &b);
+    a.add_own_device(&mut s, T);
+    let mut dir = Directory::from([(a.device.account, a.account.roster().clone())]);
+    assert_eq!(
+        x.process(&a.p, &msg, &mut dir, T),
+        Err(AdmissionDenied(IncompleteDeviceSet))
+    );
+    assert_eq!(x.epoch(), 0);
+}
+
+#[test]
+fn welcome_cannot_omit_an_inviters_effective_device() {
+    let mut s = HonestServer::default();
+    let mut a = TestClient::first_device(&mut s, T).0;
+    let mut x = create(&a);
+    a.add_own_device(&mut s, T);
+    let mut b = client();
+    let w = x
+        .add_person(
+            &a.p,
+            &a.device,
+            b.account.roster(),
+            vec![b.device.key_package(&b.p).unwrap()],
+            T,
+        )
+        .unwrap()
+        .welcome
+        .unwrap();
+    let mut dir = directory(&mut a, &mut b);
+    assert!(matches!(
+        Space::join(&b.p, &b.device, &w, &mut dir, T),
+        Err(AdmissionDenied(IncompleteDeviceSet))
+    ));
+}
+
+fn two_devices() -> (TestClient, Space, TestClient, Space, TestClient, Directory) {
+    let mut s = HonestServer::default();
+    let mut a = client();
+    let mut x = create(&a);
+    let mut b = TestClient::first_device(&mut s, T).0;
+    let c = b.add_own_device(&mut s, T);
+    let kps = [&b, &c].map(|m| m.device.key_package(&m.p).unwrap());
+    let w = x
+        .add_person(&a.p, &a.device, b.account.roster(), kps.into(), T)
+        .unwrap()
+        .welcome
+        .unwrap();
+    let mut dir = directory(&mut a, &mut b);
+    let y = join(&b, &w, &mut dir);
+    (a, x, b, y, c, dir)
+}
+
+fn partial(sender: &TestClient, space: &Space, removed: &TestClient) -> Vec<u8> {
+    let mut group = raw(sender, space);
+    let index = group
+        .members()
+        .find(|m| m.signature_key == removed.device.public_key())
+        .unwrap()
+        .index;
+    group
+        .remove_members(&sender.p, sender.device.signer(), &[index])
+        .unwrap()
+        .0
+        .tls_serialize_detached()
+        .unwrap()
+}
+
+#[test]
+fn partial_removal_of_another_persons_effective_device_fails() {
+    let (a, x, b, mut y, c, mut dir) = two_devices();
+    let msg = partial(&a, &x, &c);
+    let mut sink = VecSink::default();
+    assert_eq!(
+        y.process_with_events(&b.p, &msg, &mut dir, T, &mut sink),
+        Err(AdmissionDenied(IncompleteDeviceSet))
+    );
+    assert!(sink.0.is_empty());
+    assert_eq!(y.epoch(), x.epoch());
+}
+
+#[test]
+fn whole_person_removal_emits_once_after_authentication() {
+    let (a, mut x, b, mut y, c, mut dir) = two_devices();
+    let mut local = VecSink::default();
+    let msg = x
+        .remove_person_with_events(&a.p, &a.device, b.device.account, &mut local)
+        .unwrap()
+        .commit;
+    let mut sink = VecSink::default();
+    let mut forged = msg.clone();
+    *forged.last_mut().unwrap() ^= 1;
+    assert!(y
+        .process_with_events(&b.p, &forged, &mut dir, T, &mut sink)
+        .is_err());
+    assert!(sink.0.is_empty());
+    y.process_with_events(&b.p, &msg, &mut dir, T, &mut sink)
+        .unwrap();
+    assert!(y
+        .process_with_events(&b.p, &msg, &mut dir, T, &mut sink)
+        .is_err());
+    let mut devices = vec![b.device.id, c.device.id];
+    devices.sort();
+    assert_eq!(
+        sink.0,
+        vec![SecurityEvent::DevicesRemoved {
+            space: x.id(),
+            account: b.device.account,
+            devices,
+            by: a.device.id
+        }]
+    );
+    assert_eq!(local.0, sink.0);
+}
+
+#[test]
+fn removal_of_revoked_peer_is_admitted_and_reported() {
+    let (a, mut x, b, mut y, c, mut dir) = two_devices();
+    let view = dir.get_mut(&b.device.account).unwrap();
+    let prior = view.history().last().unwrap();
+    let mut next = prior.roster.clone();
+    next.prev = prior.hash(b.p.crypto()).unwrap();
+    next.version += 1;
+    next.devices.retain(|d| d.device != c.device.id);
+    view.apply(
+        next.sign(b.device.signer(), SignerKind::Device).unwrap(),
+        T,
+        b.p.crypto(),
+    )
+    .unwrap();
+    // The sender's clock reaches activation first. The receiver must
+    // retain its own deadline even for an authenticated sync commit.
+    let mut sender_view = view.clone();
+    let now = T + RECOVERY_DELAY_SECS;
+    let mut local = VecSink::default();
+    let msg = x
+        .sync_person_with_events(&a.p, &a.device, &mut sender_view, vec![], now, &mut local)
+        .unwrap()
+        .unwrap()
+        .commit;
+    let mut sink = VecSink::default();
+    let epoch = y.epoch();
+    assert_eq!(
+        y.process_with_events(&b.p, &msg, &mut dir, now - 1, &mut sink),
+        Err(AdmissionDenied(IncompleteDeviceSet))
+    );
+    assert_eq!(y.epoch(), epoch);
+    assert!(sink.0.is_empty());
+    y.process_with_events(&b.p, &msg, &mut dir, now, &mut sink)
+        .unwrap();
+    assert_eq!(
+        sink.0,
+        vec![SecurityEvent::DevicesRemoved {
+            space: x.id(),
+            account: b.device.account,
+            devices: vec![c.device.id],
+            by: a.device.id
+        }]
+    );
+    assert_eq!(local.0, sink.0);
+    assert!(x.epoch_authenticator() == y.epoch_authenticator());
+}
+
+#[test]
+fn member_may_remove_an_effective_device_of_their_own_account() {
+    let (a, mut x, b, y, c, mut dir) = two_devices();
+    let msg = partial(&b, &y, &c);
+    let mut sink = VecSink::default();
+    x.process_with_events(&a.p, &msg, &mut dir, T, &mut sink)
+        .unwrap();
+    assert_eq!(
+        sink.0,
+        vec![SecurityEvent::DevicesRemoved {
+            space: x.id(),
+            account: b.device.account,
+            devices: vec![c.device.id],
+            by: b.device.id
+        }]
+    );
+}
+
+#[test]
+fn external_join_rejects_a_stale_retained_leaf_even_at_equal_count() {
+    let mut s = HonestServer::default();
+    let mut a = TestClient::first_device(&mut s, T).0;
+    let mut x = create(&a);
+    let b = a.add_own_device(&mut s, T);
+    let msg = external(&a, &x, &b);
+    let c = a.add_own_device(&mut s, T);
+    // Space would contain A,B while the effective roster now says B,C.
+    let mut view = a.account.roster().clone();
+    let tip = view.history().last().unwrap();
+    let mut next = tip.roster.clone();
+    next.prev = tip.hash(a.p.crypto()).unwrap();
+    next.version += 1;
+    next.devices.retain(|d| d.device != a.device.id);
+    view.apply(
+        next.sign(c.device.signer(), SignerKind::Device).unwrap(),
+        T,
+        a.p.crypto(),
+    )
+    .unwrap();
+    let mut dir = Directory::from([(a.device.account, view)]);
+    assert_eq!(
+        x.process(&a.p, &msg, &mut dir, T + RECOVERY_DELAY_SECS),
+        Err(AdmissionDenied(KeyNotInRoster))
+    );
+    assert_eq!(x.epoch(), 0);
 }

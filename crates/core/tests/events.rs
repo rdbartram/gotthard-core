@@ -538,7 +538,7 @@ fn each_distinct_conflict_is_reported_once() {
         account: f.account,
         version: 1,
     };
-    assert_eq!(sink.0, vec![fork, fork]);
+    assert_eq!(sink.0, vec![fork.clone(), fork]);
 }
 
 #[test]

@@ -28,9 +28,15 @@ A space uses a fresh 32-byte MLS group ID from the provider RNG. Its GroupContex
 Check admission against the receiver's authenticated [roster views](02-device-group.md#accepting-roster-version-n1) at local time. Match the credential's account and device ID and the leaf signature key together. A device in cool-off is effective. A key found only in the pending successor gives `PendingDevice`. An unlisted key gives `KeyNotInRoster` and a missing account gives `UnknownAccount`.
 
 - Adding a person requires one KeyPackage per effective device. When syncing an existing person, retain matching leaves, add new devices and remove dropped leaves in the same commit. For accounts receiving Adds, the resulting leaves must cover the effective roster exactly once or admission fails with `IncompleteDeviceSet`.
-- A Welcome recipient checks all member leaves and its own identity. A member receiving a private commit or application message checks the sender against the effective roster. A member update path must preserve the sender's identity and signature key.
-- Only an external commit can use a public handshake. The account must already have a leaf in the pre-commit group and the joining device must be effective, otherwise return `ExternalJoinNotAllowed`.
+- A Welcome recipient checks its own identity and requires the leaves of each represented account to match its effective roster exactly once per device. A member receiving a private commit or application message checks the sender against the effective roster. A member update path must preserve the sender's identity and signature key.
+- Only an external commit can use a public handshake. The account must already have a leaf in the pre-commit group and the joining device must be effective, otherwise return `ExternalJoinNotAllowed`. Count the joining leaf and retained leaves together. They must cover that account’s effective roster exactly once per device, as for Adds.
 - Check the staged commit before merging. Rejection preserves the epoch, membership, pending commit and receive ratchet. Removing a person removes all their leaves.
+
+#### Membership and rule authority
+
+Any current member may add a person, remove a whole person or change the history rule. A rule change must preserve the exact extension set created for the space, including the required capabilities. Only the rule byte may change.
+
+A member may remove a subset of their own account’s leaves. To remove only some of another account’s leaves, each removed device ID and signature key pair must already be absent from that account’s locally effective roster. A pending revocation grants no authority. After an authenticated removal commit passes admission and merges, report one `DevicesRemoved` event per affected account with the space ID, account ID, removed device IDs and committing device ID.
 
 ### History key
 
