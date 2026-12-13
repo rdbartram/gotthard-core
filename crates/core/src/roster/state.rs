@@ -1,0 +1,126 @@
+//! Authenticated local view persistence. No wall or monotonic sample is consumed.
+use super::*;
+use crate::{
+    store::{bound, put, read},
+    MAX_DEVICES_PER_ACCOUNT, MAX_FORK_EVENTS_RETAINED, MAX_HISTORY_WALK, MAX_RECOVERY_SIGNERS,
+    MAX_SNAPSHOT_BYTES,
+};
+
+fn count(bytes: &mut &[u8], max: usize) -> Result<usize, CoreError> {
+    let n = usize::from(read::<u8>(bytes)?);
+    bound(n, max)?;
+    Ok(n)
+}
+
+impl RosterView {
+    /// TLS section 2 of a device snapshot. Persist only inside a sealed state.
+    pub fn encode_state(&self) -> Result<Vec<u8>, CoreError> {
+        bound(self.history.len(), MAX_HISTORY_WALK)?;
+        bound(self.starts.len(), MAX_DEVICES_PER_ACCOUNT)?;
+        bound(self.quiet_forks.len(), MAX_FORK_EVENTS_RETAINED)?;
+        let mut out = Vec::new();
+        put(&mut out, &(self.history.len() as u16))?;
+        for r in self.history().chain(self.pending.iter().map(|p| &p.signed)) {
+            bound(r.roster.devices.len(), MAX_DEVICES_PER_ACCOUNT)?;
+            bound(r.roster.recovery_signers.len(), MAX_RECOVERY_SIGNERS)?;
+        }
+        for r in self.history() {
+            put(&mut out, r)?;
+        }
+        put(&mut out, &u8::from(self.clock.is_some()))?;
+        if let Some(clock) = &self.clock {
+            clock.encode_state(&mut out)?;
+        }
+        put(&mut out, &(self.starts.len() as u8))?;
+        for (id, (_, start)) in &self.starts {
+            put(&mut out, id)?;
+            put(&mut out, start)?;
+        }
+        put(&mut out, &u8::from(self.pending.is_some()))?;
+        if let Some(p) = &self.pending {
+            put(&mut out, &p.signed)?;
+            put(&mut out, &p.first_seen)?;
+        }
+        put(&mut out, &(self.quiet_forks.len() as u8))?;
+        for hash in &self.quiet_forks {
+            put(&mut out, hash)?;
+        }
+        Ok(out)
+    }
+
+    /// Decode **only authenticated local state**. Signatures establish the
+    /// chain, but cannot authenticate the genesis anchor or local timer data.
+    /// Use [crate::store::StateStore::open] on disk bytes.
+    pub fn decode_state(mut bytes: &[u8], crypto: &impl OpenMlsCrypto) -> Result<Self, CoreError> {
+        bound(bytes.len(), MAX_SNAPSHOT_BYTES)?;
+        let edges = usize::from(read::<u16>(&mut bytes)?);
+        bound(edges, MAX_HISTORY_WALK)?;
+        let mut view = Self::genesis(read::<SignedRoster>(&mut bytes)?, crypto)?;
+        for _ in 0..edges {
+            let next = read::<SignedRoster>(&mut bytes)?;
+            next.verify_child(&view.current, crypto)?;
+            view.history
+                .push(std::mem::replace(&mut view.current, next));
+        }
+        if count(&mut bytes, 1)? == 1 {
+            view.clock = Some(ElapsedClock::decode_state(&mut bytes)?);
+        }
+        let starts = count(&mut bytes, MAX_DEVICES_PER_ACCOUNT)?;
+        if let Some(clock) = &view.clock {
+            if starts != view.current.roster.devices.len() {
+                return Err(CoreError::Codec);
+            }
+            for _ in 0..starts {
+                let id = read(&mut bytes)?;
+                let start = read(&mut bytes)?;
+                let entry = view
+                    .current
+                    .roster
+                    .devices
+                    .iter()
+                    .find(|d| d.device == id)
+                    .ok_or(CoreError::Codec)?;
+                if !clock.has_observed(start)
+                    || view
+                        .starts
+                        .insert(id, (entry.signature_key.clone(), start))
+                        .is_some()
+                {
+                    return Err(CoreError::Codec);
+                }
+            }
+        } else if starts != 0 || edges != 0 {
+            return Err(CoreError::Codec);
+        }
+        if count(&mut bytes, 1)? == 1 {
+            let clock = view.clock.as_ref().ok_or(CoreError::Codec)?;
+            let proposed = read::<SignedRoster>(&mut bytes)?;
+            proposed.verify_child(&view.current, crypto)?;
+            let first_seen: Observation = read(&mut bytes)?;
+            if !clock.has_observed(first_seen)
+                || (proposed.signer_kind == SignerKind::Device
+                    && !view.sensitive(&proposed, first_seen))
+            {
+                return Err(CoreError::Codec);
+            }
+            let effective_at = first_seen
+                .wall
+                .checked_add(RECOVERY_DELAY_SECS)
+                .ok_or(CoreError::Codec)?;
+            view.pending = Some(Pending {
+                signed: proposed,
+                first_seen,
+                effective_at,
+            });
+        }
+        for _ in 0..count(&mut bytes, MAX_FORK_EVENTS_RETAINED)? {
+            if !view.remember_fork(read(&mut bytes)?) {
+                return Err(CoreError::Codec);
+            }
+        }
+        if !bytes.is_empty() {
+            return Err(CoreError::Codec);
+        }
+        Ok(view)
+    }
+}

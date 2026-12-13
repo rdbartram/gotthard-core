@@ -10,6 +10,7 @@ pub const MAX_WRAP_CANDIDATES_PER_EDGE: usize = 16;
 pub const CHUNK_BYTES: usize = 65_536;
 pub const MAX_SINGLE_ITEM_BYTES: usize = 983_039;
 pub const MAX_ITEM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const MAX_SNAPSHOT_BYTES: usize = 67_108_864;
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 1_048_576;
 pub const MAX_FORK_EVENTS_RETAINED: usize = 64;
 pub const MAX_SEEN_BOOTS: usize = 64;

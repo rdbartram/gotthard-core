@@ -15,6 +15,7 @@ pub mod policy;
 pub mod recovery_code;
 pub mod roster;
 pub mod space;
+pub mod store;
 pub mod suite;
 pub mod wire;
 
@@ -25,7 +26,7 @@ pub use ids::{AccountId, DeviceId, ItemId, SpaceId};
 pub use limits::{
     CHUNK_BYTES, MAX_DEVICES_PER_ACCOUNT, MAX_FORK_EVENTS_RETAINED, MAX_GROUP_LEAVES,
     MAX_HISTORY_WALK, MAX_ITEM_BYTES, MAX_RECOVERY_SIGNERS, MAX_SEEN_BOOTS, MAX_SINGLE_ITEM_BYTES,
-    MAX_SPACE_ACCOUNTS, MAX_WIRE_MESSAGE_BYTES, MAX_WRAP_CANDIDATES_PER_EDGE,
+    MAX_SNAPSHOT_BYTES, MAX_SPACE_ACCOUNTS, MAX_WIRE_MESSAGE_BYTES, MAX_WRAP_CANDIDATES_PER_EDGE,
 };
 pub use recovery_code::{generate_recovery_key, RecoveryCode};
 pub use suite::{check_suite, check_version, GOTTHARD_SUITE};
