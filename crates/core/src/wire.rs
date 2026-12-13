@@ -8,11 +8,37 @@ use tls_codec::{Deserialize, Error as TlsError, Size, TlsVarInt};
 // Tag only an explicit bound failure across the TLS Deserialize boundary.
 const OVER_LIMIT: &str = "gotthard: vector exceeds limit";
 
+/// Read a canonical TLS variable-length integer while retrying `ErrorKind::Interrupted`
+/// and preserving partial reads.
+pub(crate) fn read_varint(input: &mut impl std::io::Read) -> Result<u64, TlsError> {
+    let mut buf = [0u8; 8];
+    input
+        .read_exact(&mut buf[..1])
+        .map_err(|_| TlsError::EndOfStream)?;
+    let width = match buf[0] >> 6 {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    if width > 1 {
+        input
+            .read_exact(&mut buf[1..width])
+            .map_err(|_| TlsError::EndOfStream)?;
+    }
+    let mut slice = &buf[..width];
+    let value = TlsVarInt::tls_deserialize(&mut slice)?.value();
+    if !slice.is_empty() {
+        return Err(TlsError::InvalidInput);
+    }
+    Ok(value)
+}
+
 pub(crate) fn bounded_length(
     input: &mut impl std::io::Read,
     max: usize,
 ) -> Result<usize, TlsError> {
-    let len = TlsVarInt::tls_deserialize(input)?.value();
+    let len = read_varint(input)?;
     if len > max as u64 {
         return Err(TlsError::DecodingError(OVER_LIMIT.into()));
     }

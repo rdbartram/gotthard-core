@@ -1,21 +1,25 @@
 use gotthard_core::{
     chunked::{
         chunk_offset, open_chunk, open_chunk_at, open_object, seal_object, ChunkDescriptor,
-        ChunkHeader, ChunkRecord, ObjectId, TrustedItemRef, DESCRIPTOR_WIRE_LEN, MAX_CHUNKS,
-        NON_FINAL_RECORD_WIRE_LEN,
+        ChunkHeader, ChunkRecord, ItemFormat, ObjectId, TrustedItemRef, DESCRIPTOR_WIRE_LEN,
+        MAX_CHUNKS, NON_FINAL_RECORD_WIRE_LEN,
     },
     decode_exact,
     history::{HistoryChain, HistoryKey},
-    item::{open_item, seal_item, ContentType, ItemHeader, SealedItem},
+    item::{open_item, open_item_with_ref, seal_item, ContentType, ItemHeader, SealedItem},
+    labels,
     space::SpaceRule,
-    CoreError, ItemId, SpaceId, CHUNK_BYTES, GOTTHARD_SUITE, MAX_ITEM_BYTES, PROTOCOL_VERSION,
+    AccountId, CoreError, DeviceId, ItemId, SpaceId, CHUNK_BYTES, GOTTHARD_SUITE, MAX_ITEM_BYTES,
+    PROTOCOL_VERSION,
 };
-use gotthard_testkit::{sample, Attack, MaliciousServer, TestClient};
+use gotthard_testkit::{
+    chunked_blob_key, sample, Attack, DeliveryServer, HonestServer, MaliciousServer, TestClient,
+};
 use openmls::prelude::Ciphersuite;
 use openmls_libcrux_crypto::Provider;
-use openmls_traits::OpenMlsProvider;
-use std::io::Cursor;
-use tls_codec::{Deserialize, Serialize};
+use openmls_traits::{crypto::OpenMlsCrypto, OpenMlsProvider};
+use std::io::{self, Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
+use tls_codec::{Deserialize, Serialize, TlsSerialize, TlsSize, VLByteSlice};
 
 fn setup_chain(p: &Provider) -> (SpaceId, HistoryKey, HistoryChain) {
     let space = SpaceId::random(p.rand()).unwrap();
@@ -58,6 +62,98 @@ fn reassemble(desc: &ChunkDescriptor, records: &[Vec<u8>]) -> Vec<u8> {
         out.extend_from_slice(r);
     }
     out
+}
+
+#[derive(TlsSerialize, TlsSize)]
+struct SpecChunkRootInfo<'a> {
+    label: VLByteSlice<'a>,
+    header: ItemHeader,
+}
+
+#[derive(TlsSerialize, TlsSize)]
+struct SpecChunkKeyInfo<'a> {
+    label: VLByteSlice<'a>,
+    version_tag: u16,
+    object_id: ObjectId,
+}
+
+/// Independently derive `chunk_key` straight from spec/06 for isolated vector tests.
+fn spec_derive_chunk_key(
+    key: &HistoryKey,
+    item: ItemId,
+    item_version: u32,
+    content_type: ContentType,
+    object_id: ObjectId,
+    crypto: &impl OpenMlsCrypto,
+) -> [u8; 16] {
+    let root_info = SpecChunkRootInfo {
+        label: VLByteSlice(labels::ITEM_CHUNK.as_bytes()),
+        header: ItemHeader {
+            version_tag: PROTOCOL_VERSION,
+            suite: u16::from(GOTTHARD_SUITE),
+            space: key.space,
+            epoch: key.epoch,
+            item,
+            item_version,
+            content_type,
+        },
+    }
+    .tls_serialize_detached()
+    .unwrap();
+    let chunk_root = crypto
+        .hkdf_expand(
+            GOTTHARD_SUITE.hash_algorithm(),
+            key.as_bytes(),
+            &root_info,
+            32,
+        )
+        .unwrap();
+    let key_info = SpecChunkKeyInfo {
+        label: VLByteSlice(labels::ITEM_CHUNK_KEY.as_bytes()),
+        version_tag: PROTOCOL_VERSION,
+        object_id,
+    }
+    .tls_serialize_detached()
+    .unwrap();
+    let chunk_key = crypto
+        .hkdf_expand(
+            GOTTHARD_SUITE.hash_algorithm(),
+            chunk_root.as_slice(),
+            &key_info,
+            16,
+        )
+        .unwrap();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(chunk_key.as_slice());
+    out
+}
+
+fn spec_encrypt_record(
+    chunk_key: &[u8; 16],
+    nonce: &[u8; 12],
+    header: &ChunkHeader,
+    payload: &[u8],
+    crypto: &impl OpenMlsCrypto,
+) -> Vec<u8> {
+    let aad = header.tls_serialize_detached().unwrap();
+    let ct = crypto
+        .aead_encrypt(
+            GOTTHARD_SUITE.aead_algorithm(),
+            chunk_key,
+            payload,
+            nonce,
+            &aad,
+        )
+        .unwrap();
+    ChunkRecord { ct }.tls_serialize_detached().unwrap()
+}
+
+fn pad_a4_64k(plaintext: &[u8]) -> Vec<u8> {
+    assert!(plaintext.len() < CHUNK_BYTES);
+    let mut padded = vec![0u8; CHUNK_BYTES];
+    padded[..plaintext.len()].copy_from_slice(plaintext);
+    padded[plaintext.len()] = 0x80;
+    padded
 }
 
 #[test]
@@ -337,12 +433,106 @@ fn cross_object_splice_fails() {
 #[test]
 fn cross_version_splice_fails() {
     let p = Provider::new().unwrap();
-    let (_, key, chain) = setup_chain(&p);
+    let (space, key, chain) = setup_chain(&p);
     let item = ItemId::random(p.rand()).unwrap();
     let pt = pattern_bytes(CHUNK_BYTES * 2 + 10, 0x61);
 
+    // 1. Isolated revision-binding check: identical object_id, prefix, space, epoch, item,
+    //    content_type, total_chunks, index, and last flag across revisions 1 and 2.
+    let shared_object_id = ObjectId([0xAB; 32]);
+    let shared_prefix = [0xCD; 7];
+    let desc_v1 = ChunkDescriptor {
+        header: ChunkHeader {
+            version_tag: PROTOCOL_VERSION,
+            suite: u16::from(GOTTHARD_SUITE),
+            space,
+            epoch: key.epoch,
+            item,
+            item_version: 1,
+            object_id: shared_object_id,
+            total_chunks: 2,
+        },
+        prefix: shared_prefix,
+    };
+    let mut desc_v2 = desc_v1;
+    desc_v2.header.item_version = 2;
+    let trusted_v1 = desc_v1.trusted_ref(ContentType::File);
+    let trusted_v2 = desc_v2.trusted_ref(ContentType::File);
+
+    let key_v1 = spec_derive_chunk_key(
+        &key,
+        item,
+        1,
+        ContentType::File,
+        shared_object_id,
+        p.crypto(),
+    );
+    let key_v2 = spec_derive_chunk_key(
+        &key,
+        item,
+        2,
+        ContentType::File,
+        shared_object_id,
+        p.crypto(),
+    );
+    assert_ne!(key_v1, key_v2);
+
+    let mut nonce_0 = [0u8; 12];
+    nonce_0[..7].copy_from_slice(&shared_prefix);
+    nonce_0[7..11].copy_from_slice(&0u32.to_be_bytes());
+    nonce_0[11] = 0;
+
+    let chunk0_pt = &pt[..CHUNK_BYTES];
+    // Positive control: v2 record opens cleanly under v2.
+    let rec_v2 = spec_encrypt_record(&key_v2, &nonce_0, &desc_v2.header, chunk0_pt, p.crypto());
+    assert_eq!(
+        open_chunk(&desc_v2, &trusted_v2, 0, &rec_v2, &chain, p.crypto())
+            .unwrap()
+            .as_slice(),
+        chunk0_pt
+    );
+
+    // Splicing the v2 record (with identical object_id and prefix) into v1 fails.
+    assert_eq!(
+        open_chunk(&desc_v1, &trusted_v1, 0, &rec_v2, &chain, p.crypto()).unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+
+    // Isolate revision binding in chunk_root key derivation alone (identical AAD, object_id, prefix).
+    let rec_v2_key_v1_aad =
+        spec_encrypt_record(&key_v2, &nonce_0, &desc_v1.header, chunk0_pt, p.crypto());
+    assert_eq!(
+        open_chunk(
+            &desc_v1,
+            &trusted_v1,
+            0,
+            &rec_v2_key_v1_aad,
+            &chain,
+            p.crypto()
+        )
+        .unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+
+    // Isolate revision binding in ChunkHeader AAD alone (identical key, object_id, prefix).
+    let rec_v1_key_v2_aad =
+        spec_encrypt_record(&key_v1, &nonce_0, &desc_v2.header, chunk0_pt, p.crypto());
+    assert_eq!(
+        open_chunk(
+            &desc_v1,
+            &trusted_v1,
+            0,
+            &rec_v1_key_v2_aad,
+            &chain,
+            p.crypto()
+        )
+        .unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+
+    // 2. End-to-end seal_object across two revisions also rejects full-object and chunk splices.
     let mut wire_v1 = Vec::new();
-    let desc_v1 = seal_object(
+    let sealed_desc_v1 = seal_object(
         &key,
         item,
         1,
@@ -354,7 +544,7 @@ fn cross_version_splice_fails() {
     )
     .unwrap();
     let mut wire_v2 = Vec::new();
-    let desc_v2 = seal_object(
+    let _sealed_desc_v2 = seal_object(
         &key,
         item,
         2,
@@ -370,58 +560,127 @@ fn cross_version_splice_fails() {
     let (_, recs_v2) = split_wire_object(&wire_v2);
     recs_v1[0] = recs_v2[0].clone();
 
-    let spliced = reassemble(&desc_v1, &recs_v1);
-    let trusted_v1 = desc_v1.trusted_ref(ContentType::File);
+    let spliced = reassemble(&sealed_desc_v1, &recs_v1);
+    let sealed_trusted_v1 = sealed_desc_v1.trusted_ref(ContentType::File);
     let mut out = Vec::new();
     assert_eq!(
-        open_object(&trusted_v1, &spliced[..], &mut out, &chain, p.crypto()).unwrap_err(),
+        open_object(
+            &sealed_trusted_v1,
+            &spliced[..],
+            &mut out,
+            &chain,
+            p.crypto()
+        )
+        .unwrap_err(),
         CoreError::ItemOpenFailed
     );
-
-    // Also try presenting all of v2's bytes with a v1 trusted ref.
     out.clear();
     assert_eq!(
-        open_object(&trusted_v1, &wire_v2[..], &mut out, &chain, p.crypto()).unwrap_err(),
+        open_object(
+            &sealed_trusted_v1,
+            &wire_v2[..],
+            &mut out,
+            &chain,
+            p.crypto()
+        )
+        .unwrap_err(),
         CoreError::ItemOpenFailed
     );
-    let _ = desc_v2;
 }
 
 #[test]
 fn last_flag_forgery_fails() {
     let p = Provider::new().unwrap();
-    let (_, key, chain) = setup_chain(&p);
+    let (space, key, chain) = setup_chain(&p);
     let item = ItemId::random(p.rand()).unwrap();
-    // 2 chunks where chunk 0 is non-final (65,536 B) and chunk 1 is final (65,535 B -> 65,536 B padded).
-    let pt = pattern_bytes(CHUNK_BYTES + (CHUNK_BYTES - 1), 0x71);
-    let mut wire = Vec::new();
-    let desc = seal_object(
-        &key,
-        item,
-        1,
-        ContentType::File,
-        pt.len() as u64,
-        &pt[..],
-        &mut wire,
-        &p,
-    )
-    .unwrap();
-    let (_, recs) = split_wire_object(&wire);
-    let trusted = desc.trusted_ref(ContentType::File);
 
-    // Try presenting non-final chunk 0 as the final chunk of a 1-chunk object (forging last=1).
-    let mut desc_one = desc;
-    desc_one.header.total_chunks = 1;
+    // Isolated last-flag vectors with total_chunks = 2 UNCHANGED in both cases so that key,
+    // AAD (including total_chunks), prefix, index, and record length stay identical and only
+    // nonce[11] (the last flag) differs.
+    let object_id = ObjectId([0x77; 32]);
+    let prefix = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
+    let desc = ChunkDescriptor {
+        header: ChunkHeader {
+            version_tag: PROTOCOL_VERSION,
+            suite: u16::from(GOTTHARD_SUITE),
+            space,
+            epoch: key.epoch,
+            item,
+            item_version: 1,
+            object_id,
+            total_chunks: 2,
+        },
+        prefix,
+    };
+    let trusted = desc.trusted_ref(ContentType::File);
+    let chunk_key = spec_derive_chunk_key(&key, item, 1, ContentType::File, object_id, p.crypto());
+
+    // Case 1: non-final chunk (index 0 of 2, total_chunks = 2 unchanged).
+    let non_final_pt = pattern_bytes(CHUNK_BYTES, 0x71);
+    let nonce_0_non_final = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0, 0, 0, 0, 0x00];
+    let nonce_0_wrong_last = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0, 0, 0, 0, 0x01];
+
+    let good_non_final = spec_encrypt_record(
+        &chunk_key,
+        &nonce_0_non_final,
+        &desc.header,
+        &non_final_pt,
+        p.crypto(),
+    );
     assert_eq!(
-        open_chunk(&desc_one, &trusted, 0, &recs[0], &chain, p.crypto()).unwrap_err(),
+        open_chunk(&desc, &trusted, 0, &good_non_final, &chain, p.crypto())
+            .unwrap()
+            .as_slice(),
+        non_final_pt.as_slice()
+    );
+    let wrong_flag_non_final = spec_encrypt_record(
+        &chunk_key,
+        &nonce_0_wrong_last,
+        &desc.header,
+        &non_final_pt,
+        p.crypto(),
+    );
+    assert_eq!(
+        open_chunk(
+            &desc,
+            &trusted,
+            0,
+            &wrong_flag_non_final,
+            &chain,
+            p.crypto()
+        )
+        .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
-    // Try presenting final chunk 1 (which happens to have 65,552 B ct) as non-final chunk 1 of a 3-chunk object.
-    let mut desc_three = desc;
-    desc_three.header.total_chunks = 3;
+    // Case 2: final chunk (index 1 of 2, total_chunks = 2 unchanged).
+    let final_pt = pattern_bytes(CHUNK_BYTES - 1, 0x72);
+    let final_padded = pad_a4_64k(&final_pt);
+    let nonce_1_final = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0, 0, 0, 1, 0x01];
+    let nonce_1_wrong_last = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0, 0, 0, 1, 0x00];
+
+    let good_final = spec_encrypt_record(
+        &chunk_key,
+        &nonce_1_final,
+        &desc.header,
+        &final_padded,
+        p.crypto(),
+    );
     assert_eq!(
-        open_chunk(&desc_three, &trusted, 1, &recs[1], &chain, p.crypto()).unwrap_err(),
+        open_chunk(&desc, &trusted, 1, &good_final, &chain, p.crypto())
+            .unwrap()
+            .as_slice(),
+        final_pt.as_slice()
+    );
+    let wrong_flag_final = spec_encrypt_record(
+        &chunk_key,
+        &nonce_1_wrong_last,
+        &desc.header,
+        &final_padded,
+        p.crypto(),
+    );
+    assert_eq!(
+        open_chunk(&desc, &trusted, 1, &wrong_flag_final, &chain, p.crypto()).unwrap_err(),
         CoreError::ItemOpenFailed
     );
 }
@@ -500,15 +759,67 @@ fn random_access_middle_final_and_out_of_range() {
     let c3_seek = open_chunk_at(&trusted, 3, Cursor::new(&wire), &chain, p.crypto()).unwrap();
     assert_eq!(c3_seek.as_slice(), &pt[3 * CHUNK_BYTES..]);
 
-    // Out-of-range index fails.
+    // Out-of-range index fails at the early range guard BEFORE record parsing or seeking.
+    // Without the early guard:
+    //  - an oversize varint would return CoreError::LimitExceeded instead of ItemOpenFailed;
+    //  - a record with trailing bytes would return CoreError::Codec instead of ItemOpenFailed;
+    //  - open_chunk_at would seek to a non-zero record offset.
+    let empty_chain = HistoryChain::new();
     assert_eq!(
-        open_chunk(&desc, &trusted, 4, &recs[0], &chain, p.crypto()).unwrap_err(),
+        open_chunk(
+            &desc,
+            &trusted,
+            4,
+            &[0xbf, 0xff, 0xff, 0xff],
+            &empty_chain,
+            p.crypto()
+        )
+        .unwrap_err(),
         CoreError::ItemOpenFailed
     );
+    let mut rec_with_trailing = recs[0].clone();
+    rec_with_trailing.push(0x00);
     assert_eq!(
-        open_chunk_at(&trusted, 4, Cursor::new(&wire), &chain, p.crypto()).unwrap_err(),
+        open_chunk(
+            &desc,
+            &trusted,
+            4,
+            &rec_with_trailing,
+            &empty_chain,
+            p.crypto()
+        )
+        .unwrap_err(),
         CoreError::ItemOpenFailed
     );
+
+    struct SpySeekReader<'a> {
+        inner: Cursor<&'a [u8]>,
+        non_zero_seeks: usize,
+    }
+    impl Read for SpySeekReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+    impl Seek for SpySeekReader<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            let new_pos = self.inner.seek(pos)?;
+            if new_pos != 0 {
+                self.non_zero_seeks += 1;
+            }
+            Ok(new_pos)
+        }
+    }
+
+    let mut spy = SpySeekReader {
+        inner: Cursor::new(&wire),
+        non_zero_seeks: 0,
+    };
+    assert_eq!(
+        open_chunk_at(&trusted, 4, &mut spy, &empty_chain, p.crypto()).unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+    assert_eq!(spy.non_zero_seeks, 0);
 }
 
 #[test]
@@ -542,7 +853,7 @@ fn oversize_declared_count_fails_before_allocation() {
         item,
         item_version: 1,
         content_type: ContentType::File,
-        object_id,
+        format: ItemFormat::Chunked { object_id },
     };
     for bad_count in [MAX_CHUNKS + 1, u32::MAX] {
         let desc = ChunkDescriptor {
@@ -615,7 +926,7 @@ fn single_shot_revision_refused_as_chunked() {
         item,
         item_version: 7,
         content_type: ContentType::File,
-        object_id,
+        format: ItemFormat::Chunked { object_id },
     };
 
     // 1. Presenting raw single-shot wire bytes directly to open_object fails.
@@ -784,9 +1095,18 @@ fn descriptor_checked_against_trusted_ref_before_key_lookup() {
     );
 
     let mut wrong_obj = trusted;
-    wrong_obj.object_id = ObjectId([0xdd; 32]);
+    wrong_obj.format = ItemFormat::Chunked {
+        object_id: ObjectId([0xdd; 32]),
+    };
     assert_eq!(
         open_chunk(&desc, &wrong_obj, 0, &recs[0], &chain, p.crypto()).unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+
+    let mut wrong_format = trusted;
+    wrong_format.format = ItemFormat::SingleShot;
+    assert_eq!(
+        open_chunk(&desc, &wrong_format, 0, &recs[0], &empty_chain, p.crypto()).unwrap_err(),
         CoreError::ItemOpenFailed
     );
 }
@@ -874,11 +1194,41 @@ fn chunk_offset_checked_wide_arithmetic() {
 
 #[test]
 fn chunk_record_bounded_decode_and_trailing_bytes_rejected() {
-    // Forged ~1 GiB MLS vector length fails before allocating.
+    // Forged ~1 GiB MLS vector length and > 131,088 fail with LimitExceeded before allocating.
     assert!(matches!(
         decode_exact::<ChunkRecord>(&[0xbf, 0xff, 0xff, 0xff]),
         Err(CoreError::LimitExceeded { .. })
     ));
+    let mut over_max_len = Vec::new();
+    tls_codec::vlen::write_length(&mut over_max_len, 131_088 + 1).unwrap();
+    assert!(matches!(
+        decode_exact::<ChunkRecord>(&over_max_len),
+        Err(CoreError::LimitExceeded { .. })
+    ));
+
+    // Impossible record lengths within 0..=131,088 fail membership check BEFORE allocating,
+    // even when only the length prefix is present (no body bytes).
+    for impossible_len in [
+        0usize, 1, 16, 256, 271, 273, 1_039, 1_041, 4_111, 16_399, 65_551, 65_553, 131_087,
+    ] {
+        let mut prefix_only = Vec::new();
+        tls_codec::vlen::write_length(&mut prefix_only, impossible_len).unwrap();
+        assert_eq!(
+            decode_exact::<ChunkRecord>(&prefix_only).unwrap_err(),
+            CoreError::Codec,
+            "impossible length {impossible_len} must be rejected"
+        );
+    }
+
+    // Every legal record length (final buckets + 16 B tag, which includes non-final 65,552)
+    // decodes cleanly when body bytes are present.
+    for valid_len in [272usize, 1_040, 4_112, 16_400, 65_552, 131_088] {
+        let rec = ChunkRecord {
+            ct: vec![0x55; valid_len],
+        };
+        let encoded = rec.tls_serialize_detached().unwrap();
+        assert_eq!(decode_exact::<ChunkRecord>(&encoded).unwrap(), rec);
+    }
 
     let p = Provider::new().unwrap();
     let (_, key, chain) = setup_chain(&p);
@@ -905,6 +1255,406 @@ fn chunk_record_bounded_decode_and_trailing_bytes_rejected() {
         open_chunk(&desc, &trusted, 0, &with_trailing, &chain, p.crypto()).unwrap_err(),
         CoreError::Codec
     );
+}
+
+#[test]
+fn conflicting_format_trusted_ref_rejected_in_both_orders() {
+    let p = Provider::new().unwrap();
+    let (_, key, chain) = setup_chain(&p);
+    let empty_chain = HistoryChain::new();
+    let item = ItemId::random(p.rand()).unwrap();
+    let pt = b"same revision sealed in both formats";
+
+    // Suppose a faulty publisher seals the same revision as both single-shot and chunked.
+    let sealed_single = seal_item(&key, item, 3, ContentType::File, pt, &p).unwrap();
+    let single_wire = sealed_single.tls_serialize_detached().unwrap();
+    let single_ref = sealed_single.trusted_ref();
+    assert_eq!(single_ref.format, ItemFormat::SingleShot);
+
+    let mut chunked_wire = Vec::new();
+    let desc = seal_object(
+        &key,
+        item,
+        3,
+        ContentType::File,
+        pt.len() as u64,
+        &pt[..],
+        &mut chunked_wire,
+        &p,
+    )
+    .unwrap();
+    let (_, recs) = split_wire_object(&chunked_wire);
+    let chunked_ref = desc.trusted_ref(ContentType::File);
+    assert_eq!(
+        chunked_ref.format,
+        ItemFormat::Chunked {
+            object_id: desc.header.object_id
+        }
+    );
+
+    // Order 1: trusted reference says Chunked, storage serves single-shot bytes.
+    let mut out = Vec::new();
+    assert!(open_object(&chunked_ref, &single_wire[..], &mut out, &chain, p.crypto()).is_err());
+    assert_eq!(
+        open_item_with_ref(&sealed_single, &chunked_ref, &chain, p.crypto()).unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+    assert_eq!(
+        open_item_with_ref(&sealed_single, &chunked_ref, &empty_chain, p.crypto()).unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+
+    // Order 2: trusted reference says SingleShot, storage serves chunked bytes.
+    out.clear();
+    assert_eq!(
+        open_object(&single_ref, &chunked_wire[..], &mut out, &chain, p.crypto()).unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+    assert_eq!(
+        open_object(
+            &single_ref,
+            &chunked_wire[..],
+            &mut out,
+            &empty_chain,
+            p.crypto()
+        )
+        .unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+    assert_eq!(
+        open_chunk(&desc, &single_ref, 0, &recs[0], &empty_chain, p.crypto()).unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+    assert_eq!(
+        open_chunk_at(
+            &single_ref,
+            0,
+            Cursor::new(&chunked_wire),
+            &empty_chain,
+            p.crypto()
+        )
+        .unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+    if let Ok(decoded_as_single) = decode_exact::<SealedItem>(&chunked_wire) {
+        assert_eq!(
+            open_item_with_ref(&decoded_as_single, &single_ref, &chain, p.crypto()).unwrap_err(),
+            CoreError::ItemOpenFailed
+        );
+    }
+
+    // Positive controls: matching trusted references open cleanly.
+    assert_eq!(
+        open_item_with_ref(&sealed_single, &single_ref, &chain, p.crypto())
+            .unwrap()
+            .as_slice(),
+        pt
+    );
+    out.clear();
+    open_object(
+        &chunked_ref,
+        &chunked_wire[..],
+        &mut out,
+        &chain,
+        p.crypto(),
+    )
+    .unwrap();
+    assert_eq!(out, pt);
+}
+
+#[test]
+fn seal_object_writes_chunks_with_slice_write_all_not_byte_loop() {
+    struct CountingWriter {
+        buf: Vec<u8>,
+        calls: usize,
+        max_per_write: usize,
+    }
+    impl Write for CountingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            let n = buf.len().min(self.max_per_write);
+            self.buf.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let p = Provider::new().unwrap();
+    let (_, key, chain) = setup_chain(&p);
+    let item = ItemId::random(p.rand()).unwrap();
+    let pt = pattern_bytes(CHUNK_BYTES + 123, 0x3A);
+
+    let mut sink = CountingWriter {
+        buf: Vec::new(),
+        calls: 0,
+        max_per_write: usize::MAX,
+    };
+    let desc = seal_object(
+        &key,
+        item,
+        1,
+        ContentType::File,
+        pt.len() as u64,
+        &pt[..],
+        &mut sink,
+        &p,
+    )
+    .unwrap();
+
+    // 1 write_all for descriptor + 2 writes per record (varint length + ciphertext slice) = 5.
+    assert_eq!(sink.calls, 5);
+
+    // Wire bytes are canonical and open cleanly.
+    let mut opened = Vec::new();
+    let trusted = desc.trusted_ref(ContentType::File);
+    open_object(&trusted, &sink.buf[..], &mut opened, &chain, p.crypto()).unwrap();
+    assert_eq!(opened, pt);
+
+    // Verify standalone ChunkRecord::tls_serialize also uses slice write_all (<= 2 calls)
+    // and matches VLByteSlice byte-for-byte.
+    let rec = ChunkRecord {
+        ct: vec![0xAA; CHUNK_BYTES + 16],
+    };
+    let mut rec_sink = CountingWriter {
+        buf: Vec::new(),
+        calls: 0,
+        max_per_write: usize::MAX,
+    };
+    let written = rec.tls_serialize(&mut rec_sink).unwrap();
+    assert_eq!(written, NON_FINAL_RECORD_WIRE_LEN as usize);
+    assert_eq!(rec_sink.calls, 2);
+    assert_eq!(
+        rec_sink.buf,
+        VLByteSlice(&rec.ct).tls_serialize_detached().unwrap()
+    );
+
+    // Partial-write sink confirms write_all completes the entire record cleanly.
+    let mut partial_sink = CountingWriter {
+        buf: Vec::new(),
+        calls: 0,
+        max_per_write: 4_096,
+    };
+    rec.tls_serialize(&mut partial_sink).unwrap();
+    assert_eq!(partial_sink.buf, rec_sink.buf);
+}
+
+#[test]
+fn interrupted_reads_on_length_prefix_and_body_succeed() {
+    struct InterruptingReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        interrupt_at: Vec<usize>,
+        max_chunk: usize,
+        interrupted_count: usize,
+    }
+    impl Read for InterruptingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if let Some(idx) = self.interrupt_at.iter().position(|&p| p == self.pos) {
+                self.interrupt_at.remove(idx);
+                self.interrupted_count += 1;
+                return Err(io::Error::new(ErrorKind::Interrupted, "simulated EINTR"));
+            }
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let avail = (self.data.len() - self.pos)
+                .min(buf.len())
+                .min(self.max_chunk);
+            buf[..avail].copy_from_slice(&self.data[self.pos..self.pos + avail]);
+            self.pos += avail;
+            Ok(avail)
+        }
+    }
+    impl Seek for InterruptingReader<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            let next = match pos {
+                SeekFrom::Start(n) => n as usize,
+                SeekFrom::Current(d) => (self.pos as i64 + d) as usize,
+                SeekFrom::End(d) => (self.data.len() as i64 + d) as usize,
+            };
+            self.pos = next;
+            Ok(self.pos as u64)
+        }
+    }
+
+    let p = Provider::new().unwrap();
+    let (_, key, chain) = setup_chain(&p);
+    let item = ItemId::random(p.rand()).unwrap();
+    let pt = pattern_bytes(CHUNK_BYTES + 100, 0x4C);
+    let mut wire = Vec::new();
+    let desc = seal_object(
+        &key,
+        item,
+        1,
+        ContentType::File,
+        pt.len() as u64,
+        &pt[..],
+        &mut wire,
+        &p,
+    )
+    .unwrap();
+    let trusted = desc.trusted_ref(ContentType::File);
+    let rec0_offset = DESCRIPTOR_WIRE_LEN as usize;
+    let rec1_offset = (DESCRIPTOR_WIRE_LEN + NON_FINAL_RECORD_WIRE_LEN) as usize;
+
+    // 1. Interrupt once on the first byte of record 0's 4-byte length prefix.
+    let mut r1 = InterruptingReader {
+        data: &wire,
+        pos: 0,
+        interrupt_at: vec![rec0_offset],
+        max_chunk: usize::MAX,
+        interrupted_count: 0,
+    };
+    let mut out = Vec::new();
+    open_object(&trusted, &mut r1, &mut out, &chain, p.crypto()).unwrap();
+    assert_eq!(out, pt);
+    assert_eq!(r1.interrupted_count, 1);
+
+    // 2. Partial 1-byte reads + interruption in the middle of the 4-byte length prefix
+    //    AND on the first byte of record 1's 2-byte length prefix AND at EOF.
+    let mut r2 = InterruptingReader {
+        data: &wire,
+        pos: 0,
+        interrupt_at: vec![0, rec0_offset + 1, rec1_offset, wire.len()],
+        max_chunk: 1,
+        interrupted_count: 0,
+    };
+    out.clear();
+    open_object(&trusted, &mut r2, &mut out, &chain, p.crypto()).unwrap();
+    assert_eq!(out, pt);
+    assert_eq!(r2.interrupted_count, 4);
+
+    // 3. Random-access open_chunk_at interrupted on record 1's length prefix.
+    let mut r3 = InterruptingReader {
+        data: &wire,
+        pos: 0,
+        interrupt_at: vec![rec1_offset],
+        max_chunk: 1,
+        interrupted_count: 0,
+    };
+    let tail = open_chunk_at(&trusted, 1, &mut r3, &chain, p.crypto()).unwrap();
+    assert_eq!(tail.as_slice(), &pt[CHUNK_BYTES..]);
+    assert_eq!(r3.interrupted_count, 1);
+
+    // 4. Standalone ChunkRecord::tls_deserialize interrupted on the first and second length bytes.
+    let (_, recs) = split_wire_object(&wire);
+    let mut r4 = InterruptingReader {
+        data: &recs[0],
+        pos: 0,
+        interrupt_at: vec![0, 1],
+        max_chunk: 1,
+        interrupted_count: 0,
+    };
+    let decoded = ChunkRecord::tls_deserialize(&mut r4).unwrap();
+    assert_eq!(decoded.ct.len(), CHUNK_BYTES + 16);
+    assert_eq!(r4.interrupted_count, 2);
+}
+
+#[test]
+fn testkit_read_chunked_item_validates_descriptor_before_fetching_wraps() {
+    struct WrapCountingServer<S> {
+        inner: S,
+        wrap_list_calls: usize,
+        wrap_get_calls: usize,
+    }
+    impl<S: DeliveryServer> DeliveryServer for WrapCountingServer<S> {
+        fn post(&mut self, group: [u8; 32], msg: Vec<u8>) -> u64 {
+            self.inner.post(group, msg)
+        }
+        fn fetch(&mut self, group: [u8; 32], since: u64) -> Vec<(u64, Vec<u8>)> {
+            self.inner.fetch(group, since)
+        }
+        fn put_blob(&mut self, key: Vec<u8>, bytes: Vec<u8>) {
+            self.inner.put_blob(key, bytes)
+        }
+        fn get_blob(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+            if key.starts_with(b"wrap/") {
+                self.wrap_get_calls += 1;
+            }
+            self.inner.get_blob(key)
+        }
+        fn list_blobs(&mut self, prefix: &[u8]) -> Vec<Vec<u8>> {
+            if prefix.starts_with(b"wrap/") {
+                self.wrap_list_calls += 1;
+            }
+            self.inner.list_blobs(prefix)
+        }
+        fn send_welcome(&mut self, device: DeviceId, bytes: Vec<u8>) {
+            self.inner.send_welcome(device, bytes)
+        }
+        fn take_welcomes(&mut self, device: DeviceId) -> Vec<Vec<u8>> {
+            self.inner.take_welcomes(device)
+        }
+        fn publish_roster(&mut self, account: AccountId, r: Vec<u8>) {
+            self.inner.publish_roster(account, r)
+        }
+        fn rosters(&mut self, account: AccountId) -> Vec<Vec<u8>> {
+            self.inner.rosters(account)
+        }
+        fn rosters_for(&mut self, account: AccountId, recipient: DeviceId) -> Vec<Vec<u8>> {
+            self.inner.rosters_for(account, recipient)
+        }
+        fn publish_key_package(&mut self, device: DeviceId, kp: Vec<u8>) {
+            self.inner.publish_key_package(device, kp)
+        }
+        fn claim_key_package(&mut self, device: DeviceId) -> Option<Vec<u8>> {
+            self.inner.claim_key_package(device)
+        }
+        fn all_stored_bytes(&self) -> Vec<Vec<u8>> {
+            self.inner.all_stored_bytes()
+        }
+    }
+
+    let mut srv = WrapCountingServer {
+        inner: HonestServer::default(),
+        wrap_list_calls: 0,
+        wrap_get_calls: 0,
+    };
+    let t0 = sample(1);
+    let mut alice = TestClient::first_device(&mut srv, t0).0;
+    let mut bob = TestClient::first_device(&mut srv, t0).0;
+
+    // Alice creates a space (epoch 0, Allow history by default) and posts a chunked item at epoch 0.
+    let sp = alice.create_space(&mut srv, SpaceRule::default());
+    let pt = pattern_bytes(CHUNK_BYTES + 77, 0x5E);
+    let ref_a = alice
+        .post_chunked_item(&mut srv, sp, ContentType::File, &pt)
+        .unwrap();
+    assert_eq!(ref_a.epoch, 0);
+
+    // Bob joins at epoch 1, so Bob lacks H(0) locally and must fetch wraps to open epoch-0 items.
+    alice.add_person(&mut srv, sp, bob.device.account).unwrap();
+    bob.sync(&mut srv, sample(2)).unwrap();
+    assert!(bob.spaces[&sp].history().get(sp, 0).is_none());
+    assert!(bob.spaces[&sp].epoch() > 0);
+
+    // Corrupt the stored descriptor's object_id (keeping valid length/TLS framing).
+    let blob_key = chunked_blob_key(sp, ref_a.item);
+    let original = srv.get_blob(&blob_key).unwrap();
+    let mut bad_desc: ChunkDescriptor =
+        decode_exact(&original[..DESCRIPTOR_WIRE_LEN as usize]).unwrap();
+    bad_desc.header.object_id = ObjectId([0xEE; 32]);
+    let mut tampered = bad_desc.tls_serialize_detached().unwrap();
+    tampered.extend_from_slice(&original[DESCRIPTOR_WIRE_LEN as usize..]);
+    srv.put_blob(blob_key.clone(), tampered);
+
+    srv.wrap_list_calls = 0;
+    srv.wrap_get_calls = 0;
+    assert_eq!(
+        bob.read_chunked_item(&mut srv, &ref_a).unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+    assert_eq!(srv.wrap_list_calls, 0);
+    assert_eq!(srv.wrap_get_calls, 0);
+    assert!(bob.spaces[&sp].history().get(sp, 0).is_none());
+
+    // Restore original object: Bob fetches wraps and reads the epoch-0 item cleanly.
+    srv.put_blob(blob_key, original);
+    let opened = bob.read_chunked_item(&mut srv, &ref_a).unwrap();
+    assert_eq!(opened, pt);
+    assert!(srv.wrap_list_calls > 0);
 }
 
 fn reject_chunked_attack(attack: impl FnOnce(ItemId, ItemId) -> Attack) {

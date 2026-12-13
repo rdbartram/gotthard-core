@@ -2,7 +2,10 @@
 use crate::DeliveryServer;
 use gotthard_core::{
     account::{seal_key_package, Account, AccountEvent, PairingOffer},
-    chunked::{open_object, seal_object, TrustedItemRef},
+    chunked::{
+        open_object, seal_object, validate_descriptor, ChunkDescriptor, ItemFormat, TrustedItemRef,
+        DESCRIPTOR_WIRE_LEN,
+    },
     decode_exact,
     device::Device,
     generate_recovery_key,
@@ -599,15 +602,24 @@ impl TestClient {
         Ok(desc.trusted_ref(ct))
     }
 
-    /// Fetch `chunked/<space>/<item>`, unwrap earlier history keys if needed, and open the chunked object.
+    /// Fetch `chunked/<space>/<item>`, validate the fixed descriptor against `expected`,
+    /// unwrap earlier history keys if needed, and open the chunked object.
     pub fn read_chunked_item(
         &mut self,
         s: &mut dyn DeliveryServer,
         expected: &TrustedItemRef,
     ) -> Result<Vec<u8>, CoreError> {
+        if !matches!(expected.format, ItemFormat::Chunked { .. }) {
+            return Err(CoreError::ItemOpenFailed);
+        }
         let raw = s
             .get_blob(&chunked_blob_key(expected.space, expected.item))
             .ok_or(CoreError::ItemOpenFailed)?;
+        let desc_bytes = raw
+            .get(..DESCRIPTOR_WIRE_LEN as usize)
+            .ok_or(CoreError::ItemOpenFailed)?;
+        let desc: ChunkDescriptor = decode_exact(desc_bytes)?;
+        validate_descriptor(&desc, expected)?;
         let need_unwrap = {
             let sp = self
                 .spaces

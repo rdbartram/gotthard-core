@@ -11,7 +11,7 @@ use openmls::prelude::Ciphersuite;
 use openmls_traits::{crypto::OpenMlsCrypto, random::OpenMlsRand, OpenMlsProvider};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use tls_codec::{
-    Deserialize, Error as TlsError, Serialize, TlsDeserialize, TlsSerialize, TlsSize, TlsVarInt,
+    Deserialize, Error as TlsError, Serialize, Size, TlsDeserialize, TlsSerialize, TlsSize,
     VLByteSlice,
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -72,7 +72,7 @@ pub struct ChunkDescriptor {
 }
 
 impl ChunkDescriptor {
-    /// Construct a [`TrustedItemRef`] from this descriptor and an application content type.
+    /// Construct a chunked [`TrustedItemRef`] from this descriptor and an application content type.
     pub fn trusted_ref(&self, content_type: ContentType) -> TrustedItemRef {
         TrustedItemRef {
             space: self.header.space,
@@ -80,20 +80,41 @@ impl ChunkDescriptor {
             item: self.header.item,
             item_version: self.header.item_version,
             content_type,
-            object_id: self.header.object_id,
+            format: ItemFormat::Chunked {
+                object_id: self.header.object_id,
+            },
         }
     }
 }
 
 /// Single chunk ciphertext record (`opaque ct<V>`, spec/06).
-#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsSize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChunkRecord {
     pub ct: Vec<u8>,
+}
+
+impl Size for ChunkRecord {
+    fn tls_serialized_len(&self) -> usize {
+        VLByteSlice(&self.ct).tls_serialized_len()
+    }
+}
+
+impl Serialize for ChunkRecord {
+    fn tls_serialize<W: Write>(&self, writer: &mut W) -> Result<usize, TlsError> {
+        let len_bytes = tls_codec::vlen::write_length(writer, self.ct.len())?;
+        writer
+            .write_all(&self.ct)
+            .map_err(|e| TlsError::EncodingError(e.to_string()))?;
+        Ok(len_bytes + self.ct.len())
+    }
 }
 
 impl Deserialize for ChunkRecord {
     fn tls_deserialize<R: Read>(bytes: &mut R) -> Result<Self, TlsError> {
         let len = wire::bounded_length(bytes, MAX_FINAL_CT_LEN)?;
+        if !is_valid_record_ct_len(len) {
+            return Err(TlsError::InvalidInput);
+        }
         let mut ct = vec![0u8; len];
         bytes
             .read_exact(&mut ct)
@@ -102,7 +123,22 @@ impl Deserialize for ChunkRecord {
     }
 }
 
-/// Trusted item reference supplied by the caller independently of storage (spec/06).
+/// Expected storage format bound in a publisher-signed [`TrustedItemRef`] (spec/01, spec/06).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemFormat {
+    /// Single-shot sealed item ([`crate::item::SealedItem`]).
+    SingleShot,
+    /// Chunked sealed object ([`ChunkDescriptor`] + [`ChunkRecord`]s) pinned to `object_id`.
+    Chunked { object_id: ObjectId },
+}
+
+/// Trusted item reference supplied by the caller independently of storage (spec/01, spec/06).
+///
+/// The sealing primitives provide cryptographic domain separation (`gotthard/v1/item` vs
+/// `gotthard/v1/item-chunk` / `gotthard/v1/item-chunk-key`). Enforcement of "one object per
+/// revision" belongs to the publication layer (S1 item store), which binds `format` (and
+/// `object_id` for chunked objects) into the publisher-signed item metadata. Given a
+/// `TrustedItemRef`, readers refuse any object whose format or `object_id` differs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrustedItemRef {
     pub space: SpaceId,
@@ -110,7 +146,7 @@ pub struct TrustedItemRef {
     pub item: ItemId,
     pub item_version: u32,
     pub content_type: ContentType,
-    pub object_id: ObjectId,
+    pub format: ItemFormat,
 }
 
 #[derive(TlsSerialize, TlsSize)]
@@ -159,6 +195,10 @@ fn is_valid_final_ct_len(ct_len: usize) -> bool {
     ct_len
         .checked_sub(TAG_LEN)
         .is_some_and(is_valid_final_bucket)
+}
+
+fn is_valid_record_ct_len(ct_len: usize) -> bool {
+    ct_len == NON_FINAL_CT_LEN || is_valid_final_ct_len(ct_len)
 }
 
 fn pad_final(plaintext: &[u8]) -> Result<Zeroizing<Vec<u8>>, CoreError> {
@@ -255,7 +295,15 @@ fn derive_chunk_key(
     hkdf_bytes::<KEY_LEN>(chunk_root, &info, crypto)
 }
 
-fn validate_descriptor(desc: &ChunkDescriptor, expected: &TrustedItemRef) -> Result<(), CoreError> {
+/// Validate a [`ChunkDescriptor`] against `expected` (format, version, suite, chunk-count
+/// bounds, and bound identifiers) before history-key lookup or allocation.
+pub fn validate_descriptor(
+    desc: &ChunkDescriptor,
+    expected: &TrustedItemRef,
+) -> Result<(), CoreError> {
+    let ItemFormat::Chunked { object_id } = expected.format else {
+        return Err(CoreError::ItemOpenFailed);
+    };
     check_version(desc.header.version_tag)?;
     let suite =
         Ciphersuite::try_from(desc.header.suite).map_err(|_| CoreError::UnsupportedSuite)?;
@@ -270,7 +318,7 @@ fn validate_descriptor(desc: &ChunkDescriptor, expected: &TrustedItemRef) -> Res
         || desc.header.epoch != expected.epoch
         || desc.header.item != expected.item
         || desc.header.item_version != expected.item_version
-        || desc.header.object_id != expected.object_id
+        || desc.header.object_id != object_id
     {
         return Err(CoreError::ItemOpenFailed);
     }
@@ -305,9 +353,7 @@ fn ensure_eof(input: &mut impl Read) -> Result<bool, CoreError> {
 }
 
 fn read_bounded_record_ct(input: &mut impl Read, is_last: bool) -> Result<Vec<u8>, CoreError> {
-    let raw_len = TlsVarInt::tls_deserialize(input)
-        .map_err(|_| CoreError::ItemOpenFailed)?
-        .value();
+    let raw_len = wire::read_varint(input).map_err(|_| CoreError::ItemOpenFailed)?;
     if raw_len > MAX_WIRE_MESSAGE_BYTES as u64 {
         return Err(CoreError::LimitExceeded { what: "wire bytes" });
     }
@@ -359,6 +405,9 @@ fn prepare_read_key(
     chain: &HistoryChain,
     crypto: &impl OpenMlsCrypto,
 ) -> Result<(Zeroizing<[u8; KEY_LEN]>, Vec<u8>), CoreError> {
+    let ItemFormat::Chunked { object_id } = expected.format else {
+        return Err(CoreError::ItemOpenFailed);
+    };
     let history_key = chain
         .get(expected.space, expected.epoch)
         .ok_or(CoreError::ItemOpenFailed)?;
@@ -376,8 +425,8 @@ fn prepare_read_key(
     };
     let chunk_root = derive_chunk_root(history_key, &item_header, crypto)
         .map_err(|_| CoreError::ItemOpenFailed)?;
-    let chunk_key = derive_chunk_key(&chunk_root, expected.object_id, crypto)
-        .map_err(|_| CoreError::ItemOpenFailed)?;
+    let chunk_key =
+        derive_chunk_key(&chunk_root, object_id, crypto).map_err(|_| CoreError::ItemOpenFailed)?;
     let aad = encode(&desc.header).map_err(|_| CoreError::ItemOpenFailed)?;
     Ok((chunk_key, aad))
 }
@@ -401,6 +450,11 @@ pub fn chunk_offset(chunk_index: u32, total_chunks: u32) -> Result<u64, CoreErro
 ///
 /// Streams in bounded memory (~200 KiB). Streams of unknown length are not supported:
 /// callers must determine `total_len` first and abort publication if this call returns `Err`.
+///
+/// Key derivation is cryptographically separated from single-shot sealing (`gotthard/v1/item-chunk`
+/// and `gotthard/v1/item-chunk-key` vs `gotthard/v1/item`). The upper publication layer (S1 item
+/// store) owns ensuring at most one format and object is published per revision and binding
+/// `format = ItemFormat::Chunked { object_id }` in the publisher-signed [`TrustedItemRef`].
 #[allow(clippy::too_many_arguments)]
 pub fn seal_object(
     key: &HistoryKey,
@@ -446,7 +500,9 @@ pub fn seal_object(
     };
     let desc = ChunkDescriptor { header, prefix };
     let aad = encode(&header)?;
-    desc.tls_serialize(&mut output)
+    let desc_bytes = encode(&desc)?;
+    output
+        .write_all(&desc_bytes)
         .map_err(|_| CoreError::Codec)?;
 
     let mut read_buf = Zeroizing::new(vec![0u8; CHUNK_BYTES]);
@@ -519,9 +575,10 @@ pub fn seal_object(
 /// Open and authenticate an entire chunked object stream (`ChunkDescriptor` followed by
 /// `total_chunks` `ChunkRecord`s and exact EOF), writing verified plaintext to `output`.
 ///
-/// Validates descriptor version, suite, count bounds, and `expected` trusted reference
-/// before key lookup or allocation. Streaming consumers must wait for `Ok` before
-/// committing whole-object output.
+/// Requires `expected.format` to be [`ItemFormat::Chunked`] and validates descriptor version,
+/// suite, count bounds, and `expected` trusted reference (including `object_id`) before key
+/// lookup or allocation. Refuses single-shot references and single-shot bytes. Streaming
+/// consumers must wait for `Ok` before committing whole-object output.
 pub fn open_object(
     expected: &TrustedItemRef,
     mut input: impl Read,
@@ -529,6 +586,9 @@ pub fn open_object(
     chain: &HistoryChain,
     crypto: &impl OpenMlsCrypto,
 ) -> Result<ChunkDescriptor, CoreError> {
+    if !matches!(expected.format, ItemFormat::Chunked { .. }) {
+        return Err(CoreError::ItemOpenFailed);
+    }
     let mut desc_bytes = [0u8; DESCRIPTOR_WIRE_LEN as usize];
     read_exact_all(&mut input, &mut desc_bytes).map_err(|_| CoreError::ItemOpenFailed)?;
     let desc: ChunkDescriptor = decode_exact(&desc_bytes)?;
@@ -554,8 +614,9 @@ pub fn open_object(
 
 /// Open a single chunk record at `chunk_index` given its `descriptor` and serialized `ChunkRecord` bytes.
 ///
-/// Validates descriptor version, suite, count bounds, trusted reference, and `chunk_index`
-/// before key lookup or allocation. Rejects trailing bytes in `record_bytes`.
+/// Requires `expected.format` to be [`ItemFormat::Chunked`] and validates descriptor version,
+/// suite, count bounds, trusted reference (including `object_id`), and `chunk_index` before
+/// key lookup or allocation. Rejects trailing bytes in `record_bytes`.
 pub fn open_chunk(
     descriptor: &ChunkDescriptor,
     expected: &TrustedItemRef,
@@ -581,6 +642,9 @@ pub fn open_chunk(
 }
 
 /// Open a single chunk at `chunk_index` by seeking directly inside a concatenated object stream.
+///
+/// Requires `expected.format` to be [`ItemFormat::Chunked`] and validates the descriptor and
+/// `chunk_index` before seeking or looking up history keys.
 pub fn open_chunk_at(
     expected: &TrustedItemRef,
     chunk_index: u32,
@@ -588,6 +652,9 @@ pub fn open_chunk_at(
     chain: &HistoryChain,
     crypto: &impl OpenMlsCrypto,
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    if !matches!(expected.format, ItemFormat::Chunked { .. }) {
+        return Err(CoreError::ItemOpenFailed);
+    }
     input
         .seek(SeekFrom::Start(0))
         .map_err(|_| CoreError::ItemOpenFailed)?;
@@ -641,6 +708,19 @@ mod tests {
     }
 
     #[test]
+    fn nonce_layout_vectors_for_both_last_flags() {
+        let prefix = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
+        assert_eq!(
+            make_nonce(&prefix, 0x0809_0a0b, false),
+            [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x00]
+        );
+        assert_eq!(
+            make_nonce(&prefix, 0x0809_0a0b, true),
+            [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x01]
+        );
+    }
+
+    #[test]
     fn chunk_keys_differ_from_single_shot_item_key() {
         let p = Provider::new().unwrap();
         let space = SpaceId([0x10; 32]);
@@ -663,10 +743,41 @@ mod tests {
         let chunk_key_a = derive_chunk_key(&chunk_root, obj_a, p.crypto()).unwrap();
         let chunk_key_b = derive_chunk_key(&chunk_root, obj_b, p.crypto()).unwrap();
 
-        assert_ne!(single_key.as_slice(), chunk_root.as_slice());
-        assert_ne!(single_key.as_slice(), chunk_key_a.as_slice());
-        assert_ne!(chunk_root.as_slice(), chunk_key_a.as_slice());
-        assert_ne!(chunk_key_a.as_slice(), chunk_key_b.as_slice());
+        // Compare like with like (same 16-byte length, identical ItemHeader fields):
+        // HKDF-Expand is prefix-consistent, so if chunk_root reused gotthard/v1/item,
+        // its first 16 bytes would equal single_key.
+        assert_eq!(single_key.len(), KEY_LEN);
+        assert_ne!(&single_key[..], &chunk_root[..KEY_LEN]);
+        assert_ne!(&single_key[..], &chunk_key_a[..]);
+        assert_ne!(&chunk_root[..KEY_LEN], &chunk_key_a[..]);
+        assert_ne!(&chunk_key_a[..], &chunk_key_b[..]);
+
+        // Independent RFC 5869 HKDF-Expand-SHA256 KAT vectors for all three labels
+        // (computed directly from spec/01 ItemKeyInfo and spec/06 ChunkRootInfo / ChunkKeyInfo).
+        let expected_single_key: [u8; 16] = [
+            0xb6, 0x3b, 0x82, 0xdd, 0xc6, 0x52, 0x52, 0xb7, 0xec, 0x83, 0xc6, 0x98, 0xf3, 0x20,
+            0x32, 0x12,
+        ];
+        let expected_chunk_root: [u8; 32] = [
+            0xae, 0x0c, 0x7f, 0x2a, 0x71, 0x49, 0xac, 0xa0, 0xd8, 0x8c, 0x23, 0x46, 0x97, 0x50,
+            0x99, 0x6c, 0x15, 0x3f, 0xb5, 0x7d, 0x62, 0xe1, 0x83, 0x47, 0x51, 0x71, 0x7f, 0x38,
+            0x8c, 0x2f, 0xaa, 0x62,
+        ];
+        let expected_chunk_key_a: [u8; 16] = [
+            0x51, 0xc0, 0x9d, 0x85, 0x43, 0x1f, 0xbe, 0x91, 0x99, 0x2a, 0x80, 0x50, 0xc1, 0xfd,
+            0x79, 0x11,
+        ];
+        assert_eq!(*single_key, expected_single_key);
+        assert_eq!(*chunk_root, expected_chunk_root);
+        assert_eq!(*chunk_key_a, expected_chunk_key_a);
+
+        // Identical object_id across distinct revisions produces distinct roots and chunk keys.
+        let mut header_v2 = header;
+        header_v2.item_version = 2;
+        let chunk_root_v2 = derive_chunk_root(&h_epoch, &header_v2, p.crypto()).unwrap();
+        let chunk_key_v2 = derive_chunk_key(&chunk_root_v2, obj_a, p.crypto()).unwrap();
+        assert_ne!(&chunk_root[..], &chunk_root_v2[..]);
+        assert_ne!(&chunk_key_a[..], &chunk_key_v2[..]);
 
         // Check ChunkKeyInfo TLS layout: 1-byte varint + 26-byte label + 2-byte version + 32-byte object_id = 61.
         let ck_info = encode(&ChunkKeyInfo {

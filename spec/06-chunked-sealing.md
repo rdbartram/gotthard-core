@@ -16,7 +16,7 @@ Derive a dedicated `chunk_root` from the space's epoch history key `H(epoch)` (s
 
 ### Single-shot vs chunked exclusivity
 
-An item revision `(space, epoch, item, item_version, content_type)` is sealed either as a single-shot item ([spec/01](01-history-keys.md)) or as a chunked object (this specification), never both. Because `chunk_root` uses `"gotthard/v1/item-chunk"` and single-shot sealing uses `"gotthard/v1/item"`, the single-shot key is never used as an HKDF PRK. A chunked reader refuses a single-shot revision presented as chunked, and a single-shot reader refuses a chunked revision presented as single-shot.
+An item revision `(space, epoch, item, item_version, content_type)` is sealed either as a single-shot item ([spec/01](01-history-keys.md)) or as a chunked object (this specification), never both. The sealing primitives cannot stop a publisher from sealing a revision twice; enforcement belongs at revision assignment and publication (the S1 item store), which owns the "one object per revision" invariant. The trusted item reference (the publisher-signed item metadata) carries `format ∈ {single_shot, chunked}` and, for `chunked`, the `object_id`, so one reference names exactly one object per revision. The primitives guarantee cryptographic domain separation: `chunk_root` uses `"gotthard/v1/item-chunk"` and `chunk_key` uses `"gotthard/v1/item-chunk-key"` rather than single-shot `"gotthard/v1/item"`, so the single-shot key is never reused as an HKDF PRK. Given a trusted item reference, readers refuse any object whose format or `object_id` differs—a chunked reader refuses a single-shot reference or single-shot bytes, and a single-shot reader refuses a chunked reference or chunked bytes.
 
 ### Seal an immutable object
 
@@ -40,7 +40,7 @@ aad        = tls(ChunkHeader)
 ct_i       = AEAD-Seal(chunk_key, nonce_i, payload_i, aad)
 ```
 
-Here `Nh = 32` and `Nk = 16`. Including `total_chunks` in `ChunkHeader` (the AAD) authenticates the object's length during random-access reads of non-final chunks, which never observe the final chunk's `last = 1` flag. The 12-byte suite nonce leaves seven bytes after the four-byte index and one-byte final flag. The prefix is public and sampled once per object. Indices give distinct nonces within an object. Fresh object IDs separate keys across encryptions, including concurrent writers. The 56-bit prefix alone is insufficient as a long-lived key's object identifier.
+Here `Nh = 32` and `Nk = 16`. Including `total_chunks` in `ChunkHeader` (the AAD) authenticates the number of chunks during random-access reads of non-final chunks, which never observe the final chunk's `last = 1` flag. Determining the exact plaintext length requires authenticating and unpadding the final chunk. The 12-byte suite nonce leaves seven bytes after the four-byte index and one-byte final flag. The prefix is public and sampled once per object. Indices give distinct nonces within an object. Fresh object IDs separate keys across encryptions, including concurrent writers. The 56-bit prefix alone is insufficient as a long-lived key's object identifier.
 
 ### Final-chunk padding
 
@@ -78,7 +78,7 @@ The index comes from the requested position and the final flag from the count. N
 
 ### Read one chunk or the whole object
 
-Start from a trusted item reference specifying the expected space, epoch, item, revision, content type and object ID. Check the descriptor against that reference, the supported version and suite, and the count bounds before key lookup or allocation. Derive `chunk_root` from `H(epoch)` with the expected content type, and `chunk_key` from `chunk_root` and `object_id`. The prefix and count can come from untrusted storage. Successful AEAD verification binds them through the nonce and AAD respectively. A chunked reader refuses a single-shot revision presented as chunked, and a single-shot reader refuses a chunked revision presented as single-shot.
+Start from a trusted item reference specifying the expected space, epoch, item, revision, content type, `format ∈ {single_shot, chunked}`, and (for `chunked`) `object_id`. Require `format = chunked`, and check the descriptor against that reference, the supported version and suite, and the count bounds before key lookup or allocation. Derive `chunk_root` from `H(epoch)` with the expected content type, and `chunk_key` from `chunk_root` and `object_id`. The prefix and count can come from untrusted storage. Successful AEAD verification binds them through the nonce and AAD respectively. Given a trusted item reference, a chunked reader refuses a single-shot reference or single-shot bytes, and a single-shot reader refuses a chunked reference or chunked bytes.
 
 For random access, require `0 ≤ i < total_chunks`, fetch record `i` and reconstruct its nonce and AAD. Validate the size, tag and (for the final record) padding before releasing that chunk. In a concatenated stream, each preceding non-final record occupies 65,556 bytes including its four-byte vector length. Compute offsets with checked wide arithmetic. One successful read authenticates only that position.
 
@@ -99,7 +99,7 @@ For a complete read, pin the same descriptor throughout. Consume and verify indi
 
 - **Q6.1.** Which upper-layer authenticated item reference will carry the expected object ID and revision, and how will a new reader establish its latest value?
 - **Q6.2.** How will the G0 item author signature cover the chunked object while supporting random access? Until specified and reviewed, this construction authenticates key possession only.
-- **Q6.3.** D-024 specifies a v1 label. How will its adoption satisfy the overview’s post-G0 version rule? Resolve this before implementing the format.
+- **Q6.3.** D-024 specifies a v1 label. How will its adoption satisfy the overview’s post-G0 version rule? **Decided (controller under D-023, 2026-12-13):** stays v1 pre-G0; registry frozen at G0; any later change bumps the version.
 
 ## Model
 
