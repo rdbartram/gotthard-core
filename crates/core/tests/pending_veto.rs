@@ -1,5 +1,5 @@
 use gotthard_core::{
-    account::Account,
+    account::{Account, AccountEvent},
     device::Device,
     recovery::{
         complete_recovery, observe_recovery, open_recovery_seal, start_recovery, RecoverySeal,
@@ -56,7 +56,12 @@ fn concurrent_recovery_denies_converge() {
     server.publish_roster(account, proposal.tls_serialize_detached().unwrap());
 
     for peer in [&mut a, &mut b, &mut c] {
-        peer.sync(&mut server, sample(t1)).unwrap();
+        let staged = peer.sync(&mut server, sample(t1)).unwrap();
+        assert!(staged.iter().any(|e| e == "PendingRecovery"));
+        assert!(peer.last_security_events.iter().any(|e| matches!(
+            e,
+            SecurityEvent::RecoveryPending { account: id, .. } if *id == account
+        )));
         assert_eq!(
             peer.account.roster().pending().map(|(r, _)| r),
             Some(&proposal)
@@ -76,8 +81,12 @@ fn concurrent_recovery_denies_converge() {
     assert_eq!(server.list_blobs(b"pending-veto/").len(), 2);
 
     // Every device syncs both vetoes: idempotent set, no RosterFork, tip unchanged.
-    c.sync_pending_vetoes(&mut server, sample(t1 + 20), &mut sink)
-        .unwrap();
+    // C did not call deny_pending locally, so its first sync reports PendingVetoed for the
+    // published recovery proposal while cancelling its pending state and emitting RecoveryCancelled.
+    assert_eq!(
+        c.sync_with_events(&mut server, sample(t1 + 20), &mut sink),
+        Err(CoreError::PendingVetoed)
+    );
     for peer in [&mut a, &mut b, &mut c] {
         peer.sync(&mut server, sample(t1 + 20)).unwrap();
     }
@@ -1218,7 +1227,7 @@ fn sync_polls_vetoes_and_skips_junk_blobs() {
         .unwrap();
     c.account
         .roster()
-        .apply(proposal, sample(t1), c.p.crypto())
+        .apply(proposal.clone(), sample(t1), c.p.crypto())
         .unwrap();
 
     // Inject junk/garbled, cross-account (N2), wrong-parent (N2), and bad-sig blobs
@@ -1271,6 +1280,21 @@ fn sync_polls_vetoes_and_skips_junk_blobs() {
         cross_acct_veto.tls_serialize_detached().unwrap(),
     );
 
+    // Same-account wrong-parent veto at the same version (Codex N2).
+    let mut wrong_parent_roster = proposal.roster.clone();
+    wrong_parent_roster.prev[0] ^= 0xFF;
+    let wrong_parent_prop = wrong_parent_roster
+        .sign(a.device.signer(), SignerKind::Device)
+        .unwrap();
+    let wrong_parent_veto = PendingVetoMessage {
+        veto: PendingVeto::sign(wrong_parent_prop.hash(a.p.crypto()).unwrap(), &a.device).unwrap(),
+        proposal: wrong_parent_prop,
+    };
+    server.put_blob(
+        format!("pending-veto/{acct_hex}/0002_wrong_parent").into_bytes(),
+        wrong_parent_veto.tls_serialize_detached().unwrap(),
+    );
+
     let mut real_veto = a
         .deny_pending(
             &mut server,
@@ -1281,7 +1305,7 @@ fn sync_polls_vetoes_and_skips_junk_blobs() {
         .unwrap();
     real_veto.veto.sig[0] ^= 1;
     server.put_blob(
-        format!("pending-veto/{acct_hex}/0002_bad_sig").into_bytes(),
+        format!("pending-veto/{acct_hex}/0003_bad_sig").into_bytes(),
         real_veto.tls_serialize_detached().unwrap(),
     );
 
@@ -1450,7 +1474,10 @@ fn r1_outcomes_through_plain_apply_and_testkit_sync() {
             veto.tls_serialize_detached().unwrap(),
         );
         server.publish_roster(account, proposal.tls_serialize_detached().unwrap());
-        c.sync(&mut server, sample(t_after_cool + 1)).unwrap();
+        assert_eq!(
+            c.sync(&mut server, sample(t_after_cool + 1)),
+            Err(CoreError::PendingVetoed)
+        );
         assert!(c.account.roster().pending().is_none());
         assert_eq!(
             c.account
@@ -1624,8 +1651,13 @@ fn sync_broadcasts_auto_expiry_veto_and_keeps_retry_state() {
         assert_eq!(b.account.roster().pending_vetoes().count(), 1);
         assert_eq!(server.list_blobs(b"pending-veto/").len(), 1);
 
-        // Peer C syncs and receives B's auto-broadcast veto, staying on the parent roster.
-        c.sync(&mut server, sample(t_exp + 2)).unwrap();
+        // Peer C syncs and receives B's auto-broadcast veto, reporting PendingVetoed for the
+        // published expiry while staying on the parent roster and not blocking later syncs.
+        assert_eq!(
+            c.sync(&mut server, sample(t_exp + 2)),
+            Err(CoreError::PendingVetoed)
+        );
+        assert!(c.sync(&mut server, sample(t_exp + 3)).unwrap().is_empty());
         assert!(c.account.roster().pending().is_none());
         assert_eq!(c.account.roster().pending_vetoes().count(), 1);
     }
@@ -1864,4 +1896,385 @@ fn semantic_noop_refused_before_same_signer_fork() {
         view.apply_with_events(genuine_by_b, sample(t1 + 7), b.p.crypto(), &mut sink),
         Ok(RosterChange::RecoveryCancelled)
     );
+}
+
+fn acct_hex(account: gotthard_core::AccountId) -> String {
+    let mut out = String::new();
+    for byte in &account.0 {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Helper: post an MLS Remove commit for `target` without publishing a new roster
+/// (used when a matured expiry already removed `target` from the effective roster, spec/02:133).
+fn post_mls_remove_only(server: &mut HonestServer, remover: &mut TestClient, target: &TestClient) {
+    let mut sender = MlsGroup::load(
+        remover.p.storage(),
+        &GroupId::from_slice(&remover.account.id().0),
+    )
+    .unwrap()
+    .unwrap();
+    let removed = sender
+        .members()
+        .find(|m| m.signature_key == target.device.public_key())
+        .unwrap()
+        .index;
+    let (commit, _, _) = sender
+        .remove_members(&remover.p, remover.device.signer(), &[removed])
+        .unwrap();
+    server.post(
+        remover.account.id().0,
+        commit.tls_serialize_detached().unwrap(),
+    );
+}
+
+#[test]
+fn s1_multi_commit_catchup_surfaces_vetoed_middle_removal() {
+    let (mut server, mut a, mut b, mut c, _code) = three_devices();
+    let account = a.device.account;
+    let t_v3 = T + 100;
+    let t_v4 = t_v3 + NEW_DEVICE_COOL_OFF_SECS + 100;
+
+    // C stays offline at v2 while three commits happen:
+    //   v3: A adds D (at t_v3)
+    //   v4: A revokes B (ordinary removal after cool-off, at t_v4) AND B broadcasts a veto for v4
+    //   v5: D adds E (at t_v4 + 3)
+    let mut d = a.add_own_device(&mut server, sample(t_v3));
+    b.sync(&mut server, sample(t_v3)).unwrap();
+
+    let signed_remove_b = publish_ordinary_removal(&mut server, &mut a, &b, t_v4);
+    assert_eq!(signed_remove_b.roster.version, 4);
+    let b_veto = PendingVetoMessage {
+        veto: PendingVeto::sign(signed_remove_b.hash(a.p.crypto()).unwrap(), &b.device).unwrap(),
+        proposal: signed_remove_b.clone(),
+    };
+    server.put_blob(
+        format!("pending-veto/{}/b_v4_veto", acct_hex(account)).into_bytes(),
+        b_veto.tls_serialize_detached().unwrap(),
+    );
+
+    // D catches up on v4 (installing the removal despite B's veto), then adds E at v5.
+    let d_events = d.sync(&mut server, sample(t_v4 + 2)).unwrap();
+    assert!(d_events.iter().any(|e| e == "AppliedDespiteVeto"));
+    let e = d.add_own_device(&mut server, sample(t_v4 + 3));
+
+    // Now C catches up from v2 -> v5 in a SINGLE sync call, with B's v4 veto present from the start.
+    // Sync MUST reconsider the deferred v4 veto once v3 is installed and surface AppliedDespiteVeto
+    // (and ForkDetected), never installing silently!
+    let mut sink = VecSink::default();
+    let events = c
+        .sync_with_events(&mut server, sample(t_v4 + 4), &mut sink)
+        .unwrap();
+    assert!(
+        events.iter().any(|ev| ev == "AppliedDespiteVeto"),
+        "multi-commit catch-up must surface AppliedDespiteVeto; got {events:?}"
+    );
+    assert!(events.iter().any(|ev| ev == "DeviceRemoved"));
+    assert_eq!(events.iter().filter(|ev| *ev == "DeviceAdded").count(), 2);
+    assert!(sink.0.contains(&SecurityEvent::ForkDetected {
+        account,
+        version: 4,
+    }));
+    assert!(!c
+        .account
+        .roster()
+        .contains_key(b.device.public_key(), sample(t_v4 + 4)));
+    assert!(c
+        .account
+        .roster()
+        .contains_key(e.device.public_key(), sample(t_v4 + 4)));
+    assert!(c.account.members_match_roster(sample(t_v4 + 4)));
+}
+
+#[test]
+fn s2_historical_veto_and_overflow_veto_do_not_block_later_work() {
+    let t = T + NEW_DEVICE_COOL_OFF_SECS + 100;
+
+    // Part A: one retained historical late veto must report its conflict once AND allow both
+    // concurrent and subsequent unrelated ordinary revocations to proceed cleanly.
+    {
+        let (mut server, mut a, mut b, mut c, _code) = three_devices();
+        let account = a.device.account;
+        let mut d = a.add_own_device(&mut server, sample(T));
+        b.sync(&mut server, sample(T)).unwrap();
+        c.sync(&mut server, sample(T)).unwrap();
+        let e = a.add_own_device(&mut server, sample(T));
+        b.sync(&mut server, sample(T)).unwrap();
+        c.sync(&mut server, sample(T)).unwrap();
+        d.sync(&mut server, sample(T)).unwrap();
+
+        // v5: A revokes B; C and D install v5 normally.
+        let remove_b = publish_ordinary_removal(&mut server, &mut a, &b, t);
+        c.sync(&mut server, sample(t)).unwrap();
+        d.sync(&mut server, sample(t)).unwrap();
+        assert!(!c
+            .account
+            .roster()
+            .contains_key(b.device.public_key(), sample(t)));
+
+        // B posts a late veto for v5 (retained permanently on server).
+        // Meanwhile D revokes E (v6, an unrelated ordinary revocation!).
+        let late_v5_veto = PendingVetoMessage {
+            veto: PendingVeto::sign(remove_b.hash(a.p.crypto()).unwrap(), &b.device).unwrap(),
+            proposal: remove_b,
+        };
+        server.put_blob(
+            format!("pending-veto/{}/late_v5_veto", acct_hex(account)).into_bytes(),
+            late_v5_veto.tls_serialize_detached().unwrap(),
+        );
+        let _remove_e = publish_ordinary_removal(&mut server, &mut d, &e, t + 1);
+
+        // Sync 1 on C: preserves Err(RosterFork) for the first conflict WHILE STILL processing
+        // the queued unrelated ordinary revocation of E!
+        assert_eq!(
+            c.sync(&mut server, sample(t + 2)),
+            Err(CoreError::RosterFork)
+        );
+        assert!(!c
+            .account
+            .roster()
+            .contains_key(e.device.public_key(), sample(t + 2)));
+        assert!(c.account.members_match_roster(sample(t + 2)));
+
+        // Sync 2 on C: B's historical v5 veto is STILL on the server, and C adds a new device F
+        // (and another device G) -> later syncs proceed with Ok(...) and are NEVER wedged!
+        let f = c.add_own_device(&mut server, sample(t + 3));
+        assert!(c
+            .account
+            .roster()
+            .contains_key(f.device.public_key(), sample(t + 3)));
+        assert!(c.sync(&mut server, sample(t + 4)).unwrap().is_empty());
+    }
+
+    // Part B: a persistent overflow veto on a full parent guard set preserves LimitExceeded for
+    // the caller while STILL letting an ordinary successor clear the full set (spec/02:150).
+    {
+        let (mut server, mut a, _b, mut c, _code) = three_devices();
+        let account = a.device.account;
+        let parent = a.account.roster().history().last().unwrap().clone();
+        let parent_hash = parent.hash(a.p.crypto()).unwrap();
+
+        let make_veto = |i: u64| {
+            let mut r = parent.roster.clone();
+            r.version += 1;
+            r.prev = parent_hash;
+            r.recovery_seal_key[0] ^= 1;
+            r.devices[0].added_at = i;
+            let proposal = r.sign(a.device.signer(), SignerKind::Device).unwrap();
+            let hash = proposal.hash(a.p.crypto()).unwrap();
+            let veto = PendingVeto::sign(hash, &a.device).unwrap();
+            PendingVetoMessage { proposal, veto }
+        };
+
+        let mut sink = VecSink::default();
+        for i in 0..MAX_PENDING_VETOES as u64 {
+            let msg = make_veto(i + 1);
+            c.account
+                .roster()
+                .apply_pending_veto(&msg, sample(t), c.p.crypto(), &mut sink)
+                .unwrap();
+        }
+        assert_eq!(
+            c.account.roster().pending_vetoes().count(),
+            MAX_PENDING_VETOES
+        );
+
+        // Persistent overflow veto on server at parent + 1.
+        let overflow = make_veto(MAX_PENDING_VETOES as u64 + 10);
+        server.put_blob(
+            format!("pending-veto/{}/overflow", acct_hex(account)).into_bytes(),
+            overflow.tls_serialize_detached().unwrap(),
+        );
+
+        // A publishes an ordinary successor (adding device D) at parent + 1.
+        let d = a.add_own_device(&mut server, sample(t + 1));
+
+        // C syncs: preserves Err(LimitExceeded) for the overflow while STILL installing D and
+        // clearing the full guard set!
+        assert!(matches!(
+            c.sync(&mut server, sample(t + 2)),
+            Err(CoreError::LimitExceeded {
+                what: "pending vetoes"
+            })
+        ));
+        assert!(c
+            .account
+            .roster()
+            .contains_key(d.device.public_key(), sample(t + 2)));
+        assert_eq!(c.account.roster().pending_vetoes().count(), 0);
+
+        // Subsequent work proceeds cleanly with Ok(...) because the superseded overflow blob is ignored.
+        let e = a.add_own_device(&mut server, sample(t + 3));
+        let events = c.sync(&mut server, sample(t + 4)).unwrap();
+        assert!(events.iter().any(|ev| ev == "DeviceAdded"));
+        assert!(c
+            .account
+            .roster()
+            .contains_key(e.device.public_key(), sample(t + 4)));
+    }
+}
+
+#[test]
+fn s3_standalone_scan_emits_pending_notification_and_surfaces_competing_delayed_child() {
+    let (mut server, mut a, _b, mut c, code) = three_devices();
+    let account = a.device.account;
+    let chain: Vec<_> = a.account.roster().history().cloned().collect();
+    let t1 = T + 500;
+
+    let p1_prov = Provider::new().unwrap();
+    let dev1 = Device::generate(&p1_prov, account).unwrap();
+    let (p1, _) = start_recovery(&p1_prov, &code, &chain, &dev1, sample(t1)).unwrap();
+
+    // Publish P1 (no commit) plus a malformed roster blob (must be skipped cleanly).
+    server.publish_roster(account, vec![0xFF, 0x00, 0x11]);
+    server.publish_roster(account, p1.tls_serialize_detached().unwrap());
+
+    let mut sink = VecSink::default();
+    let events = c
+        .sync_with_events(&mut server, sample(t1), &mut sink)
+        .unwrap();
+    assert!(events.iter().any(|e| e == "PendingRecovery"));
+    assert!(
+        sink.0.iter().any(|e| matches!(
+            e,
+            SecurityEvent::RecoveryPending { account: id, .. } if *id == account
+        )),
+        "standalone scan must emit RecoveryPending notification (spec/02:97); got {:?}",
+        sink.0
+    );
+    assert_eq!(c.account.roster().pending().map(|(r, _)| r), Some(&p1));
+
+    // Now publish a second competing delayed recovery P2 at the same version!
+    let p2_prov = Provider::new().unwrap();
+    let dev2 = Device::generate(&p2_prov, account).unwrap();
+    let (p2, _) = start_recovery(&p2_prov, &code, &chain, &dev2, sample(t1 + 5)).unwrap();
+    server.publish_roster(account, p2.tls_serialize_detached().unwrap());
+
+    // Standalone scan MUST surface Err(RosterFork) and emit ForkDetected while keeping P1 pending.
+    assert_eq!(
+        c.sync_with_events(&mut server, sample(t1 + 10), &mut sink),
+        Err(CoreError::RosterFork)
+    );
+    assert!(
+        sink.0.contains(&SecurityEvent::ForkDetected {
+            account,
+            version: p2.roster.version,
+        }),
+        "competing delayed child must emit ForkDetected; got {:?}",
+        sink.0
+    );
+    assert_eq!(c.account.roster().pending().map(|(r, _)| r), Some(&p1));
+}
+
+#[test]
+fn s4_sync_staged_expiry_promotes_and_processes_mls_remove() {
+    let (mut server, mut a, b, mut c, _code) = three_devices();
+    let account = a.device.account;
+    let t_exp = T + DEVICE_EXPIRY_SECS + 100;
+
+    // 1. A proposes expiry of silent device B and publishes it (no MLS Remove yet, spec/02:133).
+    let expiry = a
+        .account
+        .propose_expiry(&a.p, b.device.id, sample(t_exp), &mut VecSink::default())
+        .unwrap();
+    server.publish_roster(account, expiry.tls_serialize_detached().unwrap());
+
+    // 2. Peer C stages the expiry through sync (emitting DeviceExpiryProposed & DeviceChangePending).
+    let mut c_sink = VecSink::default();
+    let staged = c
+        .sync_with_events(&mut server, sample(t_exp), &mut c_sink)
+        .unwrap();
+    assert!(staged.iter().any(|e| e == "PendingRecovery"));
+    assert!(c_sink
+        .0
+        .iter()
+        .any(|e| matches!(e, SecurityEvent::DeviceExpiryProposed { device, .. } if *device == b.device.id)));
+    assert_eq!(c.account.roster().pending().map(|(r, _)| r), Some(&expiry));
+
+    // 3. 72 h elapse: expiry matures and promotes on A; A posts the MLS Remove commit for B
+    //    WITHOUT publishing a new roster beyond the already-effective expiry.
+    let t_mature = t_exp + RECOVERY_DELAY_SECS;
+    assert_eq!(
+        a.account.roster().effective(sample(t_mature)),
+        &expiry.roster
+    );
+    post_mls_remove_only(&mut server, &mut a, &b);
+
+    // 4. C syncs at maturity: expiry promotes, C processes the matching MLS Remove commit
+    //    (NOT RosterChainMissing!), and roster + MLS membership are back in exact step!
+    let events = c
+        .sync_with_events(&mut server, sample(t_mature), &mut c_sink)
+        .unwrap();
+    assert_eq!(events, vec!["DeviceRemoved"]);
+    assert_eq!(
+        c.account.roster().effective(sample(t_mature)),
+        &expiry.roster
+    );
+    assert!(!c
+        .account
+        .roster()
+        .contains_key(b.device.public_key(), sample(t_mature)));
+    assert!(c.account.members_match_roster(sample(t_mature)));
+
+    // 5. Subsequent ordinary operation (C adding device D) succeeds because MLS and roster match.
+    let d = c.add_own_device(&mut server, sample(t_mature + 10));
+    assert!(c
+        .account
+        .roster()
+        .contains_key(d.device.public_key(), sample(t_mature + 10)));
+    assert!(c.account.members_match_roster(sample(t_mature + 10)));
+}
+
+#[test]
+fn r1_account_process_surfaces_applied_despite_veto_without_testkit() {
+    let (mut server, mut a, b, mut c, _code) = three_devices();
+    let t = T + NEW_DEVICE_COOL_OFF_SECS + 100;
+
+    // Prepare an ordinary removal of B + its raw MLS Remove commit bytes, and a veto from B.
+    let signed_remove = publish_ordinary_removal(&mut server, &mut a, &b, t);
+    let commits = server.fetch(a.account.id().0, 2);
+    assert_eq!(commits.len(), 1);
+    let remove_commit_bytes = commits[0].1.clone();
+    let b_veto = PendingVetoMessage {
+        veto: PendingVeto::sign(signed_remove.hash(a.p.crypto()).unwrap(), &b.device).unwrap(),
+        proposal: signed_remove.clone(),
+    };
+
+    // Exercise raw `Account` + `RosterView` DIRECTLY (zero TestClient::sync / wrapper, NoopSink!).
+    let c_provider = &c.p;
+    let c_account: &mut Account = &mut c.account;
+
+    c_account
+        .roster()
+        .apply_pending_veto(
+            &b_veto,
+            sample(t),
+            c_provider.crypto(),
+            &mut VecSink::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        c_account
+            .roster()
+            .apply(signed_remove.clone(), sample(t + 1), c_provider.crypto()),
+        Ok(RosterChange::AppliedDespiteVeto)
+    );
+
+    // Direct `Account::process` (with NoopSink) surfaces BOTH DeviceRemoved AND AppliedDespiteVeto!
+    let acct_events = c_account
+        .process(c_provider, &remove_commit_bytes, sample(t + 1))
+        .unwrap();
+    assert!(
+        acct_events.contains(&AccountEvent::AppliedDespiteVeto(
+            signed_remove.roster.version
+        )),
+        "direct Account::process must surface AppliedDespiteVeto; got {acct_events:?}"
+    );
+    assert!(acct_events.contains(&AccountEvent::DeviceRemoved(b.device.id)));
+    assert!(!c_account
+        .roster()
+        .contains_key(b.device.public_key(), sample(t + 1)));
+    assert!(c_account.members_match_roster(sample(t + 1)));
 }

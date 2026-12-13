@@ -60,6 +60,10 @@ pub enum AccountEvent {
     /// [`crate::roster::RosterView::pending_vetoes`] until delivered, even with security events
     /// disabled. A peer that misses it can install the delayed proposal and fork the roster.
     BroadcastPendingVeto(Box<crate::roster::PendingVetoMessage>),
+    /// The matching roster version was installed via [`RosterChange::AppliedDespiteVeto`]
+    /// before this MLS commit was merged. Ordinary revocations are never blocked, but the
+    /// caller MUST surface this conflict for investigation even when security events are disabled.
+    AppliedDespiteVeto(u64),
     DeviceAdded(DeviceId),
     DeviceRemoved(DeviceId),
     Other,
@@ -881,8 +885,21 @@ impl Account {
         })
     }
 
+    /// True iff the MLS account group's current members match the effective roster at `now`.
+    /// Returns `false` when a delayed roster change (such as a matured expiry) has promoted
+    /// ahead of its corresponding MLS Remove commit.
+    pub fn members_match_roster(&mut self, now: TimeSample) -> bool {
+        let effective = self.roster.effective(now);
+        check_members(self.group.members(), effective).is_ok()
+    }
+
     /// Apply the signed roster update first. Only merge a private commit if
     /// its resulting leaf identities and keys match that effective roster.
+    ///
+    /// When the preceding [`RosterView::apply`] installed the current roster version
+    /// with [`RosterChange::AppliedDespiteVeto`], merging the matching MLS commit emits
+    /// [`AccountEvent::AppliedDespiteVeto`] directly in the returned event list (even
+    /// with notifications disabled).
     pub fn process(
         &mut self,
         p: &impl OpenMlsProvider,
@@ -892,6 +909,7 @@ impl Account {
         self.process_with_events(p, msg, now, &mut NoopSink)
     }
 
+    /// [`Self::process`], forwarding roster transitions and activity-triggered veto events to `sink`.
     pub fn process_with_events(
         &mut self,
         p: &impl OpenMlsProvider,
@@ -922,7 +940,7 @@ impl Account {
         let Sender::Member(sender) = *processed.sender() else {
             return Err(deny(AdmissionReason::ExternalJoinNotAllowed));
         };
-        let roster = self.roster.effective(now);
+        let roster = self.roster.effective_with_events(now, p.crypto(), sink);
         let member = self.group.member_at(sender).ok_or(CoreError::NotInRoster)?;
         let id = entry_for(&member.credential, &member.signature_key, roster)?;
         let current = processed.epoch() == self.group.epoch();
@@ -989,6 +1007,9 @@ impl Account {
         self.freshness.progress(now);
         if let Some(key) = next_key {
             self.history.insert(key);
+        }
+        if let Some(version) = self.roster.take_applied_despite_veto() {
+            event.push(AccountEvent::AppliedDespiteVeto(version));
         }
         if let Some(veto) = self.roster.received(
             self.id,

@@ -370,7 +370,15 @@ pub enum RosterChange {
     /// An ordinary (non-delayed) successor was installed despite an authenticated
     /// veto already retained for it. Ordinary revocations are never blocked, but the
     /// caller MUST surface the conflict to the user to investigate (and
-    /// [`RosterView::apply_with_events`] emits [`SecurityEvent::ForkDetected`]).
+    /// [`RosterView::apply_with_events`] emits [`SecurityEvent::ForkDetected`], while
+    /// [`crate::account::Account::process`] surfaces [`crate::account::AccountEvent::AppliedDespiteVeto`]
+    /// when merging the matching MLS commit).
+    ///
+    /// Note: if a delayed proposal was pending before this call, installing this ordinary
+    /// successor also superseded that pending proposal (without returning
+    /// [`Self::RecoveryCancelled`]). Callers that need to know whether a pending proposal
+    /// was cancelled can compare [`RosterView::pending`] before and after or observe the
+    /// cancellation event via [`RosterView::apply_with_events`].
     AppliedDespiteVeto,
     /// Earliest wall time only. Call `effective` to check both clocks.
     PendingRecovery {
@@ -397,6 +405,10 @@ struct Pending {
 #[derive(Clone, Default)]
 struct PendingVetoState {
     denied: BTreeMap<[u8; 32], PendingVetoMessage>,
+    /// In-memory latch recording a current effective version installed via `AppliedDespiteVeto`
+    /// so `Account::process` surfaces `AccountEvent::AppliedDespiteVeto(version)` when merging
+    /// the matching MLS commit. Never persisted in section 5.
+    applied_despite_veto_version: Option<u64>,
     local: Option<(DeviceId, std::sync::Weak<SignatureKeyPair>)>,
     seen: BTreeMap<DeviceId, (crate::SpaceId, Observation)>,
     group: Option<crate::SpaceId>,
@@ -657,9 +669,19 @@ impl RosterView {
         }
     }
 
-    fn install(&mut self, next: SignedRoster, start: Observation) {
+    pub(crate) fn take_applied_despite_veto(&mut self) -> Option<u64> {
+        let current = self.current.roster.version;
+        self.vetoes
+            .applied_despite_veto_version
+            .take()
+            .filter(|&version| version == current)
+    }
+
+    fn install(&mut self, next: SignedRoster, start: Observation, despite_veto: bool) {
+        let version = next.roster.version;
         self.history
             .push(std::mem::replace(&mut self.current, next));
+        self.vetoes.applied_despite_veto_version = despite_veto.then_some(version);
         self.vetoes.denied.clear();
         self.vetoes.seen.retain(|id, _| {
             self.current.roster.devices.iter().any(|d| {
@@ -692,7 +714,7 @@ impl RosterView {
             } else {
                 p.first_seen
             };
-            self.install(p.signed, start);
+            self.install(p.signed, start, false);
         }
         now
     }
@@ -1076,7 +1098,7 @@ impl RosterView {
                 return Err(CoreError::RosterFork);
             }
             self.pending = None;
-            self.install(next, now);
+            self.install(next, now, vetoed);
             return Ok(if vetoed {
                 RosterChange::AppliedDespiteVeto
             } else {
@@ -1096,7 +1118,7 @@ impl RosterView {
             });
             return Ok(RosterChange::PendingRecovery { effective_at });
         }
-        self.install(next, now);
+        self.install(next, now, vetoed);
         Ok(if vetoed {
             RosterChange::AppliedDespiteVeto
         } else {
