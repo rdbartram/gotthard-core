@@ -325,6 +325,8 @@ impl Space {
         history.insert(h);
         Ok((
             Self {
+                freshness: Freshness::new(now),
+                signer: device.shared_signer(),
                 group,
                 id,
                 rule,

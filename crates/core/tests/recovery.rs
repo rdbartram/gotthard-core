@@ -10,7 +10,7 @@ use gotthard_core::{
     roster::{RosterChange, RosterView, SignedRoster, SignerKind, RECOVERY_DELAY_SECS},
     space::{HistoryAccess, SpaceRule},
     AccountId, AdmissionReason, CoreError, SecurityEvent, SpaceId, TimeSample, VecSink,
-    MAX_HISTORY_WALK, PROTOCOL_VERSION,
+    FRESHNESS_WARN_SECS, MAX_HISTORY_WALK, PROTOCOL_VERSION,
 };
 use gotthard_testkit::{
     recovery_seal_blob_key, sample, wrap_edge_prefix, DeliveryServer, HonestServer, TestClient,
@@ -79,6 +79,51 @@ fn recovery_with_code_alone_reads_first_epoch_item_in_personal_space() {
     assert_eq!(
         recovered.read_item(&mut server, space, item_id).unwrap(),
         pt
+    );
+}
+
+#[test]
+fn recovered_account_starts_fresh_clock_and_warns_after_window() {
+    let mut server = HonestServer::default();
+    let (mut alice, code) = TestClient::first_device(&mut server, sample(10));
+    let account = alice.device.account;
+    let space_id = alice.create_space(&mut server, ALLOW);
+    drop(alice);
+
+    let start = clocks(1_000_000, 100, 2);
+    let complete = clocks(
+        start.wall_secs + RECOVERY_DELAY_SECS,
+        start.mono_secs + RECOVERY_DELAY_SECS,
+        2,
+    );
+    let (mut recovered, _) =
+        TestClient::recover(&mut server, &code, account, start, complete).unwrap();
+    let account_group = recovered.account.id();
+    let space = recovered.spaces.get_mut(&space_id).unwrap();
+    let mut events = VecSink::default();
+
+    // Wall time has already crossed the window. Same-boot elapsed credit is one second short.
+    let early = clocks(
+        complete.wall_secs + FRESHNESS_WARN_SECS + 100,
+        complete.mono_secs + FRESHNESS_WARN_SECS - 1,
+        2,
+    );
+    recovered.account.check_freshness(early, &mut events);
+    space.check_freshness(early, &mut events);
+    assert!(events.0.is_empty());
+
+    let due = TimeSample {
+        mono_secs: early.mono_secs + 1,
+        ..early
+    };
+    recovered.account.check_freshness(due, &mut events);
+    space.check_freshness(due, &mut events);
+    assert_eq!(
+        events.0,
+        [account_group, space_id].map(|group| SecurityEvent::FreshnessWarning {
+            group,
+            last_commit_at: complete.wall_secs,
+        })
     );
 }
 

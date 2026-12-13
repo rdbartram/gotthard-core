@@ -344,8 +344,10 @@ impl Account {
         roster: RosterView,
         device: &Device,
         history: HistoryChain,
+        now: TimeSample,
     ) -> Self {
         Self {
+            freshness: Freshness::new(now),
             group,
             id,
             roster,
