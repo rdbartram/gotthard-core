@@ -282,7 +282,18 @@ fn restored_snapshot_keeps_veto_and_delay_state() {
         .bind(&next.recovery_signers[0].signature_key, a.p.crypto())
         .unwrap();
     let proposal = next.clone().sign(&signer, SignerKind::Recovery).unwrap();
-    let veto = next.sign(a.device.signer(), SignerKind::Device).unwrap();
+    let extra = gotthard_core::device::Device::generate(&a.p, a.device.account).unwrap();
+    let mut supersede_roster = next;
+    supersede_roster
+        .devices
+        .push(gotthard_core::roster::RosterEntry {
+            device: extra.id,
+            signature_key: extra.public_key().to_vec(),
+            added_at: T + H,
+        });
+    let supersede = supersede_roster
+        .sign(a.device.signer(), SignerKind::Device)
+        .unwrap();
     let started = T + H;
     v.apply(proposal.clone(), sample(started), a.p.crypto())
         .unwrap();
@@ -304,7 +315,7 @@ fn restored_snapshot_keeps_veto_and_delay_state() {
     assert_eq!(matured.effective(sample(deadline - 1)).version, 0);
     assert_eq!(matured.effective(sample(deadline)).version, 1);
     assert_eq!(
-        restored.apply(veto, sample(deadline - 1), a.p.crypto()),
+        restored.apply(supersede, sample(deadline - 1), a.p.crypto()),
         Ok(RosterChange::RecoveryCancelled)
     );
     *a.account.roster() = restored;

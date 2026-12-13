@@ -257,11 +257,12 @@ impl TestClient {
             return Err(CoreError::Codec);
         };
         let (cursor, (welcome, confirmation)): (u64, (Vec<u8>, Vec<u8>)) = decode_exact(envelope)?;
-        let chain = s
+        let all = s
             .rosters_for(device.account, device.id)
             .iter()
             .map(|raw| decode_exact(raw))
             .collect::<Result<Vec<SignedRoster>, _>>()?;
+        let chain = select_settled_chain(all, p.crypto())?;
         let mut account =
             Account::join(&p, &device, &scanned, &welcome, &chain, &confirmation, now)?;
         if account.epoch() > 0 {
@@ -360,15 +361,28 @@ impl TestClient {
         self.retry_pending_vetoes(s)?;
         let prefix = format!("pending-veto/{}/", hex(&self.device.account.0));
         for key in s.list_blobs_for(prefix.as_bytes(), self.device.id) {
-            let wire = s
-                .get_blob_for(&key, self.device.id)
-                .ok_or(CoreError::Codec)?;
-            self.account.roster().apply_pending_veto(
-                &decode_exact(&wire)?,
-                now,
-                self.p.crypto(),
-                sink,
-            )?;
+            let Some(wire) = s.get_blob_for(&key, self.device.id) else {
+                eprintln!("testkit: skipping missing pending-veto blob");
+                continue;
+            };
+            let message: PendingVetoMessage = match decode_exact(&wire) {
+                Ok(msg) => msg,
+                Err(err) => {
+                    eprintln!("testkit: skipping malformed pending-veto blob: {err}");
+                    continue;
+                }
+            };
+            match self
+                .account
+                .roster()
+                .apply_pending_veto(&message, now, self.p.crypto(), sink)
+            {
+                Ok(()) => {}
+                Err(CoreError::RosterFork) => return Err(CoreError::RosterFork),
+                Err(err) => {
+                    eprintln!("testkit: skipping invalid pending-veto blob: {err}");
+                }
+            }
         }
         Ok(())
     }
@@ -380,29 +394,86 @@ impl TestClient {
         now: TimeSample,
     ) -> Result<Vec<String>, CoreError> {
         self.now = now;
+        // Poll the veto channel up front whether or not a roster is pending.
+        self.sync_pending_vetoes(s, now, &mut gotthard_core::VecSink::default())?;
         let rosters = s.rosters_for(self.device.account, self.device.id);
         let mut events = Vec::new();
         for (seq, msg) in s.fetch(self.account.id().0, self.cursor) {
-            // Roster versions start at zero and advance independently of queue cursors.
+            // Select the authenticated effective successor by version and parent,
+            // not by append index, so a published vetoed proposal never blocks progress.
             let version = self.account.roster().effective(now).version;
-            let index = usize::try_from(version)
-                .ok()
-                .and_then(|i| i.checked_add(1))
+            let next_version = version
+                .checked_add(1)
                 .ok_or(CoreError::RosterChainMissing)?;
-            let next: SignedRoster =
-                decode_exact(rosters.get(index).ok_or(CoreError::RosterChainMissing)?)?;
-            let mut view = self.account.roster().clone();
-            match view.apply(next, now, self.p.crypto())? {
-                RosterChange::PendingRecovery { effective_at } => {
-                    return Err(CoreError::RecoveryNotYetEffective { at: effective_at });
+            let parent_hash = self
+                .account
+                .roster()
+                .history()
+                .last()
+                .ok_or(CoreError::RosterChainMissing)?
+                .hash(self.p.crypto())?;
+            let mut chosen: Option<RosterView> = None;
+            let mut auto_veto: Option<(RosterView, Box<PendingVetoMessage>)> = None;
+            let mut pending_at: Option<u64> = None;
+            let mut first_err: Option<CoreError> = None;
+            let mut saw_vetoed = false;
+            for raw in &rosters {
+                let next: SignedRoster = match decode_exact(raw) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        continue;
+                    }
+                };
+                if next.roster.version != next_version {
+                    continue;
                 }
-                RosterChange::BroadcastPendingVeto(message) => {
-                    *self.account.roster() = view;
-                    broadcast_veto(s, &message)?;
-                    return Err(CoreError::PendingVetoed);
+                let mut view = self.account.roster().clone();
+                match view.apply(next.clone(), now, self.p.crypto()) {
+                    Ok(RosterChange::Applied | RosterChange::RecoveryCancelled)
+                        if next.roster.prev == parent_hash =>
+                    {
+                        chosen = Some(view);
+                        break;
+                    }
+                    Ok(RosterChange::BroadcastPendingVeto(message)) => {
+                        if auto_veto.is_none() {
+                            auto_veto = Some((view, message));
+                        }
+                    }
+                    Ok(RosterChange::PendingRecovery { effective_at }) => {
+                        if pending_at.is_none() {
+                            pending_at = Some(effective_at);
+                        }
+                    }
+                    Ok(RosterChange::Applied | RosterChange::RecoveryCancelled) => {}
+                    Err(CoreError::PendingVetoed) => {
+                        saw_vetoed = true;
+                    }
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
                 }
-                RosterChange::Applied | RosterChange::RecoveryCancelled => {}
             }
+            let view = if let Some(view) = chosen {
+                view
+            } else if let Some((view, message)) = auto_veto {
+                *self.account.roster() = view;
+                broadcast_veto(s, &message)?;
+                return Err(CoreError::PendingVetoed);
+            } else if let Some(at) = pending_at {
+                return Err(CoreError::RecoveryNotYetEffective { at });
+            } else if let Some(err) = first_err {
+                return Err(err);
+            } else if saw_vetoed {
+                return Err(CoreError::PendingVetoed);
+            } else {
+                return Err(CoreError::RosterChainMissing);
+            };
             let old = std::mem::replace(self.account.roster(), view);
             let changes = match self.receive_account_message(s, &msg, now) {
                 Ok(event) => event,
@@ -877,8 +948,16 @@ impl TestClient {
 
         let veto_prefix = format!("pending-veto/{}/", hex(&account.0));
         for key in s.list_blobs_for(veto_prefix.as_bytes(), device.id) {
-            if let Some(wire) = s.get_blob_for(&key, device.id) {
-                view.apply_pending_veto(&decode_exact(&wire)?, complete, p.crypto(), &mut sink)?;
+            let Some(wire) = s.get_blob_for(&key, device.id) else {
+                continue;
+            };
+            let Ok(msg) = decode_exact(&wire) else {
+                continue;
+            };
+            match view.apply_pending_veto(&msg, complete, p.crypto(), &mut sink) {
+                Ok(()) => {}
+                Err(CoreError::RosterFork) => return Err(CoreError::RosterFork),
+                Err(_) => {}
             }
         }
 
@@ -993,6 +1072,42 @@ impl TestClient {
         client.publish_account_recovery_state(s)?;
         Ok((client, new_code))
     }
+}
+
+// When the append-only roster log contains both a vetoed proposal and a later
+// successor at the same version, reconstruct the hash-linked chain ending at the
+// latest entry. Preserve single-entry-per-version logs verbatim so tamper tests
+// reach Account::join unmodified.
+fn select_settled_chain(
+    all: Vec<SignedRoster>,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<Vec<SignedRoster>, CoreError> {
+    let linear = all
+        .iter()
+        .enumerate()
+        .all(|(i, r)| r.roster.version == i as u64);
+    if linear || all.is_empty() {
+        return Ok(all);
+    }
+    let Some(tip) = all.last().cloned() else {
+        return Ok(all);
+    };
+    let mut chain = vec![tip];
+    while let Some(cur) = chain.last() {
+        if cur.roster.version == 0 {
+            break;
+        }
+        let parent_version = cur.roster.version - 1;
+        let parent_prev = cur.roster.prev;
+        let Some(parent) = all.iter().find(|r| {
+            r.roster.version == parent_version && r.hash(crypto).ok() == Some(parent_prev)
+        }) else {
+            return Ok(all);
+        };
+        chain.push(parent.clone());
+    }
+    chain.reverse();
+    Ok(chain)
 }
 
 // Honest fixture only. Cold replay fails closed on delayed transitions.

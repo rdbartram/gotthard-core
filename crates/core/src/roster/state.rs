@@ -133,8 +133,14 @@ impl RosterView {
     pub(crate) fn encode_pending_vetoes(&self, out: &mut Vec<u8>) -> Result<(), CoreError> {
         bound(self.vetoes.denied.len(), limits::MAX_PENDING_VETOES)?;
         put(out, &(self.vetoes.denied.len() as u16))?;
-        for veto in self.vetoes.denied.values() {
-            put(out, veto)?;
+        for record in self.vetoes.denied.values() {
+            put(out, &record.message)?;
+            put(out, &u8::from(record.blocks_install))?;
+        }
+        bound(self.vetoes.promoted_versions.len(), self.history.len())?;
+        put(out, &(self.vetoes.promoted_versions.len() as u16))?;
+        for version in &self.vetoes.promoted_versions {
+            put(out, version)?;
         }
         bound(self.vetoes.seen.len(), MAX_DEVICES_PER_ACCOUNT)?;
         put(out, &(self.vetoes.seen.len() as u8))?;
@@ -158,11 +164,16 @@ impl RosterView {
         )?;
         for _ in 0..n {
             let message: PendingVetoMessage = read(input)?;
+            let blocks_install = count(input, 1)? == 1;
             message.verify(&self.current, crypto)?;
-            if self
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.signed == message.proposal)
+            if (!blocks_install
+                && message
+                    .proposal
+                    .is_unconditionally_delayed(&self.current.roster))
+                || self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.signed == message.proposal)
                 || self
                     .vetoes
                     .denied
@@ -171,9 +182,35 @@ impl RosterView {
             {
                 return Err(CoreError::Codec);
             }
-            self.vetoes
-                .denied
-                .insert(message.veto.proposal_hash, message);
+            self.vetoes.denied.insert(
+                message.veto.proposal_hash,
+                StoredVeto {
+                    message,
+                    blocks_install,
+                },
+            );
+        }
+        let promoted = usize::from(read::<u16>(input)?);
+        bound(promoted, self.history.len())?;
+        for _ in 0..promoted {
+            let version: u64 = read(input)?;
+            let parent_version = version.checked_sub(1).ok_or(CoreError::Codec)?;
+            let (Some(child), Some(parent)) = (
+                self.effective_version(version),
+                self.effective_version(parent_version),
+            ) else {
+                return Err(CoreError::Codec);
+            };
+            if !child.is_potentially_delayed(&parent.roster)
+                || self
+                    .vetoes
+                    .promoted_versions
+                    .last()
+                    .is_some_and(|last| *last >= version)
+            {
+                return Err(CoreError::Codec);
+            }
+            self.vetoes.promoted_versions.insert(version);
         }
         for _ in 0..count(input, MAX_DEVICES_PER_ACCOUNT)? {
             let id = read(input)?;

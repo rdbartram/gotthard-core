@@ -130,17 +130,12 @@ fn pending_device_change_emits_device_change_pending() {
 fn device_veto_emits_recovery_cancelled() {
     let f = Setup::new();
     let mut v = f.view();
-    v.apply(f.recovery(), sample(T), f.p.crypto()).unwrap();
+    let rec = f.recovery();
+    let hash = rec.hash(f.p.crypto()).unwrap();
+    v.apply(rec, sample(T), f.p.crypto()).unwrap();
     let mut sink = VecSink::default();
-    assert_eq!(
-        v.apply_with_events(
-            device(f.next(), &f.a),
-            sample(T + 1),
-            f.p.crypto(),
-            &mut sink
-        ),
-        Ok(RosterChange::RecoveryCancelled)
-    );
+    v.deny_pending(hash, f.a.signer(), sample(T + 1), f.p.crypto(), &mut sink)
+        .unwrap();
     assert_eq!(
         sink.0,
         vec![SecurityEvent::RecoveryCancelled { account: f.account }]
@@ -513,16 +508,16 @@ fn replaying_the_cancelled_recovery_never_reports_a_fork() {
     v.apply(f.recovery(), sample(T), f.p.crypto()).unwrap();
     let mut sink = VecSink::default();
     v.apply_with_events(
-        device(f.next(), &f.a),
+        device(f.add(), &f.a),
         sample(T + 1),
         f.p.crypto(),
         &mut sink,
     )
     .unwrap();
-    assert_eq!(
-        sink.0,
-        vec![SecurityEvent::RecoveryCancelled { account: f.account }]
-    );
+    assert!(sink
+        .0
+        .contains(&SecurityEvent::RecoveryCancelled { account: f.account }));
+    let before_replays = sink.0.len();
     for i in 0..3 {
         assert_eq!(
             v.apply_with_events(f.recovery(), sample(T + 2 + i), f.p.crypto(), &mut sink),
@@ -531,7 +526,7 @@ fn replaying_the_cancelled_recovery_never_reports_a_fork() {
     }
     assert_eq!(
         sink.0.len(),
-        1,
+        before_replays,
         "replays of the cancelled proposal emitted {:?}",
         sink.0
     );

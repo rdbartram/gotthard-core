@@ -496,8 +496,9 @@ fn existing_device_veto_blocks_recovery() {
         } if *a == account
     )));
 
-    // Surviving device observes pending recovery and vetoes at t0 + 1000 with an ordinary n+1 update.
+    // Surviving device observes pending recovery and denies it at t0 + 1000 via PendingVeto.
     let mut alice_events = VecSink::default();
+    let pending_hash = pending.hash(alice.p.crypto()).unwrap();
     assert!(matches!(
         alice
             .account
@@ -512,38 +513,26 @@ fn existing_device_veto_blocks_recovery() {
         RosterChange::PendingRecovery { .. }
     ));
 
-    let mut veto_roster = alice.account.roster().effective(sample(t0 + 1000)).clone();
-    veto_roster.version += 1;
-    veto_roster.prev = alice
+    let veto = alice
         .account
         .roster()
-        .history()
-        .last()
-        .unwrap()
-        .hash(alice.p.crypto())
+        .deny_pending(
+            pending_hash,
+            alice.device.signer(),
+            sample(t0 + 1000),
+            alice.p.crypto(),
+            &mut alice_events,
+        )
         .unwrap();
-    let veto = veto_roster
-        .sign(alice.device.signer(), SignerKind::Device)
-        .unwrap();
-    assert_eq!(
-        alice
-            .account
-            .roster()
-            .apply_with_events(
-                veto.clone(),
-                sample(t0 + 1000),
-                alice.p.crypto(),
-                &mut alice_events
-            )
-            .unwrap(),
-        RosterChange::RecoveryCancelled
-    );
     assert!(alice_events
         .0
         .iter()
         .any(|e| matches!(e, SecurityEvent::RecoveryCancelled { account: a } if *a == account)));
 
-    // Before t0 + 259_200, complete_recovery observes the veto and returns RecoveryCancelled.
+    // Before t0 + 259_200, new_view applies the PendingVeto and complete_recovery returns RecoveryCancelled.
+    new_view
+        .apply_pending_veto(&veto, sample(t0 + 1000), p_new.crypto(), &mut new_events)
+        .unwrap();
     let raw_seal = server.get_blob(&recovery_seal_blob_key(account)).unwrap();
     let seal: RecoverySeal = decode_exact(&raw_seal).unwrap();
     let (_, acct_gi) = open_recovery_seal(&code, &seal, account, p_new.crypto()).unwrap();
@@ -551,7 +540,7 @@ fn existing_device_veto_blocks_recovery() {
         &p_new,
         &new_device,
         &mut new_view,
-        std::slice::from_ref(&veto),
+        &[],
         &acct_gi,
         sample(t0 + 1000),
         &mut new_events,

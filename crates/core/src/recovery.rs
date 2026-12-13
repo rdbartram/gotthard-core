@@ -323,8 +323,10 @@ pub fn complete_recovery(
 /// Complete account recovery, reporting transitions (`RecoveryCompleted`, `RecoveryCancelled`,
 /// `DeviceAdded`, `DeviceInCoolOff`) to `sink`.
 ///
-/// Applies any newer `updates` (such as a surviving device's veto) to `view` first:
-/// - If a surviving device vetoed the recovery: returns [`CoreError::RecoveryCancelled`].
+/// Callers MUST apply any incoming [`crate::roster::PendingVetoMessage`]s from the veto channel
+/// via [`RosterView::apply_pending_veto`] before calling this function. `updates` carries genuine
+/// ordinary successor rosters (which may also supersede the pending recovery):
+/// - If a surviving device vetoed or superseded the recovery: returns [`CoreError::RecoveryCancelled`].
 /// - If the two-clock 72 h delay has not yet elapsed: returns
 ///   [`CoreError::RecoveryNotYetEffective`] with the earliest wall-clock bound.
 /// - Otherwise joins the account group by external commit and commits the removal of every leaf

@@ -69,6 +69,8 @@ pub enum CoreError {
     PendingVetoInvalid,
     #[error("no matching proposal is pending")]
     NoPendingProposal,
+    #[error("no-op roster successor cannot cancel a pending proposal; use deny_pending")]
+    PendingVetoRequired,
     #[error("recovery cancelled")]
     RecoveryCancelled,
     #[error("MLS error: {0}")]

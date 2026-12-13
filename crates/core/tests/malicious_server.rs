@@ -261,11 +261,19 @@ fn d_suppressed_veto_still_blocks_join_at_honest_devices() {
     let mut seen = observe(&mut s, &b);
     let isolated = observe(&mut s, &c);
     let current = a.account.roster().history().last().unwrap();
-    let mut veto = current.roster.clone();
-    veto.version += 1;
-    veto.prev = current.hash(a.p.crypto()).unwrap();
-    let veto = veto.sign(a.device.signer(), SignerKind::Device).unwrap();
-    s.publish_roster(account, veto.tls_serialize_detached().unwrap());
+    let extra = Device::generate(&a.p, account).unwrap();
+    let mut supersede = current.roster.clone();
+    supersede.version += 1;
+    supersede.prev = current.hash(a.p.crypto()).unwrap();
+    supersede.devices.push(gotthard_core::roster::RosterEntry {
+        device: extra.id,
+        signature_key: extra.public_key().to_vec(),
+        added_at: T + 1,
+    });
+    let supersede = supersede
+        .sign(a.device.signer(), SignerKind::Device)
+        .unwrap();
+    s.publish_roster(account, supersede.tls_serialize_detached().unwrap());
     s.attack(Attack::SuppressRoster {
         account,
         version: 1,
@@ -440,14 +448,22 @@ fn d_per_entry_suppressed_veto_still_blocks_join_at_honest_devices() {
     }
     let d = recovery(&mut s, &mut a, &code);
     let current = a.account.roster().history().last().unwrap();
-    let mut veto = current.roster.clone();
-    veto.version += 1;
-    veto.prev = current.hash(a.p.crypto()).unwrap();
-    let veto = veto.sign(a.device.signer(), SignerKind::Device).unwrap();
-    s.publish_roster(account, veto.tls_serialize_detached().unwrap());
+    let extra = Device::generate(&a.p, account).unwrap();
+    let mut supersede = current.roster.clone();
+    supersede.version += 1;
+    supersede.prev = current.hash(a.p.crypto()).unwrap();
+    supersede.devices.push(gotthard_core::roster::RosterEntry {
+        device: extra.id,
+        signature_key: extra.public_key().to_vec(),
+        added_at: T + 1,
+    });
+    let supersede = supersede
+        .sign(a.device.signer(), SignerKind::Device)
+        .unwrap();
+    s.publish_roster(account, supersede.tls_serialize_detached().unwrap());
 
-    // Suppress ONLY the device-signed veto at version 1 from c, leaving the recovery
-    // proposal at version 1 visible on a cold read.
+    // Suppress ONLY the device-signed superseding update at version 1 from c, leaving
+    // the recovery proposal at version 1 visible on a cold read.
     s.attack(Attack::SuppressRoster {
         account,
         version: 1,

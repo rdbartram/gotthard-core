@@ -89,12 +89,27 @@ impl PendingVetoMessage {
     }
 }
 
+fn emit_cancellation(
+    account: AccountId,
+    proposal: &SignedRoster,
+    expiry_target: Option<DeviceId>,
+    sink: &mut dyn SecurityEventSink,
+) {
+    if let Some(device) = expiry_target {
+        sink.emit(SecurityEvent::ExpiryCancelled { account, device });
+    } else if proposal.signer_kind == SignerKind::Recovery {
+        sink.emit(SecurityEvent::RecoveryCancelled { account });
+    } else {
+        sink.emit(SecurityEvent::DeviceChangeCancelled { account });
+    }
+}
+
 impl RosterView {
     /// The caller MUST publish each returned broadcast veto immediately and
     /// retry it from this set until delivered. A peer that misses the veto can
     /// install the delayed proposal and fork the roster.
     pub fn pending_vetoes(&self) -> impl Iterator<Item = &PendingVetoMessage> {
-        self.vetoes.denied.values()
+        self.vetoes.denied.values().map(|record| &record.message)
     }
 
     pub(super) fn check_veto_capacity(&self, reserve_pending: bool) -> Result<(), CoreError> {
@@ -105,19 +120,27 @@ impl RosterView {
         )
     }
 
-    fn record_veto(&mut self, message: &PendingVetoMessage) -> Result<(), CoreError> {
+    fn record_veto(
+        &mut self,
+        message: &PendingVetoMessage,
+        blocks_install: bool,
+    ) -> Result<bool, CoreError> {
         let matches = self
             .pending
             .as_ref()
             .is_some_and(|p| p.signed == message.proposal);
         self.check_veto_capacity(!matches && self.pending.is_some())?;
-        self.vetoes
-            .denied
-            .insert(message.veto.proposal_hash, message.clone());
+        self.vetoes.denied.insert(
+            message.veto.proposal_hash,
+            StoredVeto {
+                message: message.clone(),
+                blocks_install: blocks_install || matches,
+            },
+        );
         if matches {
             self.pending = None;
         }
-        Ok(())
+        Ok(matches)
     }
 
     pub(super) fn sign_veto(
@@ -138,7 +161,7 @@ impl RosterView {
         let message = PendingVetoMessage { proposal, veto };
         // Apply the same authorization and signature checks before any local cancellation.
         message.verify(&self.current, crypto)?;
-        self.record_veto(&message)?;
+        self.record_veto(&message, true)?;
         Ok(message)
     }
 
@@ -153,7 +176,7 @@ impl RosterView {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<PendingVetoMessage, CoreError> {
-        self.advance(now);
+        self.advance_with_events(now, crypto, sink);
         let proposal = self
             .pending
             .as_ref()
@@ -167,12 +190,12 @@ impl RosterView {
             .then(|| proposal.expiry_target(&self.current.roster))
             .transpose()?;
         let message = self.sign_veto(proposal, signer, crypto)?;
-        let account = self.current.roster.account;
-        if let Some(device) = expiry_target {
-            sink.emit(SecurityEvent::ExpiryCancelled { account, device });
-        } else {
-            sink.emit(SecurityEvent::RecoveryCancelled { account });
-        }
+        emit_cancellation(
+            self.current.roster.account,
+            &message.proposal,
+            expiry_target,
+            sink,
+        );
         Ok(message)
     }
 
@@ -186,7 +209,7 @@ impl RosterView {
         sink: &mut dyn SecurityEventSink,
     ) -> Result<(), CoreError> {
         message.proposal.check_sizes()?;
-        let observed = self.advance(now);
+        let observed = self.advance_with_events(now, crypto, sink);
         let version = message.proposal.roster.version;
         let parent_version = version
             .checked_sub(1)
@@ -198,6 +221,9 @@ impl RosterView {
         let account = parent.roster.account;
         if let Some(installed) = self.effective_version(version) {
             if installed == &message.proposal {
+                if !self.vetoes.promoted_versions.contains(&version) {
+                    return Err(CoreError::PendingVetoInvalid);
+                }
                 if sink.wants_events() && self.remember_fork(message.veto.proposal_hash) {
                     sink.emit(SecurityEvent::ForkDetected { account, version });
                 }
@@ -207,24 +233,16 @@ impl RosterView {
             return Ok(());
         }
         if !self.vetoes.denied.contains_key(&message.veto.proposal_hash) {
-            let matches_pending = self
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.signed == message.proposal);
-            if !matches_pending && !self.is_delayed(&message.proposal, observed) {
-                return Err(CoreError::PendingVetoInvalid);
-            }
-            self.record_veto(message)?;
-            if let Some(device) = expiry_target {
-                sink.emit(SecurityEvent::ExpiryCancelled { account, device });
-            } else {
-                sink.emit(SecurityEvent::RecoveryCancelled { account });
+            let blocks_install = self.is_delayed(&message.proposal, observed);
+            let dropped_pending = self.record_veto(message, blocks_install)?;
+            if dropped_pending {
+                emit_cancellation(account, &message.proposal, expiry_target, sink);
             }
         }
         Ok(())
     }
 
-    fn effective_version(&self, version: u64) -> Option<&SignedRoster> {
+    pub(super) fn effective_version(&self, version: u64) -> Option<&SignedRoster> {
         if version == self.current.roster.version {
             Some(&self.current)
         } else {

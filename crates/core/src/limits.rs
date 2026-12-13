@@ -6,8 +6,11 @@ pub const SELF_UPDATE_SECS: u64 = 604_800;
 pub const DEVICE_EXPIRY_SECS: u64 = 7_776_000;
 
 pub const MAX_DEVICES_PER_ACCOUNT: usize = 32;
-/// One slot per expiry author/target pair (32 × 31 = 992), one sensitive change
-/// per current device (32), and one recovery proposal per recovery signer slot (8).
+/// Fail-closed per-parent resource bound on retained pending-veto guards (spec/00 §4).
+/// Not a protocol maximum (one signer may author multiple distinct proposals). When full,
+/// new delayed proposals fail closed with `LimitExceeded` without evicting guards, while one
+/// slot remains reserved for any active pending proposal; installing the next effective roster
+/// version clears the set.
 pub const MAX_PENDING_VETOES: usize =
     MAX_DEVICES_PER_ACCOUNT * MAX_DEVICES_PER_ACCOUNT + MAX_RECOVERY_SIGNERS;
 pub const MAX_RECOVERY_SIGNERS: usize = 8;

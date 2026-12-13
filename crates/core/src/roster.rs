@@ -197,6 +197,13 @@ impl DeviceRoster {
     fn has_key(&self, key: &[u8]) -> bool {
         self.devices.iter().any(|d| d.signature_key == key)
     }
+
+    fn same_content(&self, other: &Self) -> bool {
+        self.devices == other.devices
+            && self.recovery_signers == other.recovery_signers
+            && self.recovery_seal_key == other.recovery_seal_key
+            && self.tenant_seal_key == other.tenant_seal_key
+    }
 }
 
 impl SignedRoster {
@@ -324,6 +331,39 @@ impl SignedRoster {
                     .any(|n| n.device == d.device && n.signature_key == d.signature_key)
         })
     }
+
+    /// True iff `self` is delayed on every device regardless of local cool-off clocks:
+    /// an expiry, a recovery-signed change, a recovery/seal change, or a peer removal
+    /// that leaves no retained peer from `parent`.
+    fn is_unconditionally_delayed(&self, parent: &DeviceRoster) -> bool {
+        if self.reason == ChangeReason::Expiry || self.signer_kind == SignerKind::Recovery {
+            return true;
+        }
+        let new = &self.roster;
+        if new.recovery_signers != parent.recovery_signers
+            || new.recovery_seal_key != parent.recovery_seal_key
+            || new.tenant_seal_key != parent.tenant_seal_key
+        {
+            return true;
+        }
+        let mut removed = false;
+        let mut retained_peer = false;
+        for d in &parent.devices {
+            if d.signature_key == self.signer_key {
+                continue;
+            }
+            if new
+                .devices
+                .iter()
+                .any(|n| n.device == d.device && n.signature_key == d.signature_key)
+            {
+                retained_peer = true;
+            } else {
+                removed = true;
+            }
+        }
+        removed && !retained_peer
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -343,7 +383,7 @@ pub enum RosterChange {
 /// Device (ID, key) pairs and the pending proposal before an operation.
 struct Snapshot {
     pairs: BTreeSet<(DeviceId, Vec<u8>)>,
-    pending: Option<([u8; 32], SignerKind)>,
+    pending: Option<([u8; 32], SignerKind, Option<DeviceId>)>,
     history_len: usize,
 }
 
@@ -354,10 +394,23 @@ struct Pending {
     effective_at: u64,
 }
 
+#[derive(Clone)]
+struct StoredVeto {
+    message: PendingVetoMessage,
+    /// True when the vetoed proposal was locally delayed (or matched `pending`) on
+    /// this device, so replaying the proposal MUST return `PendingVetoed` even if a
+    /// retained peer's cool-off later ends. False only for an early veto of a peer
+    /// removal that is ordinary on this device's cool-off clock: installing it must
+    /// still proceed (never blocking an ordinary revocation) while surfacing `ForkDetected`.
+    blocks_install: bool,
+}
+
 /// Bounded by the current parent and its effective membership.
 #[derive(Clone, Default)]
 struct PendingVetoState {
-    denied: BTreeMap<[u8; 32], PendingVetoMessage>,
+    denied: BTreeMap<[u8; 32], StoredVeto>,
+    /// Effective versions installed via delayed promotion in `advance` (vs ordinary install).
+    promoted_versions: BTreeSet<u64>,
     local: Option<(DeviceId, std::sync::Weak<SignatureKeyPair>)>,
     seen: BTreeMap<DeviceId, (crate::SpaceId, Observation)>,
     group: Option<crate::SpaceId>,
@@ -397,7 +450,7 @@ impl RosterView {
         sink: &mut dyn SecurityEventSink,
     ) -> Result<Option<Box<PendingVetoMessage>>, CoreError> {
         let (device, key) = member;
-        let observed = self.advance(now);
+        let observed = self.advance_with_events(now, crypto, sink);
         if self
             .current
             .roster
@@ -618,9 +671,13 @@ impl RosterView {
         }
     }
 
-    fn install(&mut self, next: SignedRoster, start: Observation) {
+    fn install(&mut self, next: SignedRoster, start: Observation, promoted_after_delay: bool) {
+        let version = next.roster.version;
         self.history
             .push(std::mem::replace(&mut self.current, next));
+        if promoted_after_delay {
+            self.vetoes.promoted_versions.insert(version);
+        }
         self.vetoes.denied.clear();
         self.vetoes.seen.retain(|id, _| {
             self.current.roster.devices.iter().any(|d| {
@@ -653,9 +710,24 @@ impl RosterView {
             } else {
                 p.first_seen
             };
-            self.install(p.signed, start);
+            self.install(p.signed, start, true);
         }
         now
+    }
+
+    fn advance_with_events(
+        &mut self,
+        sample: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Observation {
+        if !sink.wants_events() {
+            return self.advance(sample);
+        }
+        let before = self.snapshot(crypto);
+        let observed = self.advance(sample);
+        self.emit_transitions(&before, crypto, sink);
+        observed
     }
 
     pub fn effective(&mut self, now: TimeSample) -> &DeviceRoster {
@@ -695,7 +767,7 @@ impl RosterView {
             return true;
         }
         // A just-added key cannot stand in for an established peer. A pure
-        // addition or unchanged roster must still be usable as a veto.
+        // addition without removing a peer is not sensitive.
         let mut removed = false;
         for (id, (key, start)) in &self.starts {
             if key == &next.signer_key {
@@ -753,6 +825,10 @@ impl RosterView {
         }
         let before = self.snapshot(crypto);
         let candidate = next.clone();
+        let conflict_veto_hash = candidate
+            .hash(crypto)
+            .ok()
+            .filter(|h| self.vetoes.denied.get(h).is_some_and(|r| !r.blocks_install));
         let result = self.apply_inner(next, now, crypto);
         let account = self.current.roster.account;
         // A matured pending version is reported before what this call staged.
@@ -762,7 +838,7 @@ impl RosterView {
                 // Newly staged means the pending proposal changed in this call; an
                 // exact replay leaves its hash unchanged.
                 let staged = self.pending_hash(crypto);
-                if staged.is_some() && staged != before.pending.map(|(h, _)| h) {
+                if staged.is_some() && staged != before.pending.map(|(h, _, _)| h) {
                     if candidate.reason == ChangeReason::Expiry {
                         let id = candidate.expiry_target(&self.current.roster)?;
                         let context = source
@@ -798,16 +874,44 @@ impl RosterView {
                 if message.proposal.reason == ChangeReason::Expiry {
                     let device = message.proposal.expiry_target(&self.current.roster)?;
                     sink.emit(SecurityEvent::ExpiryCancelled { account, device });
-                } else {
+                } else if message.proposal.signer_kind == SignerKind::Recovery {
                     sink.emit(SecurityEvent::RecoveryCancelled { account });
+                } else {
+                    sink.emit(SecurityEvent::DeviceChangeCancelled { account });
                 }
             }
             Ok(RosterChange::RecoveryCancelled) => {
                 // A replay of the proposal just cancelled is expected, not a fork.
-                if let Some((hash, _)) = before.pending {
+                if let Some((hash, kind, expiry_target)) = before.pending {
                     self.remember_fork(hash);
+                    if let Some(device) = expiry_target {
+                        sink.emit(SecurityEvent::ExpiryCancelled { account, device });
+                    } else if kind == SignerKind::Recovery {
+                        sink.emit(SecurityEvent::RecoveryCancelled { account });
+                    } else {
+                        sink.emit(SecurityEvent::DeviceChangeCancelled { account });
+                    }
+                } else {
+                    sink.emit(SecurityEvent::RecoveryCancelled { account });
                 }
-                sink.emit(SecurityEvent::RecoveryCancelled { account });
+                if let Some(hash) = conflict_veto_hash.filter(|_| self.current == candidate) {
+                    if self.remember_fork(hash) {
+                        sink.emit(SecurityEvent::ForkDetected {
+                            account,
+                            version: candidate.roster.version,
+                        });
+                    }
+                }
+            }
+            Ok(RosterChange::Applied) => {
+                if let Some(hash) = conflict_veto_hash.filter(|_| self.current == candidate) {
+                    if self.remember_fork(hash) {
+                        sink.emit(SecurityEvent::ForkDetected {
+                            account,
+                            version: candidate.roster.version,
+                        });
+                    }
+                }
             }
             Err(CoreError::RosterFork) if self.authenticated_conflict(&candidate, crypto) => {
                 // Report each distinct conflicting roster once per retention window.
@@ -879,9 +983,10 @@ impl RosterView {
                 .map(|(id, (key, _))| (*id, key.clone()))
                 .collect()
         };
-        let pending = self
-            .pending_hash(crypto)
-            .zip(self.pending.as_ref().map(|p| p.signed.signer_kind));
+        let pending = self.pending_hash(crypto).and_then(|hash| {
+            let p = self.pending.as_ref()?;
+            Some((hash, p.signed.signer_kind, self.pending_expiry()))
+        });
         Snapshot {
             pairs,
             pending,
@@ -896,7 +1001,7 @@ impl RosterView {
         sink: &mut dyn SecurityEventSink,
     ) {
         let account = self.current.roster.account;
-        if let Some((hash, SignerKind::Recovery)) = before.pending {
+        if let Some((hash, SignerKind::Recovery, _)) = before.pending {
             // The proposal was installed in this call if it is now current, or if a
             // child applied in the same call already pushed it into history.
             let installed = self
@@ -957,10 +1062,13 @@ impl RosterView {
             return Err(CoreError::RosterFork);
         }
         next.verify_child(&self.current, crypto)?;
-        if self.vetoes.denied.contains_key(&next.hash(crypto)?) {
-            return Err(CoreError::PendingVetoed);
-        }
+        let hash = next.hash(crypto)?;
         let delayed = self.is_delayed(&next, now);
+        if let Some(record) = self.vetoes.denied.get(&hash) {
+            if record.blocks_install || delayed {
+                return Err(CoreError::PendingVetoed);
+            }
+        }
         if delayed && next.reason == ChangeReason::Expiry {
             let target = next.expiry_target(&self.current.roster)?;
             if let Some((_, key)) = self.vetoes.local.as_ref().filter(|(id, _)| *id == target) {
@@ -982,8 +1090,11 @@ impl RosterView {
             {
                 return Err(CoreError::RosterFork);
             }
+            if next.roster.same_content(&self.current.roster) {
+                return Err(CoreError::PendingVetoRequired);
+            }
             self.pending = None;
-            self.install(next, now);
+            self.install(next, now, false);
             return Ok(RosterChange::RecoveryCancelled);
         }
         if delayed {
@@ -999,7 +1110,7 @@ impl RosterView {
             });
             return Ok(RosterChange::PendingRecovery { effective_at });
         }
-        self.install(next, now);
+        self.install(next, now, false);
         Ok(RosterChange::Applied)
     }
 }
