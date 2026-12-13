@@ -64,6 +64,12 @@ jobs:
           else
             echo "crates/core/tests/history.rs not present yet (added in Task 10); skipping --release history check"
           fi
+      - name: Compile cfg(fuzzing) code and fuzz targets
+        env:
+          RUSTFLAGS: "--cfg fuzzing"
+        run: |
+          cargo check --target-dir target/fuzz-cfg -p gotthard-core --all-targets
+          cargo check --manifest-path fuzz/Cargo.toml --locked --target-dir target/fuzz-cfg-bins --bins
 
   deny:
     name: Cargo deny
@@ -147,6 +153,12 @@ jobs:
         run: rustup toolchain install "$FUZZ_NIGHTLY" --profile minimal
       - name: Install pinned cargo-fuzz (0.13.2)
         run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Compile cfg(fuzzing) code
+        env:
+          RUSTFLAGS: "--cfg fuzzing"
+        run: cargo +"$FUZZ_NIGHTLY" check --target-dir target/fuzz-cfg -p gotthard-core --all-targets
+      - name: Build all fuzz targets
+        run: cargo +"$FUZZ_NIGHTLY" fuzz build
       - name: Run each fuzz target for 60 s
         run: |
           targets="$(cargo +"$FUZZ_NIGHTLY" fuzz list)"

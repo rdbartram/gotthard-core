@@ -690,10 +690,20 @@ version = "0.0.0"
 dependencies = [
  "arbitrary",
  "gotthard-core",
+ "gotthard-testkit",
  "libfuzzer-sys",
  "openmls_libcrux_crypto",
  "openmls_traits",
  "tls_codec",
+]
+
+[[package]]
+name = "gotthard-testkit"
+version = "0.0.0"
+dependencies = [
+ "gotthard-core",
+ "openmls",
+ "openmls_libcrux_crypto",
 ]
 
 [[package]]

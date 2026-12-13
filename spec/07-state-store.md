@@ -12,7 +12,7 @@ Start the counter at zero. Reads must be trustworthy and advances durable, atomi
 
 ## TLS encoding
 
-Use the [spec/00](00-overview.md) encoding. Integers are unsigned and big-endian. `<V>` denotes a TLS variable-length byte vector. The entire sealed record, including header, wrapped key, framing, nonce and authentication tag, is at most `MAX_SNAPSHOT_BYTES` (67,108,864 bytes or 64 MiB). The 1 MiB network limit applies to wire input. Each local section remains subject to its own count limits. Reject excess sizes, malformed lengths, unknown fields or sections, duplicate sections and trailing bytes.
+Use the [spec/00](00-overview.md) encoding. Integers are unsigned and big-endian. `<V>` denotes a TLS variable-length byte vector. The entire sealed record, including header, wrapped key, framing, nonce and authentication tag, is at most `MAX_SNAPSHOT_BYTES` (67,108,864 bytes or 64 MiB). The 1 MiB network limit applies to wire input. Each local section remains subject to its own count limits. Reject excess sizes, malformed lengths, unknown fields or sections, duplicate sections, non-canonical ordering and trailing bytes.
 
 ```text
 Header = uint16 version_tag || uint16 suite || DeviceId[16] || uint64 counter
@@ -29,14 +29,14 @@ All four sections are required in this order.
 |---|---|
 | 1 | Opaque MLS storage bytes supplied by the platform. |
 | 2 | The authenticated roster view described below. |
-| 3 | TLS vector of distinct 32-byte outstanding request IDs, at most `MAX_DEVICES_PER_ACCOUNT` (32). |
+| 3 | TLS vector of distinct 32-byte outstanding request IDs in strictly ascending lexicographic order, at most `MAX_DEVICES_PER_ACCOUNT` (32). |
 | 4 | Freshness for the account group and every space in the MLS export, as specified below. |
 
 OpenMLS 0.9.2 with the libcrux provider uses `openmls_memory_storage` 0.6.0. Its binary serialize and deserialize helpers require the test-utils feature. Its optional persistence module uses a separate file representation. Neither supplies a stable production snapshot contract for this build. The caller owns the versioning, consistent export and import of section 1. The core returns the bytes only on successful open.
 
 ### Restoring the account
 
-Section 3 holds exactly the approving device's `pending_requests` set. Approval and cancellation remove the ID. Only outstanding offers can be retried after restore, and the original locally retained offer secret is still required. Enforce the 32-ID limit before building the set and reject duplicates. After committing a successor snapshot, restoring the older set fails the counter check. Never import a pre-merge draft that encoded consumed IDs in this slot.
+Section 3 holds exactly the approving device's `pending_requests` set. Approval and cancellation remove the ID. Only outstanding offers can be retried after restore, and the original locally retained offer secret is still required. Enforce the 32-ID limit before building the set and reject duplicates or non-ascending IDs. After committing a successor snapshot, restoring the older set fails the counter check. Never import a pre-merge draft that encoded consumed IDs in this slot.
 
 Import the authenticated section 1 into the provider first. For an account-only export, call `Account::from_restored` with the corresponding account group ID and device. For an export with spaces, call `Account::from_restored_with_spaces` with the complete space ID list from the imported storage. It checks the device binding, suite, local leaf and effective roster membership before installing the pending set. This reloads the current account epoch history key. The snapshot omits account and space `HistoryChain` caches, keys previously recovered across a Deny break, and the security event cursor. Re-derive current keys from the restored MLS groups and recover earlier keys through authenticated wraps or the account archive. A Deny break requires the archive path. The caller must reconstruct its event cursor separately when replaying events.
 
@@ -46,7 +46,7 @@ Encode these fields in sequence. A presence byte is zero or one. Each observatio
 
 1. A uint16 edge count (at most 4,096), then the signed genesis and that many effective successors in [spec/02](02-device-group.md) format. Bound each roster to 32 devices and eight recovery signers before decoding its vectors. Check the signatures, ordering, signer roles and links. The snapshot authenticates the local anchor.
 2. A clock presence byte, then the clock if present. Store uint64 elapsed seconds, uint64 monotonic high-water mark, current boot ID (16 bytes), uint64 raw last wall reading, uint64 wall high-water mark, uint8 boot count and the distinct boot IDs in FIFO order. The last of the 1–64 IDs must be the current boot.
-3. A uint8 start count and up to 32 pairs of DeviceId and observation. Require one per effective device when a clock exists. Recover each signature key from its matching signed entry. An unobserved genesis has no clock or starts.
+3. A uint8 start count and up to 32 pairs of DeviceId and observation in strictly ascending DeviceId order. Require one per effective device when a clock exists and reject duplicate or out-of-order entries. Recover each signature key from its matching signed entry. An unobserved genesis has no clock or starts.
 4. A pending presence byte, then the pending signed successor and its original first-seen observation if present. Recompute the earliest wall deadline with checked addition. Verify the pending signature and link. Preserve its delay and veto eligibility.
 5. A uint8 count and up to 64 distinct 32-byte fork or cancellation hashes.
 
@@ -54,15 +54,15 @@ Restore consumes no new time sample. Both high-water marks, raw readings, seen b
 
 ### Freshness
 
-Section 4 starts with a uint32 group count including the account. The first record is the account group. One record follows for each space in the export. Each record encodes these fields in order.
+Section 4 starts with a uint32 group count including the account. The first record is the account group. One record follows for each space in the export in strictly ascending group ID order. Each record encodes these fields in order.
 
 1. The 32-byte MLS group ID and uint64 epoch.
 2. The group’s elapsed clock in the section 2 clock format, starting at elapsed seconds. The clock is mandatory.
 3. The last qualifying inbound progress observation, or the initial observation at creation or join. Encode uint64 wall seconds, uint64 accumulated elapsed credit, uint64 raw monotonic seconds and the 16-byte boot ID for that sample.
 4. A uint8 warning latch for that observation. Zero means the warning has yet to fire. One means it already fired during this silence period. Qualifying inbound progress replaces the observation and clears the latch.
-5. A uint16 sender count, then pairs of uint32 MLS leaf index and uint64 last accepted heartbeat `sent_at`, emitted in leaf order. Allow at most 32 senders for the account and 4,096 for a space.
+5. A uint16 sender count, then pairs of uint32 MLS leaf index and uint64 last accepted heartbeat `sent_at`, in strictly ascending leaf-index order. Allow at most 32 senders for the account and 4,096 for a space.
 
-Check the section size against the snapshot byte limit. Each group record is at least 148 bytes and each sender pair is 12 bytes. Check declared counts against both the applicable limit and the remaining bytes before growing collections. Reject missing, extra or duplicate records, duplicate sender indices, invalid latches, and progress beyond the saved clock. A set latch also requires at least seven days of elapsed credit since that observation.
+Check the section size against the snapshot byte limit. Each group record is at least 148 bytes and each sender pair is 12 bytes. Check declared counts against both the applicable limit and the remaining bytes before growing collections. Reject missing, extra, duplicate or out-of-order records, duplicate or out-of-order sender indices, invalid latches, and progress beyond the saved clock. A set latch also requires at least seven days of elapsed credit since that observation.
 
 Capture all groups together with `Account::snapshot_with_spaces`. The platform supplies the complete space inventory because section 1 is opaque to the core. On reconstruction, require an exact match between the imported group IDs and the section 4 records. Check the epoch and sender membership against each loaded MLS group. Missing freshness for any group is a decode error. There is no legacy default. Restore uses the saved clock, observation, latch and sender map without taking a new time sample. The next poll applies the [ordinary freshness rule](01-history-keys.md#freshness), including any warning already due.
 

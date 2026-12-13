@@ -6,20 +6,34 @@ This crate lives in `fuzz/`, outside the main Cargo workspace, with `publish = f
 
 `libfuzzer-sys` is licensed under `(MIT OR Apache-2.0) AND NCSA`. Because this crate is unpublished and excluded from the workspace, the NCSA licence is permitted here without relaxing the workspace licence policy in `deny.toml`.
 
-## Current targets (Task 14, part A)
+## Targets
 
-- `signed_roster`: feeds arbitrary bytes to `decode_exact::<SignedRoster>`, checks canonical re-encoding equality, exercises `SignedRoster::hash`, and verifies that `RosterView::genesis` returns `Err` unless the signer is an authorised device key and the Ed25519 signature verifies.
-- `recovery_code_parse`: feeds lossy UTF-8 to `RecoveryCode::parse` (never panics; any valid parse must also round-trip to a fixed point through `to_printable` and `parse`).
-- `pairing_offer_parse` checks that accepted GP1 text survives canonical formatting and reparsing with identical offer bytes.
-- `ids`: feeds arbitrary bytes to `decode_exact` for `ItemId`, `DeviceId`, `SpaceId`, and `AccountId`, checking exact length acceptance and canonical re-encoding.
+Every harness checks three properties under `-rss_limit_mb=2048 -malloc_limit_mb=256`:
+1. no panic on untrusted input;
+2. any successful decode re-encodes canonically (exact byte-for-byte equality for binary wire formats; canonical fixed point for printable text formats);
+3. bounded memory allocation.
+
+- `signed_roster`: `decode_exact::<SignedRoster>`, canonical re-encoding, `SignedRoster::hash`, and `RosterView::genesis` returning `Err` unless an authorised device key's Ed25519 signature verifies.
+- `recovery_code_parse`: lossy UTF-8 to `RecoveryCode::parse`; canonical `to_printable` / `parse` fixed point.
+- `pairing_offer_parse`: `PairingOffer::from_bytes` canonical re-encoding and lossy UTF-8 to `PairingOffer::from_printable` canonical fixed point.
+- `ids`: `decode_exact` and canonical re-encoding for `ItemId`, `DeviceId`, `SpaceId`, and `AccountId`.
+- `sealed_item`: `decode_exact::<SealedItem>`, canonical re-encoding, and `open_item` returning `Err` for arbitrary bytes under a fixed test `HistoryChain`.
+- `wrapped_history_key`: `decode_exact::<WrappedHistoryKey>`, canonical re-encoding, and `unwrap_chain` returning `Err` for arbitrary bytes under a fixed newest `HistoryKey`.
+- `archive_entry`: `decode_exact::<ArchiveEntry>` and canonical re-encoding.
+- `welcome`: `Space::join` (exercising `wire::stage_welcome` framing, recipient-count bounds, and MLS Welcome decoding) returning `Err` with an empty `RosterDirectory`.
+- `sealed_state`: `SealedState::from_bytes` canonical re-encoding (via `#[cfg(fuzzing)]` `SealedState::to_bytes`) and `StateStore::open` over `InMemoryKeyStore` returning `Err` without advancing the counter.
+- `snapshot_sections`: `store::fuzz_snapshot_sections_roundtrip` (`#[cfg(fuzzing)]`), exercising `store::restore`, `RosterView::decode_state`, and `FreshnessSection::decode` for canonical round-trip equality.
+
+## Deferred targets (pending open PRs)
+
+- `space_rule` (`SpaceRule::read` in `crates/core/src/space.rs`, owned by open PRs #21, #23, #24)
+- `wire` direct ratchet-tree / leaf-count `#[cfg(fuzzing)]` shim (`crates/core/src/wire.rs`, owned by open PR #24)
+- `recovery` / `open_archive` targets (waiting on PR #24, Task 12)
+- `heartbeat` target (waiting on PR #21, A3)
 
 ## Seed corpus
 
-Committed seed inputs live in `fuzz/seeds/` (throwaway test keys with no secret value):
-
-- `fuzz/seeds/signed_roster/valid_genesis.bin`: a valid signed genesis `SignedRoster` so libFuzzer exercises and mutates past the `RosterView::genesis` → `verify_signature` path.
-- `fuzz/seeds/recovery_code_parse/valid_code.txt`: a valid `GR1-` printed recovery code so libFuzzer exercises and mutates past the 16-bit checksum gate.
-- `fuzz/seeds/pairing_offer_parse/valid_offer.txt` contains the GP1 known-answer vector for synthetic offer bytes `00` through `5f`.
+Small committed seed inputs live in `fuzz/seeds/<target>/` (throwaway test keys with no secret value) and are validated by `crates/core/tests/fuzz_seeds.rs`.
 
 ## Running
 
@@ -27,19 +41,11 @@ Requires a Rust nightly toolchain and `cargo-fuzz`:
 
 ```bash
 export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
-mkdir -p fuzz/corpus/pairing_offer_parse fuzz/corpus/signed_roster fuzz/corpus/recovery_code_parse
-cargo +nightly fuzz run signed_roster fuzz/corpus/signed_roster fuzz/seeds/signed_roster -- -max_total_time=120
-cargo +nightly fuzz run recovery_code_parse fuzz/corpus/recovery_code_parse fuzz/seeds/recovery_code_parse -- -max_total_time=120
-cargo +nightly fuzz run pairing_offer_parse fuzz/corpus/pairing_offer_parse fuzz/seeds/pairing_offer_parse -- -max_total_time=60
-cargo +nightly fuzz run ids -- -max_total_time=120
+for target in $(cargo +nightly fuzz list); do
+  mkdir -p "fuzz/corpus/$target"
+  cargo +nightly fuzz run "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" -- \
+    -max_total_time=120 -rss_limit_mb=2048 -malloc_limit_mb=256
+done
 ```
 
 Passing `fuzz/corpus/<target>` first ensures libFuzzer writes newly discovered inputs into the gitignored corpus directory while reading `fuzz/seeds/<target>` read-only.
-
-## TODO (Task 14, part B — after Tasks 10–11)
-
-Add the remaining decoder fuzz targets once their wire types land:
-
-- [ ] `sealed_item` (`decode_exact::<SealedItem>`, canonical re-encoding, no panics)
-- [ ] `wrapped_history_key` (`decode_exact::<WrappedHistoryKey>`, canonical re-encoding, no panics)
-- [ ] `archive_entry` (`decode_exact::<ArchiveEntry>`, canonical re-encoding, no panics)

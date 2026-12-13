@@ -240,7 +240,9 @@ impl Account {
             self.epoch(),
             crate::MAX_DEVICES_PER_ACCOUNT,
         )?;
-        for space in spaces {
+        let mut ordered: Vec<_> = spaces.to_vec();
+        ordered.sort_by_key(|space| space.id());
+        for space in ordered {
             space.encode_freshness(
                 &mut freshness,
                 self.roster.tip().roster.account,

@@ -17,6 +17,7 @@ cargo-fuzz = true
 [dependencies]
 arbitrary = { version = "=1.5.0", features = ["derive"] }
 gotthard-core = { path = "../crates/core" }
+gotthard-testkit = { path = "../crates/testkit" }
 libfuzzer-sys = "=0.4.13"
 openmls_libcrux_crypto = { version = "=0.4.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_traits = "=0.6.0"
@@ -46,6 +47,48 @@ bench = false
 [[bin]]
 name = "pairing_offer_parse"
 path = "fuzz_targets/pairing_offer_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sealed_item"
+path = "fuzz_targets/sealed_item.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wrapped_history_key"
+path = "fuzz_targets/wrapped_history_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "archive_entry"
+path = "fuzz_targets/archive_entry.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "welcome"
+path = "fuzz_targets/welcome.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sealed_state"
+path = "fuzz_targets/sealed_state.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot_sections"
+path = "fuzz_targets/snapshot_sections.rs"
 test = false
 doc = false
 bench = false
