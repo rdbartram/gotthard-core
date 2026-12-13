@@ -11,7 +11,7 @@ use gotthard_core::{
         RosterChange, RosterView, SignedRoster, SignerKind, NEW_DEVICE_COOL_OFF_SECS,
         RECOVERY_DELAY_SECS,
     },
-    space::{HistoryAccess, SpaceRule},
+    space::{HistoryAccess, Space, SpaceRule},
     store::StateStore,
     AccountId, AdmissionReason, CoreError, SecurityEvent, SpaceId, TimeSample, VecSink,
     FRESHNESS_WARN_SECS, MAX_HISTORY_WALK, PROTOCOL_VERSION,
@@ -924,4 +924,81 @@ fn recovered_account_seals_and_restores_via_state_store() {
         .open(&sealed2, recovered.p.crypto(), &mut sink)
         .unwrap();
     assert_eq!(restored2.mls.as_slice(), b"post-recovery-mls-bytes");
+}
+
+#[test]
+fn rejoin_external_initialises_freshness_at_rejoin_sample() {
+    let mut server = HonestServer::default();
+    let (alice, code) = TestClient::first_device(&mut server, sample(10));
+    let account = alice.device.account;
+    // Create a space without publishing its archive so TestClient::recover leaves it untouched
+    // and Space::rejoin_external joins it for the first time below.
+    let space_orig = Space::create(&alice.p, &alice.device, ALLOW, sample(10)).unwrap();
+    let space_id = space_orig.id();
+    let space_gi = space_orig
+        .export_group_info(&alice.p, &alice.device)
+        .unwrap();
+    drop(space_orig);
+    drop(alice);
+
+    let start = clocks(1_000_000, 100, 3);
+    let complete = clocks(
+        start.wall_secs + RECOVERY_DELAY_SECS,
+        start.mono_secs + RECOVERY_DELAY_SECS,
+        3,
+    );
+    let (mut recovered, _) =
+        TestClient::recover(&mut server, &code, account, start, complete).unwrap();
+
+    // Call Space::rejoin_external directly at a distinct timestamp after recovery completion.
+    let rejoin_at = clocks(complete.wall_secs + 3_600, complete.mono_secs + 3_600, 3);
+    let mut dir = BTreeMap::from([(account, recovered.account.roster().clone())]);
+    let (mut space, _commit) = Space::rejoin_external(
+        &recovered.p,
+        &recovered.device,
+        &space_gi,
+        &mut dir,
+        rejoin_at,
+    )
+    .unwrap();
+    assert_eq!(space.id(), space_id);
+
+    // Sending a heartbeat works (signer initialised) and never resets own silence.
+    let _beat = space
+        .heartbeat(
+            &recovered.p,
+            clocks(rejoin_at.wall_secs + 60, rejoin_at.mono_secs + 60, 3),
+        )
+        .unwrap();
+
+    // One second short of elapsed threshold (even with a forward wall jump): no warning.
+    let mut sink = VecSink::default();
+    let early = clocks(
+        rejoin_at.wall_secs + FRESHNESS_WARN_SECS + 500,
+        rejoin_at.mono_secs + FRESHNESS_WARN_SECS - 1,
+        3,
+    );
+    space.check_freshness(early, &mut sink);
+    assert!(sink.0.is_empty());
+
+    // At the elapsed threshold: warns once with last_commit_at == rejoin_at.wall_secs.
+    let due = TimeSample {
+        mono_secs: early.mono_secs + 1,
+        ..early
+    };
+    space.check_freshness(due, &mut sink);
+    space.check_freshness(
+        TimeSample {
+            mono_secs: due.mono_secs + 10,
+            ..due
+        },
+        &mut sink,
+    );
+    assert_eq!(
+        sink.0,
+        [SecurityEvent::FreshnessWarning {
+            group: space_id,
+            last_commit_at: rejoin_at.wall_secs,
+        }]
+    );
 }

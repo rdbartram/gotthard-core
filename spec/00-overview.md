@@ -110,6 +110,7 @@ Limits are inclusive. Reject excess input with `LimitExceeded` before allocating
 | `MAX_GROUP_LEAVES` | 4,096 | MLS leaves in a Welcome, commit or external join, including the joining leaf. |
 | `MAX_HISTORY_WALK` | 4,096 | Edges per history open or roster replay or verification call. A genesis plus 4,096 successors fits one batch. Each roster message is bounded separately. Authenticated lifetime roster history stays append-only without a lifetime cap. |
 | `MAX_WRAP_CANDIDATES_PER_EDGE` | 16 | Wrap candidates fetched for one epoch transition. |
+| `MAX_WRAP_SLICE_PER_CALL` | 65,536 | Wraps passed to one `unwrap_chain` call (`MAX_HISTORY_WALK × MAX_WRAP_CANDIDATES_PER_EDGE`). Larger wrap sets page via `HistoryWalker`. |
 | `CHUNK_BYTES` | 65,536 | Fixed chunk size (D-024, A10). |
 | `MAX_SINGLE_ITEM_BYTES` | 983,039 | Plaintext bytes in one single-shot sealed item (960 KiB − 1 B, spec/01). Larger payloads use chunked sealing (A10). |
 | `MAX_ITEM_BYTES` | 4,294,967,296 | 4 GiB, or 65,536 chunks (Task 11 and A10). |

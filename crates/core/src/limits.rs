@@ -13,6 +13,7 @@ pub const MAX_SPACE_ACCOUNTS: usize = 1024;
 pub const MAX_GROUP_LEAVES: usize = 4096;
 pub const MAX_HISTORY_WALK: usize = 4096;
 pub const MAX_WRAP_CANDIDATES_PER_EDGE: usize = 16;
+pub const MAX_WRAP_SLICE_PER_CALL: usize = MAX_HISTORY_WALK * MAX_WRAP_CANDIDATES_PER_EDGE;
 pub const CHUNK_BYTES: usize = 65_536;
 pub const MAX_SINGLE_ITEM_BYTES: usize = 983_039;
 pub const MAX_ITEM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -57,6 +58,10 @@ pub(crate) fn wrap_candidates(n: usize) -> Result<(), CoreError> {
     check(n, MAX_WRAP_CANDIDATES_PER_EDGE, "wrap candidates")
 }
 
+pub(crate) fn wrap_slice(n: usize) -> Result<(), CoreError> {
+    check(n, MAX_WRAP_SLICE_PER_CALL, "wrap slice")
+}
+
 pub(crate) fn chunk_bytes(n: usize) -> Result<(), CoreError> {
     check(n, CHUNK_BYTES, "chunk bytes")
 }
@@ -87,6 +92,7 @@ mod tests {
     boundary!(group_leaves, super::group_leaves, 4096);
     boundary!(history_edges, super::history_walk, 4096);
     boundary!(wrap_candidates, super::wrap_candidates, 16);
+    boundary!(wrap_slice, super::wrap_slice, 65_536);
     boundary!(chunk, super::chunk_bytes, 65536);
     boundary!(single_item, super::single_item, 983_039);
     boundary!(item, super::item_bytes, 4294967296u64);

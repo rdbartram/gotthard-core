@@ -17,8 +17,8 @@ step "Format (fuzz)"; cargo fmt --check --manifest-path fuzz/Cargo.toml
 step "Clippy";        cargo clippy --all-targets -- -D warnings
 
 step "Fuzzing cfg check"
-RUSTFLAGS="--cfg fuzzing" cargo check --target-dir target/fuzz-cfg -p gotthard-core --all-targets
-RUSTFLAGS="--cfg fuzzing" cargo check --manifest-path fuzz/Cargo.toml --locked --target-dir target/fuzz-cfg-bins --bins
+RUSTFLAGS="--cfg fuzzing" cargo check --target-dir "${CARGO_TARGET_DIR:-target}/fuzz-cfg" -p gotthard-core --all-targets
+RUSTFLAGS="--cfg fuzzing" cargo check --manifest-path fuzz/Cargo.toml --locked --target-dir "${CARGO_TARGET_DIR:-target}/fuzz-cfg-bins" --bins
 
 step "Test (PROPTEST_CASES=${PROPTEST_CASES:-1024})"
 PROPTEST_CASES="${PROPTEST_CASES:-1024}" cargo test --workspace

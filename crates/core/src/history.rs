@@ -14,12 +14,11 @@ use zeroize::{Zeroize, Zeroizing};
 pub const HISTORY_KEY_LEN: usize = 32;
 
 /// Maximum number of wraps inspected in a single [`unwrap_chain`] call
-/// (`MAX_HISTORY_WALK * MAX_WRAP_CANDIDATES_PER_EDGE`).
+/// (`MAX_HISTORY_WALK * MAX_WRAP_CANDIDATES_PER_EDGE`, defined in [`crate::limits`]).
 ///
 /// Callers with larger wrap sets should page once with [`HistoryWalker`], which
 /// pre-filters the slice once per walk rather than rescanning on every page.
-pub const MAX_WRAP_SLICE_PER_CALL: usize =
-    crate::MAX_HISTORY_WALK * crate::MAX_WRAP_CANDIDATES_PER_EDGE;
+pub use crate::limits::MAX_WRAP_SLICE_PER_CALL;
 
 /// Per-epoch history key exported from an MLS group (`H(e)`).
 ///
@@ -408,7 +407,7 @@ pub fn unwrap_chain(
         what: "history edges",
     })?;
     crate::limits::history_walk(span_usize)?;
-    crate::limits::check(wraps.len(), MAX_WRAP_SLICE_PER_CALL, "wrap slice")?;
+    crate::limits::wrap_slice(wraps.len())?;
 
     let by_to_epoch = index_wraps(newest.space, down_to, newest.epoch, wraps)?;
 
@@ -481,9 +480,14 @@ impl<'a> HistoryWalker<'a> {
     }
 
     /// Override the maximum number of edges stepped per page (`1..=MAX_HISTORY_WALK`).
+    ///
+    /// Returns [`CoreError::LimitExceeded`] if `page_size` is `0` or exceeds
+    /// [`crate::MAX_HISTORY_WALK`].
     pub fn with_page_size(mut self, page_size: usize) -> Result<Self, CoreError> {
         if page_size == 0 {
-            return Err(CoreError::HistoryWrapInvalid);
+            return Err(CoreError::LimitExceeded {
+                what: "history page size",
+            });
         }
         crate::limits::history_walk(page_size)?;
         self.page_size = page_size;
@@ -550,6 +554,11 @@ impl<'a> HistoryWalker<'a> {
     ///
     /// Never fabricates wraps. Tampered or forked wraps still fail immediately with
     /// [`CoreError::HistoryWrapInvalid`].
+    ///
+    /// Progress made before a mid-page [`WalkStep::Gap`] or error (for example a tampered or
+    /// forked wrap on a later edge in the page) is kept: keys recovered on earlier edges remain
+    /// in `chain` and [`cursor_epoch`](Self::cursor_epoch) stays at the last recovered epoch
+    /// (unlike [`next_page`](Self::next_page), which leaves the cursor unchanged on error).
     pub fn next_page_into(
         &mut self,
         chain: &mut HistoryChain,

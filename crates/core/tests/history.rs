@@ -859,7 +859,9 @@ fn history_walker_custom_page_size_and_deny_break_resume() {
             .unwrap()
             .with_page_size(0)
             .err(),
-        Some(CoreError::HistoryWrapInvalid)
+        Some(CoreError::LimitExceeded {
+            what: "history page size"
+        })
     );
     assert_eq!(
         HistoryWalker::new(keys[6].clone(), &wraps, 0)
@@ -948,4 +950,54 @@ fn unwrap_chain_rejects_oversized_wrap_slice() {
         unwrap_chain(&h1, &oversized, 0, p.crypto()).err(),
         Some(CoreError::LimitExceeded { what: "wrap slice" })
     );
+}
+
+#[test]
+fn next_page_into_keeps_progress_before_mid_page_error() {
+    let p = Provider::new().unwrap();
+    let space = SpaceId::random(p.rand()).unwrap();
+    let keys: Vec<HistoryKey> = (0u64..=4)
+        .map(|ep| HistoryKey::from_bytes(space, ep, [ep as u8 + 10; 32]))
+        .collect();
+
+    // Valid edges 4 -> 3 and 3 -> 2, tampered edge 2 -> 1, valid edge 1 -> 0.
+    let mut bad_2_to_1 = wrap(&keys[1], &keys[2], &p).unwrap();
+    bad_2_to_1.ct[0] ^= 0xff;
+    let wraps = vec![
+        wrap(&keys[0], &keys[1], &p).unwrap(),
+        bad_2_to_1,
+        wrap(&keys[2], &keys[3], &p).unwrap(),
+        wrap(&keys[3], &keys[4], &p).unwrap(),
+    ];
+
+    // next_page_into keeps keys recovered and cursor progress made before the mid-page error.
+    let mut walker = HistoryWalker::new(keys[4].clone(), &wraps, 0)
+        .unwrap()
+        .with_page_size(4)
+        .unwrap();
+    let mut chain = HistoryChain::new();
+    assert_eq!(
+        walker.next_page_into(&mut chain, p.crypto()),
+        Err(CoreError::HistoryWrapInvalid)
+    );
+    assert_eq!(walker.cursor_epoch(), 2);
+    for ep in [4u64, 3, 2] {
+        let got = chain
+            .get(space, ep)
+            .expect("earlier edges must be retained in chain");
+        assert!(got.as_bytes() == keys[ep as usize].as_bytes());
+    }
+    assert!(chain.get(space, 1).is_none());
+    assert!(chain.get(space, 0).is_none());
+
+    // By contrast, next_page leaves the cursor unchanged on mid-page error.
+    let mut atomic_walker = HistoryWalker::new(keys[4].clone(), &wraps, 0)
+        .unwrap()
+        .with_page_size(4)
+        .unwrap();
+    assert_eq!(
+        atomic_walker.next_page(p.crypto()).err(),
+        Some(CoreError::HistoryWrapInvalid)
+    );
+    assert_eq!(atomic_walker.cursor_epoch(), 4);
 }
