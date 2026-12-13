@@ -289,6 +289,7 @@ pub fn observe_recovery(
     let mut view = RosterView::from_history(chain, now, crypto)?;
     match view.apply_with_events(proposal, now, crypto, sink)? {
         RosterChange::PendingRecovery { .. } => Ok(view),
+        RosterChange::BroadcastExpiryVeto(_) => Err(CoreError::ExpiryVetoed),
         RosterChange::RecoveryCancelled => Err(CoreError::RecoveryCancelled),
         RosterChange::Applied => Err(CoreError::RosterFork),
     }
@@ -343,6 +344,7 @@ pub fn complete_recovery_with_events(
             continue;
         }
         match view.apply_with_events(update.clone(), now, p.crypto(), sink) {
+            Ok(RosterChange::BroadcastExpiryVeto(_)) => return Err(CoreError::ExpiryVetoed),
             Ok(RosterChange::RecoveryCancelled) => return Err(CoreError::RecoveryCancelled),
             Ok(RosterChange::PendingRecovery { .. }) => {}
             Ok(RosterChange::Applied) => {}

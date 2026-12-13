@@ -926,7 +926,10 @@ mod two_clock {
         let pending = v.apply(proposal.clone(), start, f.p.crypto()).unwrap();
         let jumped = clocks(start.wall_secs + 72 * H, start.mono_secs + H, 1);
         for _ in 0..3 {
-            assert_eq!(v.apply(proposal.clone(), jumped, f.p.crypto()), Ok(pending));
+            assert_eq!(
+                v.apply(proposal.clone(), jumped, f.p.crypto()).unwrap(),
+                pending
+            );
             assert_eq!(v.effective(jumped).version, 0);
         }
         assert_eq!(
@@ -935,4 +938,69 @@ mod two_clock {
             1
         );
     }
+}
+
+#[test]
+fn peer_receiving_signed_expiry_waits_for_both_clocks() {
+    let f = Setup::new();
+    let mut v = f.view();
+    let one = device(f.add(), &f.a);
+    v.apply(one.clone(), sample(T), f.p.crypto()).unwrap();
+    let now = T + NEW_DEVICE_COOL_OFF_SECS;
+    let mut next = successor(&f, &one);
+    next.devices.retain(|d| d.device != f.b.id);
+    let signed = next
+        .sign_with_reason(f.a.signer(), SignerKind::Device, ChangeReason::Expiry)
+        .unwrap();
+    let wire = signed.tls_serialize_detached().unwrap();
+    assert!(matches!(
+        v.apply(decode_exact(&wire).unwrap(), sample(now), f.p.crypto()),
+        Ok(RosterChange::PendingRecovery { .. })
+    ));
+    let mut later = sample(now + RECOVERY_DELAY_SECS);
+    later.mono_secs -= 1;
+    assert!(v.contains_key(f.b.public_key(), later));
+    later.mono_secs += 1;
+    assert!(!v.contains_key(f.b.public_key(), later));
+}
+
+#[test]
+fn tampered_reason_fails_signature_check() {
+    let f = Setup::new();
+    let mut n = f.next();
+    n.devices.retain(|d| d.device != f.b.id);
+    let mut signed = n
+        .sign_with_reason(f.a.signer(), SignerKind::Device, ChangeReason::Expiry)
+        .unwrap();
+    signed.reason = ChangeReason::Revoke;
+    assert_eq!(
+        f.view().apply(signed, sample(T), f.p.crypto()),
+        Err(CoreError::RosterBadSignature)
+    );
+}
+
+#[test]
+fn unknown_reason_rejected_and_legacy_revoke_round_trips() {
+    use tls_codec::Size;
+    let f = Setup::new();
+    let mut wire = f.g.tls_serialize_detached().unwrap();
+    let offset = f.g.roster.tls_serialized_len();
+    assert_eq!(wire[offset], SignerKind::Device as u8);
+    let decoded: SignedRoster = decode_exact(&wire).unwrap();
+    assert_eq!(decoded.reason, ChangeReason::Revoke);
+    assert_eq!(decoded.tls_serialize_detached().unwrap(), wire);
+    wire.insert(offset, 0xfe);
+    assert_eq!(decode_exact::<SignedRoster>(&wire), Err(CoreError::Codec));
+}
+
+#[test]
+fn recovery_signer_not_expired_via_this_path() {
+    let f = Setup::new();
+    let mut n = f.next();
+    n.devices.pop();
+    n.recovery_signers[0].signature_key = f.c.public_key().to_vec();
+    let next = n
+        .sign_with_reason(f.a.signer(), SignerKind::Device, ChangeReason::Expiry)
+        .unwrap();
+    assert!(f.view().apply(next, sample(T), f.p.crypto()).is_err());
 }

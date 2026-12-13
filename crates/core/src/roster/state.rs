@@ -102,6 +102,7 @@ impl RosterView {
             let first_seen: Observation = read(&mut bytes)?;
             if !clock.has_observed(first_seen)
                 || (proposed.signer_kind == SignerKind::Device
+                    && proposed.reason != ChangeReason::Expiry
                     && !view.sensitive(&proposed, first_seen))
             {
                 return Err(CoreError::Codec);
@@ -125,5 +126,82 @@ impl RosterView {
             return Err(CoreError::Codec);
         }
         Ok(view)
+    }
+}
+
+impl RosterView {
+    pub(crate) fn encode_expiry(&self, out: &mut Vec<u8>) -> Result<(), CoreError> {
+        bound(self.expiry.denied.len(), limits::MAX_EXPIRY_VETOES)?;
+        put(out, &(self.expiry.denied.len() as u16))?;
+        for veto in self.expiry.denied.values() {
+            put(out, veto)?;
+        }
+        bound(self.expiry.seen.len(), MAX_DEVICES_PER_ACCOUNT)?;
+        put(out, &(self.expiry.seen.len() as u8))?;
+        for (id, (group, obs)) in &self.expiry.seen {
+            put(out, id)?;
+            put(out, group)?;
+            put(out, obs)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore_expiry(
+        &mut self,
+        input: &mut &[u8],
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<(), CoreError> {
+        let n = usize::from(read::<u16>(input)?);
+        bound(
+            n + usize::from(self.pending_expiry().is_some()),
+            limits::MAX_EXPIRY_VETOES,
+        )?;
+        for _ in 0..n {
+            let message: ExpiryVetoMessage = read(input)?;
+            message.verify(&self.current, crypto)?;
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.signed == message.proposal)
+                || self
+                    .expiry
+                    .denied
+                    .last_key_value()
+                    .is_some_and(|(last, _)| *last >= message.veto.proposal_hash)
+            {
+                return Err(CoreError::Codec);
+            }
+            self.expiry
+                .denied
+                .insert(message.veto.proposal_hash, message);
+        }
+        for _ in 0..count(input, MAX_DEVICES_PER_ACCOUNT)? {
+            let id = read(input)?;
+            let group = read(input)?;
+            let obs = read(input)?;
+            if !self.starts.contains_key(&id)
+                || !self
+                    .clock
+                    .as_ref()
+                    .is_some_and(|clock| clock.has_observed(obs))
+                || self
+                    .expiry
+                    .seen
+                    .last_key_value()
+                    .is_some_and(|(last, _)| *last >= id)
+            {
+                return Err(CoreError::Codec);
+            }
+            self.expiry.seen.insert(id, (group, obs));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn protect_restored_device(&mut self, device: DeviceId) -> Result<(), CoreError> {
+        if self.pending_expiry() == Some(device) {
+            return Err(CoreError::Codec);
+        }
+        self.expiry.local = Some((device, std::sync::Weak::new()));
+        Ok(())
     }
 }

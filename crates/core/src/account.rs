@@ -1,4 +1,5 @@
 //! Per-person MLS account group and in-person device approval (spec 02).
+use crate::freshness::Freshness;
 use crate::{
     check_suite,
     device::{identity_of, Device},
@@ -13,7 +14,11 @@ use crate::{
     AccountId, AdmissionReason, CoreError, DeviceId, SecurityEventSink, SpaceId, TimeSample,
     GOTTHARD_SUITE, PROTOCOL_VERSION,
 };
-use crate::{freshness::Freshness, limits};
+use crate::{
+    events::NoopSink,
+    limits,
+    maintenance::{changes, check_update, GroupActivity},
+};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use std::{
@@ -26,6 +31,7 @@ use pairing::{welcome_hash, Confirmation};
 
 pub struct Account {
     freshness: Freshness,
+    activity: GroupActivity,
     group: MlsGroup,
     signer: Arc<SignatureKeyPair>,
     own_device: DeviceId,
@@ -33,6 +39,11 @@ pub struct Account {
     id: SpaceId,
     roster: RosterView,
     history: HistoryChain,
+}
+
+pub struct AccountUpdate {
+    pub commit: Vec<u8>,
+    pub history_wrap: WrappedHistoryKey,
 }
 
 pub struct DeviceApproval {
@@ -45,6 +56,10 @@ pub struct DeviceApproval {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AccountEvent {
+    /// The caller MUST publish this veto immediately and retry it from
+    /// [`crate::roster::RosterView::expiry_vetoes`] until delivered, even with security events
+    /// disabled. A peer that misses it can install the expiry and fork the roster.
+    BroadcastExpiryVeto(Box<crate::roster::ExpiryVetoMessage>),
     DeviceAdded(DeviceId),
     DeviceRemoved(DeviceId),
     Other,
@@ -178,9 +193,11 @@ impl Account {
         let h0 = HistoryKey::current(&group, id, p.crypto())?;
         let mut history = HistoryChain::new();
         history.insert(h0);
+        roster.bind_group(id, device);
         Ok((
             Self {
                 freshness: Freshness::new(now),
+                activity: GroupActivity::new(&group, now),
                 group,
                 id,
                 roster,
@@ -240,9 +257,9 @@ impl Account {
             self.epoch(),
             crate::MAX_DEVICES_PER_ACCOUNT,
         )?;
-        let mut ordered: Vec<_> = spaces.to_vec();
-        ordered.sort_by_key(|space| space.id());
-        for space in ordered {
+        let mut spaces = spaces.to_vec();
+        spaces.sort_unstable_by_key(|space| space.id());
+        for space in &spaces {
             space.encode_freshness(
                 &mut freshness,
                 self.roster.tip().roster.account,
@@ -250,11 +267,29 @@ impl Account {
             )?;
         }
         let requests = self.pending_requests.lock().map_err(mls)?;
-        crate::store::DeviceSnapshot::new(
+        crate::store::DeviceSnapshot::with_activity(
             std::mem::take(&mut *storage),
             &self.roster,
             &requests,
             freshness,
+            spaces.len().saturating_add(1),
+            |out| {
+                self.activity.encode(out, &self.group)?;
+                let mut previous = None;
+                for space in spaces {
+                    if space.id() == self.id || previous == Some(space.id()) {
+                        return Err(CoreError::Codec);
+                    }
+                    previous = Some(space.id());
+                    space.encode_activity(
+                        out,
+                        self.roster.tip().roster.account,
+                        self.own_device,
+                        self.signer.public(),
+                    )?;
+                }
+                Ok(())
+            },
         )
     }
 
@@ -276,7 +311,7 @@ impl Account {
         p: &impl OpenMlsProvider,
         device: &Device,
         id: SpaceId,
-        state: crate::store::RestoredState,
+        mut state: crate::store::RestoredState,
         space_ids: &[SpaceId],
     ) -> Result<(Self, BTreeMap<SpaceId, crate::space::Space>), CoreError> {
         let mut saved = state.freshness;
@@ -302,20 +337,31 @@ impl Account {
             return Err(CoreError::NotInRoster);
         }
         check_members(group.members(), &state.roster.tip().roster)?;
+        state.roster.bind_group(id, device);
         let mut history = HistoryChain::new();
         history.insert(HistoryKey::current(&group, id, p.crypto())?);
         let freshness = saved.account.into_freshness(&group)?;
+        let activity = state
+            .activity
+            .remove(&id)
+            .ok_or(CoreError::Codec)?
+            .bind(&group)?;
+        if state.activity.len() != space_ids.len() {
+            return Err(CoreError::Codec);
+        }
         let mut spaces = BTreeMap::new();
         for space_id in space_ids {
             let record = saved.spaces.remove(space_id).ok_or(CoreError::Codec)?;
+            let timers = state.activity.remove(space_id).ok_or(CoreError::Codec)?;
             spaces.insert(
                 *space_id,
-                crate::space::Space::from_saved_group(p, device, record)?,
+                crate::space::Space::from_saved_group(p, device, record, timers)?,
             );
         }
         Ok((
             Self {
                 freshness,
+                activity,
                 group,
                 id,
                 roster: state.roster,
@@ -332,6 +378,99 @@ impl Account {
         &mut self.roster
     }
 
+    pub fn due_self_update(&self, now: TimeSample) -> bool {
+        self.group.is_active() && self.activity.due(now)
+    }
+
+    pub fn stale_devices(&self, now: TimeSample) -> Vec<DeviceId> {
+        self.activity
+            .stale(now)
+            .into_iter()
+            .filter_map(|i| {
+                let member = self.group.member_at(i)?;
+                entry_for(
+                    &member.credential,
+                    &member.signature_key,
+                    &self.roster.tip().roster,
+                )
+                .ok()
+            })
+            .collect()
+    }
+
+    pub fn propose_expiry(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        device: DeviceId,
+        now: TimeSample,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<SignedRoster, CoreError> {
+        let roster = self.roster.effective(now);
+        check_members(self.group.members(), roster)?;
+        let member = self
+            .group
+            .members()
+            .find(|m| identity_of(&m.credential).is_ok_and(|(_, id)| id == device))
+            .ok_or(CoreError::NotInRoster)?;
+        let seen = self
+            .activity
+            .stale_since(member.index, now)
+            .ok_or(CoreError::NotInRoster)?;
+        self.roster
+            .propose_expiry(device, &self.signer, (self.id, seen), now, p.crypto(), sink)
+    }
+
+    /// An optional MLS Update for a peer to commit. Sending does not reset the timer.
+    pub fn propose_leaf_update(&mut self, p: &impl OpenMlsProvider) -> Result<Vec<u8>, CoreError> {
+        encode(&crate::maintenance::propose_leaf_update(
+            &mut self.group,
+            p,
+            &self.signer,
+        )?)
+    }
+
+    pub fn self_update(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        now: TimeSample,
+    ) -> Result<AccountUpdate, CoreError> {
+        let member = self
+            .group
+            .member_at(self.group.own_leaf_index())
+            .ok_or(CoreError::NotInRoster)?;
+        let roster = self.roster.effective(now);
+        check_members(self.group.members(), roster)?;
+        let prev = HistoryKey::current(&self.group, self.id, p.crypto())?;
+        let bundle = self
+            .group
+            .self_update(p, self.signer.as_ref(), LeafNodeParameters::default())
+            .map_err(mls)?;
+        let result = (|| {
+            let staged = self.group.pending_commit().ok_or_else(|| mls(()))?;
+            check_commit(&self.group, staged, roster, &member)?;
+            let next = HistoryKey::from_staged(
+                staged,
+                self.id,
+                staged.group_context().epoch().as_u64(),
+                p.crypto(),
+            )?;
+            let message = AccountUpdate {
+                commit: encode(bundle.commit())?,
+                history_wrap: wrap(&prev, &next, p)?,
+            };
+            let (removed, refreshed) = changes(&self.group, staged, true);
+            self.group.merge_pending_commit(p).map_err(mls)?;
+            self.history.insert(next);
+            self.activity.observe(now);
+            self.activity.reconcile(&self.group, &removed, refreshed);
+            Ok(message)
+        })();
+        if result.is_err() {
+            self.group.clear_pending_commit(p.storage()).map_err(mls)?;
+        }
+        result
+    }
+
     pub fn history(&self) -> &HistoryChain {
         &self.history
     }
@@ -343,13 +482,15 @@ impl Account {
     pub(crate) fn from_recovered(
         group: MlsGroup,
         id: SpaceId,
-        roster: RosterView,
+        mut roster: RosterView,
         device: &Device,
         history: HistoryChain,
         now: TimeSample,
     ) -> Self {
+        roster.bind_group(id, device);
         Self {
             freshness: Freshness::new(now),
+            activity: GroupActivity::new(&group, now),
             group,
             id,
             roster,
@@ -614,7 +755,10 @@ impl Account {
                     welcome_hash: welcome_hash(p.crypto(), &welcome)?,
                 },
             )?;
+            let (removed, refreshed) = changes(&self.group, staged, true);
             self.group.merge_pending_commit(p).map_err(mls)?;
+            self.activity.observe(now);
+            self.activity.reconcile(&self.group, &removed, refreshed);
             Ok((
                 DeviceApproval {
                     commit,
@@ -702,8 +846,10 @@ impl Account {
         let h = HistoryKey::current(&group, id, p.crypto())?;
         let mut history = HistoryChain::new();
         history.insert(h);
+        roster.bind_group(id, device);
         Ok(Self {
             freshness: Freshness::new(now),
+            activity: GroupActivity::new(&group, now),
             group,
             id,
             roster,
@@ -722,6 +868,16 @@ impl Account {
         msg: &[u8],
         now: TimeSample,
     ) -> Result<Vec<AccountEvent>, CoreError> {
+        self.process_with_events(p, msg, now, &mut NoopSink)
+    }
+
+    pub fn process_with_events(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        msg: &[u8],
+        now: TimeSample,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<Vec<AccountEvent>, CoreError> {
         limits::wire(msg.len())?;
         // MLS 1.0 PublicMessage is never allowed in the account group.
         if msg.starts_with(&[0, 1, 0, 1]) {
@@ -738,28 +894,61 @@ impl Account {
             return Err(deny(AdmissionReason::ExternalJoinNotAllowed));
         }
         let message = wire.try_into_protocol_message().map_err(mls)?;
+        if message.group_id() != self.group.group_id() || message.epoch() != self.group.epoch() {
+            return Err(mls(()));
+        }
         let processed = self.group.process_message(p, message).map_err(mls)?;
         let Sender::Member(sender) = *processed.sender() else {
             return Err(deny(AdmissionReason::ExternalJoinNotAllowed));
         };
         let roster = self.roster.effective(now);
         let member = self.group.member_at(sender).ok_or(CoreError::NotInRoster)?;
-        entry_for(&member.credential, &member.signature_key, roster)?;
+        let id = entry_for(&member.credential, &member.signature_key, roster)?;
         let current = processed.epoch() == self.group.epoch();
         let commit = match processed.into_content() {
             ProcessedMessageContent::StagedCommitMessage(commit) => commit,
-            ProcessedMessageContent::ApplicationMessage(data) if current => {
-                self.freshness.receive(
-                    &data.into_bytes(),
-                    self.group.epoch().as_u64(),
-                    sender,
+            ProcessedMessageContent::ApplicationMessage(data) => {
+                if current {
+                    self.freshness.receive(
+                        &data.into_bytes(),
+                        self.group.epoch().as_u64(),
+                        sender,
+                        now,
+                    );
+                }
+                self.activity.received(sender, now);
+                let veto = self.roster.received(
+                    self.id,
+                    (id, &member.signature_key),
+                    Some(&self.signer),
                     now,
-                );
+                    p.crypto(),
+                    sink,
+                )?;
+                return Ok(veto
+                    .into_iter()
+                    .map(AccountEvent::BroadcastExpiryVeto)
+                    .collect());
+            }
+            ProcessedMessageContent::ProposalMessage(q)
+                if matches!(q.proposal(), Proposal::Update(_)) =>
+            {
+                check_update(&self.group, &q)?;
+                if self
+                    .group
+                    .pending_proposals()
+                    .any(|p| p.sender() == q.sender())
+                {
+                    return Err(CoreError::Codec);
+                }
+                self.group
+                    .store_pending_proposal(p.storage(), *q)
+                    .map_err(mls)?;
                 return Ok(Vec::new());
             }
             _ => return Ok(Vec::new()),
         };
-        let event = check_commit(&self.group, &commit, roster, &member)?;
+        let mut event = check_commit(&self.group, &commit, roster, &member)?;
         let next_key = if commit.self_removed() {
             None
         } else {
@@ -771,12 +960,24 @@ impl Account {
                 p.crypto(),
             )?)
         };
-        let removed = Freshness::removed_leaves(&commit);
+        let (removed, refreshed) = changes(&self.group, &commit, false);
         self.group.merge_staged_commit(p, *commit).map_err(mls)?;
+        self.activity.received(sender, now);
+        self.activity.reconcile(&self.group, &removed, refreshed);
         self.freshness.forget_removed(removed);
         self.freshness.progress(now);
         if let Some(key) = next_key {
             self.history.insert(key);
+        }
+        if let Some(veto) = self.roster.received(
+            self.id,
+            (id, &member.signature_key),
+            Some(&self.signer),
+            now,
+            p.crypto(),
+            sink,
+        )? {
+            event.push(AccountEvent::BroadcastExpiryVeto(veto));
         }
         Ok(event)
     }
@@ -815,6 +1016,9 @@ fn check_commit(
                 let id = entry_for(leaf.credential(), leaf.signature_key().as_slice(), roster)?;
                 added.push(id);
                 events.push(AccountEvent::DeviceAdded(id));
+            }
+            Proposal::Update(_) => {
+                check_update(group, q)?;
             }
             Proposal::Remove(remove) => {
                 let m = group

@@ -147,7 +147,7 @@ impl FreshnessSection {
         Ok(Self { account, spaces })
     }
 
-    #[cfg(fuzzing)]
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn encode(&self) -> Result<Vec<u8>, CoreError> {
         let mut out = Self::start(self.spaces.len())?;
         self.account.state.encode_group(

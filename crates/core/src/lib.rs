@@ -13,6 +13,7 @@ pub mod ids;
 pub mod item;
 pub mod labels;
 pub mod limits;
+mod maintenance;
 pub mod policy;
 pub mod recovery;
 pub mod recovery_code;
@@ -27,10 +28,11 @@ pub use error::{AdmissionReason, CoreError};
 pub use events::{SecurityEvent, SecurityEventSink, VecSink};
 pub use ids::{AccountId, DeviceId, ItemId, SpaceId};
 pub use limits::{
-    CHUNK_BYTES, FRESHNESS_WARN_SECS, MAX_DEVICES_PER_ACCOUNT, MAX_FORK_EVENTS_RETAINED,
-    MAX_GROUP_LEAVES, MAX_HISTORY_WALK, MAX_ITEM_BYTES, MAX_RECOVERY_SIGNERS, MAX_SEEN_BOOTS,
-    MAX_SINGLE_ITEM_BYTES, MAX_SNAPSHOT_BYTES, MAX_SPACE_ACCOUNTS, MAX_WIRE_MESSAGE_BYTES,
-    MAX_WRAP_CANDIDATES_PER_EDGE,
+    CHUNK_BYTES, DEVICE_EXPIRY_SECS, FRESHNESS_WARN_SECS, MAX_DEVICES_PER_ACCOUNT,
+    MAX_EXPIRY_VETOES, MAX_FORK_EVENTS_RETAINED, MAX_GROUP_LEAVES, MAX_HISTORY_WALK,
+    MAX_ITEM_BYTES, MAX_RECOVERY_SIGNERS, MAX_SEEN_BOOTS, MAX_SINGLE_ITEM_BYTES,
+    MAX_SNAPSHOT_BYTES, MAX_SPACE_ACCOUNTS, MAX_WIRE_MESSAGE_BYTES, MAX_WRAP_CANDIDATES_PER_EDGE,
+    SELF_UPDATE_SECS,
 };
 pub use recovery_code::{generate_recovery_key, RecoveryCode};
 pub use suite::{check_suite, check_version, GOTTHARD_SUITE};

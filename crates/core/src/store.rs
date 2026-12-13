@@ -8,8 +8,9 @@ use crate::{
     CoreError, DeviceId, SecurityEvent, SecurityEventSink, GOTTHARD_SUITE, MAX_DEVICES_PER_ACCOUNT,
     MAX_SNAPSHOT_BYTES, PROTOCOL_VERSION,
 };
+use crate::{maintenance::SavedActivity, SpaceId};
 use openmls::prelude::{OpenMlsCrypto, OpenMlsProvider, OpenMlsRand};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use tls_codec::{Deserialize, Serialize, Size, TlsDeserialize, TlsSerialize, TlsSize};
 use zeroize::Zeroize;
 pub use zeroize::Zeroizing;
@@ -21,6 +22,7 @@ pub const MLS_STORAGE: u16 = 1;
 pub const ROSTER_VIEW: u16 = 2;
 pub const PENDING_REQUESTS: u16 = 3;
 pub const FRESHNESS: u16 = 4;
+pub const EXPIRY_STATE: u16 = 5;
 
 /// One trusted device namespace. Wrap authenticated DEKs with a non-exportable
 /// platform key dedicated to [crate::labels::STATE]. Both wrap and unwrap
@@ -188,6 +190,7 @@ pub struct RestoredState {
     pub roster: RosterView,
     pub(crate) pending_requests: BTreeSet<[u8; 32]>,
     pub(crate) freshness: FreshnessSection,
+    pub(crate) activity: BTreeMap<SpaceId, SavedActivity>,
 }
 
 impl RestoredState {
@@ -199,13 +202,24 @@ impl RestoredState {
 }
 
 impl DeviceSnapshot {
-    /// Assemble all four sections. Supply the encoded account and space freshness
+    /// Assemble all five sections. Supply the encoded account and space freshness
     /// records for this MLS export. Prefer Account::snapshot_with_spaces for capture.
     pub fn new(
         mls: Vec<u8>,
         view: &RosterView,
         pending: &BTreeSet<[u8; 32]>,
         freshness: Vec<u8>,
+    ) -> Result<Self, CoreError> {
+        Self::with_activity(mls, view, pending, freshness, 0, |_| Ok(()))
+    }
+
+    pub(crate) fn with_activity(
+        mls: Vec<u8>,
+        view: &RosterView,
+        pending: &BTreeSet<[u8; 32]>,
+        freshness: Vec<u8>,
+        groups: usize,
+        encode_groups: impl FnOnce(&mut Vec<u8>) -> Result<(), CoreError>,
     ) -> Result<Self, CoreError> {
         let mut mls = Zeroizing::new(mls);
         bound(mls.len(), MAX_SNAPSHOT_BYTES)?;
@@ -221,11 +235,29 @@ impl DeviceSnapshot {
             ids.tls_serialize_detached().map_err(|_| CoreError::Codec)?,
         ));
         result.sections.push((FRESHNESS, freshness));
+        let mut expiry = Zeroizing::new(Vec::new());
+        view.encode_expiry(&mut expiry)?;
+        put(
+            &mut expiry,
+            &u16::try_from(groups).map_err(|_| CoreError::LimitExceeded {
+                what: "snapshot groups",
+            })?,
+        )?;
+        encode_groups(&mut expiry)?;
+        result
+            .sections
+            .push((EXPIRY_STATE, std::mem::take(&mut *expiry)));
         Ok(result)
     }
 
     fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-        if self.sections.len() != 4 {
+        if !self.sections.iter().map(|(id, _)| *id).eq([
+            MLS_STORAGE,
+            ROSTER_VIEW,
+            PENDING_REQUESTS,
+            FRESHNESS,
+            EXPIRY_STATE,
+        ]) {
             return Err(CoreError::Codec);
         }
         for (_, bytes) in &self.sections {
@@ -254,6 +286,7 @@ impl DeviceSnapshot {
 // not require a second owned copy of the MLS database.
 struct Sections<'a> {
     mls: &'a [u8],
+    activity: BTreeMap<SpaceId, SavedActivity>,
     roster: RosterView,
     pending_requests: BTreeSet<[u8; 32]>,
     freshness: FreshnessSection,
@@ -261,6 +294,7 @@ struct Sections<'a> {
 
 fn restore<'a>(
     mut bytes: &'a [u8],
+    device: DeviceId,
     crypto: &impl OpenMlsCrypto,
 ) -> Result<Sections<'a>, CoreError> {
     bound(bytes.len(), MAX_SNAPSHOT_BYTES)?;
@@ -278,6 +312,26 @@ fn restore<'a>(
     let roster = section(ROSTER_VIEW)?;
     let mut requests = section(PENDING_REQUESTS)?;
     let freshness = FreshnessSection::decode(section(FRESHNESS)?)?;
+    let mut roster = RosterView::decode_state(roster, crypto)?;
+    roster.protect_restored_device(device)?;
+    let mut activity = BTreeMap::new();
+    let mut expiry = section(EXPIRY_STATE)?;
+    roster.restore_expiry(&mut expiry, crypto)?;
+    let groups = usize::from(read::<u16>(&mut expiry)?);
+    if groups > 0 {
+        if groups != 1 + freshness.spaces.len() {
+            return Err(CoreError::Codec);
+        }
+        for expected in std::iter::once(&freshness.account.id).chain(freshness.spaces.keys()) {
+            if read::<SpaceId>(&mut expiry)? != *expected {
+                return Err(CoreError::Codec);
+            }
+            activity.insert(*expected, SavedActivity::decode(&mut expiry)?);
+        }
+    }
+    if !expiry.is_empty() {
+        return Err(CoreError::Codec);
+    }
     let mut ids = vector(&mut requests, MAX_DEVICES_PER_ACCOUNT * 32)?;
     if !body.is_empty() || !requests.is_empty() || !ids.len().is_multiple_of(32) {
         return Err(CoreError::Codec);
@@ -291,8 +345,8 @@ fn restore<'a>(
         }
         prev_id = Some(id);
     }
-    let roster = RosterView::decode_state(roster, crypto)?;
     Ok(Sections {
+        activity,
         mls,
         roster,
         pending_requests,
@@ -301,17 +355,32 @@ fn restore<'a>(
 }
 
 /// Decode snapshot sections and re-encode them for canonical-encoding fuzz checks.
-#[cfg(fuzzing)]
+#[cfg(any(test, fuzzing))]
 pub fn fuzz_snapshot_sections_roundtrip(
     bytes: &[u8],
     crypto: &impl OpenMlsCrypto,
 ) -> Result<Vec<u8>, CoreError> {
-    let sections = restore(bytes, crypto)?;
-    let snapshot = DeviceSnapshot::new(
+    // Plaintext seeds omit the envelope; use a fixed local device for its binding check.
+    let sections = restore(bytes, DeviceId([0x55; 16]), crypto)?;
+    let snapshot = DeviceSnapshot::with_activity(
         sections.mls.to_vec(),
         &sections.roster,
         &sections.pending_requests,
         sections.freshness.encode()?,
+        sections.activity.len(),
+        |out| {
+            if let Some(account) = sections.activity.get(&sections.freshness.account.id) {
+                account.encode(out, sections.freshness.account.id)?;
+                for id in sections.freshness.spaces.keys() {
+                    sections
+                        .activity
+                        .get(id)
+                        .ok_or(CoreError::Codec)?
+                        .encode(out, *id)?;
+                }
+            }
+            Ok(())
+        },
     )?;
     Ok(snapshot.encode()?.to_vec())
 }
@@ -330,7 +399,7 @@ pub(crate) fn seal_state(
     let found = match prev {
         Some(bytes) => {
             let (counter, plaintext) = open_state(bytes, keystore, device, p.crypto())?;
-            restore(&plaintext, p.crypto())?;
+            restore(&plaintext, device, p.crypto())?;
             counter
         }
         None => 0,
@@ -351,7 +420,7 @@ pub(crate) fn seal_state(
     };
     let plaintext = snapshot.encode()?;
     // Public section construction must never let a bad record strand the counter.
-    restore(&plaintext, p.crypto())?;
+    restore(&plaintext, device, p.crypto())?;
     let dek = Zeroizing::new(p.rand().random_array::<DEK_LEN>().map_err(failed)?);
     let nonce = p.rand().random_array::<12>().map_err(failed)?;
     let wrapped = keystore.wrap(dek.as_slice())?;
@@ -433,15 +502,30 @@ pub(crate) fn open_state_with_events(
         });
         return Err(CoreError::StateRollback { found, expected });
     }
-    let state = restore(&pt, crypto)?;
+    let state = restore(&pt, expected_device, crypto)?;
     if found != expected {
         commit_sealed(keystore, found)?;
     }
     Ok(RestoredState {
         device: expected_device,
         mls: Zeroizing::new(state.mls.to_vec()),
+        activity: state.activity,
         roster: state.roster,
         pending_requests: state.pending_requests,
         freshness: state.freshness,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn snapshot_seed_reencodes_all_five_sections() {
+        use openmls_traits::OpenMlsProvider;
+        let seed = include_bytes!("../../../fuzz/seeds/snapshot_sections/valid_snapshot.bin");
+        let p = openmls_libcrux_crypto::Provider::default();
+        assert_eq!(
+            super::fuzz_snapshot_sections_roundtrip(seed, p.crypto()).unwrap(),
+            seed.as_slice()
+        );
+    }
 }

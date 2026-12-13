@@ -175,6 +175,10 @@ pub fn admit(
                     return Err(AdmissionDenied(IncompleteDeviceSet));
                 }
             }
+            Proposal::Update(_) => {
+                let member = crate::maintenance::check_update(group, q)?;
+                check_member(&member, dir, now)?;
+            }
             Proposal::Remove(_) => {}
             Proposal::ExternalInit(_) => external = true,
             Proposal::GroupContextExtensions(proposal) => {

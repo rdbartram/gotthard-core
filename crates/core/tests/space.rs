@@ -662,3 +662,63 @@ fn external_join_rejects_a_stale_retained_leaf_even_at_equal_count() {
     );
     assert_eq!(x.epoch(), 0);
 }
+
+#[test]
+fn shared_space_peer_commits_our_leaf_update_and_checks_the_roster() {
+    let (a, mut x, b, mut y, mut dir) = pair();
+    let now = sample(T + gotthard_core::SELF_UPDATE_SECS);
+    let proposal = y.propose_leaf_update(&b.p, &b.device).unwrap();
+    x.process(&a.p, &proposal, &mut dir, now).unwrap();
+    assert!(y.due_self_update(now));
+    let missing = dir.remove(&b.device.account).unwrap();
+    assert!(x.self_update(&a.p, &a.device, &mut dir, now).is_err());
+    dir.insert(b.device.account, missing);
+    let update = x.self_update(&a.p, &a.device, &mut dir, now).unwrap();
+    y.process(&b.p, &update.commit, &mut dir, now).unwrap();
+    assert!(!y.due_self_update(now));
+    assert_eq!(x.epoch_authenticator(), y.epoch_authenticator());
+}
+
+#[test]
+fn shared_space_target_commit_cancels_its_pending_roster_expiry() {
+    let mut server = HonestServer::default();
+    let mut a = TestClient::first_device(&mut server, sample(T)).0;
+    let mut x = create(&a);
+    let b = a.add_own_device(&mut server, sample(T));
+    let kp = b.device.key_package(&b.p).unwrap();
+    let add = x
+        .sync_person(&a.p, &a.device, a.account.roster(), vec![kp], sample(T))
+        .unwrap()
+        .unwrap();
+    let mut dir = Directory::from([(a.device.account, a.account.roster().clone())]);
+    let mut y = join(&b, &add.welcome.unwrap(), &mut dir);
+    let now = sample(T + gotthard_core::DEVICE_EXPIRY_SECS);
+    let stale = x.stale_devices(now);
+    assert_eq!(stale.len(), 1);
+    let mut events = VecSink::default();
+    x.propose_expiry(
+        &a.p,
+        &a.device,
+        stale[0],
+        dir.get_mut(&a.device.account).unwrap(),
+        now,
+        &mut events,
+    )
+    .unwrap();
+    assert!(events.0.contains(&SecurityEvent::DeviceExpiryProposed {
+        group: x.id(),
+        device: b.device.id,
+        last_seen: T
+    }));
+    let update = y.self_update(&b.p, &b.device, &mut dir, now).unwrap();
+    let delivered = x
+        .process_with_events(&a.p, &update.commit, &mut dir, now, &mut events)
+        .unwrap();
+    assert!(delivered.iter().any(|event| matches!(event, SpaceEvent::BroadcastExpiryVeto(message) if message.veto.signer_device == a.device.id)));
+    assert!(events.0.contains(&SecurityEvent::ExpiryCancelled {
+        account: b.device.account,
+        device: b.device.id
+    }));
+    assert!(dir.get(&a.device.account).unwrap().pending().is_none());
+    assert!(x.stale_devices(now).is_empty());
+}
