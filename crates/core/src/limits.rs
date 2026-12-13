@@ -28,31 +28,57 @@ pub(crate) fn devices(n: usize) -> Result<(), CoreError> {
     check(n, MAX_DEVICES_PER_ACCOUNT, "account devices")
 }
 
-pub fn space_accounts(n: usize) -> Result<(), CoreError> {
+pub(crate) fn space_accounts(n: usize) -> Result<(), CoreError> {
     check(n, MAX_SPACE_ACCOUNTS, "space accounts")
 }
 
-pub fn group_leaves(n: usize) -> Result<(), CoreError> {
+pub(crate) fn group_leaves(n: usize) -> Result<(), CoreError> {
     check(n, MAX_GROUP_LEAVES, "group leaves")
 }
 
 /// Preflight a history open before fetching any wraps.
-pub fn history_walk(edges: usize) -> Result<(), CoreError> {
+pub(crate) fn history_walk(edges: usize) -> Result<(), CoreError> {
     check(edges, MAX_HISTORY_WALK, "history edges")
 }
 
-pub fn wrap_candidates(n: usize) -> Result<(), CoreError> {
+#[cfg(test)]
+pub(crate) fn wrap_candidates(n: usize) -> Result<(), CoreError> {
     check(n, MAX_WRAP_CANDIDATES_PER_EDGE, "wrap candidates")
 }
 
 /// Size preflight only. A10 defines final-chunk handling.
-pub fn chunk_bytes(n: usize) -> Result<(), CoreError> {
+#[cfg(test)]
+pub(crate) fn chunk_bytes(n: usize) -> Result<(), CoreError> {
     check(n, CHUNK_BYTES, "chunk bytes")
 }
 
-pub fn item_bytes(n: u64) -> Result<(), CoreError> {
+#[cfg(test)]
+pub(crate) fn item_bytes(n: u64) -> Result<(), CoreError> {
     if n > MAX_ITEM_BYTES {
         return Err(CoreError::LimitExceeded { what: "item bytes" });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    macro_rules! boundary {
+        ($name:ident,$check:path,$n:expr) => {
+            #[test]
+            fn $name() {
+                $check($n).unwrap();
+                assert!(matches!(
+                    $check($n + 1),
+                    Err(CoreError::LimitExceeded { .. })
+                ));
+            }
+        };
+    }
+    boundary!(space_accounts, super::space_accounts, 1024);
+    boundary!(group_leaves, super::group_leaves, 4096);
+    boundary!(history_edges, super::history_walk, 4096);
+    boundary!(wrap_candidates, super::wrap_candidates, 16);
+    boundary!(chunk, super::chunk_bytes, 65536);
+    boundary!(item, super::item_bytes, 4294967296u64);
 }

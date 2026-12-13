@@ -174,7 +174,7 @@ impl PairingOffer {
         sealed: &[u8],
     ) -> Result<KeyPackage, CoreError> {
         let bytes = self.open(p, Direction::Package, sealed)?;
-        let kp = decode_exact::<KeyPackageIn>(&bytes)?
+        let kp = crate::wire::key_package(&bytes)?
             .validate(p.crypto(), ProtocolVersion::Mls10)
             .map_err(|_| CoreError::PairingCodeMismatch)?;
         check_package(&kp)?;

@@ -274,6 +274,16 @@ mod tests {
             identity.resize(48, device);
             Credential::from(BasicCredential::new(identity))
         };
+        let mut single = MembershipBudget::default();
+        for device in 0..32 {
+            single.include(&credential(0, device)).unwrap();
+        }
+        assert!(matches!(
+            single.include(&credential(0, 32)),
+            Err(CoreError::LimitExceeded {
+                what: "account devices"
+            })
+        ));
         for account in 0..1024 {
             budget.include(&credential(account, 0)).unwrap();
         }

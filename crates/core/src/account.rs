@@ -1,7 +1,7 @@
 //! Per-person MLS account group and in-person device approval (spec 02).
 use crate::limits;
 use crate::{
-    check_suite, decode_exact,
+    check_suite,
     device::{identity_of, Device},
     history::{
         open_archive_with_key, seal_archive_with_key, wrap, ArchiveEntry, HistoryChain, HistoryKey,
@@ -66,8 +66,10 @@ fn encode(value: &impl tls_codec::Serialize) -> Result<Vec<u8>, CoreError> {
 // encryption key as an opaque TLS vector, without a public byte accessor.
 pub(crate) const HYBRID_LEN: usize = 1184 + 32;
 pub(crate) fn check_leaf(leaf: &LeafNode) -> Result<(), CoreError> {
-    let key = decode_exact::<VLBytes>(&encode(leaf.encryption_key())?)?;
-    if key.as_slice().len() != HYBRID_LEN {
+    let encoded = encode(leaf.encryption_key())?;
+    let mut rest = encoded.as_slice();
+    let key = crate::wire::vector(&mut rest)?;
+    if !rest.is_empty() || key.len() != HYBRID_LEN {
         return Err(CoreError::Codec);
     }
     Ok(())
@@ -306,9 +308,10 @@ impl Account {
         {
             return Err(CoreError::PairingCodeMismatch);
         }
-        let new_kp = offer
-            .open_package(p, sealed_kp)
-            .map_err(|_| CoreError::PairingCodeMismatch)?;
+        let new_kp = offer.open_package(p, sealed_kp).map_err(|e| match e {
+            CoreError::LimitExceeded { .. } => e,
+            _ => CoreError::PairingCodeMismatch,
+        })?;
         let mut candidate = self.roster.clone();
         let mut next = candidate.effective(now).clone();
         let own = self.group.own_leaf().ok_or(CoreError::NotInRoster)?;
@@ -471,6 +474,10 @@ impl Account {
         now: TimeSample,
     ) -> Result<Vec<AccountEvent>, CoreError> {
         limits::wire(msg.len())?;
+        // MLS 1.0 PublicMessage is never allowed in the account group.
+        if msg.starts_with(&[0, 1, 0, 1]) {
+            return Err(deny(AdmissionReason::ExternalJoinNotAllowed));
+        }
         limits::devices(
             self.group
                 .members()

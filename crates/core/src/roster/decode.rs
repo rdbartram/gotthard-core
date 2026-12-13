@@ -1,13 +1,14 @@
 //! Roster vectors use TLS byte lengths. Every valid element has a fixed
 //! encoded width in this suite, so the count is known before allocating.
 use super::*;
+use crate::wire::bounded_length;
 use std::io::Read;
-use tls_codec::{vlen::read_length, Deserialize, Error};
+use tls_codec::{Deserialize, Error};
 
 fn fixed<const N: usize>(input: &mut impl Read) -> Result<Vec<u8>, Error> {
-    let (bytes, _) = read_length(input)?;
+    let bytes = bounded_length(input, N)?;
     if bytes != N {
-        return Err(Error::InvalidVectorLength);
+        return Err(Error::InvalidInput);
     }
     let mut value = [0; N];
     input.read_exact(&mut value)?;
@@ -19,9 +20,9 @@ fn entries<T: Deserialize>(
     width: usize,
     max: usize,
 ) -> Result<Vec<T>, Error> {
-    let (bytes, _) = read_length(input)?;
-    if bytes > width * max || bytes % width != 0 {
-        return Err(Error::InvalidVectorLength);
+    let bytes = bounded_length(input, width * max)?;
+    if !bytes.is_multiple_of(width) {
+        return Err(Error::InvalidInput);
     }
     let mut body = input.take(bytes as u64);
     let count = bytes / width;
@@ -30,7 +31,7 @@ fn entries<T: Deserialize>(
         values.push(T::tls_deserialize(&mut body)?);
     }
     if body.limit() != 0 {
-        return Err(Error::InvalidVectorLength);
+        return Err(Error::InvalidInput);
     }
     Ok(values)
 }

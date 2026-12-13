@@ -2,16 +2,37 @@
 
 use crate::{check_suite, limits, CoreError};
 use openmls::prelude::*;
-use tls_codec::Size;
+use tls_codec::{Deserialize, Error as TlsError, Size, TlsVarInt};
+
+// InvalidVectorLength also represents non-minimal varints in tls_codec.
+// Tag only an explicit bound failure across the TLS Deserialize boundary.
+const OVER_LIMIT: &str = "gotthard: vector exceeds limit";
+
+pub(crate) fn bounded_length(
+    input: &mut impl std::io::Read,
+    max: usize,
+) -> Result<usize, TlsError> {
+    let len = TlsVarInt::tls_deserialize(input)?.value();
+    if len > max as u64 {
+        return Err(TlsError::DecodingError(OVER_LIMIT.into()));
+    }
+    usize::try_from(len).map_err(|_| TlsError::InvalidInput)
+}
+
+fn decode_error(error: TlsError) -> CoreError {
+    match error {
+        TlsError::DecodingError(reason) if reason == OVER_LIMIT => {
+            CoreError::LimitExceeded { what: "TLS vector" }
+        }
+        _ => CoreError::Codec,
+    }
+}
 
 /// Decode `T` from exactly `bytes`; trailing bytes are an error.
 pub fn decode_exact<T: tls_codec::Deserialize>(bytes: &[u8]) -> Result<T, CoreError> {
     crate::limits::wire(bytes.len())?;
     let mut rest = bytes;
-    let value = T::tls_deserialize(&mut rest).map_err(|e| match e {
-        tls_codec::Error::InvalidVectorLength => CoreError::LimitExceeded { what: "TLS vector" },
-        _ => CoreError::Codec,
-    })?;
+    let value = T::tls_deserialize(&mut rest).map_err(decode_error)?;
     if rest.is_empty() {
         Ok(value)
     } else {
@@ -19,12 +40,20 @@ pub fn decode_exact<T: tls_codec::Deserialize>(bytes: &[u8]) -> Result<T, CoreEr
     }
 }
 
-fn vector<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], CoreError> {
-    let (len, _) = tls_codec::vlen::read_length(input).map_err(|_| CoreError::Codec)?;
-    limits::wire(len)?;
+pub(crate) fn vector<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], CoreError> {
+    let len = bounded_length(input, crate::MAX_WIRE_MESSAGE_BYTES).map_err(decode_error)?;
     let (body, rest) = input.split_at_checked(len).ok_or(CoreError::Codec)?;
     *input = rest;
     Ok(body)
+}
+
+/// Check the init key vector after the MLS version and suite, before OpenMLS
+/// constructs the package. OpenMLS still validates the complete encoding.
+pub(crate) fn key_package(bytes: &[u8]) -> Result<KeyPackageIn, CoreError> {
+    limits::wire(bytes.len())?;
+    let mut rest = bytes.get(4..).ok_or(CoreError::Codec)?;
+    vector(&mut rest)?;
+    decode_exact(bytes)
 }
 
 /// Reject misrouted Welcome/GroupInfo frames before invoking the MLS decoder.
@@ -110,4 +139,38 @@ pub(crate) fn stage_welcome(
         budget.include(leaf.credential())?;
     }
     processed.into_staged_welcome(p, None).map_err(failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forged_opaque_vector() {
+        for len in [
+            &[0xbf, 0xff, 0xff, 0xff][..],
+            &[0xc0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff],
+        ] {
+            assert!(matches!(
+                vector(&mut &len[..]),
+                Err(CoreError::LimitExceeded { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn forged_package_init_key() {
+        for len in [
+            &[0xbf, 0xff, 0xff, 0xff][..],
+            &[0xc0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff],
+        ] {
+            let mut bytes = vec![0, 1];
+            bytes.extend(u16::from(crate::GOTTHARD_SUITE).to_be_bytes());
+            bytes.extend(len);
+            assert!(matches!(
+                key_package(&bytes),
+                Err(CoreError::LimitExceeded { .. })
+            ));
+        }
+    }
 }

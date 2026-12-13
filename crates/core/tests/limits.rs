@@ -1,6 +1,5 @@
 use gotthard_core::{account::PairingOffer, roster::*, *};
 use gotthard_testkit::{sample, HonestServer, TestClient};
-use openmls::prelude::{KeyPackageIn, MlsMessageIn};
 use openmls_traits::OpenMlsProvider;
 use tls_codec::{Serialize, VLBytes};
 
@@ -11,22 +10,6 @@ fn client() -> TestClient {
 fn limited<T>(result: Result<T, CoreError>) {
     assert!(matches!(result, Err(CoreError::LimitExceeded { .. })));
 }
-
-macro_rules! boundary {
-    ($name:ident,$check:path,$n:expr) => {
-        #[test]
-        fn $name() {
-            $check($n).unwrap();
-            limited($check($n + 1));
-        }
-    };
-}
-boundary!(space_accounts, limits::space_accounts, 1024);
-boundary!(group_leaves, limits::group_leaves, 4096);
-boundary!(history_edges, limits::history_walk, 4096);
-boundary!(wrap_candidates, limits::wrap_candidates, 16);
-boundary!(chunk, limits::chunk_bytes, 65536);
-boundary!(item, limits::item_bytes, 4294967296u64);
 
 #[test]
 fn roster_vectors() {
@@ -78,23 +61,131 @@ fn wire_and_printable_bounds() {
     limited(a.account.process(&a.p, &encoded, sample(2)));
 }
 
+// Largest 30-bit MLS length and a complete eight-byte varint for u32::MAX.
+const HUGE: [&[u8]; 2] = [
+    &[0xbf, 0xff, 0xff, 0xff],
+    &[0xc0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff],
+];
+
+macro_rules! forged_roster {
+    ($test:ident, $ty:ty, $prefix:expr) => {
+        #[test]
+        fn $test() {
+            for len in HUGE {
+                limited(decode_exact::<$ty>(&[$prefix, len].concat()));
+            }
+        }
+    };
+}
+forged_roster!(forged_entry, RosterEntry, &[0; 16][..]);
+forged_roster!(forged_signer, RecoverySigner, &[1][..]);
+forged_roster!(forged_roster_devices, DeviceRoster, &[0; 74][..]);
+forged_roster!(forged_signed_roster, SignedRoster, &[0; 74][..]);
+
 #[test]
-fn forged_lengths() {
-    let bad = u32::MAX.to_be_bytes();
-    let forged = |n| [vec![0; n], bad.to_vec()].concat();
-    assert!(decode_exact::<VLBytes>(&bad).is_err());
-    assert!(decode_exact::<RosterEntry>(&forged(16)).is_err());
-    assert!(decode_exact::<RecoverySigner>(&[&[1][..], &bad].concat()).is_err());
-    assert!(decode_exact::<DeviceRoster>(&forged(74)).is_err());
-    assert!(decode_exact::<SignedRoster>(&forged(74)).is_err());
-    assert!(decode_exact::<KeyPackageIn>(&[&[0, 1, 0, 1][..], &bad].concat()).is_err());
-    for header in [&[0, 1, 0, 2][..], &[0, 1, 0, 3, 0, 1]] {
-        assert!(decode_exact::<MlsMessageIn>(&[header, &bad].concat()).is_err());
+fn short_key_is_malformed() {
+    let mut entry = vec![0; 16];
+    entry.push(31);
+    entry.extend([0; 31 + 8]);
+    assert_eq!(decode_exact::<RosterEntry>(&entry), Err(CoreError::Codec));
+    limited(decode_exact::<RosterEntry>(&[&[0; 16][..], &[33]].concat()));
+}
+
+#[test]
+fn partial_entry_is_malformed() {
+    let mut header = vec![0; 74];
+    header.extend([1, 0]);
+    assert_eq!(decode_exact::<DeviceRoster>(&header), Err(CoreError::Codec));
+}
+
+#[test]
+fn malformed_prefix_is_not_an_overflow() {
+    for bad in [&[0xff; 4][..], &[0x40, 32]] {
+        assert_eq!(
+            decode_exact::<RosterEntry>(&[&[0; 16][..], bad].concat()),
+            Err(CoreError::Codec)
+        );
+        assert_eq!(decode_exact::<VLBytes>(bad), Err(CoreError::Codec));
     }
-    // Fixed-width and text forms have no length field.
-    assert!(PairingOffer::from_bytes(&bad).is_err());
-    assert!(PairingOffer::from_printable("FFFFFFFF").is_err());
-    assert!(RecoveryCode::parse("FFFFFFFF", client().p.crypto()).is_err());
+}
+
+#[test]
+fn account_rejects_public_header_without_decoding_body() {
+    let mut a = client();
+    assert_eq!(
+        a.account.process(&a.p, &[0, 1, 0, 1], sample(1)),
+        Err(CoreError::AdmissionDenied(
+            AdmissionReason::ExternalJoinNotAllowed
+        ))
+    );
+}
+
+#[test]
+fn forged_account_vectors() {
+    let mut a = client();
+    for len in HUGE {
+        for prefix in private_prefixes() {
+            limited(
+                a.account
+                    .process(&a.p, &[prefix.as_slice(), len].concat(), sample(1)),
+            );
+        }
+    }
+}
+
+// Headers ending just before group ID, AAD, sender data and ciphertext.
+fn private_prefixes() -> [Vec<u8>; 4] {
+    let mut msg = vec![0, 1, 0, 2];
+    let group = msg.clone();
+    msg.push(32);
+    msg.extend([0; 32 + 8]);
+    msg.push(3);
+    let aad = msg.clone();
+    msg.push(0);
+    let sender = msg.clone();
+    msg.push(0);
+    [group, aad, sender, msg]
+}
+
+#[test]
+fn forged_space_vectors() {
+    let a = client();
+    let mut space = space::Space::create(&a.p, &a.device, Default::default(), sample(1)).unwrap();
+    let mut dir = std::collections::BTreeMap::new();
+    let mut process = |msg: &[u8]| space.process(&a.p, msg, &mut dir, sample(1));
+    limited(process(&vec![0; MAX_WIRE_MESSAGE_BYTES + 1]));
+    for len in HUGE {
+        for prefix in private_prefixes() {
+            limited(process(&[prefix.as_slice(), len].concat()));
+        }
+        limited(process(&[&[0, 1, 0, 1][..], len].concat()));
+    }
+}
+
+#[test]
+fn forged_welcome_vectors() {
+    let a = client();
+    let mut header = vec![0, 1, 0, 3];
+    header.extend(u16::from(GOTTHARD_SUITE).to_be_bytes());
+    let join = |msg: &[u8]| {
+        space::Space::join(
+            &a.p,
+            &a.device,
+            msg,
+            &mut std::collections::BTreeMap::new(),
+            sample(1),
+        )
+    };
+    for len in HUGE {
+        limited(join(&[header.as_slice(), len].concat()));
+        limited(join(&[header.as_slice(), &[0], len].concat()));
+        for field in 0..3 {
+            let mut msg = header.clone();
+            let recipient = [vec![0; field], len.to_vec()].concat();
+            VLBytes::from(recipient).tls_serialize(&mut msg).unwrap();
+            limited(join(&msg));
+        }
+    }
 }
 
 #[test]
@@ -169,13 +260,11 @@ fn welcome_recipient_budget_precedes_mls_processing() {
     };
     assert!(matches!(join(&frame(4096)), Err(CoreError::Mls(_))));
     limited(join(&frame(4097)));
-    header.extend(u32::MAX.to_be_bytes());
-    assert!(join(&header).is_err());
     limited(join(&vec![0; MAX_WIRE_MESSAGE_BYTES + 1]));
 }
 
 #[test]
-fn malformed_fixed_and_nested_vectors() {
+fn forged_nested_vectors() {
     let mut a = client();
     let signed = a.account.roster().history().next().unwrap().clone();
     let msg = signed.tls_serialize_detached().unwrap();
@@ -195,13 +284,18 @@ fn malformed_fixed_and_nested_vectors() {
             .unwrap()
             .len();
     for offset in [signers, seal, body.len() + 1, body.len() + 1 + 33] {
-        let mut bad = msg[..offset].to_vec();
-        bad.extend(u32::MAX.to_be_bytes());
-        assert!(decode_exact::<SignedRoster>(&bad).is_err());
+        for len in HUGE {
+            limited(decode_exact::<SignedRoster>(
+                &[&msg[..offset], len].concat(),
+            ));
+        }
     }
-    let mut bad = vec![0, 1, 0, 2];
-    bad.extend(u32::MAX.to_be_bytes());
-    assert!(a.account.process(&a.p, &bad, sample(1)).is_err());
+}
+
+#[test]
+fn pairing_envelope_sizes() {
+    let a = client();
+    let bad = Vec::new();
     let offer = a.account.start_pairing(&a.p).unwrap();
     let huge = vec![0; MAX_WIRE_MESSAGE_BYTES + 1];
     for (welcome, confirmation) in [(&huge, &bad), (&bad, &huge)] {
