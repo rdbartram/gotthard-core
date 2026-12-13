@@ -434,7 +434,10 @@ fn single_shot_size_cap_enforced() {
     assert_eq!(opened.as_slice(), max_pt.as_slice());
 
     let too_big = vec![0x42; MAX_SINGLE_ITEM_BYTES + 1];
-    assert!(seal_item(&key, item_id, ContentType::File, &too_big, &p).is_err());
+    assert_eq!(
+        seal_item(&key, item_id, ContentType::File, &too_big, &p).unwrap_err(),
+        CoreError::LimitExceeded { what: "item" }
+    );
 }
 
 proptest! {

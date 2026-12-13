@@ -104,6 +104,7 @@ Limits are inclusive. Reject excess input with `LimitExceeded` before allocating
 | `MAX_HISTORY_WALK` | 4,096 | Edges per history open or roster replay or verification call. A genesis plus 4,096 successors fits one batch. Each roster message is bounded separately. Authenticated lifetime roster history stays append-only without a lifetime cap. |
 | `MAX_WRAP_CANDIDATES_PER_EDGE` | 16 | Wrap candidates fetched for one epoch transition. |
 | `CHUNK_BYTES` | 65,536 | Fixed chunk size (D-024, A10). |
+| `MAX_SINGLE_ITEM_BYTES` | 1,048,512 | Plaintext bytes in one single-shot sealed item (1 MiB − 64 B, spec/01). Larger payloads use chunked sealing (A10). |
 | `MAX_ITEM_BYTES` | 4,294,967,296 | 4 GiB, or 65,536 chunks (Task 11 and A10). |
 | `MAX_WIRE_MESSAGE_BYTES` | 1,048,576 | Bytes in one encoded message, blob or printable input, including separators. |
 | `MAX_FORK_EVENTS_RETAINED` | 64 | Distinct conflicting or cancelled hashes retained per roster view. Evict the oldest first. |

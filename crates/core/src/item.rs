@@ -10,10 +10,9 @@ use openmls_traits::{crypto::OpenMlsCrypto, random::OpenMlsRand, OpenMlsProvider
 use tls_codec::{Serialize, TlsDeserialize, TlsSerialize, TlsSize, VLByteSlice};
 use zeroize::{Zeroize, Zeroizing};
 
-/// Maximum plaintext length for single-shot [`seal_item`] (1 MiB − 64 B).
+/// Maximum plaintext length for single-shot [`seal_item`] (1 MiB − 64 B, `spec/00` §4).
 /// Larger payloads use chunked sealing (A10).
-// TODO(A1): move to limits.rs and reject with CoreError::LimitExceeded { what: "item" }.
-pub const MAX_SINGLE_ITEM_BYTES: usize = 1_048_576 - 64;
+pub use crate::MAX_SINGLE_ITEM_BYTES;
 
 const FIXED_BUCKETS: [usize; 5] = [256, 1_024, 4_096, 16_384, 65_536];
 const STEP_BUCKET: usize = 65_536;
@@ -77,10 +76,7 @@ fn is_valid_bucket(len: usize) -> bool {
 }
 
 fn pad(plaintext: &[u8]) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    if plaintext.len() > MAX_SINGLE_ITEM_BYTES {
-        // TODO(A1): return CoreError::LimitExceeded { what: "item" } once A1 merges.
-        return Err(CoreError::Codec);
-    }
+    crate::limits::single_item(plaintext.len())?;
     let target = bucket_len(plaintext.len()).ok_or(CoreError::Codec)?;
     let mut padded = Zeroizing::new(vec![0u8; target]);
     padded
