@@ -5,10 +5,14 @@ use gotthard_core::{
     decode_exact,
     history::WrappedHistoryKey,
     item::{ContentType, SealedItem},
-    roster::SignedRoster,
+    roster::{SignedRoster, SignerKind},
     AccountId, DeviceId, ItemId, SpaceId,
 };
-use openmls::prelude::{tls_codec::Serialize, Ciphersuite, MlsMessageIn, WireFormat};
+use openmls::prelude::{
+    tls_codec::{Deserialize, Serialize},
+    Ciphersuite, MlsMessageIn, WireFormat,
+};
+use std::collections::BTreeMap;
 
 pub enum Attack {
     Replay {
@@ -22,6 +26,11 @@ pub enum Attack {
         group: [u8; 32],
         from_seq: u64,
     },
+    /// Drop one sequence number while delivering later messages in the stream.
+    WithholdSeq {
+        group: [u8; 32],
+        seq: u64,
+    },
     SubstituteRoster {
         account: AccountId,
         with: Vec<u8>,
@@ -30,13 +39,17 @@ pub enum Attack {
         account: AccountId,
         to_version: u64,
     },
-    /// Hide all entries of this signed version only on reads by this recipient.
+    /// Hide matching signed roster entries only on reads by `from_device`.
+    /// When `signer_kind` is `Some(kind)`, only entries with that signer kind at
+    /// `version` are suppressed (for example, hiding a `Device` veto while still
+    /// delivering a `Recovery` proposal at the same version).
     SuppressRoster {
         account: AccountId,
         version: u64,
+        signer_kind: Option<SignerKind>,
         from_device: DeviceId,
     },
-    /// Serve the source wrap on reads of the destination at the same epochs.
+    /// Serve the source wrap relabelled to `to` on reads of `to` at the same epochs.
     SwapHistoryWrap {
         from: SpaceId,
         to: SpaceId,
@@ -48,6 +61,11 @@ pub enum Attack {
     RewriteItemEpoch {
         item: ItemId,
         epoch: u64,
+    },
+    /// Serve a previously stored genuine revision of `item` instead of the latest one.
+    RollbackItem {
+        item: ItemId,
+        to_version: u32,
     },
     SwapItem {
         item: ItemId,
@@ -63,6 +81,7 @@ pub enum Attack {
 pub struct MaliciousServer {
     inner: HonestServer,
     attacks: Vec<Attack>,
+    item_revisions: BTreeMap<(SpaceId, ItemId, u32), Vec<u8>>,
 }
 
 impl MaliciousServer {
@@ -93,9 +112,17 @@ impl MaliciousServer {
                 Attack::SuppressRoster {
                     account,
                     version: v,
+                    signer_kind,
                     from_device,
                 } if *account == id && Some(*from_device) == recipient => {
-                    chain.retain(|r| version(r) != Some(*v));
+                    chain.retain(|r| {
+                        let Ok(signed) = decode_exact::<SignedRoster>(r) else {
+                            return true;
+                        };
+                        !(signed.roster.account == *account
+                            && signed.roster.version == *v
+                            && signer_kind.is_none_or(|kind| signed.signer_kind == kind))
+                    });
                 }
                 _ => {}
             }
@@ -108,17 +135,42 @@ fn version(raw: &[u8]) -> Option<u64> {
     Some(decode_exact::<SignedRoster>(raw).ok()?.roster.version)
 }
 
-// MLSMessage has a uint16 protocol version and wire format, followed
-// for a Welcome by a uint16 cipher suite. Only change that field.
-fn downgrade(raw: &mut [u8]) -> bool {
+// Typed TLS decode and re-encode of an RFC 9420 MLSMessage(Welcome),
+// rewriting only cipher_suite to the classical suite.
+fn downgrade(raw: &mut Vec<u8>) -> bool {
     if !decode_exact::<MlsMessageIn>(raw).is_ok_and(|m| m.wire_format() == WireFormat::Welcome) {
         return false;
     }
-    let Some(field) = raw.get_mut(4..6) else {
+    let mut rest = raw.as_slice();
+    let Ok(version) = u16::tls_deserialize(&mut rest) else {
         return false;
     };
-    let classical = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
-    field.copy_from_slice(&u16::from(classical).to_be_bytes());
+    let Ok(wire_format) = u16::tls_deserialize(&mut rest) else {
+        return false;
+    };
+    let Ok(_suite) = u16::tls_deserialize(&mut rest) else {
+        return false;
+    };
+    let Ok(secrets) = Vec::<u8>::tls_deserialize(&mut rest) else {
+        return false;
+    };
+    let Ok(encrypted_group_info) = Vec::<u8>::tls_deserialize(&mut rest) else {
+        return false;
+    };
+    if !rest.is_empty() {
+        return false;
+    }
+    let classical = u16::from(Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519);
+    let mut out = Vec::with_capacity(raw.len());
+    if version.tls_serialize(&mut out).is_err()
+        || wire_format.tls_serialize(&mut out).is_err()
+        || classical.tls_serialize(&mut out).is_err()
+        || secrets.tls_serialize(&mut out).is_err()
+        || encrypted_group_info.tls_serialize(&mut out).is_err()
+    {
+        return false;
+    }
+    *raw = out;
     true
 }
 
@@ -146,6 +198,10 @@ impl DeliveryServer for MaliciousServer {
                 Attack::Withhold { group: g, from_seq } if g == group => {
                     messages.retain(|(seq, _)| *seq < from_seq)
                 }
+                Attack::WithholdSeq {
+                    group: g,
+                    seq: drop_seq,
+                } if g == group => messages.retain(|(seq, _)| *seq != drop_seq),
                 _ => {}
             }
         }
@@ -153,6 +209,18 @@ impl DeliveryServer for MaliciousServer {
     }
 
     fn put_blob(&mut self, key: Vec<u8>, bytes: Vec<u8>) {
+        if key.starts_with(b"item/") {
+            if let Ok(sealed) = decode_exact::<SealedItem>(&bytes) {
+                self.item_revisions.insert(
+                    (
+                        sealed.header.space,
+                        sealed.header.item,
+                        sealed.header.item_version,
+                    ),
+                    bytes.clone(),
+                );
+            }
+        }
         self.inner.put_blob(key, bytes)
     }
 
@@ -176,15 +244,16 @@ impl DeliveryServer for MaliciousServer {
                     .list_blobs(b"wrap/")
                     .into_iter()
                     .filter_map(|k| self.inner.get_blob(&k))
-                    .find(|raw| {
-                        decode_exact::<WrappedHistoryKey>(raw).is_ok_and(|src| {
-                            src.space == from
-                                && src.from_epoch == dst.from_epoch
-                                && src.to_epoch == dst.to_epoch
-                        })
+                    .find_map(|raw| {
+                        let src = decode_exact::<WrappedHistoryKey>(&raw).ok()?;
+                        (src.space == from
+                            && src.from_epoch == dst.from_epoch
+                            && src.to_epoch == dst.to_epoch)
+                            .then_some(src)
                     });
-                if let Some(other) = source {
-                    blob = other;
+                if let Some(mut other) = source {
+                    other.space = to;
+                    blob = other.tls_serialize_detached().ok()?;
                 }
             }
         } else if key.starts_with(b"item/") && !self.attacks.is_empty() {
@@ -199,6 +268,15 @@ impl DeliveryServer for MaliciousServer {
                     }
                     Attack::RewriteItemEpoch { item, epoch } if header.item == item => {
                         header.epoch = epoch
+                    }
+                    Attack::RollbackItem { item, to_version } if header.item == item => {
+                        if let Some(older) = self
+                            .item_revisions
+                            .get(&(header.space, item, to_version))
+                            .and_then(|raw| decode_exact::<SealedItem>(raw).ok())
+                        {
+                            sealed = older;
+                        }
                     }
                     Attack::FlipContentType { item } if header.item == item => {
                         header.content_type = match header.content_type {
@@ -242,7 +320,19 @@ impl DeliveryServer for MaliciousServer {
                 if downgrade(raw) {
                     continue;
                 }
-                // Account pairing transports (Welcome, sealed confirmation).
+                // Account pairing transports (cursor, (Welcome, sealed confirmation)).
+                if let Ok((cursor, (mut welcome, confirmation))) =
+                    decode_exact::<(u64, (Vec<u8>, Vec<u8>))>(raw)
+                {
+                    if downgrade(&mut welcome) {
+                        if let Ok(encoded) =
+                            (cursor, (welcome, confirmation)).tls_serialize_detached()
+                        {
+                            *raw = encoded;
+                            continue;
+                        }
+                    }
+                }
                 if let Ok((mut welcome, confirmation)) = decode_exact::<(Vec<u8>, Vec<u8>)>(raw) {
                     if downgrade(&mut welcome) {
                         if let Ok(encoded) = (welcome, confirmation).tls_serialize_detached() {
@@ -321,10 +411,64 @@ mod tests {
         s.put_blob(b"archive/0".to_vec(), archive.clone());
         s.attack(Attack::SwapHistoryWrap { from, to });
         assert_eq!(s.get_blob(b"archive/0"), Some(archive));
-        assert_eq!(s.get_blob(b"wrap/2"), Some(wrap(from, 4, 11)));
+        // Substituted wrap carries `from`'s payload relabelled to `to` so receivers hit AEAD.
+        assert_eq!(s.get_blob(b"wrap/2"), Some(wrap(to, 4, 11)));
         assert_eq!(s.get_blob(b"wrap/3"), Some(wrap(to, 5, 13)));
         s.clear_attacks();
         assert_eq!(s.get_blob(b"wrap/2"), Some(wrap(to, 4, 12)));
+    }
+
+    #[test]
+    fn c_item_rollback_serves_older_revision_and_preserves_latest() {
+        let mut s = MaliciousServer::default();
+        let space = SpaceId([4; 32]);
+        let item = ItemId([5; 16]);
+        let record = |item_version: u32, body: &[u8]| {
+            SealedItem {
+                header: ItemHeader {
+                    version_tag: PROTOCOL_VERSION,
+                    suite: u16::from(GOTTHARD_SUITE),
+                    space,
+                    epoch: 1,
+                    item,
+                    item_version,
+                    content_type: ContentType::Mail,
+                },
+                nonce: [item_version as u8; 12],
+                ct: body.to_vec(),
+            }
+            .tls_serialize_detached()
+            .unwrap()
+        };
+        let key = item_blob_key(space, item);
+        let v1 = record(1, b"rev1");
+        let v2 = record(2, b"rev2");
+        s.put_blob(key.clone(), v1.clone());
+        s.put_blob(key.clone(), v2.clone());
+
+        assert_eq!(s.get_blob(&key), Some(v2.clone()));
+        s.attack(Attack::RollbackItem {
+            item,
+            to_version: 1,
+        });
+        assert_eq!(s.get_blob(&key), Some(v1));
+        s.clear_attacks();
+        assert_eq!(s.get_blob(&key), Some(v2));
+    }
+
+    #[test]
+    fn b_withhold_seq_drops_only_target_message() {
+        let mut s = MaliciousServer::default();
+        let group = [9u8; 32];
+        let s1 = s.post(group, b"m1".to_vec());
+        let s2 = s.post(group, b"m2".to_vec());
+        let s3 = s.post(group, b"m3".to_vec());
+
+        s.attack(Attack::WithholdSeq { group, seq: s2 });
+        let fetched = s.fetch(group, 0);
+        assert_eq!(fetched, vec![(s1, b"m1".to_vec()), (s3, b"m3".to_vec())]);
+        s.clear_attacks();
+        assert_eq!(s.fetch(group, 0).len(), 3);
     }
 
     #[test]
@@ -360,5 +504,42 @@ mod tests {
         assert_eq!(s.get_blob(b"item/1"), Some(record(1, 4, other)));
         s.clear_attacks();
         assert_eq!(s.get_blob(b"item/0"), Some(record(1, 4, item)));
+    }
+
+    #[test]
+    fn d_suppress_roster_is_scoped_to_entry_and_recipient() {
+        let mut s = MaliciousServer::default();
+        let (a, _) = crate::TestClient::first_device(&mut s, crate::sample(100));
+        let account = a.device.account;
+        let target = DeviceId([2; 16]);
+        let other = DeviceId([3; 16]);
+        let base: SignedRoster = decode_exact(&s.rosters(account)[0]).unwrap();
+        let make = |version: u64, signer_kind: SignerKind| {
+            let mut r = base.clone();
+            r.roster.version = version;
+            r.signer_kind = signer_kind;
+            r.tls_serialize_detached().unwrap()
+        };
+        let v0 = s.rosters(account)[0].clone();
+        let v1_recovery = make(1, SignerKind::Recovery);
+        let v1_veto = make(1, SignerKind::Device);
+        s.publish_roster(account, v1_recovery.clone());
+        s.publish_roster(account, v1_veto.clone());
+
+        s.attack(Attack::SuppressRoster {
+            account,
+            version: 1,
+            signer_kind: Some(SignerKind::Device),
+            from_device: target,
+        });
+        assert_eq!(
+            s.rosters_for(account, target),
+            vec![v0.clone(), v1_recovery.clone()]
+        );
+        assert_eq!(
+            s.rosters_for(account, other),
+            vec![v0.clone(), v1_recovery.clone(), v1_veto.clone()]
+        );
+        assert_eq!(s.rosters(account), vec![v0, v1_recovery, v1_veto]);
     }
 }

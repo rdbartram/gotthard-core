@@ -2,16 +2,20 @@
 use gotthard_core::{
     decode_exact,
     device::Device,
+    history::{unwrap_chain, WrappedHistoryKey},
+    item::{open_item, open_item_version, seal_item, ContentType, SealedItem},
+    labels,
     roster::{RosterChange, RosterEntry, RosterView, SignedRoster, SignerKind},
     space::SpaceRule,
     AdmissionReason::{KeyNotInRoster, PendingDevice},
-    CoreError, RecoveryCode, SpaceId,
+    CoreError, ItemId, RecoveryCode, SpaceId, GOTTHARD_SUITE, PROTOCOL_VERSION,
 };
-use gotthard_testkit::sample;
-use gotthard_testkit::{Attack, DeliveryServer, MaliciousServer, TestClient};
+use gotthard_testkit::{
+    item_blob_key, sample, wrap_edge_prefix, Attack, DeliveryServer, MaliciousServer, TestClient,
+};
 use openmls::prelude::{
-    tls_codec::Serialize, GroupId, MlsGroup, MlsMessageBodyIn, MlsMessageIn, OpenMlsProvider,
-    WireFormat,
+    tls_codec::{Serialize, TlsSerialize, TlsSize, VLByteSlice},
+    GroupId, MlsGroup, MlsMessageBodyIn, MlsMessageIn, OpenMlsCrypto, OpenMlsProvider, WireFormat,
 };
 
 const T: u64 = 100_000;
@@ -30,21 +34,32 @@ fn tip(c: &TestClient, view: &RosterView) -> (u64, [u8; 32]) {
 struct State {
     account_epoch: u64,
     roster_version: u64,
+    roster_len: usize,
     tip_hash: [u8; 32],
-    spaces: Vec<(SpaceId, u64, Vec<u8>)>,
+    spaces: Vec<(SpaceId, u64, Vec<u8>, usize)>,
 }
 fn state(c: &mut TestClient) -> State {
-    let current = c.account.roster().history().last().unwrap();
+    let history: Vec<_> = c.account.roster().history().collect();
+    let roster_len = history.len();
+    let current = *history.last().unwrap();
     let roster_version = current.roster.version;
     let tip_hash = current.hash(c.p.crypto()).unwrap();
     State {
         account_epoch: c.account.epoch(),
         roster_version,
+        roster_len,
         tip_hash,
         spaces: c
             .spaces
             .iter()
-            .map(|(id, space)| (*id, space.epoch(), space.epoch_authenticator().to_vec()))
+            .map(|(id, space)| {
+                (
+                    *id,
+                    space.epoch(),
+                    space.epoch_authenticator().to_vec(),
+                    space.history().len(),
+                )
+            })
             .collect(),
     }
 }
@@ -254,6 +269,7 @@ fn d_suppressed_veto_still_blocks_join_at_honest_devices() {
     s.attack(Attack::SuppressRoster {
         account,
         version: 1,
+        signer_kind: None,
         from_device: c.device.id,
     });
     let visible = s.rosters_for(account, b.device.id);
@@ -301,6 +317,7 @@ fn d_recovery_delay_starts_when_device_first_sees_it() {
     s.attack(Attack::SuppressRoster {
         account,
         version: 2,
+        signer_kind: Some(SignerKind::Recovery),
         from_device: b.device.id,
     });
     assert_eq!(s.rosters_for(account, b.device.id).len(), 2);
@@ -374,27 +391,384 @@ fn i_server_never_holds_space_group_info_or_tree_in_plaintext() {
 }
 
 #[test]
-#[ignore = "needs Task 10/11"]
+fn b_partial_withhold_leaves_client_at_last_good_epoch() {
+    let (mut s, mut a, mut b, id) = pair();
+    let seq2 = update(&mut s, &mut a, id);
+    let seq3 = update(&mut s, &mut a, id);
+    let seq4 = update(&mut s, &mut a, id);
+
+    // Phase 1: deliver seq2, withhold seq3 and later. Client advances to seq2 and stops.
+    s.attack(Attack::Withhold {
+        group: id.0,
+        from_seq: seq3,
+    });
+    b.sync(&mut s, sample(T)).unwrap();
+    assert_eq!(b.spaces[&id].epoch(), seq2);
+    let at_seq2 = state(&mut b);
+    assert!(b.sync(&mut s, sample(T)).unwrap().is_empty());
+    assert!(state(&mut b) == at_seq2);
+
+    // Phase 2: withhold only seq3 while delivering seq4. Client refuses the gap and stays at seq2.
+    s.clear_attacks();
+    s.attack(Attack::WithholdSeq {
+        group: id.0,
+        seq: seq3,
+    });
+    assert!(b.sync(&mut s, sample(T)).is_err());
+    assert!(state(&mut b) == at_seq2);
+
+    // Phase 3: honest delivery restores full convergence.
+    s.clear_attacks();
+    b.sync(&mut s, sample(T)).unwrap();
+    assert_eq!(b.spaces[&id].epoch(), seq4);
+    assert!(b.spaces[&id].epoch_authenticator() == a.spaces[&id].epoch_authenticator());
+}
+
+#[test]
+fn d_per_entry_suppressed_veto_still_blocks_join_at_honest_devices() {
+    let mut s = MaliciousServer::default();
+    let (mut a, code) = TestClient::first_device(&mut s, sample(T));
+    let mut b = client(&mut s);
+    let mut c = client(&mut s);
+    let account = a.device.account;
+    let id = a.create_space(&mut s, SpaceRule::default());
+    for m in [&b, &c] {
+        a.add_person(&mut s, id, m.device.account).unwrap();
+    }
+    for m in [&mut b, &mut c] {
+        m.sync(&mut s, sample(T)).unwrap();
+    }
+    let d = recovery(&mut s, &mut a, &code);
+    let current = a.account.roster().history().last().unwrap();
+    let mut veto = current.roster.clone();
+    veto.version += 1;
+    veto.prev = current.hash(a.p.crypto()).unwrap();
+    let veto = veto.sign(a.device.signer(), SignerKind::Device).unwrap();
+    s.publish_roster(account, veto.tls_serialize_detached().unwrap());
+
+    // Suppress ONLY the device-signed veto at version 1 from c, leaving the recovery
+    // proposal at version 1 visible on a cold read.
+    s.attack(Attack::SuppressRoster {
+        account,
+        version: 1,
+        signer_kind: Some(SignerKind::Device),
+        from_device: c.device.id,
+    });
+    let visible = s.rosters_for(account, b.device.id);
+    let partial = s.rosters_for(account, c.device.id);
+    assert_eq!(visible.len(), 3);
+    assert_eq!(partial.len(), 2);
+    assert_eq!(partial, visible[..2]);
+    assert_eq!(s.rosters(account).len(), 3);
+
+    // Cold read AFTER both proposal and veto are published:
+    // c receives [v0, v1-recovery] (veto suppressed) and sees a pending recovery.
+    let [genesis_c, proposal_c] = partial.as_slice() else {
+        panic!("expected genesis and recovery proposal for c");
+    };
+    let mut view_c = RosterView::genesis(decode_exact(genesis_c).unwrap(), c.p.crypto()).unwrap();
+    assert!(matches!(
+        view_c.apply(decode_exact(proposal_c).unwrap(), sample(T), c.p.crypto()),
+        Ok(RosterChange::PendingRecovery { .. })
+    ));
+
+    // b receives [v0, v1-recovery, v1-veto] and records the cancellation.
+    let [genesis_b, proposal_b, veto_b] = visible.as_slice() else {
+        panic!("expected genesis, recovery proposal, and veto for b");
+    };
+    let mut view_b = RosterView::genesis(decode_exact(genesis_b).unwrap(), b.p.crypto()).unwrap();
+    assert!(matches!(
+        view_b.apply(decode_exact(proposal_b).unwrap(), sample(T), b.p.crypto()),
+        Ok(RosterChange::PendingRecovery { .. })
+    ));
+    assert_eq!(
+        view_b.apply(decode_exact(veto_b).unwrap(), sample(T + 1), b.p.crypto()),
+        Ok(RosterChange::RecoveryCancelled)
+    );
+
+    post_unlisted(&mut s, &a, id, &d);
+
+    // Isolated c (missing only the veto) refuses during the 72 h delay; honest b refuses even after it.
+    for (m, view, now, reason) in [
+        (&mut c, view_c, T + 259_199, PendingDevice),
+        (&mut b, view_b, T + 300_000, KeyNotInRoster),
+    ] {
+        let before = state(m);
+        let prior = tip(m, &view);
+        let mut dir = std::collections::BTreeMap::from([(account, view)]);
+        let space = m.spaces.get_mut(&id).unwrap();
+        let msgs = s.fetch(id.0, space.epoch());
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(
+            space.process(&m.p, &msgs[0].1, &mut dir, sample(now)),
+            Err(CoreError::AdmissionDenied(reason))
+        );
+        assert!(state(m) == before);
+        assert_eq!(tip(m, &dir[&account]), prior);
+    }
+}
+
+#[test]
 fn a_swapped_history_wrap_is_rejected() {
-    todo!()
+    let mut s = MaliciousServer::default();
+    let mut a = client(&mut s);
+    let mut b = client(&mut s);
+    let from = a.create_space(&mut s, SpaceRule::default());
+    let to = a.create_space(&mut s, SpaceRule::default());
+    let item = a.post_item(&mut s, to, b"epoch-0 secret");
+
+    // Advance both spaces 0 -> 1 so both have a genuine (0 -> 1) history wrap.
+    a.update_space(&mut s, from).unwrap();
+    a.add_person(&mut s, to, b.device.account).unwrap();
+    b.sync(&mut s, sample(T)).unwrap();
+    assert_eq!(b.spaces[&to].epoch(), 1);
+    assert!(b.spaces[&to].history().get(to, 0).is_none());
+
+    s.attack(Attack::SwapHistoryWrap { from, to });
+    let before = state(&mut b);
+    assert_eq!(
+        b.read_item(&mut s, to, item),
+        Err(CoreError::HistoryWrapInvalid)
+    );
+    assert!(state(&mut b) == before);
+    assert!(b.spaces[&to].history().get(to, 0).is_none());
+
+    s.clear_attacks();
+    assert_eq!(b.read_item(&mut s, to, item).unwrap(), b"epoch-0 secret");
 }
+
 #[test]
-#[ignore = "needs Task 10/11"]
 fn b_item_relabelled_to_other_space_fails_to_open() {
-    todo!()
+    let mut s = MaliciousServer::default();
+    let mut a = client(&mut s);
+    let mut b = client(&mut s);
+    let space_a = a.create_space(&mut s, SpaceRule::default());
+    let space_b = a.create_space(&mut s, SpaceRule::default());
+    a.add_person(&mut s, space_a, b.device.account).unwrap();
+    b.sync(&mut s, sample(T)).unwrap();
+    a.add_person(&mut s, space_b, b.device.account).unwrap();
+    b.sync(&mut s, sample(T)).unwrap();
+
+    let item = a.post_item(&mut s, space_a, b"only for space a");
+    s.attack(Attack::RelabelItem {
+        item,
+        to_space: space_b,
+    });
+    let before = state(&mut b);
+
+    // Client requesting space_a rejects the relabelled header.
+    assert_eq!(
+        b.read_item(&mut s, space_a, item),
+        Err(CoreError::ItemOpenFailed)
+    );
+    assert!(state(&mut b) == before);
+
+    // Even when opened under space_b (where b holds a valid epoch-1 key), HKDF + AEAD reject it.
+    let raw = s.get_blob(&item_blob_key(space_a, item)).unwrap();
+    let relabelled: SealedItem = decode_exact(&raw).unwrap();
+    assert_eq!(relabelled.header.space, space_b);
+    assert_eq!(
+        open_item(
+            &relabelled,
+            space_b,
+            item,
+            b.spaces[&space_b].history(),
+            b.p.crypto()
+        )
+        .unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+    assert!(state(&mut b) == before);
+
+    s.clear_attacks();
+    assert_eq!(
+        b.read_item(&mut s, space_a, item).unwrap(),
+        b"only for space a"
+    );
 }
+
 #[test]
-#[ignore = "needs Task 10/11"]
 fn b_item_epoch_rewritten_fails_to_open() {
-    todo!()
+    let (mut s, mut a, mut b, id) = pair();
+    let item = a.post_item(&mut s, id, b"epoch 1 item");
+    a.update_space(&mut s, id).unwrap();
+    b.sync(&mut s, sample(T)).unwrap();
+    assert_eq!(b.spaces[&id].epoch(), 2);
+    assert!(b.spaces[&id].history().get(id, 2).is_some());
+
+    // Rewrite header epoch from 1 to 2, an epoch whose history key b actually holds.
+    s.attack(Attack::RewriteItemEpoch { item, epoch: 2 });
+    let raw = s.get_blob(&item_blob_key(id, item)).unwrap();
+    let rewritten: SealedItem = decode_exact(&raw).unwrap();
+    assert_eq!(rewritten.header.epoch, 2);
+
+    let before = state(&mut b);
+    assert_eq!(
+        b.read_item(&mut s, id, item),
+        Err(CoreError::ItemOpenFailed)
+    );
+    assert!(state(&mut b) == before);
+
+    s.clear_attacks();
+    assert_eq!(b.read_item(&mut s, id, item).unwrap(), b"epoch 1 item");
 }
+
 #[test]
-#[ignore = "needs Task 10/11"]
 fn c_item_with_old_version_is_refused() {
-    todo!()
+    let (mut s, a, mut b, id) = pair();
+    let item = ItemId::random(a.p.rand()).unwrap();
+    let key = a.spaces[&id].current_history_key().unwrap();
+
+    let v1 = seal_item(key, item, 1, ContentType::Mail, b"draft v1", &a.p).unwrap();
+    s.put_blob(
+        item_blob_key(id, item),
+        v1.tls_serialize_detached().unwrap(),
+    );
+    let v2 = seal_item(key, item, 2, ContentType::Mail, b"final v2", &a.p).unwrap();
+    s.put_blob(
+        item_blob_key(id, item),
+        v2.tls_serialize_detached().unwrap(),
+    );
+
+    s.attack(Attack::RollbackItem {
+        item,
+        to_version: 1,
+    });
+    let before = state(&mut b);
+
+    let raw = s.get_blob(&item_blob_key(id, item)).unwrap();
+    let served: SealedItem = decode_exact(&raw).unwrap();
+    assert_eq!(served.header.item_version, 1);
+    // Confirm the server delivered the genuine v1 revision, not corrupted bytes.
+    assert_eq!(
+        open_item_version(&served, id, item, 1, b.spaces[&id].history(), b.p.crypto())
+            .unwrap()
+            .as_slice(),
+        b"draft v1"
+    );
+    // Requesting revision 2 must reject the older genuine revision.
+    assert_eq!(
+        open_item_version(&served, id, item, 2, b.spaces[&id].history(), b.p.crypto()).unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+    // Rewriting the unencrypted header version from 1 to 2 also fails AEAD authentication.
+    let mut forged = served;
+    forged.header.item_version = 2;
+    assert_eq!(
+        open_item_version(&forged, id, item, 2, b.spaces[&id].history(), b.p.crypto()).unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+    assert!(state(&mut b) == before);
+
+    s.clear_attacks();
+    let latest_raw = s.get_blob(&item_blob_key(id, item)).unwrap();
+    let latest: SealedItem = decode_exact(&latest_raw).unwrap();
+    assert_eq!(latest.header.item_version, 2);
+    assert_eq!(
+        open_item_version(&latest, id, item, 2, b.spaces[&id].history(), b.p.crypto())
+            .unwrap()
+            .as_slice(),
+        b"final v2"
+    );
 }
+
+#[derive(TlsSerialize, TlsSize)]
+struct WrapKeyInfo<'a> {
+    label: VLByteSlice<'a>,
+    version: u16,
+    space_id: SpaceId,
+    from_epoch: u64,
+    to_epoch: u64,
+}
+
 #[test]
-#[ignore = "needs Task 10/11"]
 fn f_history_wrap_key_never_opens_item() {
-    todo!()
+    let (mut s, mut a, mut b, id) = pair();
+    let other_space = a.create_space(&mut s, SpaceRule::default());
+    let item_e1 = a.post_item(&mut s, id, b"epoch 1 secret");
+
+    a.update_space(&mut s, id).unwrap();
+    a.update_space(&mut s, other_space).unwrap();
+    b.sync(&mut s, sample(T)).unwrap();
+    let item_e2 = a.post_item(&mut s, id, b"epoch 2 secret");
+
+    let before = state(&mut b);
+
+    let sealed_e1: SealedItem =
+        decode_exact(&s.get_blob(&item_blob_key(id, item_e1)).unwrap()).unwrap();
+    let sealed_e2: SealedItem =
+        decode_exact(&s.get_blob(&item_blob_key(id, item_e2)).unwrap()).unwrap();
+
+    // Derive K_wrap(1 -> 2) from H(id, 2) using the history-wrap label (same root secret as item_e2).
+    let h2 = b.spaces[&id].current_history_key().unwrap();
+    let wrap_info = WrapKeyInfo {
+        label: VLByteSlice(labels::HISTORY_WRAP.as_bytes()),
+        version: PROTOCOL_VERSION,
+        space_id: id,
+        from_epoch: 1,
+        to_epoch: 2,
+    }
+    .tls_serialize_detached()
+    .unwrap();
+    let k_wrap =
+        b.p.crypto()
+            .hkdf_expand(
+                GOTTHARD_SUITE.hash_algorithm(),
+                h2.as_bytes(),
+                &wrap_info,
+                GOTTHARD_SUITE.aead_key_length(),
+            )
+            .unwrap();
+
+    // K_wrap(1 -> 2) must not open an item from epoch 2 (same H) or epoch 1 (wrapped H).
+    for sealed in [&sealed_e2, &sealed_e1] {
+        let aad = sealed.header.tls_serialize_detached().unwrap();
+        let res = b.p.crypto().aead_decrypt(
+            GOTTHARD_SUITE.aead_algorithm(),
+            k_wrap.as_slice(),
+            &sealed.ct,
+            &sealed.nonce,
+            &aad,
+        );
+        assert!(res.is_err());
+    }
+
+    // A history wrap's ciphertext and nonce spliced into a SealedItem must fail open_item.
+    let wrap_keys = s.list_blobs(&wrap_edge_prefix(id, 2));
+    assert_eq!(wrap_keys.len(), 1);
+    let wrap_12: WrappedHistoryKey = decode_exact(&s.get_blob(&wrap_keys[0]).unwrap()).unwrap();
+    let spliced = SealedItem {
+        header: sealed_e2.header,
+        nonce: wrap_12.nonce,
+        ct: wrap_12.ct.clone(),
+    };
+    assert_eq!(
+        open_item(&spliced, id, item_e2, b.spaces[&id].history(), b.p.crypto()).unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+
+    // The HistoryKey unwrapped from W(1 -> 2) (i.e. H(id, 1)) must not open an epoch-2 item.
+    let unwrapped = unwrap_chain(h2, &[wrap_12], 1, b.p.crypto()).unwrap();
+    let mut only_h1 = gotthard_core::history::HistoryChain::new();
+    only_h1.insert(unwrapped[1].clone());
+    assert_eq!(
+        open_item(&sealed_e2, id, item_e2, &only_h1, b.p.crypto()).unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+
+    // A HistoryKey unwrapped from another space's history wrap must never open an item in `id`.
+    let other_wrap_keys = s.list_blobs(&wrap_edge_prefix(other_space, 1));
+    assert_eq!(other_wrap_keys.len(), 1);
+    let other_wrap: WrappedHistoryKey =
+        decode_exact(&s.get_blob(&other_wrap_keys[0]).unwrap()).unwrap();
+    let other_h1 = a.spaces[&other_space].current_history_key().unwrap();
+    let other_unwrapped = unwrap_chain(other_h1, &[other_wrap], 0, a.p.crypto()).unwrap();
+    let mut foreign_chain = gotthard_core::history::HistoryChain::new();
+    foreign_chain.extend(other_unwrapped);
+    assert_eq!(
+        open_item(&sealed_e1, id, item_e1, &foreign_chain, b.p.crypto()).unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+
+    assert!(state(&mut b) == before);
 }
