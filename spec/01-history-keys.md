@@ -83,13 +83,44 @@ Adding a further device of a person who is already a member is not a "join" for 
 
 ### Item keys
 
-Item keys derive from the epoch's history key:
+Single-shot items are sealed with an item key derived from the space's epoch history key `H(e)`:
 
 ```
-K_item = HKDF-Expand(H(e), "gotthard/v1/item" ‖ space_id ‖ e ‖ item_id ‖ item_version, Nk)
+enum {
+    mail(1),
+    file(2),
+    doc_update(3),
+    chat(4),
+    calendar(5),
+    contact(6),
+} ContentType;
+
+struct {
+    uint16 version_tag = PROTOCOL_VERSION;
+    uint16 suite = GOTTHARD_SUITE;
+    opaque space[32];
+    uint64 epoch;
+    opaque item[16];
+    ContentType content_type;
+} ItemHeader;
+
+struct {
+    opaque label<V> = "gotthard/v1/item";
+    ItemHeader header;
+} ItemKeyInfo;
+
+struct {
+    ItemHeader header;
+    opaque nonce[12];
+    opaque ct<V>;
+} SealedItem;
 ```
 
-This line is a **proposal**: the briefs fix the label but not the info fields. `item_id` and its format are Q1.5. Every version of an item (`uint64 item_version`) gets its own key, so a key handed out for one version (for example in a share link, [05](05-share-links.md)) opens no other version. The item ciphertext's associated data carries `PROTOCOL_VERSION`, `space_id`, `e`, `item_id` and `item_version`.
+- **Key derivation:** `K_item = HKDF-Expand(H(epoch), tls(ItemKeyInfo), Nk)` (`Nk = 16`). `ItemKeyInfo` puts the length-prefixed label before `ItemHeader` (which begins with `uint16 version_tag = PROTOCOL_VERSION`, matching overview §5).
+- **AEAD:** `ct = AEAD(K_item, nonce, padded_plaintext, tls(ItemHeader))`, where `nonce` is 12 random bytes from the provider RNG and the associated data is `tls(ItemHeader)`.
+- **Version and suite checks:** `open_item` checks `header.version_tag` (`UnsupportedVersion`) and `header.suite` (`UnsupportedSuite`) before looking up `H(epoch)` or deriving any key.
+- **Single-shot size cap:** single-shot `seal_item` accepts plaintext of at most `1 MiB − 64 B` (`1_048_512` bytes); larger payloads use chunked sealing (A10).
+- **Authenticated padding (A4):** before encryption, pad the plaintext with ISO/IEC 7816-4 padding: append `0x80` followed by `0x00` bytes up to the smallest bucket that fits `plaintext.len() + 1`. The buckets are **256 B, 1 KiB, 4 KiB, 16 KiB, 64 KiB**, and above 64 KiB the **next multiple of 64 KiB**. Padding sits inside the AEAD ciphertext (so it is authenticated and `ItemHeader` carries no length). `open_item` checks that the decrypted buffer has a valid bucket length, strips trailing `0x00` bytes and the mandatory `0x80` delimiter, verifies the stripped length maps canonically to that bucket (and fits the single-shot cap), and rejects any bad padding with `ItemOpenFailed` without revealing whether key lookup, AEAD verification, or padding failed. (Index segments in [04](04-index-segment.md) are specified separately; item padding lives here.)
 
 ## Security goals (malicious server)
 

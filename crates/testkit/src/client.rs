@@ -6,10 +6,11 @@ use gotthard_core::{
     device::Device,
     generate_recovery_key,
     history::{unwrap_chain, WrappedHistoryKey},
+    item::{open_item, seal_item, ContentType, SealedItem},
     policy::RosterDirectory,
     roster::{RosterChange, RosterView, SignedRoster},
     space::{Space, SpaceEvent, SpaceRule},
-    AccountId, AdmissionReason, CoreError, DeviceId, RecoveryCode, SpaceId, TimeSample,
+    AccountId, AdmissionReason, CoreError, DeviceId, ItemId, RecoveryCode, SpaceId, TimeSample,
     GOTTHARD_SUITE,
 };
 use openmls::prelude::{
@@ -43,6 +44,11 @@ fn hex(raw: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+/// Blob key for a sealed item: `item/<space id>/<item id>`.
+pub fn item_blob_key(space: SpaceId, item: ItemId) -> Vec<u8> {
+    format!("item/{}/{}", hex(&space.0), hex(&item.0)).into_bytes()
 }
 
 /// Blob key for a member device's account archive entry: `archive/<account id>/<space id>/<epoch>`.
@@ -353,6 +359,113 @@ impl TestClient {
             s.send_welcome(device, welcome.clone())
         }
         Ok(())
+    }
+
+    /// Stage, merge, and publish a self-update commit in `id` along with its history wrap.
+    pub fn update_space(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        id: SpaceId,
+    ) -> Result<(), CoreError> {
+        let result = {
+            let space = self.spaces.get_mut(&id).ok_or(CoreError::NotInRoster)?;
+            let commit = space.stage_update(&self.p, &self.device)?;
+            space.merge_pending_commit(&self.p)?;
+            commit
+        };
+        if let Some(wrap) = &result.history_wrap {
+            let wrap_bytes = bytes(wrap)?;
+            s.put_blob(
+                wrap_blob_key(id, wrap.to_epoch, &wrap_bytes, self.p.crypto())?,
+                wrap_bytes,
+            );
+        }
+        self.write_archive(s, &self.spaces[&id])?;
+        s.post(id.0, result.commit);
+        Ok(())
+    }
+
+    /// Remove `other` from `id`, publish the commit and history wrap, and update the archive.
+    pub fn remove_person(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        id: SpaceId,
+        other: AccountId,
+    ) -> Result<(), CoreError> {
+        let result = {
+            let space = self.spaces.get_mut(&id).ok_or(CoreError::NotInRoster)?;
+            space.remove_person(&self.p, &self.device, other)?
+        };
+        if let Some(wrap) = &result.history_wrap {
+            let wrap_bytes = bytes(wrap)?;
+            s.put_blob(
+                wrap_blob_key(id, wrap.to_epoch, &wrap_bytes, self.p.crypto())?,
+                wrap_bytes,
+            );
+        }
+        self.write_archive(s, &self.spaces[&id])?;
+        s.post(id.0, result.commit);
+        Ok(())
+    }
+
+    /// Seal `pt` under the space's current history key and store it at `item/<space>/<item>`.
+    pub fn try_post_item(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        space: SpaceId,
+        ct: ContentType,
+        pt: &[u8],
+    ) -> Result<ItemId, CoreError> {
+        let sp = self.spaces.get(&space).ok_or(CoreError::NotInRoster)?;
+        let key = sp.current_history_key().ok_or(CoreError::ItemOpenFailed)?;
+        let item = ItemId::random(self.p.rand())?;
+        let sealed = seal_item(key, item, ct, pt, &self.p)?;
+        s.put_blob(item_blob_key(space, item), bytes(&sealed)?);
+        Ok(item)
+    }
+
+    /// Infallible convenience for honest fixtures; seals `pt` as [`ContentType::Mail`].
+    pub fn post_item(&mut self, s: &mut dyn DeliveryServer, space: SpaceId, pt: &[u8]) -> ItemId {
+        match self.try_post_item(s, space, ContentType::Mail, pt) {
+            Ok(id) => id,
+            Err(_) => panic!("post_item test fixture failed"),
+        }
+    }
+
+    /// Fetch `item/<space>/<item>`, unwrap earlier history keys if needed, and open the item.
+    pub fn read_item(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        space: SpaceId,
+        item: ItemId,
+    ) -> Result<Vec<u8>, CoreError> {
+        let raw = s
+            .get_blob(&item_blob_key(space, item))
+            .ok_or(CoreError::ItemOpenFailed)?;
+        let sealed: SealedItem = decode_exact(&raw)?;
+        if sealed.header.space != space || sealed.header.item != item {
+            return Err(CoreError::ItemOpenFailed);
+        }
+        let target_epoch = sealed.header.epoch;
+        let need_unwrap = {
+            let sp = self.spaces.get(&space).ok_or(CoreError::ItemOpenFailed)?;
+            sp.history().get(space, target_epoch).is_none() && target_epoch < sp.epoch()
+        };
+        if need_unwrap {
+            let wraps = load_wraps(s, space)?;
+            let sp = self
+                .spaces
+                .get_mut(&space)
+                .ok_or(CoreError::ItemOpenFailed)?;
+            if let Some(newest) = sp.current_history_key().cloned() {
+                if let Ok(recovered) = unwrap_chain(&newest, &wraps, target_epoch, self.p.crypto())
+                {
+                    sp.history_mut().extend(recovered);
+                }
+            }
+        }
+        let sp = self.spaces.get(&space).ok_or(CoreError::ItemOpenFailed)?;
+        open_item(&sealed, sp.history(), self.p.crypto()).map(|pt| pt.to_vec())
     }
 }
 

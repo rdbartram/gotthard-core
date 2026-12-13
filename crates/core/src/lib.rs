@@ -8,6 +8,7 @@ pub mod error;
 pub mod events;
 pub mod history;
 pub mod ids;
+pub mod item;
 pub mod labels;
 pub mod limits;
 pub mod policy;

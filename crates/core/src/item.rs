@@ -1,0 +1,286 @@
+//! Single-shot item sealing with exporter-derived history keys and A4 padding (spec 01).
+
+use crate::{
+    check_suite, check_version,
+    history::{HistoryChain, HistoryKey, HISTORY_KEY_LEN},
+    labels, CoreError, ItemId, SpaceId, GOTTHARD_SUITE, PROTOCOL_VERSION,
+};
+use openmls::prelude::Ciphersuite;
+use openmls_traits::{crypto::OpenMlsCrypto, random::OpenMlsRand, OpenMlsProvider};
+use tls_codec::{Serialize, TlsDeserialize, TlsSerialize, TlsSize, VLByteSlice};
+use zeroize::{Zeroize, Zeroizing};
+
+/// Maximum plaintext length for single-shot [`seal_item`] (1 MiB − 64 B).
+/// Larger payloads use chunked sealing (A10).
+// TODO(A1): move to limits.rs and reject with CoreError::LimitExceeded { what: "item" }.
+pub const MAX_SINGLE_ITEM_BYTES: usize = 1_048_576 - 64;
+
+const FIXED_BUCKETS: [usize; 5] = [256, 1_024, 4_096, 16_384, 65_536];
+const STEP_BUCKET: usize = 65_536;
+const ITEM_KEY_LEN: usize = 16;
+const NONCE_LEN: usize = 12;
+
+/// Application content kind bound into the item header and AAD.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub enum ContentType {
+    Mail = 1,
+    File = 2,
+    DocUpdate = 3,
+    Chat = 4,
+    Calendar = 5,
+    Contact = 6,
+}
+
+/// Authenticated metadata header for a sealed item (spec 01).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub struct ItemHeader {
+    pub version_tag: u16,
+    pub suite: u16,
+    pub space: SpaceId,
+    pub epoch: u64,
+    pub item: ItemId,
+    pub content_type: ContentType,
+}
+
+/// Sealed single-shot item: authenticated header, random 12-byte nonce, and AEAD ciphertext
+/// over ISO/IEC 7816-4 bucket-padded plaintext.
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub struct SealedItem {
+    pub header: ItemHeader,
+    pub nonce: [u8; NONCE_LEN],
+    pub ct: Vec<u8>,
+}
+
+#[derive(TlsSerialize, TlsSize)]
+struct ItemKeyInfo<'a> {
+    label: VLByteSlice<'a>,
+    header: ItemHeader,
+}
+
+fn encode(value: &impl Serialize) -> Result<Vec<u8>, CoreError> {
+    value.tls_serialize_detached().map_err(|_| CoreError::Codec)
+}
+
+fn bucket_len(plaintext_len: usize) -> Option<usize> {
+    let min_len = plaintext_len.checked_add(1)?;
+    for &bucket in &FIXED_BUCKETS {
+        if min_len <= bucket {
+            return Some(bucket);
+        }
+    }
+    min_len.div_ceil(STEP_BUCKET).checked_mul(STEP_BUCKET)
+}
+
+fn is_valid_bucket(len: usize) -> bool {
+    FIXED_BUCKETS.contains(&len) || (len >= STEP_BUCKET && len.is_multiple_of(STEP_BUCKET))
+}
+
+fn pad(plaintext: &[u8]) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    if plaintext.len() > MAX_SINGLE_ITEM_BYTES {
+        // TODO(A1): return CoreError::LimitExceeded { what: "item" } once A1 merges.
+        return Err(CoreError::Codec);
+    }
+    let target = bucket_len(plaintext.len()).ok_or(CoreError::Codec)?;
+    let mut padded = Zeroizing::new(vec![0u8; target]);
+    padded
+        .get_mut(..plaintext.len())
+        .ok_or(CoreError::Codec)?
+        .copy_from_slice(plaintext);
+    if let Some(marker) = padded.get_mut(plaintext.len()) {
+        *marker = 0x80;
+    } else {
+        return Err(CoreError::Codec);
+    }
+    Ok(padded)
+}
+
+fn unpad(mut padded: Zeroizing<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    if !is_valid_bucket(padded.len()) {
+        return Err(CoreError::ItemOpenFailed);
+    }
+    let Some(sep_idx) = padded.iter().rposition(|&b| b != 0x00) else {
+        return Err(CoreError::ItemOpenFailed);
+    };
+    if padded.get(sep_idx).copied() != Some(0x80) {
+        return Err(CoreError::ItemOpenFailed);
+    }
+    if sep_idx > MAX_SINGLE_ITEM_BYTES || bucket_len(sep_idx) != Some(padded.len()) {
+        return Err(CoreError::ItemOpenFailed);
+    }
+    if let Some(tail) = padded.get_mut(sep_idx..) {
+        tail.zeroize();
+    }
+    padded.truncate(sep_idx);
+    Ok(padded)
+}
+
+fn derive_item_key(
+    key: &HistoryKey,
+    header: &ItemHeader,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<Zeroizing<[u8; ITEM_KEY_LEN]>, CoreError> {
+    let info = encode(&ItemKeyInfo {
+        label: VLByteSlice(labels::ITEM.as_bytes()),
+        header: *header,
+    })?;
+    let secret = crypto
+        .hkdf_expand(
+            GOTTHARD_SUITE.hash_algorithm(),
+            key.as_bytes(),
+            &info,
+            ITEM_KEY_LEN,
+        )
+        .map_err(|_| CoreError::Mls("item hkdf_expand failed".into()))?;
+    let mut raw = [0u8; ITEM_KEY_LEN];
+    let slice = secret.as_slice();
+    if slice.len() != ITEM_KEY_LEN {
+        return Err(CoreError::Mls("item key length mismatch".into()));
+    }
+    raw.copy_from_slice(slice);
+    let out = Zeroizing::new(raw);
+    raw.zeroize();
+    Ok(out)
+}
+
+/// Seal a single-shot item under `key` (`H(epoch)`) with authenticated A4 bucket padding.
+pub fn seal_item(
+    key: &HistoryKey,
+    item: ItemId,
+    ct: ContentType,
+    plaintext: &[u8],
+    p: &impl OpenMlsProvider,
+) -> Result<SealedItem, CoreError> {
+    if key.as_bytes().len() != HISTORY_KEY_LEN {
+        return Err(CoreError::Mls("invalid history key length".into()));
+    }
+    let padded = pad(plaintext)?;
+    let header = ItemHeader {
+        version_tag: PROTOCOL_VERSION,
+        suite: u16::from(GOTTHARD_SUITE),
+        space: key.space,
+        epoch: key.epoch,
+        item,
+        content_type: ct,
+    };
+    let aad = encode(&header)?;
+    let k_item = derive_item_key(key, &header, p.crypto())?;
+    let nonce: [u8; NONCE_LEN] = p
+        .rand()
+        .random_array()
+        .map_err(|_| CoreError::Mls("item nonce generation failed".into()))?;
+    let ciphertext = p
+        .crypto()
+        .aead_encrypt(
+            GOTTHARD_SUITE.aead_algorithm(),
+            k_item.as_slice(),
+            padded.as_slice(),
+            &nonce,
+            &aad,
+        )
+        .map_err(|_| CoreError::Mls("item encryption failed".into()))?;
+
+    Ok(SealedItem {
+        header,
+        nonce,
+        ct: ciphertext,
+    })
+}
+
+/// Open a sealed item using the matching epoch history key from `chain` and strip A4 padding.
+///
+/// Checks `version_tag` and `suite` before looking up or deriving any key. Any key lookup,
+/// AEAD authentication, or padding failure returns [`CoreError::ItemOpenFailed`] without
+/// revealing which check failed.
+pub fn open_item(
+    s: &SealedItem,
+    chain: &HistoryChain,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    check_version(s.header.version_tag)?;
+    let suite = Ciphersuite::try_from(s.header.suite).map_err(|_| CoreError::UnsupportedSuite)?;
+    check_suite(suite)?;
+
+    let key = chain
+        .get(s.header.space, s.header.epoch)
+        .ok_or(CoreError::ItemOpenFailed)?;
+    if key.as_bytes().len() != HISTORY_KEY_LEN
+        || s.ct.len() < GOTTHARD_SUITE.aead_algorithm().tag_size()
+    {
+        return Err(CoreError::ItemOpenFailed);
+    }
+
+    let aad = encode(&s.header).map_err(|_| CoreError::ItemOpenFailed)?;
+    let k_item = derive_item_key(key, &s.header, crypto).map_err(|_| CoreError::ItemOpenFailed)?;
+    let padded = Zeroizing::new(
+        crypto
+            .aead_decrypt(
+                GOTTHARD_SUITE.aead_algorithm(),
+                k_item.as_slice(),
+                &s.ct,
+                &s.nonce,
+                &aad,
+            )
+            .map_err(|_| CoreError::ItemOpenFailed)?,
+    );
+
+    unpad(padded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openmls_libcrux_crypto::Provider;
+
+    #[test]
+    fn item_key_info_layout_and_domain_separation() {
+        let p = Provider::new().unwrap();
+        let space_a = SpaceId([0x10; 32]);
+        let space_b = SpaceId([0x20; 32]);
+        let item_a = ItemId([0xAA; 16]);
+        let item_b = ItemId([0xBB; 16]);
+
+        let header = ItemHeader {
+            version_tag: PROTOCOL_VERSION,
+            suite: u16::from(GOTTHARD_SUITE),
+            space: space_a,
+            epoch: 7,
+            item: item_a,
+            content_type: ContentType::Mail,
+        };
+        let info = encode(&ItemKeyInfo {
+            label: VLByteSlice(labels::ITEM.as_bytes()),
+            header,
+        })
+        .unwrap();
+        // 1-byte varint + 16-byte label + 2 version + 2 suite + 32 space + 8 epoch + 16 item + 1 ct = 78.
+        assert_eq!(info.len(), 78);
+        assert_eq!(info[0], 16);
+        assert_eq!(&info[1..17], labels::ITEM.as_bytes());
+        assert_eq!(&info[17..19], &PROTOCOL_VERSION.to_be_bytes());
+        assert_eq!(&info[19..21], &u16::from(GOTTHARD_SUITE).to_be_bytes());
+
+        let h_base = HistoryKey::from_bytes(space_a, 7, [0x42; 32]);
+        let k_base = derive_item_key(&h_base, &header, p.crypto()).unwrap();
+
+        let mut h_item = header;
+        h_item.item = item_b;
+        let k_item = derive_item_key(&h_base, &h_item, p.crypto()).unwrap();
+        assert_ne!(k_base.as_slice(), k_item.as_slice());
+
+        let mut h_epoch = header;
+        h_epoch.epoch = 8;
+        let k_epoch = derive_item_key(&h_base, &h_epoch, p.crypto()).unwrap();
+        assert_ne!(k_base.as_slice(), k_epoch.as_slice());
+
+        let mut h_space = header;
+        h_space.space = space_b;
+        let k_space = derive_item_key(&h_base, &h_space, p.crypto()).unwrap();
+        assert_ne!(k_base.as_slice(), k_space.as_slice());
+
+        let mut h_ct = header;
+        h_ct.content_type = ContentType::File;
+        let k_ct = derive_item_key(&h_base, &h_ct, p.crypto()).unwrap();
+        assert_ne!(k_base.as_slice(), k_ct.as_slice());
+    }
+}

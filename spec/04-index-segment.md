@@ -40,7 +40,7 @@ struct {
 
 - `seq` numbers the segments of a space, in manifest order.
 - The plaintext format of the index entries is not part of this stub (Q4.6).
-- **Segment size stays open until the D-013 measurement spike.**
+- **Segment size stays open until the D-013 measurement spike.** Single-shot item sealing and its A4 bucket padding live in [01-history-keys.md](01-history-keys.md#item-keys).
 
 ### Segment manifest
 
