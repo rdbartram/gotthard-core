@@ -63,12 +63,16 @@ impl SavedGroup {
             return Err(CoreError::Codec);
         }
         let mut last_sent_at = BTreeMap::new();
+        let mut prev_leaf: Option<LeafNodeIndex> = None;
         for _ in 0..count {
             let leaf = LeafNodeIndex::new(read(bytes)?);
             let sent_at = read(bytes)?;
-            if last_sent_at.insert(leaf, sent_at).is_some() {
+            if prev_leaf.is_some_and(|prev| leaf <= prev)
+                || last_sent_at.insert(leaf, sent_at).is_some()
+            {
                 return Err(CoreError::Codec);
             }
+            prev_leaf = Some(leaf);
         }
         Ok(Self {
             id,
@@ -124,16 +128,39 @@ impl FreshnessSection {
         }
         let account = SavedGroup::read(&mut bytes, MAX_DEVICES_PER_ACCOUNT)?;
         let mut spaces = BTreeMap::new();
+        let mut prev_space: Option<SpaceId> = None;
         // Each record is read in full from the bounded section before insertion.
         for _ in 1..count {
             let group = SavedGroup::read(&mut bytes, MAX_GROUP_LEAVES)?;
-            if group.id == account.id || spaces.insert(group.id, group).is_some() {
+            let id = group.id;
+            if id == account.id
+                || prev_space.is_some_and(|prev| id <= prev)
+                || spaces.insert(id, group).is_some()
+            {
                 return Err(CoreError::Codec);
             }
+            prev_space = Some(id);
         }
         if !bytes.is_empty() {
             return Err(CoreError::Codec);
         }
         Ok(Self { account, spaces })
+    }
+
+    #[cfg(fuzzing)]
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, CoreError> {
+        let mut out = Self::start(self.spaces.len())?;
+        self.account.state.encode_group(
+            &mut out,
+            self.account.id,
+            self.account.epoch,
+            MAX_DEVICES_PER_ACCOUNT,
+        )?;
+        for group in self.spaces.values() {
+            group
+                .state
+                .encode_group(&mut out, group.id, group.epoch, MAX_GROUP_LEAVES)?;
+        }
+        Ok(out)
     }
 }

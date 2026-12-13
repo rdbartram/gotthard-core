@@ -21,3 +21,6 @@ thiserror = "=2.0.21"
 proptest = "=1.12.0"
 regex-lite = "=0.1.9"
 gotthard-testkit = { path = "../testkit" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

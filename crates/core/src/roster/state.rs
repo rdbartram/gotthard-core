@@ -70,8 +70,9 @@ impl RosterView {
             if starts != view.current.roster.devices.len() {
                 return Err(CoreError::Codec);
             }
+            let mut prev_id: Option<DeviceId> = None;
             for _ in 0..starts {
-                let id = read(&mut bytes)?;
+                let id: DeviceId = read(&mut bytes)?;
                 let start = read(&mut bytes)?;
                 let entry = view
                     .current
@@ -80,7 +81,8 @@ impl RosterView {
                     .iter()
                     .find(|d| d.device == id)
                     .ok_or(CoreError::Codec)?;
-                if !clock.has_observed(start)
+                if prev_id.is_some_and(|prev| id <= prev)
+                    || !clock.has_observed(start)
                     || view
                         .starts
                         .insert(id, (entry.signature_key.clone(), start))
@@ -88,6 +90,7 @@ impl RosterView {
                 {
                     return Err(CoreError::Codec);
                 }
+                prev_id = Some(id);
             }
         } else if starts != 0 || edges != 0 {
             return Err(CoreError::Codec);

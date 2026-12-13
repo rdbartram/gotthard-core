@@ -802,3 +802,113 @@ fn freshness_group_count_and_space_sender_limit_are_checked_before_allocation() 
     ));
     assert_eq!(k.counter().unwrap(), 0);
 }
+
+#[test]
+fn unsorted_pending_requests_rejected() {
+    use tls_codec::Serialize;
+    let (a, mut k) = fixture();
+    let mut snap = a.account.snapshot(vec![1, 2, 3]).unwrap();
+    // Fuzz crash-c4a8062561bbc7fb6a89ef30c539a43810e6e4d2: descending pending request IDs.
+    let mut first = [0x11u8; 32];
+    first[0] = 0x95;
+    let second = [0x22u8; 32];
+    snap.sections[2].1 = vec![first, second].tls_serialize_detached().unwrap();
+    let sealed = authenticated_fixture(&a, &k, 1, &snap);
+    let mut store = StateStore::new(&mut k, a.device.id);
+    assert_eq!(
+        store
+            .open(&sealed, a.p.crypto(), &mut VecSink::default())
+            .err(),
+        Some(CoreError::Codec)
+    );
+    assert_eq!(k.counter().unwrap(), 0);
+}
+
+#[test]
+fn unsorted_roster_starts_rejected() {
+    let mut server = HonestServer::default();
+    let (mut a, _) = TestClient::first_device(&mut server, sample(T));
+    let _b = a.add_own_device(&mut server, sample(T + H));
+    let encoded = a.account.roster().encode_state().unwrap();
+    // Locate the 2-entry starts table at the end:
+    // [..starts_count(1) = 2][entry0: 16B id + 16B obs][entry1: 16B id + 16B obs][pending=0][forks=0]
+    let tail_len = 1 + 2 * 32 + 1 + 1;
+    let starts_offset = encoded.len() - tail_len;
+    assert_eq!(encoded[starts_offset], 2);
+    assert_eq!(encoded[encoded.len() - 2], 0);
+    assert_eq!(encoded[encoded.len() - 1], 0);
+    let mut swapped = encoded.clone();
+    let e0 = starts_offset + 1;
+    let e1 = e0 + 32;
+    swapped[e0..e0 + 32].copy_from_slice(&encoded[e1..e1 + 32]);
+    swapped[e1..e1 + 32].copy_from_slice(&encoded[e0..e0 + 32]);
+    assert_eq!(
+        RosterView::decode_state(&swapped, a.p.crypto()).err(),
+        Some(CoreError::Codec)
+    );
+}
+
+#[test]
+fn unsorted_freshness_senders_and_spaces_rejected() {
+    use gotthard_core::space::{Space, SpaceRule};
+    let mut server = HonestServer::default();
+    let (mut a, _) = TestClient::first_device(&mut server, sample(T));
+    let mut b = a.add_own_device(&mut server, sample(T + 1));
+    let mut c = a.add_own_device(&mut server, sample(T + 2));
+    b.sync(&mut server, sample(T + 3)).unwrap();
+    let hb_b = b.account.heartbeat(&b.p, sample(T + 10)).unwrap();
+    let hb_c = c.account.heartbeat(&c.p, sample(T + 20)).unwrap();
+    a.account.process(&a.p, &hb_b, sample(T + 30)).unwrap();
+    a.account.process(&a.p, &hb_c, sample(T + 40)).unwrap();
+
+    // Unsorted sender leaf indices in section 4 must be rejected.
+    let mut snap = a.account.snapshot(vec![]).unwrap();
+    let section = &mut snap.sections[3].1;
+    let senders_offset = section.len() - (2 + 2 * 12);
+    assert_eq!(
+        u16::from_be_bytes([section[senders_offset], section[senders_offset + 1]]),
+        2
+    );
+    let e0 = senders_offset + 2;
+    let e1 = e0 + 12;
+    let orig = section.clone();
+    section[e0..e0 + 12].copy_from_slice(&orig[e1..e1 + 12]);
+    section[e1..e1 + 12].copy_from_slice(&orig[e0..e0 + 12]);
+    let mut k = InMemoryKeyStore::new().unwrap();
+    let sealed_senders = authenticated_fixture(&a, &k, 1, &snap);
+    let mut store = StateStore::new(&mut k, a.device.id);
+    assert_eq!(
+        store
+            .open(&sealed_senders, a.p.crypto(), &mut VecSink::default())
+            .err(),
+        Some(CoreError::Codec)
+    );
+    assert_eq!(k.counter().unwrap(), 0);
+
+    // snapshot_with_spaces emits canonical space order regardless of slice order,
+    // and decoding rejects out-of-order space records.
+    let s1 = Space::create(&a.p, &a.device, SpaceRule::default(), at(1, 1, 1)).unwrap();
+    let s2 = Space::create(&a.p, &a.device, SpaceRule::default(), at(1, 1, 1)).unwrap();
+    let snap_ab = a.account.snapshot_with_spaces(vec![], &[&s1, &s2]).unwrap();
+    let snap_ba = a.account.snapshot_with_spaces(vec![], &[&s2, &s1]).unwrap();
+    assert_eq!(snap_ab.sections, snap_ba.sections);
+
+    let acc_len = a.account.snapshot(vec![]).unwrap().sections[3].1.len();
+    let mut swapped_spaces = snap_ab;
+    let sec = &mut swapped_spaces.sections[3].1;
+    let spaces_bytes = sec.len() - acc_len;
+    assert_eq!(spaces_bytes % 2, 0);
+    let half = spaces_bytes / 2;
+    let orig_sec = sec.clone();
+    sec[acc_len..acc_len + half].copy_from_slice(&orig_sec[acc_len + half..]);
+    sec[acc_len + half..].copy_from_slice(&orig_sec[acc_len..acc_len + half]);
+    let sealed_spaces = authenticated_fixture(&a, &k, 1, &swapped_spaces);
+    let mut store = StateStore::new(&mut k, a.device.id);
+    assert_eq!(
+        store
+            .open(&sealed_spaces, a.p.crypto(), &mut VecSink::default())
+            .err(),
+        Some(CoreError::Codec)
+    );
+    assert_eq!(k.counter().unwrap(), 0);
+}

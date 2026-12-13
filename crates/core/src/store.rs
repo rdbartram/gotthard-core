@@ -136,6 +136,17 @@ impl<'a> SealedState<'a> {
     pub fn counter(&self) -> u64 {
         self.header.counter
     }
+
+    /// Re-encode a parsed `SealedState` for canonical-encoding fuzz checks.
+    #[cfg(fuzzing)]
+    pub fn to_bytes(&self) -> Result<Vec<u8>, CoreError> {
+        let mut out = Vec::new();
+        put(&mut out, &self.header)?;
+        put(&mut out, &tls_codec::VLByteSlice(self.wrapped_dek))?;
+        put(&mut out, &self.nonce)?;
+        put(&mut out, &tls_codec::VLByteSlice(self.ct))?;
+        Ok(out)
+    }
 }
 
 pub(crate) fn bound(n: usize, max: usize) -> Result<(), CoreError> {
@@ -252,6 +263,7 @@ fn restore<'a>(
     mut bytes: &'a [u8],
     crypto: &impl OpenMlsCrypto,
 ) -> Result<Sections<'a>, CoreError> {
+    bound(bytes.len(), MAX_SNAPSHOT_BYTES)?;
     let mut body = vector(&mut bytes, MAX_SNAPSHOT_BYTES)?;
     if !bytes.is_empty() {
         return Err(CoreError::Codec);
@@ -271,10 +283,13 @@ fn restore<'a>(
         return Err(CoreError::Codec);
     }
     let mut pending_requests = BTreeSet::new();
+    let mut prev_id: Option<[u8; 32]> = None;
     while !ids.is_empty() {
-        if !pending_requests.insert(read(&mut ids)?) {
+        let id: [u8; 32] = read(&mut ids)?;
+        if prev_id.is_some_and(|prev| id <= prev) || !pending_requests.insert(id) {
             return Err(CoreError::Codec);
         }
+        prev_id = Some(id);
     }
     let roster = RosterView::decode_state(roster, crypto)?;
     Ok(Sections {
@@ -283,6 +298,22 @@ fn restore<'a>(
         pending_requests,
         freshness,
     })
+}
+
+/// Decode snapshot sections and re-encode them for canonical-encoding fuzz checks.
+#[cfg(fuzzing)]
+pub fn fuzz_snapshot_sections_roundtrip(
+    bytes: &[u8],
+    crypto: &impl OpenMlsCrypto,
+) -> Result<Vec<u8>, CoreError> {
+    let sections = restore(bytes, crypto)?;
+    let snapshot = DeviceSnapshot::new(
+        sections.mls.to_vec(),
+        &sections.roster,
+        &sections.pending_requests,
+        sections.freshness.encode()?,
+    )?;
+    Ok(snapshot.encode()?.to_vec())
 }
 
 fn failed<E>(_: E) -> CoreError {
