@@ -10,6 +10,7 @@ This crate lives in `fuzz/`, outside the main Cargo workspace, with `publish = f
 
 - `signed_roster`: feeds arbitrary bytes to `decode_exact::<SignedRoster>`, checks canonical re-encoding equality, exercises `SignedRoster::hash`, and verifies that `RosterView::genesis` returns `Err` unless the signer is an authorised device key and the Ed25519 signature verifies.
 - `recovery_code_parse`: feeds lossy UTF-8 to `RecoveryCode::parse` (never panics; any valid parse must also round-trip to a fixed point through `to_printable` and `parse`).
+- `pairing_offer_parse` checks that accepted GP1 text survives canonical formatting and reparsing with identical offer bytes.
 - `ids`: feeds arbitrary bytes to `decode_exact` for `ItemId`, `DeviceId`, `SpaceId`, and `AccountId`, checking exact length acceptance and canonical re-encoding.
 
 ## Seed corpus
@@ -18,6 +19,7 @@ Committed seed inputs live in `fuzz/seeds/` (throwaway test keys with no secret 
 
 - `fuzz/seeds/signed_roster/valid_genesis.bin`: a valid signed genesis `SignedRoster` so libFuzzer exercises and mutates past the `RosterView::genesis` → `verify_signature` path.
 - `fuzz/seeds/recovery_code_parse/valid_code.txt`: a valid `GR1-` printed recovery code so libFuzzer exercises and mutates past the 16-bit checksum gate.
+- `fuzz/seeds/pairing_offer_parse/valid_offer.txt` contains the GP1 known-answer vector for synthetic offer bytes `00` through `5f`.
 
 ## Running
 
@@ -25,9 +27,10 @@ Requires a Rust nightly toolchain and `cargo-fuzz`:
 
 ```bash
 export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
-mkdir -p fuzz/corpus/signed_roster fuzz/corpus/recovery_code_parse
+mkdir -p fuzz/corpus/pairing_offer_parse fuzz/corpus/signed_roster fuzz/corpus/recovery_code_parse
 cargo +nightly fuzz run signed_roster fuzz/corpus/signed_roster fuzz/seeds/signed_roster -- -max_total_time=120
 cargo +nightly fuzz run recovery_code_parse fuzz/corpus/recovery_code_parse fuzz/seeds/recovery_code_parse -- -max_total_time=120
+cargo +nightly fuzz run pairing_offer_parse fuzz/corpus/pairing_offer_parse fuzz/seeds/pairing_offer_parse -- -max_total_time=60
 cargo +nightly fuzz run ids -- -max_total_time=120
 ```
 

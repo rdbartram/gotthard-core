@@ -42,3 +42,10 @@ path = "fuzz_targets/ids.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "pairing_offer_parse"
+path = "fuzz_targets/pairing_offer_parse.rs"
+test = false
+doc = false
+bench = false

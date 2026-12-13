@@ -16,11 +16,6 @@ const FORMAT_VERSION: u8 = 0x01;
 const KEY_LEN: usize = 32;
 const CHECKSUM_LEN: usize = 2;
 const RAW_LEN: usize = 1 + KEY_LEN + CHECKSUM_LEN; // 35 bytes = 280 bits
-const BASE32_LEN: usize = 56; // 280 bits / 5 bits per char
-const PREFIX_LEN: usize = 3; // "GR1"
-const NORM_LEN: usize = PREFIX_LEN + BASE32_LEN; // 59 normalized chars
-const GROUP_SIZE: usize = 4; // 14 groups of 4
-const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /// Printed offline recovery key (32-byte Ed25519 secret key).
 ///
@@ -72,63 +67,15 @@ impl RecoveryCode {
         raw[1..1 + KEY_LEN].copy_from_slice(self.0.as_slice());
         raw[1 + KEY_LEN..RAW_LEN].copy_from_slice(&checksum);
 
-        let encoded = encode_crockford_35(&raw);
-
-        // "GR1" + 14 * ("-" + 4 chars) = 3 + 70 = 73 bytes.
-        let mut out = Zeroizing::new(String::with_capacity(
-            PREFIX_LEN + (BASE32_LEN / GROUP_SIZE) * (GROUP_SIZE + 1),
-        ));
-        out.push_str("GR1");
-        for chunk in encoded.as_chunks::<GROUP_SIZE>().0 {
-            out.push('-');
-            for &b in chunk {
-                out.push(b as char);
-            }
-        }
-        Ok(out)
+        crate::crockford::encode("GR1", raw.as_slice())
     }
 
     /// Parse a printable recovery code, verifying format and checksum.
     ///
     /// Ignores case, spaces, and hyphens, and maps `O` to `0` and `I`/`L` to `1`.
     pub fn parse(s: &str, crypto: &impl OpenMlsCrypto) -> Result<RecoveryCode, CoreError> {
-        let mut norm = Zeroizing::new([0u8; NORM_LEN]);
-        let mut count = 0usize;
-
-        for b in s.bytes() {
-            if b == b'-' || b.is_ascii_whitespace() {
-                continue;
-            }
-            if !b.is_ascii() {
-                return Err(CoreError::RecoveryCodeFormat);
-            }
-            let slot = norm.get_mut(count).ok_or(CoreError::RecoveryCodeFormat)?;
-            *slot = b.to_ascii_uppercase();
-            count += 1;
-        }
-
-        if count != NORM_LEN {
-            return Err(CoreError::RecoveryCodeFormat);
-        }
-
-        // Prefix must be "GR1" (allowing confusables I/L for '1').
-        let prefix = norm
-            .get(..PREFIX_LEN)
+        let raw = crate::crockford::decode::<RAW_LEN>(b"GR1", s.bytes())
             .ok_or(CoreError::RecoveryCodeFormat)?;
-        match prefix {
-            [b'G', b'R', b'1' | b'I' | b'L'] => {}
-            _ => return Err(CoreError::RecoveryCodeFormat),
-        }
-
-        let mut symbols = Zeroizing::new([0u8; BASE32_LEN]);
-        let body = norm
-            .get(PREFIX_LEN..NORM_LEN)
-            .ok_or(CoreError::RecoveryCodeFormat)?;
-        for (dst, &src) in symbols.iter_mut().zip(body.iter()) {
-            *dst = decode_crockford_char(src).ok_or(CoreError::RecoveryCodeFormat)?;
-        }
-
-        let raw = decode_crockford_56(&symbols);
         let version = raw[0];
 
         let mut key = Zeroizing::new([0u8; KEY_LEN]);
@@ -232,57 +179,6 @@ fn compute_checksum(
     Ok([*c0, *c1])
 }
 
-fn encode_crockford_35(raw: &[u8; RAW_LEN]) -> Zeroizing<[u8; BASE32_LEN]> {
-    let mut out = Zeroizing::new([0u8; BASE32_LEN]);
-    let (in_chunks, _) = raw.as_chunks::<5>();
-    let (out_chunks, _) = out.as_chunks_mut::<8>();
-    for (&[b0, b1, b2, b3, b4], out_chunk) in in_chunks.iter().zip(out_chunks.iter_mut()) {
-        *out_chunk = [
-            CROCKFORD[usize::from((b0 >> 3) & 0x1F)],
-            CROCKFORD[usize::from(((b0 << 2) | (b1 >> 6)) & 0x1F)],
-            CROCKFORD[usize::from((b1 >> 1) & 0x1F)],
-            CROCKFORD[usize::from(((b1 << 4) | (b2 >> 4)) & 0x1F)],
-            CROCKFORD[usize::from(((b2 << 1) | (b3 >> 7)) & 0x1F)],
-            CROCKFORD[usize::from((b3 >> 2) & 0x1F)],
-            CROCKFORD[usize::from(((b3 << 3) | (b4 >> 5)) & 0x1F)],
-            CROCKFORD[usize::from(b4 & 0x1F)],
-        ];
-    }
-    out
-}
-
-fn decode_crockford_56(symbols: &[u8; BASE32_LEN]) -> Zeroizing<[u8; RAW_LEN]> {
-    let mut out = Zeroizing::new([0u8; RAW_LEN]);
-    let (in_chunks, _) = symbols.as_chunks::<8>();
-    let (out_chunks, _) = out.as_chunks_mut::<5>();
-    for (&[v0, v1, v2, v3, v4, v5, v6, v7], out_chunk) in
-        in_chunks.iter().zip(out_chunks.iter_mut())
-    {
-        *out_chunk = [
-            (v0 << 3) | (v1 >> 2),
-            (v1 << 6) | (v2 << 1) | (v3 >> 4),
-            (v3 << 4) | (v4 >> 1),
-            (v4 << 7) | (v5 << 2) | (v6 >> 3),
-            (v6 << 5) | v7,
-        ];
-    }
-    out
-}
-
-fn decode_crockford_char(b: u8) -> Option<u8> {
-    match b {
-        b'0' | b'O' => Some(0),
-        b'1' | b'I' | b'L' => Some(1),
-        b'2'..=b'9' => Some(b - b'0'),
-        b'A'..=b'H' => Some(b - b'A' + 10),
-        b'J'..=b'K' => Some(b - b'J' + 18),
-        b'M'..=b'N' => Some(b - b'M' + 20),
-        b'P'..=b'T' => Some(b - b'P' + 22),
-        b'V'..=b'Z' => Some(b - b'V' + 27),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,15 +217,7 @@ mod tests {
         raw[1..1 + KEY_LEN].copy_from_slice(&key);
         raw[1 + KEY_LEN..RAW_LEN].copy_from_slice(&checksum);
 
-        let encoded = encode_crockford_35(&raw);
-        let mut formatted = String::from("GR1");
-        for chunk in encoded.as_chunks::<GROUP_SIZE>().0 {
-            formatted.push('-');
-            for &b in chunk {
-                formatted.push(b as char);
-            }
-        }
-
+        let formatted = crate::crockford::encode("GR1", &raw).unwrap();
         assert!(matches!(
             RecoveryCode::parse(&formatted, crypto),
             Err(CoreError::RecoveryCodeFormat)
