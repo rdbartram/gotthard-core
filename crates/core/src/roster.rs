@@ -1,4 +1,5 @@
 //! Signed roster chain and device-local delay state (spec 02).
+use crate::events::{NoopSink, SecurityEvent, SecurityEventSink, VecSink};
 use crate::{check_version, labels, AccountId, CoreError, DeviceId, PROTOCOL_VERSION};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::{
@@ -205,6 +206,13 @@ pub enum RosterChange {
     RecoveryCancelled,
 }
 
+/// Device (ID, key) pairs and the pending proposal before an operation.
+struct Snapshot {
+    pairs: BTreeSet<(DeviceId, Vec<u8>)>,
+    pending: Option<([u8; 32], SignerKind)>,
+    history_len: usize,
+}
+
 #[derive(Clone)]
 struct Pending {
     signed: SignedRoster,
@@ -220,6 +228,8 @@ pub struct RosterView {
     // Track the original observation for each uninterrupted device/key pair.
     starts: BTreeMap<DeviceId, (Vec<u8>, u64)>,
     pending: Option<Pending>,
+    // Conflicting roster hashes already reported or just cancelled (S0a A7).
+    quiet_forks: BTreeSet<[u8; 32]>,
 }
 
 impl RosterView {
@@ -241,6 +251,7 @@ impl RosterView {
             history: Vec::new(),
             starts: BTreeMap::new(),
             pending: None,
+            quiet_forks: BTreeSet::new(),
         })
     }
 
@@ -254,15 +265,35 @@ impl RosterView {
         now: u64,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<Self, CoreError> {
+        Self::from_chain_with_events(chain, now, crypto, &mut NoopSink)
+    }
+
+    /// [`Self::from_chain`], reporting each step to `sink` (S0a A7).
+    pub fn from_chain_with_events(
+        chain: &[SignedRoster],
+        now: u64,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<Self, CoreError> {
         let (first, rest) = chain.split_first().ok_or(CoreError::RosterChainMissing)?;
         let mut view = Self::genesis(first.clone(), crypto)?;
         view.effective(now);
+        // Buffer so a chain that fails later reports nothing.
+        let mut buffered = VecSink::default();
+        let step: &mut dyn SecurityEventSink = if sink.wants_events() {
+            &mut buffered
+        } else {
+            &mut NoopSink
+        };
         for item in rest {
             if let RosterChange::PendingRecovery { effective_at } =
-                view.apply(item.clone(), now, crypto)?
+                view.apply_with_events(item.clone(), now, crypto, step)?
             {
                 return Err(CoreError::RecoveryNotYetEffective { at: effective_at });
             }
+        }
+        for e in buffered.0 {
+            sink.emit(e);
         }
         Ok(view)
     }
@@ -284,6 +315,26 @@ impl RosterView {
                 .push(std::mem::replace(&mut view.current, next.clone()));
         }
         view.observe_devices(now);
+        Ok(view)
+    }
+
+    /// [`Self::from_history`], reporting every device of the accepted chain as
+    /// added and in cool-off from `now` (S0a A7). Nothing is reported on error.
+    pub fn from_history_with_events(
+        chain: &[SignedRoster],
+        now: u64,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<Self, CoreError> {
+        let view = Self::from_history(chain, now, crypto)?;
+        if sink.wants_events() {
+            let before = Snapshot {
+                pairs: BTreeSet::new(),
+                pending: None,
+                history_len: view.history.len(),
+            };
+            view.emit_transitions(&before, now, crypto, sink);
+        }
         Ok(view)
     }
 
@@ -376,7 +427,192 @@ impl RosterView {
 
     /// Decode network inputs with [`crate::decode_exact`] first. A RosterFork
     /// signals the caller to alert the user. Never switch branches on conflict.
+    /// Emits no events; see [`Self::apply_with_events`].
     pub fn apply(
+        &mut self,
+        next: SignedRoster,
+        now: u64,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<RosterChange, CoreError> {
+        self.apply_with_events(next, now, crypto, &mut NoopSink)
+    }
+
+    /// [`Self::apply`], reporting the outcome to `sink` (S0a A7).
+    ///
+    /// Events are emitted only for authenticated input: an unsigned or
+    /// unauthorised roster is rejected exactly as by [`Self::apply`], silently.
+    pub fn apply_with_events(
+        &mut self,
+        next: SignedRoster,
+        now: u64,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<RosterChange, CoreError> {
+        if !sink.wants_events() {
+            return self.apply_inner(next, now, crypto);
+        }
+        let before = self.snapshot(crypto);
+        let candidate = next.clone();
+        let result = self.apply_inner(next, now, crypto);
+        let account = self.current.roster.account;
+        // A matured pending version is reported before what this call staged.
+        self.emit_transitions(&before, now, crypto, sink);
+        match &result {
+            Ok(RosterChange::PendingRecovery { effective_at }) => {
+                // Newly staged means the pending proposal changed in this call; an
+                // exact replay leaves its hash unchanged.
+                let staged = self.pending_hash(crypto);
+                if staged.is_some() && staged != before.pending.map(|(h, _)| h) {
+                    sink.emit(match candidate.signer_kind {
+                        SignerKind::Recovery => SecurityEvent::RecoveryPending {
+                            account,
+                            effective_at: *effective_at,
+                            signer_kind: candidate.signer_kind,
+                        },
+                        SignerKind::Device => SecurityEvent::DeviceChangePending {
+                            account,
+                            effective_at: *effective_at,
+                        },
+                    });
+                }
+            }
+            Ok(RosterChange::RecoveryCancelled) => {
+                // A replay of the proposal just cancelled is expected, not a fork.
+                if let Some((hash, _)) = before.pending {
+                    self.quiet_forks.insert(hash);
+                }
+                sink.emit(SecurityEvent::RecoveryCancelled { account });
+            }
+            Err(CoreError::RosterFork) if self.authenticated_conflict(&candidate, crypto) => {
+                // Report each distinct conflicting roster once per view.
+                let fresh = candidate
+                    .hash(crypto)
+                    .is_ok_and(|hash| self.quiet_forks.insert(hash));
+                if fresh {
+                    sink.emit(SecurityEvent::ForkDetected {
+                        account,
+                        version: candidate.roster.version,
+                    });
+                }
+            }
+            _ => {}
+        }
+        result
+    }
+
+    /// [`Self::effective`], reporting a pending version that matures (S0a A7).
+    pub fn effective_with_events(
+        &mut self,
+        now: u64,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> &DeviceRoster {
+        if !sink.wants_events() {
+            return self.effective(now);
+        }
+        let before = self.snapshot(crypto);
+        self.effective(now);
+        self.emit_transitions(&before, now, crypto, sink);
+        &self.current.roster
+    }
+
+    /// A conflict is reported only if the conflicting roster is signed by a
+    /// signer its parent authorises: version n against version n-1, version
+    /// n+1 against version n. Anything else is unauthenticated input.
+    fn authenticated_conflict(&self, next: &SignedRoster, crypto: &impl OpenMlsCrypto) -> bool {
+        let have = self.current.roster.version;
+        if next.roster.version == have {
+            self.history
+                .last()
+                .is_some_and(|parent| next.verify_child(parent, crypto).is_ok())
+        } else if have.checked_add(1) == Some(next.roster.version) {
+            next.verify(&self.current.roster, crypto).is_ok()
+        } else {
+            false
+        }
+    }
+
+    fn pending_hash(&self, crypto: &impl OpenMlsCrypto) -> Option<[u8; 32]> {
+        self.pending
+            .as_ref()
+            .and_then(|p| p.signed.hash(crypto).ok())
+    }
+
+    fn snapshot(&self, crypto: &impl OpenMlsCrypto) -> Snapshot {
+        // Before the first timed operation `starts` is empty; the current roster is the baseline.
+        let pairs = if self.starts.is_empty() {
+            self.current
+                .roster
+                .devices
+                .iter()
+                .map(|d| (d.device, d.signature_key.clone()))
+                .collect()
+        } else {
+            self.starts
+                .iter()
+                .map(|(id, (key, _))| (*id, key.clone()))
+                .collect()
+        };
+        let pending = self
+            .pending_hash(crypto)
+            .zip(self.pending.as_ref().map(|p| p.signed.signer_kind));
+        Snapshot {
+            pairs,
+            pending,
+            history_len: self.history.len(),
+        }
+    }
+
+    fn emit_transitions(
+        &self,
+        before: &Snapshot,
+        now: u64,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) {
+        let account = self.current.roster.account;
+        if let Some((hash, SignerKind::Recovery)) = before.pending {
+            // The proposal was installed in this call if it is now current, or if a
+            // child applied in the same call already pushed it into history.
+            let installed = self
+                .history
+                .get(before.history_len..)
+                .unwrap_or_default()
+                .iter()
+                .chain(std::iter::once(&self.current))
+                .any(|r| r.hash(crypto).ok() == Some(hash));
+            if installed {
+                sink.emit(SecurityEvent::RecoveryCompleted { account });
+            }
+        }
+        for (device, (key, start)) in &self.starts {
+            if before.pairs.contains(&(*device, key.clone())) {
+                continue;
+            }
+            // A new key under a known device ID is a key change and gets a fresh cool-off.
+            sink.emit(if before.pairs.iter().any(|(id, _)| id == device) {
+                SecurityEvent::DeviceKeyChanged {
+                    account,
+                    device: *device,
+                }
+            } else {
+                SecurityEvent::DeviceAdded {
+                    account,
+                    device: *device,
+                }
+            });
+            let until = start.saturating_add(NEW_DEVICE_COOL_OFF_SECS);
+            if now < until {
+                sink.emit(SecurityEvent::DeviceInCoolOff {
+                    account,
+                    device: *device,
+                    until,
+                });
+            }
+        }
+    }
+
+    fn apply_inner(
         &mut self,
         next: SignedRoster,
         now: u64,

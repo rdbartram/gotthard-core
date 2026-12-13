@@ -3,6 +3,7 @@
 pub mod account;
 pub mod device;
 pub mod error;
+pub mod events;
 pub mod ids;
 pub mod labels;
 pub mod policy;
@@ -13,6 +14,7 @@ pub mod suite;
 pub mod wire;
 
 pub use error::{AdmissionReason, CoreError};
+pub use events::{SecurityEvent, SecurityEventSink, VecSink};
 pub use ids::{AccountId, DeviceId, ItemId, SpaceId};
 pub use recovery_code::{generate_recovery_key, RecoveryCode};
 pub use suite::{check_suite, check_version, GOTTHARD_SUITE};

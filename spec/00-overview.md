@@ -153,6 +153,33 @@ A signature label for wraps, if one is needed, is still open and is decided in T
 - **All public keys authenticated (class A).** A key is used only after it is checked against an MLS credential, a signed roster or key transparency. A key is never trusted because the server returned it. (Key transparency through akd is the next S0 plan.)
 - **No homemade fixes (class G).** If a construction breaks, it is replaced and re-modelled, not patched with an extra check.
 
+## 8. Security events
+
+**Draft for Ryan (S0a A7).** The core reports security-relevant outcomes as typed `SecurityEvent` values through a `SecurityEventSink` that the app supplies. The apps show them to the user, and X10 can monitor them.
+
+| Event | Emitted when |
+|---|---|
+| `RecoveryPending { account, effective_at, signer_kind }` | A recovery-signed roster is accepted as pending (spec/02). |
+| `DeviceChangePending { account, effective_at }` | A sensitive device-signed change is pending (Q2.4). |
+| `RecoveryCancelled { account }` | A device-signed version cancels the pending one. |
+| `ForkDetected { account, version }` | An **authenticated** conflicting roster is rejected as a fork: a competing version `n` signed by a signer that version `n-1` authorises, or a version `n+1` signed by a signer that version `n` authorises but that does not chain to it. |
+| `DeviceAdded { account, device }` | A device enters the effective roster, including when a pending roster matures. |
+| `DeviceKeyChanged { account, device }` | A known device ID enters the effective roster with a different signature key. It is treated as a new device, with a fresh cool-off. |
+| `RecoveryCompleted { account }` | A pending recovery-signed roster becomes effective. |
+| `DeviceInCoolOff { account, device, until }` | A newly added device is in its `NEW_DEVICE_COOL_OFF_SECS` cool-off. |
+| `FreshnessWarning { group, last_commit_at }` | A group has seen no commit or heartbeat for too long (A3; not yet emitted). |
+| `PairingFailed { account }` | A pairing attempt fails (not yet emitted). |
+
+Rules:
+
+- **No event carries key material, signatures or message content.** Events hold identifiers and trusted local timestamps only, so they may be logged.
+- **Events are emitted only for authenticated input.** An unsigned or unauthorised roster is rejected silently, so a server cannot raise alerts at will.
+- A pending event fires when the pending proposal changes in that call (compared by hash), so an exact replay does not repeat it, and a new proposal staged right after an earlier one matures is still reported.
+- A pending version that matures is reported by whichever call notices it: `apply_with_events` or `effective_with_events`. Apps that only poll must call `effective_with_events`.
+- `from_chain_with_events` and `from_history_with_events` report events only if the whole chain is accepted. `from_history_with_events` reports every device of the joined chain as added and in cool-off from the join.
+- A view reports each distinct conflicting roster (by hash) at most once, and never reports a replay of the proposal it has just cancelled.
+- Events are informational. Every decision stays in the verifying code; an app that drops events loses alerts, not security checks.
+
 ## Open questions
 
 - **O1. Hash and RNG as components.** The briefs name four components; hash chains and secrets also need the provider's hash and RNG. **Recommendation:** allow `OpenMlsCrypto::hash` and `OpenMlsRand` explicitly. Both are the suite's own, through the same provider, and neither adds a primitive crate.
