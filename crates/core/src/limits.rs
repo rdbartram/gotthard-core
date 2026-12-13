@@ -8,7 +8,7 @@ pub const MAX_GROUP_LEAVES: usize = 4096;
 pub const MAX_HISTORY_WALK: usize = 4096;
 pub const MAX_WRAP_CANDIDATES_PER_EDGE: usize = 16;
 pub const CHUNK_BYTES: usize = 65_536;
-pub const MAX_SINGLE_ITEM_BYTES: usize = 1_048_576 - 64;
+pub const MAX_SINGLE_ITEM_BYTES: usize = 983_039;
 pub const MAX_ITEM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 1_048_576;
 pub const MAX_FORK_EVENTS_RETAINED: usize = 64;
@@ -85,6 +85,6 @@ mod tests {
     boundary!(history_edges, super::history_walk, 4096);
     boundary!(wrap_candidates, super::wrap_candidates, 16);
     boundary!(chunk, super::chunk_bytes, 65536);
-    boundary!(single_item, super::single_item, 1_048_576 - 64);
+    boundary!(single_item, super::single_item, 983_039);
     boundary!(item, super::item_bytes, 4294967296u64);
 }

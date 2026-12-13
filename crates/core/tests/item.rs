@@ -6,7 +6,7 @@ use gotthard_core::{
     space::{HistoryAccess, SpaceRule},
     CoreError, ItemId, SpaceId, GOTTHARD_SUITE, PROTOCOL_VERSION,
 };
-use gotthard_testkit::{sample, HonestServer, TestClient};
+use gotthard_testkit::{sample, Attack, HonestServer, MaliciousServer, TestClient};
 use openmls::prelude::Ciphersuite;
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::{crypto::OpenMlsCrypto, random::OpenMlsRand, OpenMlsProvider};
@@ -39,12 +39,13 @@ fn seal_open_roundtrip() {
 
     for &(ct_kind, pt) in cases {
         let item_id = ItemId::random(p.rand()).unwrap();
-        let sealed = seal_item(&key, item_id, ct_kind, pt, &p).unwrap();
+        let sealed = seal_item(&key, item_id, 1, ct_kind, pt, &p).unwrap();
         assert_eq!(sealed.header.version_tag, PROTOCOL_VERSION);
         assert_eq!(sealed.header.suite, u16::from(GOTTHARD_SUITE));
         assert_eq!(sealed.header.space, space);
         assert_eq!(sealed.header.epoch, 1);
         assert_eq!(sealed.header.item, item_id);
+        assert_eq!(sealed.header.item_version, 1);
         assert_eq!(sealed.header.content_type, ct_kind);
 
         // Wire round-trip via decode_exact.
@@ -52,7 +53,7 @@ fn seal_open_roundtrip() {
         let decoded: SealedItem = decode_exact(&wire).unwrap();
         assert_eq!(decoded, sealed);
 
-        let opened = open_item(&decoded, &chain, p.crypto()).unwrap();
+        let opened = open_item(&decoded, space, item_id, &chain, p.crypto()).unwrap();
         assert_eq!(opened.as_slice(), pt);
     }
 }
@@ -66,17 +67,21 @@ fn same_item_id_twice_gives_distinct_nonce_and_ct() {
     chain.insert(key.clone());
     let item_id = ItemId::random(p.rand()).unwrap();
 
-    let a = seal_item(&key, item_id, ContentType::Mail, b"same body", &p).unwrap();
-    let b = seal_item(&key, item_id, ContentType::Mail, b"same body", &p).unwrap();
+    let a = seal_item(&key, item_id, 1, ContentType::Mail, b"same body", &p).unwrap();
+    let b = seal_item(&key, item_id, 1, ContentType::Mail, b"same body", &p).unwrap();
 
     assert_ne!(a.nonce, b.nonce);
     assert_ne!(a.ct, b.ct);
     assert_eq!(
-        open_item(&a, &chain, p.crypto()).unwrap().as_slice(),
+        open_item(&a, space, item_id, &chain, p.crypto())
+            .unwrap()
+            .as_slice(),
         b"same body"
     );
     assert_eq!(
-        open_item(&b, &chain, p.crypto()).unwrap().as_slice(),
+        open_item(&b, space, item_id, &chain, p.crypto())
+            .unwrap()
+            .as_slice(),
         b"same body"
     );
 }
@@ -96,18 +101,32 @@ fn tampered_header_field_fails() {
     chain.insert(key_b1);
 
     let item_id = ItemId::random(p.rand()).unwrap();
-    let sealed = seal_item(&key_a1, item_id, ContentType::Mail, b"secret", &p).unwrap();
+    let sealed = seal_item(&key_a1, item_id, 1, ContentType::Mail, b"secret", &p).unwrap();
 
     // Tampering space (both to a space present in chain and an absent space) -> ItemOpenFailed.
     let mut bad_space = sealed.clone();
     bad_space.header.space = space_b;
     assert_eq!(
-        open_item(&bad_space, &chain, p.crypto()).unwrap_err(),
+        open_item(
+            &bad_space,
+            bad_space.header.space,
+            item_id,
+            &chain,
+            p.crypto()
+        )
+        .unwrap_err(),
         CoreError::ItemOpenFailed
     );
     bad_space.header.space = SpaceId::random(p.rand()).unwrap();
     assert_eq!(
-        open_item(&bad_space, &chain, p.crypto()).unwrap_err(),
+        open_item(
+            &bad_space,
+            bad_space.header.space,
+            item_id,
+            &chain,
+            p.crypto()
+        )
+        .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
@@ -115,12 +134,12 @@ fn tampered_header_field_fails() {
     let mut bad_epoch = sealed.clone();
     bad_epoch.header.epoch = 2;
     assert_eq!(
-        open_item(&bad_epoch, &chain, p.crypto()).unwrap_err(),
+        open_item(&bad_epoch, space_a, item_id, &chain, p.crypto()).unwrap_err(),
         CoreError::ItemOpenFailed
     );
     bad_epoch.header.epoch = 99;
     assert_eq!(
-        open_item(&bad_epoch, &chain, p.crypto()).unwrap_err(),
+        open_item(&bad_epoch, space_a, item_id, &chain, p.crypto()).unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
@@ -128,15 +147,22 @@ fn tampered_header_field_fails() {
     let mut bad_item = sealed.clone();
     bad_item.header.item.0[0] ^= 0xff;
     assert_eq!(
-        open_item(&bad_item, &chain, p.crypto()).unwrap_err(),
+        open_item(&bad_item, space_a, item_id, &chain, p.crypto()).unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
-    // Tampering content_type -> ItemOpenFailed.
+    // Both the item version and content type are authenticated.
+    let mut changed = sealed.clone();
+    changed.header.item_version += 1;
+    assert_eq!(
+        open_item(&changed, space_a, item_id, &chain, p.crypto()).unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+
     let mut bad_ct = sealed.clone();
     bad_ct.header.content_type = ContentType::File;
     assert_eq!(
-        open_item(&bad_ct, &chain, p.crypto()).unwrap_err(),
+        open_item(&bad_ct, space_a, item_id, &chain, p.crypto()).unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
@@ -145,7 +171,7 @@ fn tampered_header_field_fails() {
     let mut bad_version = sealed.clone();
     bad_version.header.version_tag = 2;
     assert_eq!(
-        open_item(&bad_version, &empty_chain, p.crypto()).unwrap_err(),
+        open_item(&bad_version, space_a, item_id, &empty_chain, p.crypto()).unwrap_err(),
         CoreError::UnsupportedVersion(2)
     );
 
@@ -153,7 +179,7 @@ fn tampered_header_field_fails() {
     let mut bad_suite = sealed.clone();
     bad_suite.header.suite = u16::from(Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519);
     assert_eq!(
-        open_item(&bad_suite, &empty_chain, p.crypto()).unwrap_err(),
+        open_item(&bad_suite, space_a, item_id, &empty_chain, p.crypto()).unwrap_err(),
         CoreError::UnsupportedSuite
     );
 }
@@ -171,13 +197,13 @@ fn item_key_differs_per_item_and_epoch() {
 
     let item_a = ItemId::random(p.rand()).unwrap();
     let item_b = ItemId::random(p.rand()).unwrap();
-    let sealed = seal_item(&h1, item_a, ContentType::File, b"payload", &p).unwrap();
+    let sealed = seal_item(&h1, item_a, 1, ContentType::File, b"payload", &p).unwrap();
 
     // Opening the ciphertext under a different item ID fails.
     let mut other_item = sealed.clone();
     other_item.header.item = item_b;
     assert_eq!(
-        open_item(&other_item, &chain, p.crypto()).unwrap_err(),
+        open_item(&other_item, space, item_b, &chain, p.crypto()).unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
@@ -185,7 +211,7 @@ fn item_key_differs_per_item_and_epoch() {
     let mut other_epoch = sealed.clone();
     other_epoch.header.epoch = 2;
     assert_eq!(
-        open_item(&other_epoch, &chain, p.crypto()).unwrap_err(),
+        open_item(&other_epoch, space, item_a, &chain, p.crypto()).unwrap_err(),
         CoreError::ItemOpenFailed
     );
 }
@@ -302,13 +328,13 @@ fn padded_lengths_hit_buckets() {
     for &(pt_len, bucket) in expected {
         let pt = vec![0xAB; pt_len];
         let item_id = ItemId::random(p.rand()).unwrap();
-        let sealed = seal_item(&key, item_id, ContentType::File, &pt, &p).unwrap();
+        let sealed = seal_item(&key, item_id, 1, ContentType::File, &pt, &p).unwrap();
         assert_eq!(
             sealed.ct.len(),
             bucket + TAG_LEN,
             "plaintext len {pt_len} should land in bucket {bucket}"
         );
-        let opened = open_item(&sealed, &chain, p.crypto()).unwrap();
+        let opened = open_item(&sealed, space, item_id, &chain, p.crypto()).unwrap();
         assert_eq!(opened.as_slice(), pt.as_slice());
     }
 }
@@ -369,6 +395,7 @@ fn bad_padding_fails() {
         space,
         epoch: 1,
         item: ItemId::random(p.rand()).unwrap(),
+        item_version: 1,
         content_type: ContentType::Mail,
     };
 
@@ -376,7 +403,7 @@ fn bad_padding_fails() {
     let all_zeros = vec![0x00; 256];
     let s1 = encrypt_raw_payload(&p, &key, header, &all_zeros);
     assert_eq!(
-        open_item(&s1, &chain, p.crypto()).unwrap_err(),
+        open_item(&s1, space, header.item, &chain, p.crypto()).unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
@@ -386,14 +413,14 @@ fn bad_padding_fails() {
     wrong_marker[1] = 0x01;
     let s2 = encrypt_raw_payload(&p, &key, header, &wrong_marker);
     assert_eq!(
-        open_item(&s2, &chain, p.crypto()).unwrap_err(),
+        open_item(&s2, space, header.item, &chain, p.crypto()).unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
     // 3. Empty decrypted payload (0 bytes, no marker, not a bucket).
     let s3 = encrypt_raw_payload(&p, &key, header, &[]);
     assert_eq!(
-        open_item(&s3, &chain, p.crypto()).unwrap_err(),
+        open_item(&s3, space, header.item, &chain, p.crypto()).unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
@@ -403,7 +430,7 @@ fn bad_padding_fails() {
     non_bucket[1] = 0x80;
     let s4 = encrypt_raw_payload(&p, &key, header, &non_bucket);
     assert_eq!(
-        open_item(&s4, &chain, p.crypto()).unwrap_err(),
+        open_item(&s4, space, header.item, &chain, p.crypto()).unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
@@ -413,7 +440,7 @@ fn bad_padding_fails() {
     over_padded[10] = 0x80;
     let s5 = encrypt_raw_payload(&p, &key, header, &over_padded);
     assert_eq!(
-        open_item(&s5, &chain, p.crypto()).unwrap_err(),
+        open_item(&s5, space, header.item, &chain, p.crypto()).unwrap_err(),
         CoreError::ItemOpenFailed
     );
 }
@@ -428,14 +455,14 @@ fn single_shot_size_cap_enforced() {
     let item_id = ItemId::random(p.rand()).unwrap();
 
     let max_pt = vec![0x42; MAX_SINGLE_ITEM_BYTES];
-    let sealed = seal_item(&key, item_id, ContentType::File, &max_pt, &p).unwrap();
-    assert_eq!(sealed.ct.len(), 1_048_576 + TAG_LEN);
-    let opened = open_item(&sealed, &chain, p.crypto()).unwrap();
+    let sealed = seal_item(&key, item_id, 1, ContentType::File, &max_pt, &p).unwrap();
+    assert_eq!(sealed.ct.len(), 983_040 + TAG_LEN);
+    let opened = open_item(&sealed, space, item_id, &chain, p.crypto()).unwrap();
     assert_eq!(opened.as_slice(), max_pt.as_slice());
 
     let too_big = vec![0x42; MAX_SINGLE_ITEM_BYTES + 1];
     assert_eq!(
-        seal_item(&key, item_id, ContentType::File, &too_big, &p).unwrap_err(),
+        seal_item(&key, item_id, 1, ContentType::File, &too_big, &p).unwrap_err(),
         CoreError::LimitExceeded { what: "item" }
     );
 }
@@ -454,13 +481,111 @@ proptest! {
         chain.insert(key.clone());
         let item_id = ItemId::random(p.rand()).unwrap();
 
-        let mut sealed = seal_item(&key, item_id, ContentType::Chat, &pt, &p).unwrap();
+        let mut sealed = seal_item(&key, item_id, 1, ContentType::Chat, &pt, &p).unwrap();
         let idx = flip_idx_seed % sealed.ct.len();
         sealed.ct[idx] ^= 1u8 << flip_bit;
 
         prop_assert_eq!(
-            open_item(&sealed, &chain, p.crypto()).unwrap_err(),
+            open_item(&sealed, space, item_id, &chain, p.crypto()).unwrap_err(),
             CoreError::ItemOpenFailed
         );
     }
+}
+
+#[test]
+fn max_item_serialises_under_wire_cap() {
+    let p = Provider::new().unwrap();
+    let space = SpaceId::random(p.rand()).unwrap();
+    let key = test_key(&p, space, 1, 1);
+    let mut chain = HistoryChain::new();
+    chain.insert(key.clone());
+    let item_id = ItemId::random(p.rand()).unwrap();
+    let pt = vec![0x41; MAX_SINGLE_ITEM_BYTES];
+    let sealed = seal_item(&key, item_id, 1, ContentType::File, &pt, &p).unwrap();
+    let wire = sealed.tls_serialize_detached().unwrap();
+    assert!(wire.len() <= gotthard_core::MAX_WIRE_MESSAGE_BYTES);
+    let decoded = decode_exact::<SealedItem>(&wire).unwrap();
+    assert_eq!(
+        open_item(&decoded, space, item_id, &chain, p.crypto())
+            .unwrap()
+            .as_slice(),
+        pt
+    );
+    assert_eq!(MAX_SINGLE_ITEM_BYTES, 983_039);
+}
+
+fn reject_attack(attack: impl FnOnce(ItemId, ItemId) -> Attack) {
+    let mut s = MaliciousServer::default();
+    let mut a = TestClient::first_device(&mut s, sample(1)).0;
+    let sp = a.create_space(&mut s, SpaceRule::default());
+    let it = a.post_item(&mut s, sp, b"hello");
+    let other = a.post_item(&mut s, sp, b"other");
+    s.attack(attack(it, other));
+    assert_eq!(a.read_item(&mut s, sp, it), Err(CoreError::ItemOpenFailed));
+    s.clear_attacks();
+    assert_eq!(a.read_item(&mut s, sp, it).unwrap(), b"hello");
+}
+#[test]
+fn relabel_space_rejected() {
+    reject_attack(|item, _| Attack::RelabelItem {
+        item,
+        to_space: SpaceId([7; 32]),
+    });
+}
+#[test]
+fn rewrite_epoch_rejected() {
+    reject_attack(|item, _| Attack::RewriteItemEpoch { item, epoch: 5 });
+}
+
+#[test]
+fn swap_item_rejected() {
+    reject_attack(|item, other| Attack::SwapItem { item, with: other });
+}
+#[test]
+fn flip_content_type_rejected() {
+    reject_attack(|item, _| Attack::FlipContentType { item });
+}
+
+#[test]
+fn authentic_item_b_cannot_answer_request_for_a() {
+    let p = Provider::new().unwrap();
+    let space = SpaceId::random(p.rand()).unwrap();
+    let key = test_key(&p, space, 1, 1);
+    let mut chain = HistoryChain::new();
+    chain.insert(key.clone());
+    let a = ItemId::random(p.rand()).unwrap();
+    let b = ItemId::random(p.rand()).unwrap();
+    let sealed = seal_item(&key, b, 7, ContentType::Chat, b"other", &p).unwrap();
+    assert_eq!(sealed.header.item_version, 7);
+    assert_eq!(
+        open_item(&sealed, space, a, &chain, p.crypto()).unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+    assert_eq!(
+        open_item(&sealed, SpaceId([0; 32]), b, &chain, p.crypto()).unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+}
+
+#[test]
+fn read_item_reports_history_failure() {
+    let mut s = HonestServer::default();
+    let mut a = TestClient::first_device(&mut s, sample(1)).0;
+    let sp = a.create_space(&mut s, SpaceRule::default());
+    let item = a.post_item(&mut s, sp, b"old");
+    a.update_space(&mut s, sp).unwrap();
+    let group = a.spaces.get_mut(&sp).unwrap();
+    let newest = group.current_history_key().unwrap().clone();
+    *group.history_mut() = HistoryChain::new();
+    group.history_mut().insert(newest);
+    use gotthard_testkit::DeliveryServer;
+    for k in s.list_blobs(b"wrap/") {
+        let mut wrap = s.get_blob(&k).unwrap();
+        *wrap.last_mut().unwrap() ^= 1;
+        s.put_blob(k, wrap);
+    }
+    assert_eq!(
+        a.read_item(&mut s, sp, item),
+        Err(CoreError::HistoryWrapInvalid)
+    );
 }

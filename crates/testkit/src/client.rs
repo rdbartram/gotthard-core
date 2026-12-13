@@ -419,7 +419,7 @@ impl TestClient {
         let sp = self.spaces.get(&space).ok_or(CoreError::NotInRoster)?;
         let key = sp.current_history_key().ok_or(CoreError::ItemOpenFailed)?;
         let item = ItemId::random(self.p.rand())?;
-        let sealed = seal_item(key, item, ct, pt, &self.p)?;
+        let sealed = seal_item(key, item, 1, ct, pt, &self.p)?;
         s.put_blob(item_blob_key(space, item), bytes(&sealed)?);
         Ok(item)
     }
@@ -458,14 +458,12 @@ impl TestClient {
                 .get_mut(&space)
                 .ok_or(CoreError::ItemOpenFailed)?;
             if let Some(newest) = sp.current_history_key().cloned() {
-                if let Ok(recovered) = unwrap_chain(&newest, &wraps, target_epoch, self.p.crypto())
-                {
-                    sp.history_mut().extend(recovered);
-                }
+                let recovered = unwrap_chain(&newest, &wraps, target_epoch, self.p.crypto())?;
+                sp.history_mut().extend(recovered);
             }
         }
         let sp = self.spaces.get(&space).ok_or(CoreError::ItemOpenFailed)?;
-        open_item(&sealed, sp.history(), self.p.crypto()).map(|pt| pt.to_vec())
+        open_item(&sealed, space, item, sp.history(), self.p.crypto()).map(|pt| pt.to_vec())
     }
 }
 

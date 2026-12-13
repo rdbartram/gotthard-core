@@ -10,7 +10,7 @@ use openmls_traits::{crypto::OpenMlsCrypto, random::OpenMlsRand, OpenMlsProvider
 use tls_codec::{Serialize, TlsDeserialize, TlsSerialize, TlsSize, VLByteSlice};
 use zeroize::{Zeroize, Zeroizing};
 
-/// Maximum plaintext length for single-shot [`seal_item`] (1 MiB − 64 B, `spec/00` §4).
+/// Maximum plaintext length for single-shot [`seal_item`] (960 KiB − 1 B, `spec/00` §4).
 /// Larger payloads use chunked sealing (A10).
 pub use crate::MAX_SINGLE_ITEM_BYTES;
 
@@ -39,6 +39,7 @@ pub struct ItemHeader {
     pub space: SpaceId,
     pub epoch: u64,
     pub item: ItemId,
+    pub item_version: u32,
     pub content_type: ContentType,
 }
 
@@ -140,9 +141,11 @@ fn derive_item_key(
 }
 
 /// Seal a single-shot item under `key` (`H(epoch)`) with authenticated A4 bucket padding.
+/// Callers must use a new item version for each revision of an item.
 pub fn seal_item(
     key: &HistoryKey,
     item: ItemId,
+    item_version: u32,
     ct: ContentType,
     plaintext: &[u8],
     p: &impl OpenMlsProvider,
@@ -157,6 +160,7 @@ pub fn seal_item(
         space: key.space,
         epoch: key.epoch,
         item,
+        item_version,
         content_type: ct,
     };
     let aad = encode(&header)?;
@@ -185,17 +189,24 @@ pub fn seal_item(
 
 /// Open a sealed item using the matching epoch history key from `chain` and strip A4 padding.
 ///
-/// Checks `version_tag` and `suite` before looking up or deriving any key. Any key lookup,
+/// Supply the requested space and item independently of the server response.
+/// Checks the protocol version, suite and requested IDs before key lookup.
+/// Any ID mismatch, key lookup,
 /// AEAD authentication, or padding failure returns [`CoreError::ItemOpenFailed`] without
 /// revealing which check failed.
 pub fn open_item(
     s: &SealedItem,
+    expected_space: SpaceId,
+    expected_item: ItemId,
     chain: &HistoryChain,
     crypto: &impl OpenMlsCrypto,
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
     check_version(s.header.version_tag)?;
     let suite = Ciphersuite::try_from(s.header.suite).map_err(|_| CoreError::UnsupportedSuite)?;
     check_suite(suite)?;
+    if s.header.space != expected_space || s.header.item != expected_item {
+        return Err(CoreError::ItemOpenFailed);
+    }
 
     let key = chain
         .get(s.header.space, s.header.epoch)
@@ -242,6 +253,7 @@ mod tests {
             space: space_a,
             epoch: 7,
             item: item_a,
+            item_version: 1,
             content_type: ContentType::Mail,
         };
         let info = encode(&ItemKeyInfo {
@@ -249,8 +261,9 @@ mod tests {
             header,
         })
         .unwrap();
-        // 1-byte varint + 16-byte label + 2 version + 2 suite + 32 space + 8 epoch + 16 item + 1 ct = 78.
-        assert_eq!(info.len(), 78);
+        // 1-byte varint + 16-byte label + 2 version + 2 suite + 32 space + 8 epoch + 16 item + 4 item version + 1 ct = 82.
+        assert_eq!(info.len(), 82);
+        assert_eq!(&info[77..81], &header.item_version.to_be_bytes());
         assert_eq!(info[0], 16);
         assert_eq!(&info[1..17], labels::ITEM.as_bytes());
         assert_eq!(&info[17..19], &PROTOCOL_VERSION.to_be_bytes());
@@ -263,6 +276,11 @@ mod tests {
         h_item.item = item_b;
         let k_item = derive_item_key(&h_base, &h_item, p.crypto()).unwrap();
         assert_ne!(k_base.as_slice(), k_item.as_slice());
+
+        let mut revision = header;
+        revision.item_version += 1;
+        let revised = derive_item_key(&h_base, &revision, p.crypto()).unwrap();
+        assert_ne!(k_base.as_slice(), revised.as_slice());
 
         let mut h_epoch = header;
         h_epoch.epoch = 8;
