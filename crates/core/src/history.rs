@@ -77,12 +77,10 @@ impl HistoryKey {
     }
 
     /// Construct a `HistoryKey` from persisted or synthetic 32-byte key material.
-    pub fn from_bytes(space: SpaceId, epoch: u64, bytes: [u8; HISTORY_KEY_LEN]) -> Self {
-        Self {
-            space,
-            epoch,
-            key: Zeroizing::new(bytes.to_vec()),
-        }
+    pub fn from_bytes(space: SpaceId, epoch: u64, mut bytes: [u8; HISTORY_KEY_LEN]) -> Self {
+        let key = Zeroizing::new(bytes.to_vec());
+        bytes.zeroize();
+        Self { space, epoch, key }
     }
 
     /// Read the raw 32-byte history key. Treat the returned slice as secret key material.
@@ -221,6 +219,8 @@ fn wrap_info_and_aad(
 /// Seal `older` (`H(e)`) under a wrap key derived from `newer` (`H(e+1)`).
 ///
 /// Requires `older.space == newer.space` and `newer.epoch == older.epoch + 1`.
+// TODO(m1): no wrap-repair path exists yet; any future Q1.2 wrap-repair helper must
+// refuse Deny break edges computed by receivers.
 pub fn wrap(
     older: &HistoryKey,
     newer: &HistoryKey,
@@ -318,9 +318,12 @@ fn unwrap_one(
 /// Iteratively walk backward from `newest` down to `down_to` (inclusive) using `wraps`.
 ///
 /// Returns `[H(newest.epoch), H(newest.epoch - 1), ..., H(down_to)]`.
-/// Rejects any malformed, wrong-space, swapped-epoch, or conflicting wrap with
-/// [`CoreError::HistoryWrapInvalid`], and reports a missing link as
-/// [`CoreError::HistoryGap`].
+/// Filters `wraps` to `newest.space` and valid `(e, e+1)` edges within `(down_to, newest.epoch]`;
+/// foreign-space, malformed, or out-of-range wraps are ignored rather than failing the walk.
+/// On each visited edge, candidates that fail to open (for example from a losing concurrent
+/// commit branch) are skipped; if two candidates both open to different keys (a fork), returns
+/// [`CoreError::HistoryWrapInvalid`]. If an edge has matching candidates and none open, returns
+/// the last failure; if no candidate matches the edge, returns [`CoreError::HistoryGap`].
 pub fn unwrap_chain(
     newest: &HistoryKey,
     wraps: &[WrappedHistoryKey],
@@ -331,22 +334,24 @@ pub fn unwrap_chain(
         return Err(CoreError::HistoryWrapInvalid);
     }
 
-    let mut by_to_epoch: HashMap<u64, Vec<&WrappedHistoryKey>> =
-        HashMap::with_capacity(wraps.len());
+    let mut by_to_epoch: HashMap<u64, Vec<&WrappedHistoryKey>> = HashMap::new();
     for w in wraps {
-        check_version(w.version_tag)?;
-        if w.space != newest.space || w.from_epoch.checked_add(1) != Some(w.to_epoch) {
-            return Err(CoreError::HistoryWrapInvalid);
+        if w.space != newest.space
+            || w.from_epoch.checked_add(1) != Some(w.to_epoch)
+            || w.to_epoch <= down_to
+            || w.to_epoch > newest.epoch
+        {
+            continue;
         }
         by_to_epoch.entry(w.to_epoch).or_default().push(w);
     }
 
-    // Bound pre-allocation by the number of supplied wraps so a large epoch span with
+    // Bound pre-allocation by the number of relevant wraps so a large epoch span with
     // missing wraps cannot trigger unbounded allocation.
     let span = newest.epoch - down_to;
     let initial_cap = usize::try_from(span)
         .unwrap_or(usize::MAX)
-        .min(wraps.len())
+        .min(by_to_epoch.len())
         .saturating_add(1);
     let mut out = Vec::with_capacity(initial_cap);
     out.push(newest.clone());
@@ -359,22 +364,34 @@ pub fn unwrap_chain(
         })?;
         let cur = out.last().ok_or(CoreError::HistoryWrapInvalid)?;
 
-        // Per spec/01 Q1.2: open every candidate for this edge. Reject any failing wrap
-        // and reject conflicting plaintexts (fork).
+        // Open every candidate on this edge: skip failed candidates (e.g. losing-branch wraps),
+        // and reject as a fork if two candidates both open to different keys.
         let mut recovered: Option<HistoryKey> = None;
+        let mut last_err: Option<CoreError> = None;
         for w in candidates {
-            let candidate = unwrap_one(cur, w, crypto)?;
-            if let Some(prev) = &recovered {
-                if prev.as_bytes() != candidate.as_bytes() {
-                    return Err(CoreError::HistoryWrapInvalid);
+            match unwrap_one(cur, w, crypto) {
+                Ok(candidate) => {
+                    if let Some(prev) = &recovered {
+                        if prev.as_bytes() != candidate.as_bytes() {
+                            return Err(CoreError::HistoryWrapInvalid);
+                        }
+                    } else {
+                        recovered = Some(candidate);
+                    }
                 }
-            } else {
-                recovered = Some(candidate);
+                Err(err) => {
+                    last_err = Some(err);
+                }
             }
         }
-        let next_key = recovered.ok_or(CoreError::HistoryGap {
-            epoch: target_epoch,
-        })?;
+        let next_key = match recovered {
+            Some(key) => key,
+            None => {
+                return Err(last_err.unwrap_or(CoreError::HistoryGap {
+                    epoch: target_epoch,
+                }))
+            }
+        };
         cur_epoch = next_key.epoch;
         out.push(next_key);
     }
@@ -416,7 +433,7 @@ pub(crate) fn seal_archive_with_key(
     if account_key.key.len() != HISTORY_KEY_LEN || space_key.key.len() != HISTORY_KEY_LEN {
         return Err(CoreError::HistoryWrapInvalid);
     }
-    let key_arr: [u8; HISTORY_KEY_LEN] = space_key
+    let mut key_arr: [u8; HISTORY_KEY_LEN] = space_key
         .as_bytes()
         .try_into()
         .map_err(|_| CoreError::HistoryWrapInvalid)?;
@@ -426,8 +443,10 @@ pub(crate) fn seal_archive_with_key(
         history_key: key_arr,
         group_info: group_info.to_vec(),
     };
-    let pt = Zeroizing::new(encode(&payload)?);
+    key_arr.zeroize();
+    let encoded = encode(&payload);
     payload.history_key.zeroize();
+    let pt = Zeroizing::new(encoded?);
 
     let (info, aad) = archive_info_and_aad(
         account_id,
@@ -548,11 +567,16 @@ mod tests {
             Some(CoreError::HistoryWrapInvalid)
         );
 
-        // A tampered wrap alongside a valid wrap on the same edge is also rejected (never skipped).
+        // A tampered or losing-branch wrap alongside a valid wrap on the same edge is skipped.
         let mut w_bad = w_a.clone();
         w_bad.ct[0] ^= 1;
+        let ok_with_bad = unwrap_chain(&h1, &[w_bad.clone(), w_a], 0, p.crypto()).unwrap();
+        assert_eq!(ok_with_bad.len(), 2);
+        assert!(ok_with_bad[1].as_bytes() == h0.as_bytes());
+
+        // When no valid wrap exists on the edge, the failed candidate reports HistoryWrapInvalid.
         assert_eq!(
-            unwrap_chain(&h1, &[w_a, w_bad], 0, p.crypto()).err(),
+            unwrap_chain(&h1, &[w_bad], 0, p.crypto()).err(),
             Some(CoreError::HistoryWrapInvalid)
         );
     }

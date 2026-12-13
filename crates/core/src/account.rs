@@ -10,7 +10,7 @@ use crate::{
         DeviceRoster, RecoverySigner, RecoverySignerKind, RosterChange, RosterEntry, RosterView,
         SignedRoster, SignerKind,
     },
-    AdmissionReason, CoreError, DeviceId, SpaceId, GOTTHARD_SUITE, PROTOCOL_VERSION,
+    AccountId, AdmissionReason, CoreError, DeviceId, SpaceId, GOTTHARD_SUITE, PROTOCOL_VERSION,
 };
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
@@ -225,19 +225,31 @@ impl Account {
         seal_archive_with_key(p, account_id, account_key, key, group_info)
     }
 
-    /// Open an account archive entry using the account's history key for `e.account_epoch`.
+    /// Open an account archive entry after verifying it matches the expected
+    /// `(account, account_epoch, space, space_epoch)` requested by the caller.
     pub fn open_archive(
         &self,
         e: &ArchiveEntry,
+        expected_account: AccountId,
+        expected_account_epoch: u64,
+        expected_space: SpaceId,
+        expected_space_epoch: u64,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<(HistoryKey, Vec<u8>), CoreError> {
+        let account_id = self.roster.tip().roster.account;
+        if expected_account != account_id
+            || e.account_epoch != expected_account_epoch
+            || e.space != expected_space
+            || e.space_epoch != expected_space_epoch
+        {
+            return Err(CoreError::HistoryWrapInvalid);
+        }
         let account_key =
             self.history
-                .get(self.id, e.account_epoch)
+                .get(self.id, expected_account_epoch)
                 .ok_or(CoreError::HistoryGap {
-                    epoch: e.account_epoch,
+                    epoch: expected_account_epoch,
                 })?;
-        let account_id = self.roster.tip().roster.account;
         open_archive_with_key(crypto, account_id, account_key, e)
     }
 

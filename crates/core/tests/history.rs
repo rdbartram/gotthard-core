@@ -5,7 +5,9 @@ use gotthard_core::{
     space::{HistoryAccess, Space, SpaceEvent, SpaceRule},
     AccountId, CoreError, SpaceId, GOTTHARD_SUITE, PROTOCOL_VERSION,
 };
-use gotthard_testkit::{archive_blob_key, wrap_blob_key, DeliveryServer, HonestServer, TestClient};
+use gotthard_testkit::{
+    archive_blob_key, wrap_blob_key, wrap_edge_prefix, DeliveryServer, HonestServer, TestClient,
+};
 use openmls::prelude::{OpenMlsCrypto, OpenMlsProvider};
 use openmls_libcrux_crypto::Provider;
 use proptest::prelude::*;
@@ -105,11 +107,11 @@ fn wrap_from_other_space_rejected() {
 
     let h_a1 = space_a.current_history_key().unwrap().clone();
 
-    // Unmodified wrap from space B fails header space check.
+    // Unmodified wrap from space B is filtered out (leaves a gap, never yields a key).
     let err = unwrap_chain(&h_a1, std::slice::from_ref(&wrap_b), 0, a.p.crypto())
         .err()
         .expect("wrap from other space must fail");
-    assert_eq!(err, CoreError::HistoryWrapInvalid);
+    assert_eq!(err, CoreError::HistoryGap { epoch: 0 });
 
     // Even if a malicious server rewrites the plaintext space header to space A,
     // HKDF info + AEAD AAD reject it.
@@ -139,13 +141,14 @@ fn wrap_with_swapped_epochs_rejected() {
     let err = wrap(&h0, &h2, &a.p).expect_err("non-consecutive epochs in wrap must fail");
     assert_eq!(err, CoreError::HistoryWrapInvalid);
 
-    // Swapping from_epoch and to_epoch on an existing wrap must be rejected.
+    // Swapping from_epoch and to_epoch on an existing wrap is ignored as non-edge
+    // (leaves a gap, never yields a key).
     let mut swapped = valid_wrap;
     std::mem::swap(&mut swapped.from_epoch, &mut swapped.to_epoch);
     let err = unwrap_chain(&h1, &[swapped], 0, a.p.crypto())
         .err()
         .expect("swapped wrap headers must fail");
-    assert_eq!(err, CoreError::HistoryWrapInvalid);
+    assert_eq!(err, CoreError::HistoryGap { epoch: 0 });
 }
 
 #[test]
@@ -273,7 +276,7 @@ fn deny_rule_existing_persons_new_device_reads_pre_join_via_archive() {
     // Alice adds Bob under Deny: epoch 0 -> 1 has NO wrap.
     a1.add_person(&mut s, space_id, b.device.account).unwrap();
     assert!(
-        s.get_blob(&wrap_blob_key(space_id, 1)).is_none(),
+        s.list_blobs(&wrap_edge_prefix(space_id, 1)).is_empty(),
         "Deny join edge must not store a wrap"
     );
     b.sync(&mut s, T).unwrap();
@@ -282,19 +285,30 @@ fn deny_rule_existing_persons_new_device_reads_pre_join_via_archive() {
     let a2 = a1.add_own_device(&mut s, T);
     assert_eq!(a2.account.epoch(), 1);
     assert!(
-        s.get_blob(&wrap_blob_key(a1.account.id(), 1)).is_some(),
+        !s.list_blobs(&wrap_edge_prefix(a1.account.id(), 1))
+            .is_empty(),
         "Account group must emit a wrap on device addition"
     );
 
     // Device 2 recovers H_S(0) and GroupInfo from Alice's epoch-0 archive entry.
-    let (recovered_key, group_info) = a2.account.open_archive(&entry, a2.p.crypto()).unwrap();
+    let (recovered_key, group_info) = a2
+        .account
+        .open_archive(&entry, a1.device.account, 0, space_id, 0, a2.p.crypto())
+        .unwrap();
     assert_eq!(recovered_key.space, space_id);
     assert_eq!(recovered_key.epoch, 0);
     assert!(recovered_key.as_bytes() == pre_break_key.as_bytes());
     assert!(!group_info.is_empty());
 
-    // Bob cannot open Alice's archive entry.
-    assert!(b.account.open_archive(&entry, b.p.crypto()).is_err());
+    // Bob cannot open Alice's archive entry (neither with his own account nor claiming Alice's).
+    assert!(b
+        .account
+        .open_archive(&entry, b.device.account, 0, space_id, 0, b.p.crypto())
+        .is_err());
+    assert!(b
+        .account
+        .open_archive(&entry, a1.device.account, 0, space_id, 0, b.p.crypto())
+        .is_err());
 
     // Adding Alice's second device to the existing Deny space via sync_person is NOT a new-person
     // join, so epoch 1 -> 2 still produces a wrap (R2).
@@ -511,4 +525,221 @@ proptest! {
             Some(CoreError::HistoryWrapInvalid)
         );
     }
+}
+
+// m2: a wrap from a losing (cleared) staged commit does not poison the winning chain,
+// and content-addressed wrap blob keys prevent the losing wrap from overwriting the winner.
+#[test]
+fn zz_losing_stage_wrap_poisons_chain() {
+    let a = client();
+    let mut sp = Space::create(&a.p, &a.device, ALLOW, T).unwrap();
+    let h0 = sp.current_history_key().unwrap().clone();
+    let lost = sp.stage_update(&a.p, &a.device).unwrap();
+    sp.clear_pending_commit(&a.p).unwrap();
+    let won = sp.stage_update(&a.p, &a.device).unwrap();
+    sp.merge_pending_commit(&a.p).unwrap();
+    let h1 = sp.current_history_key().unwrap().clone();
+    let w_ok = won.history_wrap.unwrap();
+    let w_lost = lost.history_wrap.unwrap();
+
+    // Walking succeeds whether the losing wrap comes before or after the winning wrap.
+    let ok = unwrap_chain(&h1, &[w_ok.clone(), w_lost.clone()], 0, a.p.crypto()).unwrap();
+    assert_eq!(ok.len(), 2);
+    assert!(ok[1].as_bytes() == h0.as_bytes());
+    let ok_rev = unwrap_chain(&h1, &[w_lost.clone(), w_ok.clone()], 0, a.p.crypto()).unwrap();
+    assert_eq!(ok_rev.len(), 2);
+    assert!(ok_rev[1].as_bytes() == h0.as_bytes());
+
+    // Storing both wraps in testkit preserves both under distinct content-addressed keys.
+    let mut server = HonestServer::default();
+    let b_ok = w_ok.tls_serialize_detached().unwrap();
+    let b_lost = w_lost.tls_serialize_detached().unwrap();
+    let k_ok = wrap_blob_key(sp.id(), 1, &b_ok, a.p.crypto()).unwrap();
+    let k_lost = wrap_blob_key(sp.id(), 1, &b_lost, a.p.crypto()).unwrap();
+    assert_ne!(k_ok, k_lost);
+    server.put_blob(k_ok, b_ok);
+    server.put_blob(k_lost, b_lost);
+    assert_eq!(server.list_blobs(&wrap_edge_prefix(sp.id(), 1)).len(), 2);
+}
+
+// m2: irrelevant foreign-space, non-edge, or malformed wraps in the set are skipped.
+#[test]
+fn zz_irrelevant_foreign_wrap_kills_walk() {
+    let p = Provider::new().unwrap();
+    let s = SpaceId::random(p.rand()).unwrap();
+    let t = SpaceId::random(p.rand()).unwrap();
+    let k0 = HistoryKey::from_bytes(s, 0, [1; 32]);
+    let k1 = HistoryKey::from_bytes(s, 1, [2; 32]);
+    let w = wrap(&k0, &k1, &p).unwrap();
+
+    let mut far = w.clone();
+    far.from_epoch = 900;
+    far.to_epoch = 901;
+
+    let mut foreign = w.clone();
+    foreign.space = t;
+
+    let mut malformed = w.clone();
+    malformed.from_epoch = 5;
+    malformed.to_epoch = 2;
+
+    let mut wrong_ver_other_space = w.clone();
+    wrong_ver_other_space.space = t;
+    wrong_ver_other_space.version_tag = 99;
+
+    let chain = unwrap_chain(
+        &k1,
+        &[far, foreign, malformed, wrong_ver_other_space, w],
+        0,
+        p.crypto(),
+    )
+    .unwrap();
+    assert_eq!(chain.len(), 2);
+    assert!(chain[1].as_bytes() == k0.as_bytes());
+}
+
+// m3: open_archive checks expected (account, account_epoch, space, space_epoch) and rejects swaps.
+#[test]
+fn zz_archive_swap_across_space_and_epoch_opens() {
+    let a = client();
+    let s1 = Space::create(&a.p, &a.device, ALLOW, T).unwrap();
+    let mut s2 = Space::create(&a.p, &a.device, ALLOW, T).unwrap();
+    let _c = s2.stage_update(&a.p, &a.device).unwrap();
+    s2.merge_pending_commit(&a.p).unwrap();
+    let gi = s1.export_group_info(&a.p, &a.device).unwrap();
+    let e_s1_0 = a
+        .account
+        .seal_archive(&a.p, s1.current_history_key().unwrap(), &gi)
+        .unwrap();
+
+    // Client asked for (a, 0, s2, 1); server returns the authentic (s1, 0) entry -> rejected.
+    assert_eq!(
+        a.account
+            .open_archive(&e_s1_0, a.device.account, 0, s2.id(), 1, a.p.crypto())
+            .err(),
+        Some(CoreError::HistoryWrapInvalid)
+    );
+    // Wrong space with matching epoch -> rejected.
+    assert_eq!(
+        a.account
+            .open_archive(&e_s1_0, a.device.account, 0, s2.id(), 0, a.p.crypto())
+            .err(),
+        Some(CoreError::HistoryWrapInvalid)
+    );
+    // Wrong space_epoch -> rejected.
+    assert_eq!(
+        a.account
+            .open_archive(&e_s1_0, a.device.account, 0, s1.id(), 1, a.p.crypto())
+            .err(),
+        Some(CoreError::HistoryWrapInvalid)
+    );
+    // Wrong account_epoch -> rejected.
+    assert_eq!(
+        a.account
+            .open_archive(&e_s1_0, a.device.account, 1, s1.id(), 0, a.p.crypto())
+            .err(),
+        Some(CoreError::HistoryWrapInvalid)
+    );
+    // Wrong account -> rejected.
+    let other_account = AccountId::random(a.p.rand()).unwrap();
+    assert_eq!(
+        a.account
+            .open_archive(&e_s1_0, other_account, 0, s1.id(), 0, a.p.crypto())
+            .err(),
+        Some(CoreError::HistoryWrapInvalid)
+    );
+    // Matching expected tuple succeeds.
+    let (k, _) = a
+        .account
+        .open_archive(&e_s1_0, a.device.account, 0, s1.id(), 0, a.p.crypto())
+        .unwrap();
+    assert!(k.space == s1.id() && k.epoch == 0);
+}
+
+// Deny->Allow and Allow->Deny rule switches apply from the next epoch (spec/01 Q1.4).
+#[test]
+fn zz_rule_switch_then_add() {
+    let a = client();
+    let mut b = client();
+    let mut sa = Space::create(&a.p, &a.device, DENY, T).unwrap();
+    let ch = sa.change_rule(&a.p, &a.device, ALLOW).unwrap();
+    assert!(ch.history_wrap.is_some());
+    let add_b = sa
+        .add_person(
+            &a.p,
+            &a.device,
+            b.account.roster(),
+            vec![b.device.key_package(&b.p).unwrap()],
+            T,
+        )
+        .unwrap();
+    assert!(add_b.history_wrap.is_some());
+
+    let mut sa2 = Space::create(&a.p, &a.device, ALLOW, T).unwrap();
+    sa2.change_rule(&a.p, &a.device, DENY).unwrap();
+    let add_b2 = sa2
+        .add_person(
+            &a.p,
+            &a.device,
+            b.account.roster(),
+            vec![b.device.key_package(&b.p).unwrap()],
+            T,
+        )
+        .unwrap();
+    assert!(add_b2.history_wrap.is_none());
+}
+
+// Committer H(e+1) == receiver H(e+1) across add, change_rule, and remove.
+#[test]
+fn zz_committer_receiver_keys_agree() {
+    let mut a = client();
+    let mut b = client();
+    let mut c = client();
+    let mut sa = Space::create(&a.p, &a.device, ALLOW, T).unwrap();
+    let add_b = sa
+        .add_person(
+            &a.p,
+            &a.device,
+            b.account.roster(),
+            vec![b.device.key_package(&b.p).unwrap()],
+            T,
+        )
+        .unwrap();
+    let mut dir = directory(&mut [&mut a, &mut b, &mut c]);
+    let mut sb = Space::join(
+        &b.p,
+        &b.device,
+        add_b.welcome.as_ref().unwrap(),
+        &mut dir,
+        T,
+    )
+    .unwrap();
+    let add_c = sa
+        .add_person(
+            &a.p,
+            &a.device,
+            c.account.roster(),
+            vec![c.device.key_package(&c.p).unwrap()],
+            T,
+        )
+        .unwrap();
+    sb.process(&b.p, &add_c.commit, &mut dir, T).unwrap();
+    let rule = sa.change_rule(&a.p, &a.device, DENY).unwrap();
+    sb.process(&b.p, &rule.commit, &mut dir, T).unwrap();
+    let rm = sa.remove_person(&a.p, &a.device, c.device.account).unwrap();
+    sb.process(&b.p, &rm.commit, &mut dir, T).unwrap();
+    for e in 1..=sa.epoch() {
+        assert!(
+            sa.history().get(sa.id(), e).unwrap().as_bytes()
+                == sb.history().get(sb.id(), e).unwrap().as_bytes(),
+            "epoch {e}"
+        );
+    }
+    let hb = sb.current_history_key().unwrap().clone();
+    let wraps: Vec<_> = [add_c.history_wrap, rule.history_wrap, rm.history_wrap]
+        .into_iter()
+        .flatten()
+        .collect();
+    let chain = unwrap_chain(&hb, &wraps, 1, b.p.crypto()).unwrap();
+    assert_eq!(chain.len() as u64, sa.epoch());
 }

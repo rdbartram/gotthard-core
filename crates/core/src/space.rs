@@ -77,6 +77,9 @@ impl SpaceRule {
 pub struct SpaceCommit {
     pub commit: Vec<u8>,
     pub welcome: Option<Vec<u8>>,
+    /// History wrap for `e -> e+1` (`None` when adding a new person under `Deny`).
+    /// For staged commits (`stage_update`), publish this wrap only after the commit
+    /// wins the epoch and `merge_pending_commit` succeeds.
     pub history_wrap: Option<WrappedHistoryKey>,
 }
 
@@ -368,6 +371,9 @@ impl Space {
 
     /// Stage a self-update for an ordered delivery service. Merge only after
     /// winning the epoch, or clear and retry on the winning branch.
+    ///
+    /// Publish `SpaceCommit::history_wrap` only after the commit is accepted and
+    /// `merge_pending_commit` succeeds.
     pub fn stage_update(
         &mut self,
         p: &impl OpenMlsProvider,
@@ -429,6 +435,9 @@ impl Space {
                 }
             }
             let staged_rule = SpaceRule::read(staged.group_context().extensions())?;
+            // TODO(m1): receivers do not yet record Deny break epochs; before any Q1.2
+            // wrap-repair path is added, compute and persist break epochs in process_with_events
+            // so repair refuses to bridge a Deny join edge.
             let deny_join = adds_new_person
                 && (self.rule.history_for_new_people == HistoryAccess::Deny
                     || staged_rule.history_for_new_people == HistoryAccess::Deny);
@@ -463,8 +472,14 @@ impl Space {
     pub fn merge_pending_commit(&mut self, p: &impl OpenMlsProvider) -> Result<(), CoreError> {
         self.group.merge_pending_commit(p).map_err(mls)?;
         self.rule = SpaceRule::read(self.group.extensions())?;
+        let new_epoch = self.epoch();
         let key = match self.pending_history_key.take() {
-            Some(k) => k,
+            Some(k) => {
+                if k.epoch != new_epoch {
+                    return Err(CoreError::HistoryWrapInvalid);
+                }
+                k
+            }
             None => HistoryKey::current(&self.group, self.id, p.crypto())?,
         };
         self.history.insert(key);

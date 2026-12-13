@@ -9,9 +9,11 @@ use gotthard_core::{
     policy::RosterDirectory,
     roster::{RosterChange, RosterView, SignedRoster},
     space::{Space, SpaceEvent, SpaceRule},
-    AccountId, AdmissionReason, CoreError, DeviceId, RecoveryCode, SpaceId,
+    AccountId, AdmissionReason, CoreError, DeviceId, RecoveryCode, SpaceId, GOTTHARD_SUITE,
 };
-use openmls::prelude::{tls_codec::Serialize, KeyPackageIn, OpenMlsProvider, ProtocolVersion};
+use openmls::prelude::{
+    tls_codec::Serialize, KeyPackageIn, OpenMlsCrypto, OpenMlsProvider, ProtocolVersion,
+};
 use openmls_libcrux_crypto::Provider;
 
 use std::collections::BTreeMap;
@@ -33,8 +35,8 @@ fn bytes(value: &impl Serialize) -> Result<Vec<u8>, CoreError> {
     value.tls_serialize_detached().map_err(|_| CoreError::Codec)
 }
 
-fn hex_32(raw: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(64);
+fn hex(raw: &[u8]) -> String {
+    let mut out = String::with_capacity(raw.len() * 2);
     for b in raw {
         use std::fmt::Write as _;
         let _ = write!(&mut out, "{b:02x}");
@@ -44,25 +46,34 @@ fn hex_32(raw: &[u8; 32]) -> String {
 
 /// Blob key for a member device's account archive entry: `archive/<account id>/<space id>/<epoch>`.
 pub fn archive_blob_key(account: AccountId, space: SpaceId, epoch: u64) -> Vec<u8> {
-    format!(
-        "archive/{}/{}/{}",
-        hex_32(&account.0),
-        hex_32(&space.0),
-        epoch
-    )
-    .into_bytes()
+    format!("archive/{}/{}/{}", hex(&account.0), hex(&space.0), epoch).into_bytes()
 }
 
-/// Blob key for a history wrap edge: `wrap/<space id>/<to_epoch>`.
-pub fn wrap_blob_key(space: SpaceId, to_epoch: u64) -> Vec<u8> {
-    format!("wrap/{}/{}", hex_32(&space.0), to_epoch).into_bytes()
+/// Blob key prefix for all history wraps targeting `(space, to_epoch)`: `wrap/<space id>/<to_epoch>/`.
+pub fn wrap_edge_prefix(space: SpaceId, to_epoch: u64) -> Vec<u8> {
+    format!("wrap/{}/{}/", hex(&space.0), to_epoch).into_bytes()
+}
+
+/// Content-addressed blob key for a history wrap: `wrap/<space id>/<to_epoch>/<sha256>`.
+///
+/// Keying by the wrap hash ensures a losing-branch wrap cannot overwrite the winning wrap.
+pub fn wrap_blob_key(
+    space: SpaceId,
+    to_epoch: u64,
+    wrap_bytes: &[u8],
+    crypto: &impl OpenMlsCrypto,
+) -> Result<Vec<u8>, CoreError> {
+    let digest = crypto
+        .hash(GOTTHARD_SUITE.hash_algorithm(), wrap_bytes)
+        .map_err(|_| CoreError::Mls("wrap hash failed".into()))?;
+    Ok(format!("wrap/{}/{}/{}", hex(&space.0), to_epoch, hex(&digest)).into_bytes())
 }
 
 fn load_wraps(
     s: &mut dyn DeliveryServer,
     space: SpaceId,
 ) -> Result<Vec<WrappedHistoryKey>, CoreError> {
-    let prefix = format!("wrap/{}/", hex_32(&space.0)).into_bytes();
+    let prefix = format!("wrap/{}/", hex(&space.0)).into_bytes();
     let mut wraps = Vec::new();
     for key in s.list_blobs(&prefix) {
         if let Some(raw) = s.get_blob(&key) {
@@ -133,9 +144,15 @@ impl TestClient {
         let approval = self
             .account
             .approve_device(&self.p, &offer, &incoming, now)?;
+        let wrap_bytes = bytes(&approval.history_wrap)?;
         s.put_blob(
-            wrap_blob_key(self.account.id(), approval.history_wrap.to_epoch),
-            bytes(&approval.history_wrap)?,
+            wrap_blob_key(
+                self.account.id(),
+                approval.history_wrap.to_epoch,
+                &wrap_bytes,
+                self.p.crypto(),
+            )?,
+            wrap_bytes,
         );
         s.publish_roster(self.device.account, bytes(&approval.roster)?);
         self.cursor = s.post(self.account.id().0, approval.commit);
@@ -319,7 +336,11 @@ impl TestClient {
         };
         let welcome = result.welcome.ok_or(CoreError::Codec)?;
         if let Some(wrap) = &result.history_wrap {
-            s.put_blob(wrap_blob_key(id, wrap.to_epoch), bytes(wrap)?);
+            let wrap_bytes = bytes(wrap)?;
+            s.put_blob(
+                wrap_blob_key(id, wrap.to_epoch, &wrap_bytes, self.p.crypto())?,
+                wrap_bytes,
+            );
         }
         self.write_archive(s, &self.spaces[&id])?;
         s.post(id.0, result.commit);
