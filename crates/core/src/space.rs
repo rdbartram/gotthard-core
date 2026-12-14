@@ -5,7 +5,8 @@ use crate::{
     events::{NoopSink, SecurityEvent, SecurityEventSink},
     history::{wrap, HistoryChain, HistoryKey, WrappedHistoryKey},
     policy::{
-        admit, check_add, check_cover, check_member, listed, MembershipBudget, RosterDirectory,
+        admit, check_add, check_archived_leaf, check_cover, check_member, listed, MembershipBudget,
+        RosterDirectory,
     },
     roster::RosterView,
     AccountId,
@@ -395,6 +396,12 @@ impl Space {
         let rule = SpaceRule::read(gi.group_context().extensions())?;
 
         let denied = AdmissionDenied(ExternalJoinNotAllowed);
+        if MlsGroup::load(p.storage(), gi.group_id())
+            .map_err(mls)?
+            .is_some()
+        {
+            return Err(denied);
+        }
         let view = dir.view(&device.account).ok_or_else(|| denied.clone())?;
         let effective = view.effective(now);
         if effective.account != device.account || !listed(effective, device.id, device.public_key())
@@ -407,12 +414,19 @@ impl Space {
             .ratchet_tree()
             .ok_or(CoreError::Codec)?
             .ratchet_tree();
+        // Authenticate every leaf (including the GroupInfo signer leaf that
+        // OpenMLS verifies against the ratchet tree) against RosterDirectory.
+        let mut seen = BTreeSet::<(AccountId, DeviceId)>::new();
         let mut account_present = false;
         for leaf in tree.leaves() {
-            let (owner, _) = identity_of(leaf.credential())?;
+            let (owner, device_id) = identity_of(leaf.credential())?;
+            if !seen.insert((owner, device_id)) {
+                return Err(AdmissionDenied(IncompleteDeviceSet));
+            }
+            let view = dir.view(&owner).ok_or(AdmissionDenied(UnknownAccount))?;
+            check_archived_leaf(view, owner, device_id, leaf.signature_key().as_slice(), now)?;
             if owner == device.account {
                 account_present = true;
-                break;
             }
         }
         if !account_present {
@@ -465,7 +479,7 @@ impl Space {
         dir: &mut dyn RosterDirectory,
         now: TimeSample,
     ) -> Result<Self, CoreError> {
-        let staged = crate::wire::stage_welcome(p, welcome, crate::MAX_GROUP_LEAVES)?;
+        let (staged, kp_guard) = crate::wire::stage_welcome(p, welcome, crate::MAX_GROUP_LEAVES)?;
         let id = SpaceId::from_group_id(staged.group_context().group_id())?;
         let rule = SpaceRule::read(staged.group_context().extensions())?;
         let mut devices = BTreeMap::<AccountId, BTreeSet<DeviceId>>::new();
@@ -487,6 +501,7 @@ impl Space {
             check_cover(account, &ids, dir, now)?;
         }
         let group = staged.into_group(p).map_err(mls)?;
+        kp_guard.consume();
         let h = HistoryKey::current(&group, id, p.crypto())?;
         let mut history = HistoryChain::new();
         history.insert(h);
@@ -866,6 +881,7 @@ impl Space {
                         return Err(AdmissionDenied(KeyNotInRoster));
                     }
                 }
+                crate::wire::check_staged_commit_tree(&commit, &trial, p.crypto())?;
                 admit(&commit, &self.group, dir, now)?;
                 let rule = SpaceRule::read(commit.group_context().extensions())?;
                 let mut events = self.events(&commit, rule)?;

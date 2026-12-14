@@ -283,6 +283,7 @@ where `a` is the account group's current epoch (`account_epoch`), the associated
 ### Rejoining spaces with a new device
 
 - **Single-person spaces:** the new device opens the archive entry, takes the GroupInfo and joins by **external commit** (the only public handshake message allowed, D-021).
+- **External-commit GroupInfo checks:** before executing an external commit (`Space::rejoin_external` or `complete_recovery`), refuse if the GroupInfo's `GroupId` already exists in local provider storage (`ExternalJoinNotAllowed`), authenticate every leaf in the ratchet tree (including the GroupInfo signer leaf) against the trusted effective roster history, and reject missing or short hybrid keys and small-order Ed25519 keys (`Codec`).
 - **Shared spaces:** another member's device adds the new device by commit, after checking that the device is in the person's **effective** roster (from that member's own view, delay included). That member is the committer, so it uploads the history wrap ([01](01-history-keys.md)).
 
 ### Removing dropped devices from every space

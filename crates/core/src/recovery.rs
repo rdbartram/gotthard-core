@@ -380,14 +380,42 @@ pub fn complete_recovery_with_events(
     }
 
     let gi = crate::wire::decode_group_info(account_group_info, crate::MAX_DEVICES_PER_ACCOUNT)?;
-    // Verify every existing leaf in the account GroupInfo belongs to this account.
-    if let Some(rt) = gi.extensions().ratchet_tree() {
-        for leaf in rt.ratchet_tree().leaves() {
-            let (owner, _) = identity_of(leaf.credential())?;
-            if owner != effective.account {
-                return Err(CoreError::AdmissionDenied(AdmissionReason::UnknownAccount));
-            }
+    if MlsGroup::load(p.storage(), gi.group_id())
+        .map_err(mls)?
+        .is_some()
+    {
+        return Err(CoreError::AdmissionDenied(
+            AdmissionReason::ExternalJoinNotAllowed,
+        ));
+    }
+    // Authenticate every leaf (including the GroupInfo signer leaf that OpenMLS
+    // verifies against the ratchet tree) against this account's roster history.
+    let tree = gi
+        .extensions()
+        .ratchet_tree()
+        .ok_or(CoreError::Codec)?
+        .ratchet_tree();
+    let mut seen = std::collections::BTreeSet::new();
+    for leaf in tree.leaves() {
+        let (owner, device_id) = identity_of(leaf.credential())?;
+        if owner != effective.account {
+            return Err(CoreError::AdmissionDenied(AdmissionReason::UnknownAccount));
         }
+        if !seen.insert(device_id) {
+            return Err(CoreError::AdmissionDenied(
+                AdmissionReason::IncompleteDeviceSet,
+            ));
+        }
+        crate::policy::check_archived_leaf(
+            view,
+            effective.account,
+            device_id,
+            leaf.signature_key().as_slice(),
+            now,
+        )?;
+    }
+    if seen.is_empty() {
+        return Err(CoreError::Codec);
     }
 
     let config = MlsGroupJoinConfig::builder()
