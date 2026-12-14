@@ -199,6 +199,12 @@ impl RosterView {
                 .denied
                 .insert(message.veto.proposal_hash, message);
         }
+        // Older snapshots could retain a recovery alongside a veto for a different
+        // recovery under this parent. Apply the cap before exposing its timer.
+        if self.has_recovery_veto() {
+            self.pending
+                .take_if(|p| p.signed.signer_kind == SignerKind::Recovery);
+        }
         for _ in 0..count(input, MAX_DEVICES_PER_ACCOUNT)? {
             let id = read(input)?;
             let group = read(input)?;

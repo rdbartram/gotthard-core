@@ -1098,14 +1098,7 @@ impl RosterView {
         if vetoed && delayed {
             return Err(CoreError::PendingVetoed);
         }
-        if next.signer_kind == SignerKind::Recovery
-            && self.pending.as_ref().is_none_or(|p| p.signed != next)
-            && self
-                .vetoes
-                .denied
-                .values()
-                .any(|v| v.proposal.signer_kind == SignerKind::Recovery)
-        {
+        if next.signer_kind == SignerKind::Recovery && self.has_recovery_veto() {
             return Err(CoreError::RecoveryRateLimited);
         }
         if delayed && next.reason == ChangeReason::Expiry {

@@ -128,19 +128,27 @@ impl RosterView {
         )
     }
 
+    pub(super) fn has_recovery_veto(&self) -> bool {
+        self.vetoes
+            .denied
+            .values()
+            .any(|v| v.proposal.signer_kind == SignerKind::Recovery)
+    }
+
     fn record_veto(&mut self, message: &PendingVetoMessage) -> Result<bool, CoreError> {
-        let matches = self
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.signed == message.proposal);
-        self.check_veto_capacity(!matches && self.pending.is_some())?;
+        let cancels_pending = self.pending.as_ref().is_some_and(|p| {
+            p.signed == message.proposal
+                || (p.signed.signer_kind == SignerKind::Recovery
+                    && message.proposal.signer_kind == SignerKind::Recovery)
+        });
+        self.check_veto_capacity(!cancels_pending && self.pending.is_some())?;
         self.vetoes
             .denied
             .insert(message.veto.proposal_hash, message.clone());
-        if matches {
+        if cancels_pending {
             self.pending = None;
         }
-        Ok(matches)
+        Ok(cancels_pending)
     }
 
     pub(super) fn sign_veto(
