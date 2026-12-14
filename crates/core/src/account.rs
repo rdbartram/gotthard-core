@@ -1,5 +1,7 @@
 //! Per-person MLS account group and in-person device approval (spec 02).
 use crate::freshness::Freshness;
+pub use crate::trial::AccountReceiveStorage;
+use crate::trial::ReceiveProvider;
 use crate::{
     check_suite,
     device::{identity_of, Device},
@@ -21,7 +23,6 @@ use crate::{
 };
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
-use openmls_libcrux_crypto::Provider;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
@@ -971,30 +972,36 @@ impl Account {
 
     /// Apply the signed roster update first. Only merge a private commit if
     /// its sender and changed leaves are admitted by the effective roster.
-    /// Trial decryption requires the in-memory storage used by the suite provider.
+    /// Admission uses the provider’s [storage transaction](AccountReceiveStorage).
     ///
     /// Surface [`RosterChange::AppliedDespiteVeto`] when [`RosterView::apply`] returns it.
     /// As a second notification, the first commit merged while that version is current
     /// returns [`AccountEvent::AppliedDespiteVeto`], even with notifications disabled.
     /// The notification identifies the roster version. An unrelated commit may deliver it,
     /// and restoring a snapshot clears it.
-    pub fn process(
+    pub fn process<P: OpenMlsProvider>(
         &mut self,
-        p: &impl OpenMlsProvider<StorageProvider = <Provider as OpenMlsProvider>::StorageProvider>,
+        p: &P,
         msg: &[u8],
         now: TimeSample,
-    ) -> Result<Vec<AccountEvent>, CoreError> {
+    ) -> Result<Vec<AccountEvent>, CoreError>
+    where
+        P::StorageProvider: AccountReceiveStorage<P>,
+    {
         self.process_with_events(p, msg, now, &mut NoopSink)
     }
 
     /// [`Self::process`], forwarding roster transitions and activity-triggered veto events to `sink`.
-    pub fn process_with_events(
+    pub fn process_with_events<P: OpenMlsProvider>(
         &mut self,
-        p: &impl OpenMlsProvider<StorageProvider = <Provider as OpenMlsProvider>::StorageProvider>,
+        p: &P,
         msg: &[u8],
         now: TimeSample,
         sink: &mut dyn SecurityEventSink,
-    ) -> Result<Vec<AccountEvent>, CoreError> {
+    ) -> Result<Vec<AccountEvent>, CoreError>
+    where
+        P::StorageProvider: AccountReceiveStorage<P>,
+    {
         limits::wire(msg.len())?;
         // MLS 1.0 PublicMessage is never allowed in the account group.
         if msg.starts_with(&[0, 1, 0, 1]) {
@@ -1020,11 +1027,63 @@ impl Account {
         } else {
             &mut NoopSink
         };
-        // Keep other groups' concurrent writes out of the snapshot/publish interval.
-        // Event callbacks run after releasing the store.
-        let mut live = p.storage().values.write().map_err(mls)?;
-        let scratch = crate::trial::Trial::copy(&live)?;
-        let mut group = MlsGroup::load(scratch.0.storage(), self.group.group_id())
+        let mut view = self.roster.clone();
+        let AdmittedMessage {
+            group,
+            sender,
+            effect,
+            result,
+        } = p.storage().with_account_transaction(p, |storage| {
+            self.admit_message(
+                &ReceiveProvider {
+                    provider: p,
+                    storage,
+                },
+                message,
+                now,
+                &mut view,
+                events,
+            )
+        })?;
+        // Publishing the storage transaction can fail even after MLS admission.
+        // Update live timers, history and the event sink only after commit succeeds.
+        match effect {
+            ReceiveEffect::Commit {
+                removed,
+                refreshed,
+                key,
+            } => {
+                self.activity.received(sender, now);
+                self.activity.reconcile(&group, &removed, refreshed);
+                self.freshness.forget_removed(removed);
+                self.freshness.progress(now);
+                if let Some(key) = key {
+                    self.history.insert(key);
+                }
+            }
+            ReceiveEffect::Application(bytes) => {
+                self.freshness
+                    .receive(&bytes, group.epoch().as_u64(), sender, now);
+                self.activity.received(sender, now);
+            }
+            ReceiveEffect::None => {}
+        }
+        self.group = group;
+        self.roster = view;
+        for event in buffered.0 {
+            sink.emit(event);
+        }
+        Ok(result)
+    }
+    fn admit_message(
+        &self,
+        p: &impl OpenMlsProvider,
+        message: ProtocolMessage,
+        now: TimeSample,
+        view: &mut RosterView,
+        events: &mut dyn SecurityEventSink,
+    ) -> Result<AdmittedMessage, CoreError> {
+        let mut group = MlsGroup::load(p.storage(), self.group.group_id())
             .map_err(mls)?
             .ok_or_else(|| mls(()))?;
         if group.own_leaf_index() != self.group.own_leaf_index()
@@ -1033,19 +1092,18 @@ impl Account {
         {
             return Err(mls(()));
         }
-        let processed = group.process_message(&scratch.0, message).map_err(mls)?;
+        let processed = group.process_message(p, message).map_err(mls)?;
         let Sender::Member(sender) = *processed.sender() else {
             return Err(deny(AdmissionReason::ExternalJoinNotAllowed));
         };
-        let mut view = self.roster.clone();
         let roster = view.effective_with_events(now, p.crypto(), events);
         let member = group.member_at(sender).ok_or(CoreError::NotInRoster)?;
         let id = entry_for(&member.credential, &member.signature_key, roster)?;
         let mut result = Vec::new();
-        match processed.into_content() {
+        let effect = match processed.into_content() {
             ProcessedMessageContent::StagedCommitMessage(commit) => {
                 crate::wire::check_staged_commit_tree(&commit, &group, p.crypto())?;
-                result = check_commit(&group, &commit, &view, &member)?;
+                result = check_commit(&group, &commit, view, &member)?;
                 let key = if commit.self_removed() {
                     None
                 } else {
@@ -1057,9 +1115,7 @@ impl Account {
                     )?)
                 };
                 let (removed, refreshed) = changes(&group, &commit, false);
-                group
-                    .merge_staged_commit(&scratch.0, *commit)
-                    .map_err(mls)?;
+                group.merge_staged_commit(p, *commit).map_err(mls)?;
                 if let Some(version) = view.take_applied_despite_veto() {
                     result.push(AccountEvent::AppliedDespiteVeto(version));
                 }
@@ -1073,12 +1129,10 @@ impl Account {
                 )? {
                     result.push(AccountEvent::BroadcastPendingVeto(veto));
                 }
-                self.activity.received(sender, now);
-                self.activity.reconcile(&group, &removed, refreshed);
-                self.freshness.forget_removed(removed);
-                self.freshness.progress(now);
-                if let Some(key) = key {
-                    self.history.insert(key);
+                ReceiveEffect::Commit {
+                    removed,
+                    refreshed,
+                    key,
                 }
             }
             ProcessedMessageContent::ApplicationMessage(data) => {
@@ -1092,9 +1146,7 @@ impl Account {
                 )? {
                     result.push(AccountEvent::BroadcastPendingVeto(veto));
                 }
-                self.freshness
-                    .receive(&data.into_bytes(), group.epoch().as_u64(), sender, now);
-                self.activity.received(sender, now);
+                ReceiveEffect::Application(data.into_bytes())
             }
             ProcessedMessageContent::ProposalMessage(q)
                 if matches!(q.proposal(), Proposal::Update(_)) =>
@@ -1103,21 +1155,35 @@ impl Account {
                 if group.pending_proposals().any(|p| p.sender() == q.sender()) {
                     return Err(CoreError::Codec);
                 }
-                group
-                    .store_pending_proposal(scratch.0.storage(), *q)
-                    .map_err(mls)?;
+                group.store_pending_proposal(p.storage(), *q).map_err(mls)?;
+                ReceiveEffect::None
             }
-            _ => {}
-        }
-        scratch.publish(&mut live);
-        self.group = group;
-        self.roster = view;
-        drop(live);
-        for event in buffered.0 {
-            sink.emit(event);
-        }
-        Ok(result)
+            _ => ReceiveEffect::None,
+        };
+        Ok(AdmittedMessage {
+            group,
+            sender,
+            effect,
+            result,
+        })
     }
+}
+
+struct AdmittedMessage {
+    group: MlsGroup,
+    sender: LeafNodeIndex,
+    effect: ReceiveEffect,
+    result: Vec<AccountEvent>,
+}
+
+enum ReceiveEffect {
+    Commit {
+        removed: Vec<LeafNodeIndex>,
+        refreshed: bool,
+        key: Option<HistoryKey>,
+    },
+    Application(Vec<u8>),
+    None,
 }
 
 fn retained_id(member: &Member, view: &RosterView) -> Result<DeviceId, CoreError> {
