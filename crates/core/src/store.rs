@@ -391,7 +391,7 @@ pub fn fuzz_snapshot_sections_roundtrip(
 }
 
 fn failed<E>(_: E) -> CoreError {
-    CoreError::Mls("device state operation failed".into())
+    CoreError::Mls("device state operation failed")
 }
 
 pub(crate) fn seal_state(

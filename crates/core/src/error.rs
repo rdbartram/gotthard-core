@@ -20,6 +20,7 @@ pub enum AdmissionReason {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum CoreError {
     #[error("input limit exceeded: {what}")]
     LimitExceeded { what: &'static str },
@@ -73,6 +74,19 @@ pub enum CoreError {
     PendingVetoRequired,
     #[error("recovery cancelled")]
     RecoveryCancelled,
-    #[error("MLS error: {0}")]
-    Mls(String),
+    /// Only a fixed operation description is retained for Debug diagnostics.
+    #[error("MLS operation failed")]
+    Mls(&'static str),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mls_errors_display_only_the_category() {
+        let err = CoreError::Mls("account group operation failed");
+        assert_eq!(err.to_string(), "MLS operation failed");
+        assert!(format!("{err:?}").contains("account group operation failed"));
+    }
 }

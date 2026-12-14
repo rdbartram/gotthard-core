@@ -89,7 +89,7 @@ pub struct SpaceCommit {
     pub welcome: Option<Vec<u8>>,
     /// History wrap for `e -> e+1` (`None` when adding a new person under `Deny`).
     /// For staged commits (`stage_update`), publish this wrap only after the commit
-    /// wins the epoch and `merge_pending_commit` succeeds.
+    /// wins the epoch and `merge_pending_commit_at` succeeds.
     pub history_wrap: Option<WrappedHistoryKey>,
 }
 
@@ -119,7 +119,7 @@ pub struct Space {
 }
 
 fn mls<E>(_: E) -> CoreError {
-    CoreError::Mls("space group operation failed".into())
+    CoreError::Mls("space group operation failed")
 }
 fn encode(msg: &impl Serialize) -> Result<Vec<u8>, CoreError> {
     limits::wire(tls_codec::Size::tls_serialized_len(msg))?;
@@ -352,6 +352,7 @@ impl Space {
     pub fn history(&self) -> &HistoryChain {
         &self.history
     }
+    /// Install recovered space history keys for reading items from older epochs.
     pub fn history_mut(&mut self) -> &mut HistoryChain {
         &mut self.history
     }
@@ -655,7 +656,7 @@ impl Space {
     /// winning the epoch, or clear and retry on the winning branch.
     ///
     /// Publish `SpaceCommit::history_wrap` only after the commit is accepted and
-    /// `merge_pending_commit` succeeds.
+    /// `merge_pending_commit_at` succeeds.
     pub fn stage_update(
         &mut self,
         p: &impl OpenMlsProvider,
@@ -760,8 +761,7 @@ impl Space {
         }
     }
 
-    // TODO: remove legacy untimed merge/commit entry points once callers supply a local merge sample.
-    pub fn merge_pending_commit(&mut self, p: &impl OpenMlsProvider) -> Result<(), CoreError> {
+    fn merge_pending_commit(&mut self, p: &impl OpenMlsProvider) -> Result<(), CoreError> {
         let pending = self.group.pending_commit().ok_or_else(|| mls(()))?;
         let pending_epoch = pending.group_context().epoch().as_u64();
         let (removed, refreshed) = changes(&self.group, pending, true);

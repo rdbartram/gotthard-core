@@ -251,7 +251,7 @@ impl SignedRoster {
         append(&mut bytes, self)?;
         crypto
             .hash(HashType::Sha2_256, &bytes)
-            .map_err(|_| CoreError::Mls("roster hash failed".into()))?
+            .map_err(|_| CoreError::Mls("roster hash failed"))?
             .try_into()
             .map_err(|_| CoreError::Codec)
     }
@@ -1106,7 +1106,7 @@ impl RosterView {
             let effective_at = now
                 .wall
                 .checked_add(RECOVERY_DELAY_SECS)
-                .ok_or_else(|| CoreError::Mls("roster delay timestamp overflow".into()))?;
+                .ok_or(CoreError::Mls("roster delay timestamp overflow"))?;
             self.pending = Some(Pending {
                 signed: next,
                 first_seen: now,

@@ -92,7 +92,7 @@ fn forward_events(
 }
 
 fn provider() -> Result<Provider, CoreError> {
-    Provider::new().map_err(|_| CoreError::Mls("test provider unavailable".into()))
+    Provider::new().map_err(|_| CoreError::Mls("test provider unavailable"))
 }
 
 fn bytes(value: &impl Serialize) -> Result<Vec<u8>, CoreError> {
@@ -144,7 +144,7 @@ pub fn wrap_blob_key(
 ) -> Result<Vec<u8>, CoreError> {
     let digest = crypto
         .hash(GOTTHARD_SUITE.hash_algorithm(), wrap_bytes)
-        .map_err(|_| CoreError::Mls("wrap hash failed".into()))?;
+        .map_err(|_| CoreError::Mls("wrap hash failed"))?;
     Ok(format!("wrap/{}/{}/{}", hex(&space.0), to_epoch, hex(&digest)).into_bytes())
 }
 
@@ -963,7 +963,7 @@ impl TestClient {
         let result = {
             let space = self.spaces.get_mut(&id).ok_or(CoreError::NotInRoster)?;
             let commit = space.stage_update(&self.p, &self.device)?;
-            space.merge_pending_commit(&self.p)?;
+            space.merge_pending_commit_at(&self.p, self.now)?;
             commit
         };
         if let Some(wrap) = &result.history_wrap {

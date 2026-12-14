@@ -16,6 +16,17 @@ step "Format";        cargo fmt --check
 step "Format (fuzz)"; cargo fmt --check --manifest-path fuzz/Cargo.toml
 step "Clippy";        cargo clippy --all-targets -- -D warnings
 
+step "Default-feature consumer compile check"
+# Seed the isolated consumer from the same dependency versions checked above.
+consumer_build_dir="${CARGO_TARGET_DIR:-target}/default-consumer"
+mkdir -p "$consumer_build_dir"
+cp Cargo.lock "$consumer_build_dir/Cargo.lock"
+CARGO_RESOLVER_LOCKFILE_PATH="$consumer_build_dir/Cargo.lock" \
+  cargo check --offline --manifest-path scripts/default-consumer/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}"
+
+step "KAT generator compile check"
+cargo check -p gotthard-core --features kat-gen --tests
+
 step "Fuzzing cfg check"
 RUSTFLAGS="--cfg fuzzing" cargo check --target-dir "${CARGO_TARGET_DIR:-target}/fuzz-cfg" -p gotthard-core --all-targets
 RUSTFLAGS="--cfg fuzzing" cargo check --manifest-path fuzz/Cargo.toml --locked --target-dir "${CARGO_TARGET_DIR:-target}/fuzz-cfg-bins" --bins

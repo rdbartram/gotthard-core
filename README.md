@@ -24,6 +24,10 @@ Early work in progress. Maintenance model: **single operator, reviewed by Ryan p
 - `crates/testkit`: `gotthard-testkit`, test harness (not published).
 - `fuzz`: `gotthard-fuzz`, libFuzzer targets (unpublished, outside the workspace; see [fuzz/README.md](fuzz/README.md)).
 
+The unstable `gotthard-core/testkit` feature exposes `open_item` for tests and fuzzing.
+It skips revision and format checks. Never enable this feature in production, including
+through a dependency such as `gotthard-testkit`. Cargo combines features across dependencies.
+
 ## CI and branch protection
 
 During bulk development, hosted CI (`.github/workflows/ci.yml`) is manual-only (`workflow_dispatch`). Run `bash scripts/ci-local.sh` before every merge (set `CI_FUZZ=1` to include the 60 s per-target fuzz smoke pass).

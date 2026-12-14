@@ -47,7 +47,7 @@ impl ObjectId {
     pub fn random(rand: &impl OpenMlsRand) -> Result<Self, CoreError> {
         rand.random_array::<32>()
             .map(Self)
-            .map_err(|_| CoreError::Mls("randomness unavailable".into()))
+            .map_err(|_| CoreError::Mls("randomness unavailable"))
     }
 }
 
@@ -256,10 +256,10 @@ fn hkdf_bytes<const N: usize>(
 ) -> Result<Zeroizing<[u8; N]>, CoreError> {
     let secret = crypto
         .hkdf_expand(GOTTHARD_SUITE.hash_algorithm(), prk, info, N)
-        .map_err(|_| CoreError::Mls("chunk hkdf_expand failed".into()))?;
+        .map_err(|_| CoreError::Mls("chunk hkdf_expand failed"))?;
     let slice = secret.as_slice();
     if slice.len() != N {
-        return Err(CoreError::Mls("chunk key length mismatch".into()));
+        return Err(CoreError::Mls("chunk key length mismatch"));
     }
     let mut raw = [0u8; N];
     raw.copy_from_slice(slice);
@@ -465,14 +465,14 @@ pub fn seal_object(
     p: &impl OpenMlsProvider,
 ) -> Result<ChunkDescriptor, CoreError> {
     if key.as_bytes().len() != HISTORY_KEY_LEN {
-        return Err(CoreError::Mls("invalid history key length".into()));
+        return Err(CoreError::Mls("invalid history key length"));
     }
     let total_chunks = chunk_count_for_len(total_len)?;
     let object_id = ObjectId::random(p.rand())?;
     let prefix: [u8; PREFIX_LEN] = p
         .rand()
         .random_array()
-        .map_err(|_| CoreError::Mls("chunk prefix generation failed".into()))?;
+        .map_err(|_| CoreError::Mls("chunk prefix generation failed"))?;
 
     let item_header = ItemHeader {
         version_tag: PROTOCOL_VERSION,
@@ -544,7 +544,7 @@ pub fn seal_object(
                     &nonce,
                     &aad,
                 )
-                .map_err(|_| CoreError::Mls("chunk encryption failed".into()))?
+                .map_err(|_| CoreError::Mls("chunk encryption failed"))?
         } else {
             p.crypto()
                 .aead_encrypt(
@@ -554,7 +554,7 @@ pub fn seal_object(
                     &nonce,
                     &aad,
                 )
-                .map_err(|_| CoreError::Mls("chunk encryption failed".into()))?
+                .map_err(|_| CoreError::Mls("chunk encryption failed"))?
         };
 
         let record = ChunkRecord { ct };

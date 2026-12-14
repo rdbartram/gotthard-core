@@ -20,7 +20,7 @@ impl Device {
         let (secret, public) = p
             .crypto()
             .signature_key_gen(SignatureScheme::ED25519)
-            .map_err(|_| CoreError::Mls("device key generation failed".into()))?;
+            .map_err(|_| CoreError::Mls("device key generation failed"))?;
         let mut secret = Zeroizing::new(secret);
         if secret.len() != 32 || public.len() != 32 {
             return Err(CoreError::Codec);
@@ -76,7 +76,7 @@ impl Device {
         let bundle = KeyPackage::builder()
             .leaf_node_capabilities(crate::space::capabilities())
             .build(GOTTHARD_SUITE, p, self.signer(), self.credential_with_key())
-            .map_err(|_| CoreError::Mls("key package creation failed".into()))?;
+            .map_err(|_| CoreError::Mls("key package creation failed"))?;
         Ok(bundle.key_package().clone())
     }
 }

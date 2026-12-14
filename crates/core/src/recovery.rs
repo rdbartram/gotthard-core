@@ -58,7 +58,7 @@ struct RecoverySealPayload {
 }
 
 fn mls<E>(_: E) -> CoreError {
-    CoreError::Mls("recovery operation failed".into())
+    CoreError::Mls("recovery operation failed")
 }
 
 fn encode(value: &impl Serialize) -> Result<Vec<u8>, CoreError> {

@@ -42,13 +42,11 @@ pub fn generate_recovery_key(
     let (sk, pk) = p
         .crypto()
         .signature_key_gen(SignatureScheme::ED25519)
-        .map_err(|_| CoreError::Mls("ed25519 key generation failed".into()))?;
+        .map_err(|_| CoreError::Mls("ed25519 key generation failed"))?;
     let sk = Zeroizing::new(sk);
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
     if sk.len() != KEY_LEN {
-        return Err(CoreError::Mls(
-            "unexpected ed25519 private key length".into(),
-        ));
+        return Err(CoreError::Mls("unexpected ed25519 private key length"));
     }
     key.copy_from_slice(&sk);
     Ok((RecoveryCode(key), pk))
@@ -152,11 +150,11 @@ impl RecoveryCode {
                 &info,
                 32,
             )
-            .map_err(|_| CoreError::Mls("hkdf_expand failed".into()))?;
+            .map_err(|_| CoreError::Mls("hkdf_expand failed"))?;
 
         crypto
             .derive_hpke_keypair(GOTTHARD_SUITE.hpke_config(), okm.as_slice())
-            .map_err(|_| CoreError::Mls("derive_hpke_keypair failed".into()))
+            .map_err(|_| CoreError::Mls("derive_hpke_keypair failed"))
     }
 }
 
@@ -174,9 +172,9 @@ fn compute_checksum(
 
     let digest = crypto
         .hash(GOTTHARD_SUITE.hash_algorithm(), &input)
-        .map_err(|_| CoreError::Mls("hash failed".into()))?;
+        .map_err(|_| CoreError::Mls("hash failed"))?;
     let [c0, c1, ..] = digest.as_slice() else {
-        return Err(CoreError::Mls("unexpected hash length".into()));
+        return Err(CoreError::Mls("unexpected hash length"));
     };
     Ok([*c0, *c1])
 }

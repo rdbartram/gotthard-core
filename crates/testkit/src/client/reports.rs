@@ -109,7 +109,7 @@ impl ReportScan {
         self.current = ScanPrefix(
             crypto
                 .hash(HashType::Sha2_256, &entry)
-                .map_err(|_| CoreError::Mls("sync report hash failed".into()))?
+                .map_err(|_| CoreError::Mls("sync report hash failed"))?
                 .try_into()
                 .map_err(|_| CoreError::Codec)?,
         );

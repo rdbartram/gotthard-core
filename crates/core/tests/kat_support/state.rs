@@ -115,7 +115,7 @@ pub fn envelope(v: &mut Vectors, device: DeviceId, snapshot: &DeviceSnapshot) ->
     v.error(
         "ciphertext_bit",
         store.open(&bad, p.crypto(), &mut VecSink::default()),
-        CoreError::Mls("device state operation failed".into()),
+        CoreError::Mls("device state operation failed"),
     );
 
     let mut other = device;

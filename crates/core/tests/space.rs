@@ -201,11 +201,11 @@ fn concurrent_commits_loser_clears_pending_and_retries() {
     let e = x.epoch();
     let first = x.stage_update(&a.p, &a.device).unwrap();
     y.stage_update(&b.p, &b.device).unwrap();
-    x.merge_pending_commit(&a.p).unwrap();
+    x.merge_pending_commit_at(&a.p, sample(T)).unwrap();
     y.clear_pending_commit(&b.p).unwrap();
     y.process(&b.p, &first.commit, &mut dir, sample(T)).unwrap();
     let retry = y.stage_update(&b.p, &b.device).unwrap();
-    y.merge_pending_commit(&b.p).unwrap();
+    y.merge_pending_commit_at(&b.p, sample(T)).unwrap();
     x.process(&a.p, &retry.commit, &mut dir, sample(T)).unwrap();
     assert_eq!((x.epoch(), y.epoch()), (e + 2, e + 2));
     assert_eq!(x.epoch_authenticator(), y.epoch_authenticator());

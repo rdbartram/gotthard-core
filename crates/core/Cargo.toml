@@ -27,3 +27,5 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [features]
 kat-gen = []
+# Unstable test-only feature exposing the unchecked item opener. Never enable in production.
+testkit = []

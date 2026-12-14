@@ -1,0 +1,12 @@
+[package]
+name = "gotthard-default-consumer"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Isolate this check from the parent workspace's testkit features.
+[workspace]
+
+[dependencies]
+gotthard-core = { path = "../../crates/core" }
+openmls_traits = "=0.6.0"
