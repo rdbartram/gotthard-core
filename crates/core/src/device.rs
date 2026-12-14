@@ -3,10 +3,55 @@ use crate::{AccountId, CoreError, DeviceId, GOTTHARD_SUITE};
 use openmls::prelude::{
     BasicCredential, Credential, CredentialType, CredentialWithKey, KeyPackage,
 };
-use openmls_basic_credential::SignatureKeyPair;
+use openmls_libcrux_crypto::CryptoProvider;
+use openmls_traits::signatures::{Signer, SignerError};
 use openmls_traits::{crypto::OpenMlsCrypto, types::SignatureScheme, OpenMlsProvider};
 use std::sync::Arc;
 use zeroize::Zeroizing;
+
+/// Ed25519 identity used by both MLS and Gotthard roster signatures.
+pub struct SignatureKeyPair {
+    secret: Zeroizing<[u8; 32]>,
+    public: [u8; 32],
+    crypto: CryptoProvider,
+}
+
+impl SignatureKeyPair {
+    /// Import the existing 32-byte Ed25519 seed and public key encodings.
+    pub fn from_raw(seed: &[u8], public: &[u8]) -> Result<Self, CoreError> {
+        if seed.len() != 32 {
+            return Err(CoreError::Codec);
+        }
+        let mut secret = Zeroizing::new([0; 32]);
+        secret.copy_from_slice(seed);
+        Ok(Self {
+            secret,
+            public: public.try_into().map_err(|_| CoreError::Codec)?,
+            crypto: CryptoProvider::new()
+                .map_err(|_| CoreError::Mls("signing provider initialization failed"))?,
+        })
+    }
+
+    pub fn public(&self) -> &[u8] {
+        &self.public
+    }
+
+    pub fn to_public_vec(&self) -> Vec<u8> {
+        self.public.to_vec()
+    }
+}
+
+impl Signer for SignatureKeyPair {
+    fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
+        self.crypto
+            .sign(self.signature_scheme(), payload, self.secret.as_slice())
+            .map_err(|_| SignerError::SigningError)
+    }
+
+    fn signature_scheme(&self) -> SignatureScheme {
+        SignatureScheme::ED25519
+    }
+}
 
 pub struct Device {
     pub id: DeviceId,
@@ -21,16 +66,8 @@ impl Device {
             .crypto()
             .signature_key_gen(SignatureScheme::ED25519)
             .map_err(|_| CoreError::Mls("device key generation failed"))?;
-        let mut secret = Zeroizing::new(secret);
-        if secret.len() != 32 || public.len() != 32 {
-            return Err(CoreError::Codec);
-        }
-        // Move the private bytes directly into OpenMLS's zeroizing SecretVLBytes.
-        let signer = SignatureKeyPair::from_raw(
-            SignatureScheme::ED25519,
-            std::mem::take(&mut *secret),
-            public,
-        );
+        let secret = Zeroizing::new(secret);
+        let signer = SignatureKeyPair::from_raw(&secret, &public)?;
         Ok(Self {
             id,
             account,

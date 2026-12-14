@@ -27,6 +27,8 @@ use tls_codec::Serialize;
 const RULE: u16 = 0xF0A1;
 pub(crate) fn capabilities() -> Capabilities {
     Capabilities::builder()
+        .ciphersuites(vec![GOTTHARD_SUITE])
+        .credentials(vec![CredentialType::Basic])
         .extensions(vec![ExtensionType::Unknown(RULE)])
         .build()
 }
@@ -110,7 +112,7 @@ pub enum SpaceEvent {
 pub struct Space {
     freshness: Freshness,
     own_account: AccountId,
-    signer: std::sync::Arc<openmls_basic_credential::SignatureKeyPair>,
+    signer: std::sync::Arc<crate::device::SignatureKeyPair>,
     activity: GroupActivity,
     group: MlsGroup,
     id: SpaceId,

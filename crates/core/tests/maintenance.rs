@@ -338,7 +338,7 @@ fn snapshot_restores_vetoes_and_group_timers() {
 
 #[test]
 fn owner_veto_must_verify_before_it_cancels_locally() {
-    use openmls_basic_credential::SignatureKeyPair;
+    use gotthard_core::device::SignatureKeyPair;
     use openmls_traits::{crypto::OpenMlsCrypto, types::SignatureScheme};
     use zeroize::Zeroizing;
 
@@ -353,12 +353,8 @@ fn owner_veto_must_verify_before_it_cancels_locally() {
         a.p.crypto()
             .signature_key_gen(SignatureScheme::ED25519)
             .unwrap();
-    let mut secret = Zeroizing::new(secret);
-    let mismatched = SignatureKeyPair::from_raw(
-        SignatureScheme::ED25519,
-        std::mem::take(&mut *secret),
-        a.device.public_key().to_vec(),
-    );
+    let secret = Zeroizing::new(secret);
+    let mismatched = SignatureKeyPair::from_raw(&secret, a.device.public_key()).unwrap();
     let proposal_hash = proposal.hash(a.p.crypto()).unwrap();
     let view = a.account.roster();
     assert_eq!(

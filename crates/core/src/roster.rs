@@ -4,10 +4,10 @@ mod state;
 mod veto;
 use crate::clock::{ElapsedClock, Observation};
 pub use crate::clock::{TimeSample, REBOOT_CREDIT_CAP_SECS};
+use crate::device::SignatureKeyPair;
 use crate::events::{NoopSink, SecurityEvent, SecurityEventSink, VecSink};
 use crate::limits;
 use crate::{check_version, labels, AccountId, CoreError, DeviceId, PROTOCOL_VERSION};
-use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::{
     crypto::OpenMlsCrypto,
     signatures::Signer,

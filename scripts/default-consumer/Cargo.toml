@@ -9,4 +9,4 @@ publish = false
 
 [dependencies]
 gotthard-core = { path = "../../crates/core" }
-openmls_traits = "=0.6.0"
+openmls_traits = "=0.7.0-rc.2"

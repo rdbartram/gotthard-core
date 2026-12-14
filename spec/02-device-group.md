@@ -334,7 +334,7 @@ For `NEW_DEVICE_COOL_OFF_SECS` (24 h) after a device is added to the roster, the
   Under (A) or (B), anyone with the code reads the data at once; the 72 h delay then protects only roster acceptance (other members, shared spaces), not the person's own archive. **Recommendation:** (A), with that trade-off stated plainly. G0 decides, because it adds a component (HPKE, through the provider).
 - **Q2.2 Withholding.** The 72 h delay protects only if the person's devices see the pending roster. **Recommendation:** treat it as unguaranteed until akd; then devices check their own akd entry regularly, and a roster version they have not seen is an alert.
 - **Q2.3 Code to key.** The proposal above prints the provider-generated Ed25519 secret key itself. Checked in the pinned sources:
-  - `signature_key_gen` returns `(sk, pk)` with a 32-byte `sk` (openmls_libcrux_crypto 0.4.0, `crypto.rs`);
+  - `signature_key_gen` returns `(sk, pk)` with a 32-byte `sk` (openmls_libcrux_crypto 0.5.0-rc.2, `crypto.rs`);
   - `sign(alg, data, key)` takes that raw 32-byte `sk`;
   - `verify_signature` checks a signature against the roster's `pk`.
 

@@ -1044,10 +1044,10 @@ fn descriptor_checked_against_trusted_ref_before_key_lookup() {
 
     // Wrong version -> UnsupportedVersion even with empty chain.
     let mut bad_ver = desc;
-    bad_ver.header.version_tag = 2;
+    bad_ver.header.version_tag = 1;
     assert_eq!(
         open_chunk(&bad_ver, &trusted, 0, &recs[0], &empty_chain, p.crypto()).unwrap_err(),
-        CoreError::UnsupportedVersion(2)
+        CoreError::UnsupportedVersion(1)
     );
 
     // Wrong suite -> UnsupportedSuite even with empty chain.

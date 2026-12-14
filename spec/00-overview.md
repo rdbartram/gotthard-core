@@ -1,10 +1,10 @@
 # 00 Overview: threat model, suite, encoding and labels
 
-Status: **draft v0.1, awaiting G0 review.** Nothing in `spec/` is final until it passes G0.
+Status: **protocol v2, proposed for maintainer review.** G0 approved the v1 baseline on 2026-12-12.
 
 This file fixes the rules that every construction in `spec/01`-`06` shares.
 
-> **Any change to this file is a new protocol version.** That covers the threat model, the suite, the version rules, the wire encoding, the constants and the label table. A change bumps `PROTOCOL_VERSION`. (Proposal, not in the sources: every label prefix then moves from `gotthard/v1/` to the new version.) There is no in-place edit after G0. Before G0, edits are drafts and go through the review log in [README.md](README.md).
+> **Any change to this file is a new protocol version.** That covers the threat model, the suite, the version rules, the wire encoding, the constants and the label table. A change bumps `PROTOCOL_VERSION`. Protocol v2 retains the registered `gotthard/v1/` label bytes and changes the encoded version in versioned transcripts. There is no in-place edit after G0. Before G0, edits are drafts and go through the review log in [README.md](README.md).
 
 ## 1. Scope: six constructions
 
@@ -53,7 +53,7 @@ Other actors that the stubs consider:
 - **Metadata is visible.** The server sees sizes, timings, counts, opaque identifiers and who fetches what.
 - **Plain browsers.** In the web client's reduced-verification mode, the server can serve modified client code that reads everything the user sees, including a URL fragment. The constructions protect native clients, and the web client once its code can be verified. The models assume honest client code.
 - **Availability is not protected.** The server can always refuse service or delete ciphertext.
-- **Losing every device and the recovery code loses the data.** As drafted, even the recovery code or admin-assisted recovery alone restores the *account* but not the *data* when no device remains; see [02](02-device-group.md) Q2.1 and [03](03-admin-assisted-recovery.md) Q3.2. G0 decides.
+- **Recovery depends on the available archive.** With no surviving device, the printed recovery code opens a matching recovery seal and recovers the account history key. That key opens the archived space history keys. Business tenants with admin-assisted recovery enabled can use the corresponding tenant seal. Family and personal accounts have no tenant seal. The 72-hour roster delay governs admitting the new device. A holder of the code can open an available seal immediately, and the server can withhold seals or archives. See [device recovery](02-device-group.md) and [tenant recovery](03-admin-assisted-recovery.md).
 
 ## 3. Components
 
@@ -75,20 +75,20 @@ The construction briefs list four components: the exporter, HKDF-Expand, AEAD an
 
 ## 4. Suite and version rules
 
-- **One suite:** `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`, served by the OpenMLS **libcrux provider** (D-023). It is hybrid ML-KEM-768 plus X25519 for confidentiality, with Ed25519 signatures. The claim is **post-quantum confidentiality only**, never post-quantum authentication.
+- **One suite:** `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`, draft-08 code point `0x0010`, served by the OpenMLS **libcrux provider** (D-023). The former draft code point was `0x004F`. Existing MLS groups at that code point require recreation for this developer-phase switch. It is hybrid ML-KEM-768 plus X25519 for confidentiality, with Ed25519 signatures. The claim is **post-quantum confidentiality only**, never post-quantum authentication.
 - **Suite parameters used in the stubs:**
   - `Nh = 32` (SHA-256 output, and the exporter length for history keys);
   - `Nk = 16`, `Nn = 12` (AES-128-GCM key and nonce);
   - signatures: Ed25519.
 - **No negotiation, no fallback.** Any other suite is rejected. Agility comes only from a new protocol version plus a migration (MLS ReInit), never from runtime negotiation.
-- **`PROTOCOL_VERSION: u16 = 1`.** It is bound into every signature, every AEAD associated data and every wrap. Any other value is rejected. A client never accepts a version lower than the one it already uses; the server cannot lower it.
+- **`PROTOCOL_VERSION: u16 = 2`.** It is bound into every signature, every AEAD associated data and every wrap. Any other value is rejected. A client never accepts a version lower than the one it already uses; the server cannot lower it.
 - **Opaque identifiers (D-021).** Group IDs, and so `space_id`, are 32 random bytes. Handshake messages go out as `PrivateMessage`; only external commits are public. Space ratchet trees and space GroupInfo never reach the server in plaintext.
 
 ### Constants
 
 | Constant | Value | Meaning |
 |---|---|---|
-| `PROTOCOL_VERSION` | `1` (`u16`) | Bound into every signature, AAD and wrap |
+| `PROTOCOL_VERSION` | `2` (`u16`) | Bound into every signature, AAD and wrap |
 | `RECOVERY_DELAY_SECS` | `259_200` (72 h) | A recovery-signed roster update becomes effective this long after **this device first saw** it (constructions 2 and 3) |
 | `FRESHNESS_WARN_SECS` | `604_800` (7 days) | Elapsed credit without authenticated inbound progress before a [freshness warning](01-history-keys.md#freshness) |
 | `NEW_DEVICE_COOL_OFF_SECS` | `86_400` (24 h) | For this long after a device is added, the person's other devices are notified and bulk export *from* the new device needs a passkey step-up (design §5.3; a client and service limit, not a cryptographic guarantee) |
@@ -108,7 +108,7 @@ Limits are inclusive. Reject excess input with `LimitExceeded` before allocating
 | `MAX_RECOVERY_SIGNERS` | 8 | Encoded signer entries. The stricter signer roles and thresholds in spec/02 still apply. |
 | `MAX_SPACE_ACCOUNTS` | 1,024 | Distinct accounts in a space roster or rule set. |
 | `MAX_GROUP_LEAVES` | 4,096 | MLS leaves in a Welcome, commit or external join, including the joining leaf. |
-| `MAX_HISTORY_WALK` | 4,096 | Edges per history open or roster replay or verification call. A genesis plus 4,096 successors fits one batch. Each roster message is bounded separately. Authenticated lifetime roster history stays append-only without a lifetime cap. |
+| `MAX_HISTORY_WALK` | 4,096 | Edges per history open or roster replay or verification call. A genesis plus 4,096 successors fits one batch. Each roster message is bounded separately. An authenticated snapshot can persist at most 4,096 roster successors after genesis. |
 | `MAX_WRAP_CANDIDATES_PER_EDGE` | 16 | Wrap candidates fetched for one epoch transition. |
 | `MAX_WRAP_SLICE_PER_CALL` | 65,536 | Wraps passed to one `unwrap_chain` call (`MAX_HISTORY_WALK × MAX_WRAP_CANDIDATES_PER_EDGE`). Larger wrap sets page via `HistoryWalker`. |
 | `CHUNK_BYTES` | 65,536 | Fixed chunk size (D-024, A10). |
@@ -198,7 +198,8 @@ A signature label for wraps, if one is needed, is still open and is decided in T
 | `ExpiryCancelled { account, device }` | A device-signed `PendingVeto` or ordinary update drops the active pending expiry under this parent. |
 | `RecoveryCancelled { account }` | A device-signed `PendingVeto` or ordinary update drops the active pending recovery proposal. |
 | `DeviceChangeCancelled { account }` | A device-signed `PendingVeto` or ordinary update drops the active pending sensitive device change (Q2.4). |
-| `ForkDetected { account, version }` | An **authenticated** conflicting roster is rejected as a fork: a competing version `n` signed by a signer that version `n-1` authorises, or a version `n+1` signed by a signer that version `n` authorises but that does not chain to it. |
+| `ForkDetected { account, version }` | An **authenticated** conflicting roster is rejected as a fork: a competing version `n` signed by a signer that version `n-1` authorises, or a version `n+1` signed by a signer that version `n` authorises but that does not chain to it. A verified veto matching an already-installed successor also reports a fork and preserves the installed chain. |
+| `AccountEvent::AppliedDespiteVeto(version)` | The first merged account commit while the version remains current reports that this receiver installed a vetoed proposal classified locally as ordinary. |
 | `DeviceAdded { account, device }` | A device enters the effective roster, including when a pending roster matures. |
 | `DeviceKeyChanged { account, device }` | A known device ID enters the effective roster with a different signature key. It is treated as a new device, with a fresh cool-off. |
 | `RecoveryCompleted { account }` | A pending recovery-signed roster becomes effective. |

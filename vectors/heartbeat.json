@@ -1,11 +1,23 @@
 {
   "deterministic": true,
   "cases": {
+    "bad_tag": {
+      "expect": "ignored",
+      "wire": "464842310000000000000001000000006553f11f"
+    },
     "current_epoch": {
       "epoch": "0000000000000001",
       "expect": "ok",
       "sent_at": "000000006553f11e",
       "wire": "474842310000000000000001000000006553f11e"
+    },
+    "long": {
+      "expect": "ignored",
+      "wire": "474842310000000000000001000000006553f11f00"
+    },
+    "short": {
+      "expect": "ignored",
+      "wire": "474842310000000000000001000000006553f1"
     },
     "wrong_epoch": {
       "expect": "ignored",

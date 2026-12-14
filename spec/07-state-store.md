@@ -33,7 +33,7 @@ All five sections are mandatory and must appear in this order. Reject a snapshot
 | 4 | Freshness for the account group and every space in the MLS export, as specified below. |
 | 5 | Pending vetoes and local observations for the current parent, followed by group maintenance timers (`PENDING_VETO_STATE`). |
 
-OpenMLS 0.9.2 with the libcrux provider uses `openmls_memory_storage` 0.6.0. Its binary serialize and deserialize helpers require the test-utils feature. Its optional persistence module uses a separate file representation. Neither supplies a stable production snapshot contract for this build. The caller owns the versioning, consistent export and import of section 1. The core returns the bytes only on successful open.
+OpenMLS 0.10.0-rc.2 with the libcrux provider uses `openmls_memory_storage` 0.7.0-rc.2. Its binary serialize and deserialize helpers require the test-utils feature. Its optional persistence module uses a separate file representation. Neither supplies a stable production snapshot contract for this build. The caller owns the versioning, consistent export and import of section 1. The core returns the bytes only on successful open.
 
 ### Restoring the account
 
@@ -59,7 +59,7 @@ Section 4 starts with a uint32 group count including the account. The first reco
 
 1. The 32-byte MLS group ID and uint64 epoch.
 2. The group’s elapsed clock in the section 2 clock format, starting at elapsed seconds. The clock is mandatory.
-3. The last qualifying inbound progress observation, or the initial observation at creation or join. Encode uint64 wall seconds, uint64 accumulated elapsed credit, uint64 raw monotonic seconds and the 16-byte boot ID for that sample.
+3. The last qualifying inbound progress observation, or the initial observation at creation or join. Encode uint64 wall seconds, uint64 accumulated elapsed credit, uint64 raw monotonic seconds and the 16-byte boot ID for that sample. The raw monotonic reading and boot ID in this progress observation are reserved for a future clock-rollback check.
 4. A uint8 warning latch for that observation. Zero means the warning has yet to fire. One means it already fired during this silence period. Qualifying inbound progress replaces the observation and clears the latch.
 5. A uint16 sender count, then pairs of uint32 MLS leaf index and uint64 last accepted heartbeat `sent_at`, in strictly ascending leaf-index order. Allow at most 32 senders for the account and 4,096 for a space.
 
