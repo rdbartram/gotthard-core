@@ -1,5 +1,6 @@
 use gotthard_core::{
     account::PairingOffer,
+    authorship::{sign_object, AuthorRef, AuthorSig, SignedKind},
     device::Device,
     history::{wrap, ArchiveEntry, HistoryKey, WrappedHistoryKey},
     item::{seal_item, ContentType, SealedItem},
@@ -215,6 +216,28 @@ fn generate_fuzz_seeds() {
     let sections_dir = base.join("snapshot_sections");
     std::fs::create_dir_all(&sections_dir).unwrap();
     std::fs::write(sections_dir.join("valid_snapshot.bin"), &sections_bytes).unwrap();
+
+    // author_sig
+    let author_sig = sign_object(
+        SignedKind::Item,
+        b"gotthard-author-seed-aad",
+        [0x77u8; 32],
+        alice.device.signer(),
+        AuthorRef {
+            account: alice.device.account,
+            device: alice.device.id,
+            roster_version: 0,
+        },
+        alice.p.crypto(),
+    )
+    .unwrap();
+    let author_sig_dir = base.join("author_sig");
+    std::fs::create_dir_all(&author_sig_dir).unwrap();
+    std::fs::write(
+        author_sig_dir.join("valid_author_sig.bin"),
+        author_sig.tls_serialize_detached().unwrap(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -320,4 +343,13 @@ fn committed_fuzz_seeds_are_valid() {
             .collect::<Vec<_>>(),
         [[0x11; 32], [0x22; 32]]
     );
+
+    // author_sig
+    let author_sig_wire = std::fs::read(base.join("author_sig/valid_author_sig.bin")).unwrap();
+    let decoded_author_sig: AuthorSig = gotthard_core::decode_exact(&author_sig_wire).unwrap();
+    assert_eq!(
+        decoded_author_sig.tls_serialize_detached().unwrap(),
+        author_sig_wire
+    );
+    assert_eq!(decoded_author_sig.sig.len(), 64);
 }

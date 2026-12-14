@@ -58,6 +58,12 @@ pub enum CoreError {
     HistoryWrapInvalid,
     #[error("item open failed")]
     ItemOpenFailed,
+    #[error("author signature invalid")]
+    AuthorSignatureInvalid,
+    #[error("author unknown")]
+    AuthorUnknown,
+    #[error("author object not covered by removal seal")]
+    AuthorNotCovered,
     #[error("recovery code format invalid")]
     RecoveryCodeFormat,
     #[error("recovery code checksum invalid")]
