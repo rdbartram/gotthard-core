@@ -36,7 +36,7 @@ jobs:
       - name: Format (fuzz crate)
         run: cargo fmt --check --manifest-path fuzz/Cargo.toml
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
   test:
     name: Test
@@ -50,11 +50,13 @@ jobs:
       - name: Install pinned toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - name: KAT generator compile check
-        run: cargo check -p gotthard-core --features kat-gen --tests
+        run: cargo check --locked -p gotthard-core --features kat-gen --tests
+      - name: Default-feature consumer compile check
+        run: bash scripts/check-default-consumer.sh
       - name: Workspace tests (PROPTEST_CASES=1024)
         env:
           PROPTEST_CASES: "1024"
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
       - name: Release history tests (once Task 10 adds crates/core/tests/history.rs)
         env:
           PROPTEST_CASES: "1024"
@@ -62,7 +64,7 @@ jobs:
           # Guard only while crates/core/tests/history.rs does not exist yet so real
           # failures are never masked once Task 10 lands.
           if [ -f crates/core/tests/history.rs ]; then
-            cargo test --release -p gotthard-core --test history
+            cargo test --locked --release -p gotthard-core --test history
           else
             echo "crates/core/tests/history.rs not present yet (added in Task 10); skipping --release history check"
           fi
@@ -70,7 +72,7 @@ jobs:
         env:
           RUSTFLAGS: "--cfg fuzzing"
         run: |
-          cargo check --target-dir "${CARGO_TARGET_DIR:-target}/fuzz-cfg" -p gotthard-core --all-targets
+          cargo check --locked --target-dir "${CARGO_TARGET_DIR:-target}/fuzz-cfg" -p gotthard-core --all-targets
           cargo check --manifest-path fuzz/Cargo.toml --locked --target-dir "${CARGO_TARGET_DIR:-target}/fuzz-cfg-bins" --bins
 
   deny:
@@ -82,11 +84,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Licences, bans, sources
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        with:
-          command: check
-          rust-version: 1.100.1
+      - uses: ./.github/actions/dependency-policy
 
   cooldown:
     name: Dependency cooldown
@@ -123,20 +121,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Set up OCaml and opam (pinned compiler and opam-repository)
-        uses: ocaml/setup-ocaml@ff66428f72b64472e749b22e0ad4dded4b2ddca6 # v3.9.1
-        with:
-          ocaml-compiler: "5.2.1"
-          # Pinned opam-repository commit: f59e6b0321c1dea99c2d02577ded961728a602d4 (2026-12-04).
-          # Bumping this commit is a deliberate act, in the same spirit as the crates.io cooldown.
-          opam-repositories: |
-            default: https://github.com/ocaml/opam-repository.git#f59e6b0321c1dea99c2d02577ded961728a602d4
-      - name: Install pinned ProVerif 2.05
-        run: opam install --yes proverif.2.05
-      - name: ProVerif version
-        run: opam exec -- proverif --help | head -1
-      - name: Check the models
-        run: opam exec -- bash scripts/check-proverif.sh
+      - uses: ./.github/actions/proverif
 
   fuzz-smoke:
     name: Fuzz smoke
@@ -154,29 +139,18 @@ jobs:
       - name: Install pinned Rust nightly toolchain
         run: rustup toolchain install "$FUZZ_NIGHTLY" --profile minimal
       - name: Install pinned cargo-fuzz (0.13.2)
-        run: cargo install cargo-fuzz --version 0.13.2 --locked
+        run: |
+          version=0.13.2
+          archive="$RUNNER_TEMP/cargo-fuzz.crate"
+          curl -q -fsSL --proto '=https' --retry 3 \
+            "https://static.crates.io/crates/cargo-fuzz/cargo-fuzz-$version.crate" -o "$archive"
+          echo "5acfd01930e49823e58c30dd8012d3338a620377d7c7d4cc140ca4b2169400e2  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          cargo install --locked --path "$RUNNER_TEMP/cargo-fuzz-$version"
+          test "$(cargo fuzz --version)" = "cargo-fuzz $version"
       - name: Compile cfg(fuzzing) code
         env:
           RUSTFLAGS: "--cfg fuzzing"
-        run: cargo +"$FUZZ_NIGHTLY" check --target-dir "${CARGO_TARGET_DIR:-target}/fuzz-cfg" -p gotthard-core --all-targets
-      - name: Build all fuzz targets
-        run: cargo +"$FUZZ_NIGHTLY" fuzz build
-      - name: Run each fuzz target for 60 s
-        run: |
-          targets="$(cargo +"$FUZZ_NIGHTLY" fuzz list)"
-          if [ -z "$targets" ]; then
-            echo "FAIL: no fuzz targets found" >&2
-            exit 1
-          fi
-          while IFS= read -r target; do
-            [ -z "$target" ] && continue
-            echo "== fuzz-smoke: $target (60s)"
-            if [ -d "fuzz/seeds/$target" ]; then
-              mkdir -p "fuzz/corpus/$target"
-              cargo +"$FUZZ_NIGHTLY" fuzz run "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" -- -max_total_time=60
-            else
-              cargo +"$FUZZ_NIGHTLY" fuzz run "$target" -- -max_total_time=60
-            fi
-          done <<< "$targets"
-      - name: Verify fuzz/Cargo.lock did not drift
-        run: git diff --exit-code fuzz/Cargo.lock
+        run: cargo +"$FUZZ_NIGHTLY" check --locked --target-dir "${CARGO_TARGET_DIR:-target}/fuzz-cfg" -p gotthard-core --all-targets
+      - name: Build fuzz targets and run each for 60 s
+        run: bash scripts/fuzz-smoke.sh
