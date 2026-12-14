@@ -33,7 +33,9 @@
      observer abstracts both local clocks reaching maturity. A public envelope
      with an ideal authenticator stands for an MLS-authenticated Remove and its
      resolved target leaf. MLS decryption, ratchets and clock arithmetic are
-     outside this model. The observer can retry the same envelope after rejection. *)
+     outside this model. MLS receive state records the epoch and the last consumed
+     ciphertext for this bounded schedule. Rejection preserves both fields; the
+     retry authenticates against the state returned by the earlier attempt. *)
 
 free c: channel.
 
@@ -63,6 +65,9 @@ event DeviceAccepted(bitstring, pkey).
 const remove_context: bitstring.
 const drop_context: bitstring.
 const before_roster: bitstring.
+type mlsstate.
+fun rx(nat, bitstring): mlsstate [data]. (* epoch, last consumed ciphertext *)
+event RejectedState(bitstring, bitstring, mlsstate, mlsstate).
 event SignedDrop(bitstring, bitstring, pkey).
 event LocallyDropped(bitstring, bitstring, bitstring, pkey).
 event RemoveMerged(bitstring, bitstring, bitstring, pkey, bitstring).
@@ -77,6 +82,8 @@ query obs: bitstring, a: bitstring, id: bitstring, k: pkey, ct: bitstring;
   event(RemoveMerged(obs, a, id, k, ct)) ==> event(LocallyDropped(obs, a, id, k)).
 query obs: bitstring, a: bitstring, id: bitstring, k: pkey;
   event(LocallyDropped(obs, a, id, k)) ==> event(SignedDrop(a, id, k)).
+query obs: bitstring, ct: bitstring, prior: mlsstate, after: mlsstate;
+  event(RejectedState(obs, ct, prior, after)) ==> prior = after.
 query obs: bitstring, ct: bitstring; event(RetryMerged(obs, ct)) ==> event(StillEffective(obs, ct)).
 query obs: bitstring, ct: bitstring; event(RetryMerged(obs, ct)). (* sanity *)
 query obs: bitstring; event(NoChangeRejected(obs)). (* sanity *)
@@ -147,51 +154,56 @@ let Acceptor(a: bitstring, pkD1: pkey, pkR: pkey, h0: bitstring) =
 (* The two possible MLS targets start in genesis. The signed drop names only
    one of them. Bind both inputs to the account and its starting roster. *)
 letfun remove_envelope(a: bitstring, h0: bitstring, sk: skey, leaf: bitstring) =
-  let body = (remove_context, a, h0, leaf) in (body, sign(sk, body)).
+  let body = (remove_context, a, h0, 0, leaf) in (body, sign(sk, body)).
 
-letfun remove_leaf(ct: bitstring, a: bitstring, h0: bitstring, signer: pkey) =
+letfun remove_leaf(ct: bitstring, a: bitstring, h0: bitstring, signer: pkey, state: mlsstate) =
+  let rx(epoch: nat, consumed: bitstring) = state in
   let (body: bitstring, sig: bitstring) = ct in
-  let (=remove_context, =a, =h0, leaf: bitstring) = body in
-  if verify(sig, signer, body) then leaf.
+  let (=remove_context, =a, =h0, =epoch, leaf: bitstring) = body in
+  if ct <> consumed && verify(sig, signer, body) then leaf.
 
 letfun absent(leaf: bitstring, keeper: bitstring, target: bitstring, matured: bool) =
   leaf <> keeper && (leaf <> target || matured).
 
-let ApplyRemove(obs: bitstring, a: bitstring, leaf: bitstring, ct: bitstring,
-                keeper: bitstring, target: bitstring, matured: bool, previous: bitstring) =
+(* Validation stages consumption of this ciphertext. Publish the trial state
+   only on a successful merge. Both admission and retry use the returned state. *)
+letfun apply_remove(obs: bitstring, a: bitstring, leaf: bitstring, ct: bitstring,
+                    keeper: bitstring, target: bitstring, matured: bool,
+                    previous: bitstring, state: mlsstate) =
   let (id: bitstring, k: pkey) = leaf in
-  if absent(leaf, keeper, target, matured) then (
+  let rx(epoch: nat, consumed: bitstring) = state in
+  let trial = rx(epoch + 1, ct) in
+  let allowed = absent(leaf, keeper, target, matured) in
+  let result = (if allowed then trial else state) in
+  if allowed then (
     event RemoveMerged(obs, a, id, k, ct);
-    if ct = previous then event RetryMerged(obs, ct)
+    if ct = previous then (event RetryMerged(obs, ct); result) else result
   ) else (
     event StillEffective(obs, ct);
-    if matured then event RetainedRejected(obs) else event NoChangeRejected(obs)
+    event RejectedState(obs, ct, state, result);
+    if matured then (event RetainedRejected(obs); result)
+    else (event NoChangeRejected(obs); result)
   ).
 
 let RemoveObserver(a: bitstring, h0: bitstring, signer: pkey, keeper: bitstring, target: bitstring) =
   new obs: bitstring;
+  let initial = rx(0, before_roster) in
   in(c, step: bitstring) [precise];
   in(c, ct: bitstring) [precise];
-  let leaf = remove_leaf(ct, a, h0, signer) in
+  let leaf = remove_leaf(ct, a, h0, signer, initial) in
   if step = before_roster then (
-    ApplyRemove(obs, a, leaf, ct, keeper, target, false, before_roster)
+    let result = apply_remove(obs, a, leaf, ct, keeper, target, false, before_roster, initial) in 0
   ) else (
     let (body: bitstring, sig: bitstring) = step in
     let (=drop_context, =a, =h0, =target) = body in
     if verify(sig, signer, body) then
-    (* The signed drop is pending. An early successful merge consumes this
-       branch; a rejection preserves the ciphertext and MLS epoch for retry. *)
-    if absent(leaf, keeper, target, false) then
-      ApplyRemove(obs, a, leaf, ct, keeper, target, false, before_roster)
-    else (
-      event StillEffective(obs, ct);
-      in(c, =tick);
-      let (id: bitstring, k: pkey) = target in
-      event LocallyDropped(obs, a, id, k);
-      in(c, again: bitstring) [precise];
-      let leaf2 = remove_leaf(again, a, h0, signer) in
-      ApplyRemove(obs, a, leaf2, again, keeper, target, true, ct)
-    )
+    let state = apply_remove(obs, a, leaf, ct, keeper, target, false, before_roster, initial) in
+    in(c, =tick);
+    let (id: bitstring, k: pkey) = target in
+    event LocallyDropped(obs, a, id, k);
+    in(c, again: bitstring) [precise];
+    let leaf2 = remove_leaf(again, a, h0, signer, state) in
+    let result = apply_remove(obs, a, leaf2, again, keeper, target, true, ct, state) in 0
   ).
 
 let RemoveAccount =
