@@ -60,8 +60,8 @@ pub enum AccountEvent {
     /// [`crate::roster::RosterView::pending_vetoes`] until delivered, even with security events
     /// disabled. A peer that misses it can install the delayed proposal and fork the roster.
     BroadcastPendingVeto(Box<crate::roster::PendingVetoMessage>),
-    /// The matching roster version was installed via [`RosterChange::AppliedDespiteVeto`]
-    /// before this MLS commit was merged. Ordinary revocations are never blocked, but the
+    /// The indicated roster version was installed via [`RosterChange::AppliedDespiteVeto`]
+    /// before this MLS commit was merged. The version identifies the roster conflict. Ordinary revocations are never blocked, but the
     /// caller MUST surface this conflict for investigation even when security events are disabled.
     AppliedDespiteVeto(u64),
     DeviceAdded(DeviceId),
@@ -896,10 +896,11 @@ impl Account {
     /// Apply the signed roster update first. Only merge a private commit if
     /// its resulting leaf identities and keys match that effective roster.
     ///
-    /// When the preceding [`RosterView::apply`] installed the current roster version
-    /// with [`RosterChange::AppliedDespiteVeto`], merging the matching MLS commit emits
-    /// [`AccountEvent::AppliedDespiteVeto`] directly in the returned event list (even
-    /// with notifications disabled).
+    /// Surface [`RosterChange::AppliedDespiteVeto`] when [`RosterView::apply`] returns it.
+    /// As a second notification, the first commit merged while that version is current
+    /// returns [`AccountEvent::AppliedDespiteVeto`], even with notifications disabled.
+    /// The notification identifies the roster version. An unrelated commit may deliver it,
+    /// and restoring a snapshot clears it.
     pub fn process(
         &mut self,
         p: &impl OpenMlsProvider,

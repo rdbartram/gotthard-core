@@ -1,5 +1,6 @@
 //! Delivery attacks against real signed rosters, MLS Welcomes and private commits.
 use gotthard_core::{
+    chunked::ItemFormat,
     decode_exact,
     device::Device,
     history::{unwrap_chain, WrappedHistoryKey},
@@ -719,7 +720,16 @@ fn c_item_with_old_version_is_refused() {
         Err(CoreError::ItemOpenFailed)
     );
     assert_eq!(
-        open_item_version(&forged, id, item, 2, b.spaces[&id].history(), b.p.crypto()).unwrap_err(),
+        open_item_version(
+            &forged,
+            id,
+            item,
+            2,
+            ItemFormat::SingleShot,
+            b.spaces[&id].history(),
+            b.p.crypto()
+        )
+        .unwrap_err(),
         CoreError::ItemOpenFailed
     );
     assert!(state(&mut b) == before);

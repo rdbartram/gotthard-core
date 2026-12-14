@@ -51,6 +51,20 @@ impl Setup {
         Self { p, a, b, c, r, g }
     }
 
+    fn with_tenant_recovery() -> Self {
+        let mut f = Self::new();
+        let mut genesis = f.g.roster.clone();
+        let tenant = Device::generate(&f.p, f.a.account).unwrap();
+        genesis.recovery_signers.push(RecoverySigner {
+            kind: RecoverySignerKind::TenantRecovery,
+            signature_key: tenant.public_key().to_vec(),
+            threshold: 1,
+        });
+        genesis.tenant_seal_key = Some(vec![2; 1216]);
+        f.g = device(genesis, &f.a);
+        f
+    }
+
     fn view(&self) -> RosterView {
         RosterView::genesis(self.g.clone(), self.p.crypto()).unwrap()
     }
@@ -82,6 +96,45 @@ impl Setup {
 }
 fn device(n: DeviceRoster, d: &Device) -> SignedRoster {
     n.sign(d.signer(), SignerKind::Device).unwrap()
+}
+
+#[test]
+fn reordering_recovery_signers_is_an_ordinary_device_update() {
+    let f = Setup::with_tenant_recovery();
+    let mut next = f.next();
+    next.recovery_signers.reverse();
+    assert_eq!(
+        f.view().apply(device(next, &f.a), sample(T), f.p.crypto()),
+        Ok(RosterChange::Applied)
+    );
+}
+
+#[test]
+fn ordinary_updates_with_reordered_recovery_signers_reject_vetoes() {
+    let f = Setup::with_tenant_recovery();
+    let crypto = f.p.crypto();
+    for mut next in [f.next(), f.add()] {
+        next.recovery_signers.reverse();
+        let proposal = device(next, &f.a);
+        let message = PendingVetoMessage {
+            veto: PendingVeto::sign(proposal.hash(crypto).unwrap(), &f.b).unwrap(),
+            proposal,
+        };
+        let mut view = f.view();
+        assert_eq!(
+            view.apply_pending_veto(
+                &message,
+                sample(T),
+                crypto,
+                &mut gotthard_core::VecSink::default()
+            ),
+            Err(CoreError::PendingVetoInvalid)
+        );
+        assert_eq!(
+            view.apply(message.proposal, sample(T), crypto),
+            Ok(RosterChange::Applied)
+        );
+    }
 }
 
 #[test]

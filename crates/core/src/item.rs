@@ -263,31 +263,27 @@ pub fn open_item(
     unpad(padded)
 }
 
-/// Open a sealed item expecting a specific authenticated `item_version`.
+/// Open a single-shot item with an authenticated revision and publication format.
 ///
-/// `expected_item_version` must come from an authenticated reference—such as the `spec/04`
-/// manifest or an MLS announcement—never from an untrusted server listing. This function checks
-/// exact equality against `expected_item_version` only; it does not track "no lower than last
-/// seen" state across reads.
+/// Supply the expected IDs, revision and format independently of the served object, for
+/// example from a signed manifest or MLS announcement. After the protocol version and
+/// suite checks, a chunked reference or mismatched revision returns [`CoreError::ItemOpenFailed`]
+/// before key lookup. The revision check is exact and keeps no state across reads.
 ///
-/// Callers that have a publisher-signed [`TrustedItemRef`] should prefer [`open_item_with_ref`],
-/// which also enforces [`ItemFormat::SingleShot`] exclusivity against chunked objects.
-///
-/// Checks the protocol version, suite, requested IDs and `item_version` before key lookup.
-/// Any ID, revision, key lookup, AEAD authentication, or padding failure returns
-/// [`CoreError::ItemOpenFailed`] without revealing which check failed.
+/// Use [`open_item_with_ref`] when the caller also has an authenticated epoch and content type.
 pub fn open_item_version(
     s: &SealedItem,
     expected_space: SpaceId,
     expected_item: ItemId,
     expected_item_version: u32,
+    expected_format: ItemFormat,
     chain: &HistoryChain,
     crypto: &impl OpenMlsCrypto,
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
     check_version(s.header.version_tag)?;
     let suite = Ciphersuite::try_from(s.header.suite).map_err(|_| CoreError::UnsupportedSuite)?;
     check_suite(suite)?;
-    if s.header.item_version != expected_item_version {
+    if expected_format != ItemFormat::SingleShot || s.header.item_version != expected_item_version {
         return Err(CoreError::ItemOpenFailed);
     }
     open_item(s, expected_space, expected_item, chain, crypto)

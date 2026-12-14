@@ -94,8 +94,8 @@ Abstraction: as in `device_group.pv`, with a tenant recovery signer whose key li
 
 Queries it must prove:
 
-- The same injective correspondence as `device_group.pv`, with the tenant recovery signer: `event(DeviceAccepted(a,d)) ==> event(SignedByDevice(a,d')) || (event(SignedByRecovery(a,d)) && event(DelayElapsed(a,d)))`.
-- `event(DeviceAccepted(a,d)) ==> event(LoggedToTenant(a,d)) && event(NotifiedUser(a,d))`, with the meanings given in Q3.4.
+- The G0 non-injective correspondence from `device_group.pv`, with the tenant recovery signer: `event(DeviceAccepted(a,d)) ==> event(SignedByDevice(a,d)) || (event(SignedByRecovery(a,d)) && event(DelayElapsed(a,d)))`.
+- `event(DeviceAcceptedViaTenant(a,d)) ==> event(LoggedToTenant(a,d)) && event(NotifiedUser(a,d))`, with the meanings given in Q3.4.
 - Sanity (must report `is false`): admin-assisted recovery is reachable.
 
 Not modelled in S0: a malicious admin (out of scope by design), real time, and the pairing step as a separate secrecy query (it follows from the ideal AEAD and a high-entropy `p`).

@@ -20,16 +20,17 @@ Every harness checks three properties under `-rss_limit_mb=2048 -malloc_limit_mb
 - `sealed_item`: `decode_exact::<SealedItem>`, canonical re-encoding, and `open_item` returning `Err` for arbitrary bytes under a fixed test `HistoryChain`.
 - `wrapped_history_key`: `decode_exact::<WrappedHistoryKey>`, canonical re-encoding, and `unwrap_chain` returning `Err` for arbitrary bytes under a fixed newest `HistoryKey`.
 - `archive_entry`: `decode_exact::<ArchiveEntry>` and canonical re-encoding.
-- `welcome`: `Space::join` (exercising `wire::stage_welcome` framing, recipient-count bounds, and MLS Welcome decoding) returning `Err` with an empty `RosterDirectory`.
+- `welcome`: `Space::join` (exercising `wire::stage_welcome` framing, recipient-count bounds, and MLS Welcome decoding) returning `Err` with an empty `RosterDirectory`. The provider has no matching recipient key package. Post-decryption tree-size, leaf-count and membership-budget checks are outside this target’s coverage.
 - `sealed_state`: `SealedState::from_bytes` canonical re-encoding (via `#[cfg(fuzzing)]` `SealedState::to_bytes`) and `StateStore::open` over `InMemoryKeyStore` returning `Err` without advancing the counter.
 - `snapshot_sections`: `store::fuzz_snapshot_sections_roundtrip` (`#[cfg(fuzzing)]`), exercising `store::restore`, `RosterView::decode_state`, and the freshness and expiry decoders for canonical round-trip equality across all five sections.
 
-## Deferred targets (pending open PRs)
+## Deferred targets
 
-- `space_rule` (`SpaceRule::read` in `crates/core/src/space.rs`, owned by open PRs #21, #23, #24)
-- `wire` direct ratchet-tree / leaf-count `#[cfg(fuzzing)]` shim (`crates/core/src/wire.rs`, owned by open PR #24)
-- `recovery` / `open_archive` targets (waiting on PR #24, Task 12)
-- `heartbeat` target (waiting on PR #21, A3)
+- Space rule decoding (`SpaceRule::read`).
+- Welcome processing with a matching recipient key package to exercise decrypted tree and membership limits.
+- Recovery and archive opening.
+- MLS message ingress through `Space::process` and `Account::process`, including commits, proposals and application messages carrying heartbeats.
+- Pairing approval input and `Account::join`.
 
 ## Seed corpus
 
