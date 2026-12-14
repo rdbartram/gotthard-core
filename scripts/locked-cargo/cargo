@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# cargo-fuzz resolves "cargo" on PATH for both build and run.
+exec rustup run "${RUSTUP_TOOLCHAIN:?}" cargo --locked "$@"

@@ -1,0 +1,19 @@
+name: Check dependency policy
+description: Audit both the workspace and the standalone fuzz dependency graph.
+runs:
+  using: composite
+  steps:
+    - name: Licences, bans, sources
+      uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+      with:
+        arguments: --all-features --locked
+        command: check
+        rust-version: 1.100.1
+    - name: Fuzz advisories, bans and sources
+      uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+      with:
+        manifest-path: fuzz/Cargo.toml
+        command-arguments: advisories bans sources
+        arguments: --config deny.toml --all-features --locked
+        command: check
+        rust-version: 1.100.1
