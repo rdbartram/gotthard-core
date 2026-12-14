@@ -23,7 +23,7 @@ Section = uint16 section_id || body<V>
 
 Use protocol version 1 and the numeric ID of GOTTHARD_SUITE. Generate a fresh 16-byte DEK and a fresh 12-byte nonce for every seal using the provider RNG. Wrap the DEK through the platform. Encrypt the TLS snapshot with the provider's AES-128-GCM. The AAD is exactly the 28 encoded header bytes. The ciphertext includes the authentication tag. The state label scopes the wrapping operation. It adds no bytes to the AAD.
 
-All five sections are mandatory and must appear in this order. Reject a snapshot with a missing section.
+All seven sections are mandatory and must appear in this order (sections 6 and 7: **Draft for Ryan (GOT-42).**). Reject a snapshot with a missing section.
 
 | ID | Contents |
 |---|---|
@@ -32,6 +32,8 @@ All five sections are mandatory and must appear in this order. Reject a snapshot
 | 3 | TLS vector of distinct 32-byte outstanding request IDs in strictly ascending lexicographic order, at most `MAX_DEVICES_PER_ACCOUNT` (32). |
 | 4 | Freshness for the account group and every space in the MLS export, as specified below. |
 | 5 | Pending vetoes and local observations for the current parent, followed by group maintenance timers (`PENDING_VETO_STATE`). |
+| 6 | Authored-object index (`AUTHORED_INDEX`), below. |
+| 7 | Escrow state (`ESCROW`), below. |
 
 OpenMLS 0.9.2 with the libcrux provider uses `openmls_memory_storage` 0.6.0. Its binary serialize and deserialize helpers require the test-utils feature. Its optional persistence module uses a separate file representation. Neither supplies a stable production snapshot contract for this build. The caller owns the versioning, consistent export and import of section 1. The core returns the bytes only on successful open.
 
@@ -74,6 +76,22 @@ Section 5 (`PENDING_VETO_STATE`) starts with a uint16 veto count and that many c
 A uint16 group count follows. Each record holds the group ID, uint64 epoch, 32-byte MLS epoch authenticator and clock presence byte. When a clock is present, encode the roster clock format and the last local leaf update observation. Finally encode a uint16 peer count (at most 4,096), then a uint32 leaf index per peer and its observation when a clock is present. For a group snapshot, require the same group IDs in the same order as section 4. Require strictly increasing peer indices. On account or space restore, verify local membership, epoch, authenticator and exact peer index set against imported MLS storage. A group with no clock starts all observations at the first local sample.
 
 Use `Account::snapshot_with_spaces` and `from_restored_with_spaces` for a device with active spaces. Capture the complete active inventory alongside its MLS export. A roster-only snapshot (`DeviceSnapshot::new`) has a zero group count and is rejected by `Account::from_restored` and `Account::from_restored_with_spaces`. A restored view can authenticate incoming vetoes directly. Binding the restored account device enables signing new vetoes.
+
+### Authored-object index (GOT-42)
+
+**Draft for Ryan (GOT-42).** For each device of each member account, the `ObjectHash`es of objects this device has accepted, so that it can build a removal seal ([02](02-device-group.md#removal-seals-got-42-g5)).
+
+- **Encoding.** A uint16 count of authors, each `(account[32], device[16])` in ascending order, then a uint32 count and the 32-byte hashes in ascending order.
+- **Bound.** At most `MAX_REMOVAL_MANIFEST_ENTRIES` per author. On overflow, keep the newest and emit an advisory event. That is a decision for Ryan (GOT-42 O3): the alternative is to refuse new objects from that author.
+- The roster view (section 2) also carries each `RemovalSeal` and the tenant `TenantRecoveryPolicy`.
+
+### Escrow (GOT-42)
+
+**Draft for Ryan (GOT-42).** Section 7 holds `uint8 present`. If present:
+- the pending release request `(account_epoch, roster_hash)`;
+- the released 32-byte escrow share. It is zeroized on drop and never logged.
+
+It is cleared once the history tier has been opened and the keys installed. A restored device re-checks local effectiveness before it uses a stored share.
 
 ## Save and open
 

@@ -53,7 +53,7 @@ Other actors that the stubs consider:
 - **Metadata is visible.** The server sees sizes, timings, counts, opaque identifiers and who fetches what.
 - **Plain browsers.** In the web client's reduced-verification mode, the server can serve modified client code that reads everything the user sees, including a URL fragment. The constructions protect native clients, and the web client once its code can be verified. The models assume honest client code.
 - **Availability is not protected.** The server can always refuse service or delete ciphertext.
-- **Losing every device and the recovery code loses the data.** As drafted, even the recovery code or admin-assisted recovery alone restores the *account* but not the *data* when no device remains; see [02](02-device-group.md) Q2.1 and [03](03-admin-assisted-recovery.md) Q3.2. G0 decides.
+- **The recovery code reads history after 72 hours, or at once with the operator.** **Draft for Ryan (GOT-42).** Under R1 (GOT-42 G2/G3) the recovery code alone opens only the account's GroupInfo at once. Archived history needs a per-seal escrow share that the server releases only after a recovery-signed roster has been pending for `RECOVERY_DELAY_SECS` with no cancel and no veto ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)). A code thief who is not the operator therefore waits 72 hours, announced and vetoable. **A code thief colluding with the operator reads history at once.** With no device left to veto, the thief gets everything after 72 hours. Business admin recovery has its own release rule ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)).
 
 ## 3. Components
 
@@ -94,6 +94,7 @@ The construction briefs list four components: the exporter, HKDF-Expand, AEAD an
 | `NEW_DEVICE_COOL_OFF_SECS` | `86_400` (24 h) | For this long after a device is added, the person's other devices are notified and bulk export *from* the new device needs a passkey step-up (design §5.3; a client and service limit, not a cryptographic guarantee) |
 | `SELF_UPDATE_SECS` | `604_800` (7 days) | Schedule a fresh MLS leaf in each account group and space using both local clocks. |
 | `DEVICE_EXPIRY_SECS` | `7_776_000` (90 days) | Local silence threshold for proposing device expiry. The 72-hour delay starts when each recipient sees the signed proposal. |
+| `MAX_REMOVAL_MANIFEST_ENTRIES` | proposal `1_048_576` (2^20) | **Draft for Ryan (GOT-42).** Most object hashes one removal manifest may list per removed device ([02](02-device-group.md#removal-seals-got-42-g5)); also bounds the authored-object index ([07](07-state-store.md#authored-object-index-got-42)) |
 
 The pre-G0 v1 roster change reason is authenticated. Legacy revocations retain their encoding. An expiry inserts TLS byte `0x03` immediately before the signer kind in both the signed input and wire message. Other leading tags outside the two legacy signer kinds are rejected. A server can create apparent silence by withholding traffic. Binding the reason gives each recipient a deny window before removal. See [Key refresh and expiry](02-device-group.md#key-refresh-and-expiry).
 
@@ -179,6 +180,8 @@ G0 (2026-12-12, see spec/README.md, G0 decisions 4) adopted two labels, `gotthar
 
 A signature label for wraps, if one is needed, is still open and is decided in Task 10. The recovery seal of 02 Q2.1(A) reuses `recovery-bind`.
 
+**Draft for Ryan (GOT-42).** `gotthard/v1/item-sig` signs every authored object: items, chunked-object commitments, history wraps and account archive entries. The kind is a `SignedKind` field inside the signed bytes ([01](01-history-keys.md#authorship-signatures-q17-resolved)), so the registry stays at the G0 set (GOT-42 G1). The R1 escrow key uses `gotthard/v1/recovery-bind` with an `"escrow"` context ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)). Business admin approvals use the `roster` label with a new signer-kind value, not a new label.
+
 ## 7. Common rules for every construction
 
 - **All metadata authenticated (class B).** Anything a client acts on (identifiers, epochs, versions, order, sizes inside the format) is either inside the AEAD associated data or covered by a signature over a hash-chained structure.
@@ -198,6 +201,9 @@ A signature label for wraps, if one is needed, is still open and is decided in T
 | `ExpiryCancelled { account, device }` | A device-signed `PendingVeto` or ordinary update drops the active pending expiry under this parent. |
 | `RecoveryCancelled { account }` | A device-signed `PendingVeto` or ordinary update drops the active pending recovery proposal. |
 | `DeviceChangeCancelled { account }` | A device-signed `PendingVeto` or ordinary update drops the active pending sensitive device change (Q2.4). |
+| `EscrowReleased { account, account_epoch }` | **Draft for Ryan (GOT-42).** The device opened an R1 history tier with a released escrow share, after its own view showed the recovery roster as effective (spec/02). |
+| `TenantRecoveryApplied { account, admin_approvals }` | **Draft for Ryan (GOT-42).** A tenant-signed roster was applied at once under a `TenantRecoveryPolicy` with immediate account access (spec/03). |
+| `RemovalSealMissing { account, device }` | **Draft for Ryan (GOT-42).** Local and advisory: objects from a removed device are held because its removal seal is not yet published (spec/02 Q2.16). |
 | `ForkDetected { account, version }` | An **authenticated** conflicting roster is rejected as a fork: a competing version `n` signed by a signer that version `n-1` authorises, or a version `n+1` signed by a signer that version `n` authorises but that does not chain to it. |
 | `DeviceAdded { account, device }` | A device enters the effective roster, including when a pending roster matures. |
 | `DeviceKeyChanged { account, device }` | A known device ID enters the effective roster with a different signature key. It is treated as a new device, with a fresh cool-off. |
