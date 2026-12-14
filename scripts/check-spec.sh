@@ -2,7 +2,7 @@
 # Checks the structure of the specification in spec/.
 #
 # Fails if:
-#   - any of the five construction stubs spec/01-*.md .. spec/05-*.md is
+#   - any of the six construction stubs spec/01-*.md .. spec/06-*.md is
 #     missing, or lacks one of the required headings (exact whole line);
 #   - spec/00-overview.md is missing, or does not list every label of the
 #     label registry.
@@ -21,21 +21,27 @@ headings=(
 )
 
 labels=(
+  "gotthard/v1/state"
   "gotthard/v1/history"
   "gotthard/v1/history-wrap"
   "gotthard/v1/item"
+  "gotthard/v1/item-chunk"
+  "gotthard/v1/item-chunk-key"
   "gotthard/v1/account-archive"
   "gotthard/v1/roster"
+  "gotthard/v1/pending-veto"
   "gotthard/v1/pairing-code"
   "gotthard/v1/recovery-code"
   "gotthard/v1/recovery-bind"
   "gotthard/v1/index-segment"
   "gotthard/v1/share-link"
+  "gotthard/v1/index-manifest"
+  "gotthard/v1/item-sig"
 )
 
 fail=0
 
-for n in 01 02 03 04 05; do
+for n in 01 02 03 04 05 06; do
   shopt -s nullglob
   files=(spec/"$n"-*.md)
   shopt -u nullglob
@@ -59,7 +65,7 @@ if [ ! -f "$overview" ]; then
   fail=1
 else
   for l in "${labels[@]}"; do
-    if ! grep -Fq -- "\`$l\`" "$overview"; then
+    if ! grep -Fq -- "| \`$l\` |" "$overview"; then
       echo "FAIL: $overview does not list label '$l'"
       fail=1
     fi

@@ -1,0 +1,316 @@
+//! Canonical decoding.
+
+use crate::{check_suite, limits, CoreError};
+use openmls::prelude::*;
+use tls_codec::{Deserialize, Error as TlsError, Size, TlsVarInt};
+
+// InvalidVectorLength also represents non-minimal varints in tls_codec.
+// Tag only an explicit bound failure across the TLS Deserialize boundary.
+const OVER_LIMIT: &str = "gotthard: vector exceeds limit";
+
+/// Read a canonical TLS variable-length integer while retrying `ErrorKind::Interrupted`
+/// and preserving partial reads.
+///
+/// End-of-stream maps to [`TlsError::EndOfStream`]; other I/O errors are preserved via
+/// `TlsError::from(std::io::Error)` as [`TlsError::DecodingError`].
+pub(crate) fn read_varint(input: &mut impl std::io::Read) -> Result<u64, TlsError> {
+    let mut buf = [0u8; 8];
+    input.read_exact(&mut buf[..1])?;
+    let width = match buf[0] >> 6 {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    if width > 1 {
+        input.read_exact(&mut buf[1..width])?;
+    }
+    let mut slice = &buf[..width];
+    let value = TlsVarInt::tls_deserialize(&mut slice)?.value();
+    if !slice.is_empty() {
+        return Err(TlsError::InvalidInput);
+    }
+    Ok(value)
+}
+
+pub(crate) fn bounded_length(
+    input: &mut impl std::io::Read,
+    max: usize,
+) -> Result<usize, TlsError> {
+    let len = read_varint(input)?;
+    if len > max as u64 {
+        return Err(TlsError::DecodingError(OVER_LIMIT.into()));
+    }
+    usize::try_from(len).map_err(|_| TlsError::InvalidInput)
+}
+
+pub(crate) fn decode_error(error: TlsError) -> CoreError {
+    match error {
+        TlsError::DecodingError(reason) if reason == OVER_LIMIT => {
+            CoreError::LimitExceeded { what: "TLS vector" }
+        }
+        _ => CoreError::Codec,
+    }
+}
+
+/// Decode `T` from exactly `bytes`; trailing bytes are an error.
+pub fn decode_exact<T: tls_codec::Deserialize>(bytes: &[u8]) -> Result<T, CoreError> {
+    crate::limits::wire(bytes.len())?;
+    let mut rest = bytes;
+    let value = T::tls_deserialize(&mut rest).map_err(decode_error)?;
+    if rest.is_empty() {
+        Ok(value)
+    } else {
+        Err(CoreError::Codec)
+    }
+}
+
+pub(crate) fn vector<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], CoreError> {
+    let len = bounded_length(input, crate::MAX_WIRE_MESSAGE_BYTES).map_err(decode_error)?;
+    let (body, rest) = input.split_at_checked(len).ok_or(CoreError::Codec)?;
+    *input = rest;
+    Ok(body)
+}
+
+/// Check the init key vector after the MLS version and suite, before OpenMLS
+/// constructs the package. OpenMLS still validates the complete encoding.
+pub(crate) fn key_package(bytes: &[u8]) -> Result<KeyPackageIn, CoreError> {
+    limits::wire(bytes.len())?;
+    let mut rest = bytes.get(4..).ok_or(CoreError::Codec)?;
+    vector(&mut rest)?;
+    decode_exact(bytes)
+}
+
+/// Reject misrouted Welcome/GroupInfo frames before invoking the MLS decoder.
+/// In a private message all fields after the fixed header are opaque vectors.
+pub(crate) fn protocol(bytes: &[u8]) -> Result<MlsMessageIn, CoreError> {
+    limits::wire(bytes.len())?;
+    let [0, 1, 0, format @ (1 | 2), body @ ..] = bytes else {
+        return Err(CoreError::Codec);
+    };
+    let mut rest = body;
+    vector(&mut rest)?; // group ID
+    if *format == 2 {
+        rest = rest.get(9..).ok_or(CoreError::Codec)?; // epoch and content type
+        vector(&mut rest)?; // authenticated data
+        vector(&mut rest)?; // encrypted sender data
+        vector(&mut rest)?; // ciphertext
+        if !rest.is_empty() {
+            return Err(CoreError::Codec);
+        }
+    }
+    decode_exact(bytes)
+}
+
+// RFC 9420 Welcome: version, format, suite, then a vector of triples
+// (KeyPackageRef, KEM output, ciphertext). Walk borrowed slices so the TLS
+// decoder never constructs a recipient list beyond the admission budget.
+pub(crate) fn stage_welcome(
+    p: &impl OpenMlsProvider,
+    bytes: &[u8],
+    max: usize,
+) -> Result<StagedWelcome, CoreError> {
+    limits::wire(bytes.len())?;
+    let [0, 1, 0, 3, _, _, body @ ..] = bytes else {
+        return Err(CoreError::Codec);
+    };
+    let mut rest = body;
+    let mut secrets = vector(&mut rest)?;
+    let mut count = 0;
+    while !secrets.is_empty() {
+        count += 1;
+        limits::check(count, max, "Welcome recipients")?;
+        vector(&mut secrets)?;
+        vector(&mut secrets)?;
+        vector(&mut secrets)?;
+    }
+    vector(&mut rest)?;
+    if !rest.is_empty() {
+        return Err(CoreError::Codec);
+    }
+    let MlsMessageBodyIn::Welcome(w) = decode_exact::<MlsMessageIn>(bytes)?.extract() else {
+        return Err(CoreError::Codec);
+    };
+    check_suite(w.ciphersuite())?;
+    let config = MlsGroupJoinConfig::builder()
+        .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
+        .use_ratchet_tree_extension(true)
+        .build();
+    let failed = |_| CoreError::Mls("Welcome processing failed");
+    let processed = ProcessedWelcome::new_from_welcome(p, &config, w).map_err(failed)?;
+    // This tree was encrypted. Check it before tree verification and group construction.
+    let tree = processed
+        .unverified_group_info()
+        .extensions()
+        .ratchet_tree()
+        .ok_or(CoreError::Codec)?
+        .ratchet_tree();
+    check_ratchet_tree(tree, max, "Welcome leaves")?;
+    processed.into_staged_welcome(p, None).map_err(failed)
+}
+
+pub(crate) fn check_ratchet_tree(
+    tree: &RatchetTreeIn,
+    max: usize,
+    what: &'static str,
+) -> Result<(), CoreError> {
+    limits::check(tree.leaves().take(max + 1).count(), max, what)?;
+    // RatchetTreeIn exposes only nonblank nodes. Its TLS vector has one
+    // presence byte per slot, including blanks. Bound the total encoding
+    // against those same payloads plus at most 2L-1 presence bytes.
+    let max_slots = 2 * crate::MAX_GROUP_LEAVES - 1;
+    let payload: usize = tree.nodes().map(Size::tls_serialized_len).sum();
+    let max_body = payload + max_slots;
+    let prefix = tls_codec::vlen::write_length(&mut std::io::sink(), max_body)
+        .map_err(|_| CoreError::Codec)?;
+    limits::check(
+        tree.tls_serialized_len(),
+        max_body + prefix,
+        "ratchet tree slots",
+    )?;
+    let mut budget = crate::policy::MembershipBudget::default();
+    for leaf in tree.leaves() {
+        // RUSTSEC-2026-0331: check hybrid encryption key length before OpenMLS touches the tree.
+        let encoded = tls_codec::Serialize::tls_serialize_detached(leaf.encryption_key())
+            .map_err(|_| CoreError::Codec)?;
+        let key = decode_exact::<VLBytes>(&encoded)?;
+        if key.as_slice().len() != crate::account::HYBRID_LEN {
+            return Err(CoreError::Codec);
+        }
+        budget.include(leaf.credential())?;
+    }
+    Ok(())
+}
+
+/// Decode and bounds-check an MLS `GroupInfo` message before external commit processing.
+pub(crate) fn decode_group_info(
+    bytes: &[u8],
+    max_leaves: usize,
+) -> Result<openmls::messages::group_info::VerifiableGroupInfo, CoreError> {
+    limits::wire(bytes.len())?;
+    let MlsMessageBodyIn::GroupInfo(gi) = decode_exact::<MlsMessageIn>(bytes)?.extract() else {
+        return Err(CoreError::Codec);
+    };
+    check_suite(gi.ciphersuite())?;
+    crate::SpaceId::from_group_id(gi.group_id())?;
+    let tree = gi
+        .extensions()
+        .ratchet_tree()
+        .ok_or(CoreError::Codec)?
+        .ratchet_tree();
+    check_ratchet_tree(tree, max_leaves, "GroupInfo leaves")?;
+    Ok(gi)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forged_opaque_vector() {
+        for len in [
+            &[0xbf, 0xff, 0xff, 0xff][..],
+            &[0xc0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff],
+        ] {
+            assert!(matches!(
+                vector(&mut &len[..]),
+                Err(CoreError::LimitExceeded { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn forged_package_init_key() {
+        for len in [
+            &[0xbf, 0xff, 0xff, 0xff][..],
+            &[0xc0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff],
+        ] {
+            let mut bytes = vec![0, 1];
+            bytes.extend(u16::from(crate::GOTTHARD_SUITE).to_be_bytes());
+            bytes.extend(len);
+            assert!(matches!(
+                key_package(&bytes),
+                Err(CoreError::LimitExceeded { .. })
+            ));
+        }
+    }
+
+    struct FaultyReader<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+        fail_at: Option<(usize, std::io::ErrorKind)>,
+        interrupt_at: Option<usize>,
+    }
+
+    impl std::io::Read for FaultyReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.interrupt_at == Some(self.pos) {
+                self.interrupt_at = None;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "retry",
+                ));
+            }
+            if let Some((at, kind)) = self.fail_at {
+                if self.pos == at {
+                    return Err(std::io::Error::new(kind, "injected io error"));
+                }
+            }
+            if self.pos >= self.bytes.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(1).min(self.bytes.len() - self.pos);
+            buf[..n].copy_from_slice(&self.bytes[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn read_varint_distinguishes_io_errors_from_eof() {
+        // EOF on first byte and on continuation byte both produce EndOfStream.
+        assert_eq!(read_varint(&mut &[][..]), Err(TlsError::EndOfStream));
+        assert_eq!(read_varint(&mut &[0x40][..]), Err(TlsError::EndOfStream));
+        assert_eq!(
+            bounded_length(&mut &[0x40][..], 1024),
+            Err(TlsError::EndOfStream)
+        );
+
+        // Real I/O error on first byte stays DecodingError, not EndOfStream.
+        let mut fail_first = FaultyReader {
+            bytes: &[0x41, 0x00],
+            pos: 0,
+            fail_at: Some((0, std::io::ErrorKind::BrokenPipe)),
+            interrupt_at: None,
+        };
+        let err = read_varint(&mut fail_first).unwrap_err();
+        assert!(
+            matches!(err, TlsError::DecodingError(ref msg) if msg.contains("BrokenPipe")),
+            "expected DecodingError(BrokenPipe), got {err:?}"
+        );
+        assert_eq!(decode_error(err), CoreError::Codec);
+
+        // Real I/O error on continuation byte also stays DecodingError, not EndOfStream.
+        let mut fail_cont = FaultyReader {
+            bytes: &[0x41, 0x00],
+            pos: 0,
+            fail_at: Some((1, std::io::ErrorKind::PermissionDenied)),
+            interrupt_at: None,
+        };
+        let err = bounded_length(&mut fail_cont, 1024).unwrap_err();
+        assert!(
+            matches!(err, TlsError::DecodingError(ref msg) if msg.contains("PermissionDenied")),
+            "expected DecodingError(PermissionDenied), got {err:?}"
+        );
+        assert_eq!(decode_error(err), CoreError::Codec);
+
+        // Interrupted is still retried and preserves partial prefix reads.
+        let mut interrupted = FaultyReader {
+            bytes: &[0x41, 0x00],
+            pos: 0,
+            fail_at: None,
+            interrupt_at: Some(1),
+        };
+        assert_eq!(read_varint(&mut interrupted), Ok(256));
+    }
+}

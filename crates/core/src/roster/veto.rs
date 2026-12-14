@@ -1,0 +1,248 @@
+//! Delayed-change cancellation is separate from the signed roster chain (spec/02).
+use super::*;
+use crate::device::Device;
+
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub struct PendingVeto {
+    pub proposal_hash: [u8; 32],
+    pub signer_device: DeviceId,
+    pub sig: [u8; 64],
+}
+
+/// Broadcast both authenticated objects so a veto can arrive before the proposal
+/// and a late veto can be checked against the exact historical parent.
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub struct PendingVetoMessage {
+    pub proposal: SignedRoster,
+    pub veto: PendingVeto,
+}
+
+impl PendingVeto {
+    fn input(hash: &[u8; 32], device: DeviceId) -> Result<Vec<u8>, CoreError> {
+        let mut bytes = domain(labels::PENDING_VETO)?;
+        append(&mut bytes, hash)?;
+        append(&mut bytes, &device)?;
+        Ok(bytes)
+    }
+
+    pub fn sign(proposal_hash: [u8; 32], device: &Device) -> Result<Self, CoreError> {
+        Self::with_key(proposal_hash, device.id, device.signer())
+    }
+
+    fn with_key(
+        proposal_hash: [u8; 32],
+        signer_device: DeviceId,
+        key: &SignatureKeyPair,
+    ) -> Result<Self, CoreError> {
+        if key.signature_scheme() != SignatureScheme::ED25519 {
+            return Err(CoreError::UnsupportedSuite);
+        }
+        let sig = key
+            .sign(&Self::input(&proposal_hash, signer_device)?)
+            .map_err(|_| CoreError::RosterBadSignature)?
+            .try_into()
+            .map_err(|_| CoreError::RosterBadSignature)?;
+        Ok(Self {
+            proposal_hash,
+            signer_device,
+            sig,
+        })
+    }
+}
+
+impl PendingVetoMessage {
+    /// Verify the proposal against `parent`, confirm it is a delayed proposal kind,
+    /// and verify the veto signature against the signer's key in `parent`.
+    /// Returns `Some(target)` when `proposal` is an expiry, or `None` for recovery
+    /// and sensitive device-change proposals.
+    pub(super) fn verify(
+        &self,
+        parent: &SignedRoster,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<Option<DeviceId>, CoreError> {
+        if parent.roster.version.checked_add(1) != Some(self.proposal.roster.version) {
+            return Err(CoreError::RosterChainMissing);
+        }
+        if self.proposal.roster.account != parent.roster.account
+            || self.proposal.roster.prev != parent.hash(crypto)?
+        {
+            return Err(CoreError::PendingVetoInvalid);
+        }
+        self.proposal.verify_child(parent, crypto)?;
+        if !self.proposal.is_potentially_delayed(&parent.roster) {
+            return Err(CoreError::PendingVetoInvalid);
+        }
+        let expiry_target = (self.proposal.reason == ChangeReason::Expiry)
+            .then(|| self.proposal.expiry_target(&parent.roster))
+            .transpose()?;
+        let veto = &self.veto;
+        if self.proposal.hash(crypto)? != veto.proposal_hash {
+            return Err(CoreError::RosterBadSignature);
+        }
+        let signer = parent
+            .roster
+            .devices
+            .iter()
+            .find(|d| d.device == veto.signer_device)
+            .ok_or(CoreError::RosterUnauthorisedSigner)?;
+        crypto
+            .verify_signature(
+                SignatureScheme::ED25519,
+                &PendingVeto::input(&veto.proposal_hash, veto.signer_device)?,
+                &signer.signature_key,
+                &veto.sig,
+            )
+            .map_err(|_| CoreError::RosterBadSignature)?;
+        Ok(expiry_target)
+    }
+}
+
+fn emit_cancellation(
+    account: AccountId,
+    proposal: &SignedRoster,
+    expiry_target: Option<DeviceId>,
+    sink: &mut dyn SecurityEventSink,
+) {
+    if let Some(device) = expiry_target {
+        sink.emit(SecurityEvent::ExpiryCancelled { account, device });
+    } else if proposal.signer_kind == SignerKind::Recovery {
+        sink.emit(SecurityEvent::RecoveryCancelled { account });
+    } else {
+        sink.emit(SecurityEvent::DeviceChangeCancelled { account });
+    }
+}
+
+impl RosterView {
+    /// The caller MUST publish each returned broadcast veto immediately and
+    /// retry it from this set until delivered. A peer that misses the veto can
+    /// install the delayed proposal and fork the roster.
+    pub fn pending_vetoes(&self) -> impl Iterator<Item = &PendingVetoMessage> {
+        self.vetoes.denied.values()
+    }
+
+    pub(super) fn check_veto_capacity(&self, reserve_pending: bool) -> Result<(), CoreError> {
+        limits::check(
+            self.vetoes.denied.len() + 1 + usize::from(reserve_pending),
+            limits::MAX_PENDING_VETOES,
+            "pending vetoes",
+        )
+    }
+
+    fn record_veto(&mut self, message: &PendingVetoMessage) -> Result<bool, CoreError> {
+        let matches = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.signed == message.proposal);
+        self.check_veto_capacity(!matches && self.pending.is_some())?;
+        self.vetoes
+            .denied
+            .insert(message.veto.proposal_hash, message.clone());
+        if matches {
+            self.pending = None;
+        }
+        Ok(matches)
+    }
+
+    pub(super) fn sign_veto(
+        &mut self,
+        proposal: SignedRoster,
+        signer: &SignatureKeyPair,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<PendingVetoMessage, CoreError> {
+        let device = self
+            .current
+            .roster
+            .devices
+            .iter()
+            .find(|d| d.signature_key == signer.public())
+            .ok_or(CoreError::RosterUnauthorisedSigner)?
+            .device;
+        let veto = PendingVeto::with_key(proposal.hash(crypto)?, device, signer)?;
+        let message = PendingVetoMessage { proposal, veto };
+        // Apply the same authorization and signature checks before any local cancellation.
+        message.verify(&self.current, crypto)?;
+        self.record_veto(&message)?;
+        Ok(message)
+    }
+
+    /// Sign a veto for the pending delayed proposal matching `proposal_hash`, retain it
+    /// for replay protection without advancing the roster tip, and return the message for
+    /// immediate broadcast to the account's devices.
+    pub fn deny_pending(
+        &mut self,
+        proposal_hash: [u8; 32],
+        signer: &SignatureKeyPair,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<PendingVetoMessage, CoreError> {
+        self.advance_with_events(now, crypto, sink);
+        let proposal = self
+            .pending
+            .as_ref()
+            .ok_or(CoreError::NoPendingProposal)?
+            .signed
+            .clone();
+        if proposal.hash(crypto)? != proposal_hash {
+            return Err(CoreError::NoPendingProposal);
+        }
+        let expiry_target = (proposal.reason == ChangeReason::Expiry)
+            .then(|| proposal.expiry_target(&self.current.roster))
+            .transpose()?;
+        let message = self.sign_veto(proposal, signer, crypto)?;
+        emit_cancellation(
+            self.current.roster.account,
+            &message.proposal,
+            expiry_target,
+            sink,
+        );
+        Ok(message)
+    }
+
+    /// Authenticate even duplicates. A veto from a device removed by a matured
+    /// proposal is still verifiable under the parent that authorized that proposal.
+    pub fn apply_pending_veto(
+        &mut self,
+        message: &PendingVetoMessage,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<(), CoreError> {
+        message.proposal.check_sizes()?;
+        self.advance_with_events(now, crypto, sink);
+        let version = message.proposal.roster.version;
+        let parent_version = version
+            .checked_sub(1)
+            .ok_or(CoreError::RosterChainMissing)?;
+        let parent = self
+            .effective_version(parent_version)
+            .ok_or(CoreError::RosterChainMissing)?;
+        let expiry_target = message.verify(parent, crypto)?;
+        let account = parent.roster.account;
+        if let Some(installed) = self.effective_version(version) {
+            if installed == &message.proposal {
+                if sink.wants_events() && self.remember_fork(message.veto.proposal_hash) {
+                    sink.emit(SecurityEvent::ForkDetected { account, version });
+                }
+                return Err(CoreError::RosterFork);
+            }
+            // A different signed successor superseded this proposal.
+            return Ok(());
+        }
+        if !self.vetoes.denied.contains_key(&message.veto.proposal_hash) {
+            let dropped_pending = self.record_veto(message)?;
+            if dropped_pending {
+                emit_cancellation(account, &message.proposal, expiry_target, sink);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn effective_version(&self, version: u64) -> Option<&SignedRoster> {
+        if version == self.current.roster.version {
+            Some(&self.current)
+        } else {
+            self.history.get(usize::try_from(version).ok()?)
+        }
+    }
+}

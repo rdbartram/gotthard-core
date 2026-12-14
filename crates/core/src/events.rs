@@ -1,0 +1,111 @@
+//! Typed security events for the apps (S0a A7, spec/00 "Security events").
+//!
+//! Events carry identifiers and local timestamps only. No variant carries key
+//! material, signatures or message content, so deriving `Debug` is safe.
+use crate::roster::SignerKind;
+use crate::{AccountId, DeviceId, SpaceId};
+
+/// An event the apps surface to the user or to monitoring. Times are trusted
+/// local wall seconds. `effective_at` and `until` are earliest wall bounds.
+/// Consult [`crate::roster::RosterView`] for actual two-clock maturity.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SecurityEvent {
+    /// Authenticated snapshot outside the trusted counter window.
+    StateRollbackRefused {
+        device: DeviceId,
+        found: u64,
+        expected: u64,
+    },
+    /// A recovery-signed roster is pending until `effective_at`.
+    RecoveryPending {
+        account: AccountId,
+        effective_at: u64,
+        signer_kind: SignerKind,
+    },
+    /// A device-signed veto or ordinary update cancelled a pending recovery proposal.
+    RecoveryCancelled { account: AccountId },
+    /// A sensitive device-signed change (Q2.4) is pending until `effective_at`.
+    DeviceChangePending {
+        account: AccountId,
+        effective_at: u64,
+    },
+    /// A device-signed veto or ordinary update cancelled a pending sensitive device change (Q2.4).
+    DeviceChangeCancelled { account: AccountId },
+    /// An expiry is pending. Both the group and last observation are local context.
+    DeviceExpiryProposed {
+        group: SpaceId,
+        device: DeviceId,
+        last_seen: u64,
+    },
+    /// First verified veto of this proposal at its effective parent.
+    ExpiryCancelled {
+        account: AccountId,
+        device: DeviceId,
+    },
+    /// A conflicting roster for `version` was rejected. Never switch branches.
+    ForkDetected { account: AccountId, version: u64 },
+    /// A device became part of the effective roster.
+    DeviceAdded {
+        account: AccountId,
+        device: DeviceId,
+    },
+    /// A known device ID now has a different signature key; treat it as a new device.
+    DeviceKeyChanged {
+        account: AccountId,
+        device: DeviceId,
+    },
+    /// A pending recovery-signed roster became effective.
+    RecoveryCompleted { account: AccountId },
+    /// A device is in its new-device cool-off until `until`.
+    DeviceInCoolOff {
+        account: AccountId,
+        device: DeviceId,
+        until: u64,
+    },
+    /// One entry per account in a merged space commit. `by` identifies
+    /// the committing device. Device IDs are sorted for stable reporting.
+    DevicesRemoved {
+        space: SpaceId,
+        account: AccountId,
+        devices: Vec<DeviceId>,
+        by: DeviceId,
+    },
+    /// Silence since the local wall time of the last admitted inbound commit,
+    /// current-epoch heartbeat, or initial group creation or join.
+    FreshnessWarning { group: SpaceId, last_commit_at: u64 },
+    /// A pairing attempt for `account` failed.
+    PairingFailed { account: AccountId },
+}
+
+/// Receives security events. Implementations must not block.
+pub trait SecurityEventSink {
+    fn emit(&mut self, e: SecurityEvent);
+
+    /// Whether this sink consumes events. If `false`, the core skips the
+    /// bookkeeping that produces them.
+    fn wants_events(&self) -> bool {
+        true
+    }
+}
+
+/// Collects events in order; for tests and simple callers.
+#[derive(Debug, Default)]
+pub struct VecSink(pub Vec<SecurityEvent>);
+
+impl SecurityEventSink for VecSink {
+    fn emit(&mut self, e: SecurityEvent) {
+        self.0.push(e);
+    }
+}
+
+/// Discards every event; used by the event-less wrappers.
+pub(crate) struct NoopSink;
+
+impl SecurityEventSink for NoopSink {
+    fn emit(&mut self, _: SecurityEvent) {}
+
+    fn wants_events(&self) -> bool {
+        false
+    }
+}

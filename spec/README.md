@@ -1,6 +1,6 @@
 # gotthard-core specification
 
-The public specification of gotthard-core's custom constructions. gotthard-core designs no protocols; it wires MLS (OpenMLS) and its crypto provider together. Only five custom constructions exist, each with a spec here and a ProVerif model in `models/proverif/`.
+The public specification of gotthard-core's custom constructions. gotthard-core designs no protocols; it wires MLS (OpenMLS) and its crypto provider together. D-024 adds chunked item sealing to the five G0 constructions. Each has a spec here and a ProVerif model in `models/proverif/`.
 
 Changes to `spec/` need the maintainer's review (`CODEOWNERS`). After G0, any change to [00-overview.md](00-overview.md) is a new protocol version.
 
@@ -14,6 +14,8 @@ Changes to `spec/` need the maintainer's review (`CODEOWNERS`). After G0, any ch
 | [03-admin-assisted-recovery.md](03-admin-assisted-recovery.md) | 3. Admin-assisted recovery | `admin_recovery.pv` (Task 3) | Draft v0.1, G0 approved 2026-12-12 |
 | [04-index-segment.md](04-index-segment.md) | 4. Search index segment format | `index_segment.pv` (Task 3) | Draft v0.1, G0 approved 2026-12-12 |
 | [05-share-links.md](05-share-links.md) | 5. Share links | `share_link.pv` (Task 3) | Draft v0.1, G0 approved 2026-12-12 |
+| [06-chunked-sealing.md](06-chunked-sealing.md) | 6. Chunked item sealing | `chunked_sealing.pv` | Phase 1 draft, pending review |
+| [07-state-store.md](07-state-store.md) | Local device persistence | n/a | Draft for maintainer review |
 
 Every stub has the same sections: Purpose, Components used, Construction, Security goals (malicious server), Non-goals, Open questions, Model. `scripts/check-spec.sh` checks them and the label registry.
 

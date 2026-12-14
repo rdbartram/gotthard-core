@@ -1,0 +1,993 @@
+use gotthard_core::{
+    decode_exact,
+    device::Device,
+    generate_recovery_key,
+    history::{ArchiveEntry, HistoryKey},
+    recovery::{
+        complete_recovery, complete_recovery_with_events, observe_recovery, open_recovery_seal,
+        start_recovery, RecoverySeal,
+    },
+    roster::{
+        RosterChange, RosterView, SignedRoster, SignerKind, NEW_DEVICE_COOL_OFF_SECS,
+        RECOVERY_DELAY_SECS,
+    },
+    space::{HistoryAccess, Space, SpaceRule},
+    store::StateStore,
+    AccountId, AdmissionReason, CoreError, SecurityEvent, SpaceId, TimeSample, VecSink,
+    FRESHNESS_WARN_SECS, MAX_HISTORY_WALK, PROTOCOL_VERSION,
+};
+use gotthard_testkit::{
+    recovery_seal_blob_key, sample, wrap_edge_prefix, DeliveryServer, HonestServer,
+    InMemoryKeyStore, TestClient,
+};
+use openmls::prelude::{LeafNodeParameters, MlsGroup, MlsMessageBodyIn, MlsMessageIn};
+use openmls_libcrux_crypto::Provider;
+use openmls_traits::OpenMlsProvider;
+use std::collections::BTreeMap;
+use tls_codec::Serialize as _;
+
+const ALLOW: SpaceRule = SpaceRule {
+    history_for_new_people: HistoryAccess::Allow,
+};
+const DENY: SpaceRule = SpaceRule {
+    history_for_new_people: HistoryAccess::Deny,
+};
+
+fn fetch_rosters(
+    s: &mut dyn DeliveryServer,
+    account: gotthard_core::AccountId,
+) -> Vec<SignedRoster> {
+    s.rosters(account)
+        .iter()
+        .map(|raw| decode_exact(raw).unwrap())
+        .collect()
+}
+
+fn clocks(wall_secs: u64, mono_secs: u64, boot: u8) -> TimeSample {
+    TimeSample {
+        wall_secs,
+        mono_secs,
+        boot_id: [boot; 16],
+    }
+}
+
+#[test]
+fn recovery_with_code_alone_reads_first_epoch_item_in_personal_space() {
+    let mut server = HonestServer::default();
+    let (mut alice, code) = TestClient::first_device(&mut server, sample(10));
+    let account = alice.device.account;
+
+    // Create a one-person space (epoch 0), advance to epoch 1, post an item, then advance 3 epochs.
+    let space = alice.create_space(&mut server, ALLOW);
+    alice.update_space(&mut server, space).unwrap();
+    assert_eq!(alice.spaces[&space].epoch(), 1);
+    let pt = b"epoch-1 personal item recovered from printed code alone";
+    let item_id = alice.post_item(&mut server, space, pt);
+    for _ in 0..3 {
+        alice.update_space(&mut server, space).unwrap();
+    }
+    assert_eq!(alice.spaces[&space].epoch(), 4);
+
+    // Drop every client device Alice had. Only the printed recovery code remains.
+    drop(alice);
+
+    let t0 = 10_000;
+    let (mut recovered, _new_code) = TestClient::recover(
+        &mut server,
+        &code,
+        account,
+        sample(t0),
+        sample(t0 + RECOVERY_DELAY_SECS),
+    )
+    .unwrap();
+
+    assert_eq!(
+        recovered.read_item(&mut server, space, item_id).unwrap(),
+        pt
+    );
+}
+
+#[test]
+fn recovered_account_starts_fresh_clock_and_warns_after_window() {
+    let mut server = HonestServer::default();
+    let (mut alice, code) = TestClient::first_device(&mut server, sample(10));
+    let account = alice.device.account;
+    let space_id = alice.create_space(&mut server, ALLOW);
+    drop(alice);
+
+    let start = clocks(1_000_000, 100, 2);
+    let complete = clocks(
+        start.wall_secs + RECOVERY_DELAY_SECS,
+        start.mono_secs + RECOVERY_DELAY_SECS,
+        2,
+    );
+    let (mut recovered, _) =
+        TestClient::recover(&mut server, &code, account, start, complete).unwrap();
+    let account_group = recovered.account.id();
+    let space = recovered.spaces.get_mut(&space_id).unwrap();
+    let mut events = VecSink::default();
+
+    // Wall time has already crossed the window. Same-boot elapsed credit is one second short.
+    let early = clocks(
+        complete.wall_secs + FRESHNESS_WARN_SECS + 100,
+        complete.mono_secs + FRESHNESS_WARN_SECS - 1,
+        2,
+    );
+    recovered.account.check_freshness(early, &mut events);
+    space.check_freshness(early, &mut events);
+    assert!(events.0.is_empty());
+
+    let due = TimeSample {
+        mono_secs: early.mono_secs + 1,
+        ..early
+    };
+    recovered.account.check_freshness(due, &mut events);
+    space.check_freshness(due, &mut events);
+    assert_eq!(
+        events.0,
+        [account_group, space_id].map(|group| SecurityEvent::FreshnessWarning {
+            group,
+            last_commit_at: complete.wall_secs,
+        })
+    );
+}
+
+#[test]
+fn recovered_device_is_added_to_shared_space_by_other_member() {
+    let mut server = HonestServer::default();
+    let (mut alice, code) = TestClient::first_device(&mut server, sample(10));
+    let (mut bob, _) = TestClient::first_device(&mut server, sample(10));
+    let alice_account = alice.device.account;
+
+    let space = alice.create_space(&mut server, ALLOW);
+    alice
+        .add_person(&mut server, space, bob.device.account)
+        .unwrap();
+    bob.sync(&mut server, sample(20)).unwrap();
+    assert_eq!(alice.spaces[&space].epoch(), 1);
+
+    let pt = b"shared space epoch-1 item";
+    let item_id = alice.post_item(&mut server, space, pt);
+
+    // Bob's local RosterView of Alice before recovery.
+    let mut bob_view_of_alice = RosterView::from_chain(
+        &fetch_rosters(&mut server, alice_account),
+        sample(20),
+        bob.p.crypto(),
+    )
+    .unwrap();
+
+    // Alice loses her device and recovers after the full two-clock delay.
+    drop(alice);
+    let t0 = 10_000;
+    let (mut recovered, _new_code) = TestClient::recover(
+        &mut server,
+        &code,
+        alice_account,
+        sample(t0),
+        sample(t0 + RECOVERY_DELAY_SECS),
+    )
+    .unwrap();
+
+    // Shared spaces are not rejoined via external commit; Bob's sync_person adds the recovered device.
+    assert!(!recovered.spaces.contains_key(&space));
+
+    // Bob observes Alice's recovery roster at t0, then waits the full two-clock delay.
+    let latest_roster = fetch_rosters(&mut server, alice_account).pop().unwrap();
+    assert!(matches!(
+        bob_view_of_alice
+            .apply(latest_roster, sample(t0), bob.p.crypto())
+            .unwrap(),
+        RosterChange::PendingRecovery { .. }
+    ));
+
+    let t_done = sample(t0 + RECOVERY_DELAY_SECS);
+    bob.sync_person(
+        &mut server,
+        space,
+        alice_account,
+        &mut bob_view_of_alice,
+        t_done,
+    )
+    .unwrap();
+    recovered.sync(&mut server, t_done).unwrap();
+
+    assert_eq!(
+        recovered.read_item(&mut server, space, item_id).unwrap(),
+        pt
+    );
+}
+
+#[test]
+fn recovery_before_delay_is_refused() {
+    let mut server = HonestServer::default();
+    let (alice, code) = TestClient::first_device(&mut server, sample(10));
+    let account = alice.device.account;
+    drop(alice);
+
+    let t0 = 20_000;
+    // 1 second early on both clocks -> refused with earliest wall-clock bound.
+    let err = TestClient::recover(
+        &mut server,
+        &code,
+        account,
+        sample(t0),
+        sample(t0 + RECOVERY_DELAY_SECS - 1),
+    )
+    .err()
+    .expect("recovery before delay must fail");
+    assert_eq!(
+        err,
+        CoreError::RecoveryNotYetEffective {
+            at: t0 + RECOVERY_DELAY_SECS
+        }
+    );
+
+    // Wall-clock jump alone without elapsed monotonic time (A2) is also refused.
+    let mut server2 = HonestServer::default();
+    let (alice2, code2) = TestClient::first_device(&mut server2, sample(10));
+    let account2 = alice2.device.account;
+    drop(alice2);
+
+    let err_jump = TestClient::recover(
+        &mut server2,
+        &code2,
+        account2,
+        clocks(t0, 0, 1),
+        clocks(t0 + RECOVERY_DELAY_SECS, 10, 1),
+    )
+    .err()
+    .expect("wall-clock jump alone must not complete recovery");
+    assert_eq!(
+        err_jump,
+        CoreError::RecoveryNotYetEffective {
+            at: t0 + RECOVERY_DELAY_SECS
+        }
+    );
+}
+
+#[test]
+fn recovery_with_wrong_code_fails_with_key_mismatch() {
+    let mut server = HonestServer::default();
+    let (alice, _real_code) = TestClient::first_device(&mut server, sample(10));
+    let account = alice.device.account;
+    let p_wrong = Provider::new().unwrap();
+    let (wrong_code, _) = generate_recovery_key(&p_wrong).unwrap();
+    let new_device = Device::generate(&p_wrong, account).unwrap();
+
+    let chain = fetch_rosters(&mut server, account);
+    assert_eq!(
+        start_recovery(&p_wrong, &wrong_code, &chain, &new_device, sample(100))
+            .err()
+            .unwrap(),
+        CoreError::RecoveryKeyMismatch
+    );
+    assert_eq!(
+        TestClient::recover(
+            &mut server,
+            &wrong_code,
+            account,
+            sample(100),
+            sample(100 + RECOVERY_DELAY_SECS)
+        )
+        .err()
+        .unwrap(),
+        CoreError::RecoveryKeyMismatch
+    );
+}
+
+#[test]
+fn recovery_rotates_code_and_old_code_no_longer_binds() {
+    let mut server = HonestServer::default();
+    let (alice, old_code) = TestClient::first_device(&mut server, sample(10));
+    let account = alice.device.account;
+    drop(alice);
+
+    let t0 = 30_000;
+    let (_recovered, new_code) = TestClient::recover(
+        &mut server,
+        &old_code,
+        account,
+        sample(t0),
+        sample(t0 + RECOVERY_DELAY_SECS),
+    )
+    .unwrap();
+
+    // Old code no longer binds against the rotated roster.
+    let p2 = Provider::new().unwrap();
+    let another_device = Device::generate(&p2, account).unwrap();
+    let chain = fetch_rosters(&mut server, account);
+    assert_eq!(
+        start_recovery(
+            &p2,
+            &old_code,
+            &chain,
+            &another_device,
+            sample(t0 + RECOVERY_DELAY_SECS + 10)
+        )
+        .err()
+        .unwrap(),
+        CoreError::RecoveryKeyMismatch
+    );
+
+    // New rotated code binds and produces a valid next recovery roster.
+    let (next_roster, _third_code) = start_recovery(
+        &p2,
+        &new_code,
+        &chain,
+        &another_device,
+        sample(t0 + RECOVERY_DELAY_SECS + 10),
+    )
+    .unwrap();
+    assert_eq!(next_roster.roster.version, 2);
+}
+
+#[test]
+fn lost_devices_removed_from_account_and_spaces_after_recovery() {
+    let mut server = HonestServer::default();
+    let (mut alice1, code) = TestClient::first_device(&mut server, sample(10));
+    let mut alice2 = alice1.add_own_device(&mut server, sample(20));
+    let (mut bob, _) = TestClient::first_device(&mut server, sample(20));
+    let alice_account = alice1.device.account;
+
+    // Personal and shared spaces with both of Alice's devices present before recovery.
+    let personal = alice1.create_space(&mut server, ALLOW);
+    let mut alice_view = alice1.account.roster().clone();
+    alice1
+        .sync_person(
+            &mut server,
+            personal,
+            alice_account,
+            &mut alice_view,
+            sample(20),
+        )
+        .unwrap();
+    alice2.sync(&mut server, sample(20)).unwrap();
+
+    let shared = alice1.create_space(&mut server, ALLOW);
+    alice1
+        .sync_person(
+            &mut server,
+            shared,
+            alice_account,
+            &mut alice_view,
+            sample(20),
+        )
+        .unwrap();
+    alice2.sync(&mut server, sample(20)).unwrap();
+    alice1
+        .add_person(&mut server, shared, bob.device.account)
+        .unwrap();
+    alice2.sync(&mut server, sample(30)).unwrap();
+    bob.sync(&mut server, sample(30)).unwrap();
+
+    let pre_personal = alice1.post_item(&mut server, personal, b"pre-recovery personal");
+    assert_eq!(
+        alice2
+            .read_item(&mut server, personal, pre_personal)
+            .unwrap(),
+        b"pre-recovery personal"
+    );
+
+    let mut bob_view_of_alice = RosterView::from_chain(
+        &fetch_rosters(&mut server, alice_account),
+        sample(30),
+        bob.p.crypto(),
+    )
+    .unwrap();
+
+    // Recover Alice on a brand new device. (Keep alice1/alice2 as "lost" copies to prove they can't read new items.)
+    let t0 = 50_000;
+    let t_done = sample(t0 + RECOVERY_DELAY_SECS);
+    let (mut recovered, _new_code) =
+        TestClient::recover(&mut server, &code, alice_account, sample(t0), t_done).unwrap();
+
+    // Account group now has only the recovered device.
+    assert_eq!(
+        recovered.account.member_devices(),
+        vec![recovered.device.id]
+    );
+    assert!(!recovered
+        .account
+        .member_devices()
+        .contains(&alice1.device.id));
+    assert!(!recovered
+        .account
+        .member_devices()
+        .contains(&alice2.device.id));
+
+    // Personal space now has only the recovered device; lost devices cannot open new items.
+    assert_eq!(
+        recovered.spaces[&personal].member_devices(),
+        vec![recovered.device.id]
+    );
+    let personal_post = recovered.post_item(&mut server, personal, b"post-recovery personal");
+    assert_eq!(
+        recovered
+            .read_item(&mut server, personal, personal_post)
+            .unwrap(),
+        b"post-recovery personal"
+    );
+    assert_eq!(
+        alice1
+            .read_item(&mut server, personal, personal_post)
+            .unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+    assert_eq!(
+        alice2
+            .read_item(&mut server, personal, personal_post)
+            .unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+
+    // Bob observes Alice's recovery, syncs shared space -> adds recovered, removes lost devices.
+    let recovery_roster = fetch_rosters(&mut server, alice_account).pop().unwrap();
+    bob_view_of_alice
+        .apply(recovery_roster, sample(t0), bob.p.crypto())
+        .unwrap();
+    bob.sync_person(
+        &mut server,
+        shared,
+        alice_account,
+        &mut bob_view_of_alice,
+        t_done,
+    )
+    .unwrap();
+    recovered.sync(&mut server, t_done).unwrap();
+
+    let shared_members = recovered.spaces[&shared].member_devices();
+    assert!(shared_members.contains(&recovered.device.id));
+    assert!(shared_members.contains(&bob.device.id));
+    assert!(!shared_members.contains(&alice1.device.id));
+    assert!(!shared_members.contains(&alice2.device.id));
+
+    let shared_post = bob.post_item(&mut server, shared, b"post-recovery shared");
+    assert_eq!(
+        recovered
+            .read_item(&mut server, shared, shared_post)
+            .unwrap(),
+        b"post-recovery shared"
+    );
+    assert_eq!(
+        alice1
+            .read_item(&mut server, shared, shared_post)
+            .unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+    assert_eq!(
+        alice2
+            .read_item(&mut server, shared, shared_post)
+            .unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+}
+
+#[test]
+fn existing_device_veto_blocks_recovery() {
+    let mut server = HonestServer::default();
+    let (mut alice, code) = TestClient::first_device(&mut server, sample(10));
+    let account = alice.device.account;
+    let personal = alice.create_space(&mut server, ALLOW);
+
+    let t0 = 60_000;
+    let chain = fetch_rosters(&mut server, account);
+    let p_new = Provider::new().unwrap();
+    let new_device = Device::generate(&p_new, account).unwrap();
+
+    // Attacker starts recovery at t0 and observes it in a local RosterView.
+    let (pending, _new_code) =
+        start_recovery(&p_new, &code, &chain, &new_device, sample(t0)).unwrap();
+    let mut new_events = VecSink::default();
+    let mut new_view = observe_recovery(
+        &chain,
+        pending.clone(),
+        sample(t0),
+        p_new.crypto(),
+        &mut new_events,
+    )
+    .unwrap();
+    assert!(new_events.0.iter().any(|e| matches!(
+        e,
+        SecurityEvent::RecoveryPending {
+            account: a,
+            signer_kind: SignerKind::Recovery,
+            ..
+        } if *a == account
+    )));
+
+    // Surviving device observes pending recovery and denies it at t0 + 1000 via PendingVeto.
+    let mut alice_events = VecSink::default();
+    let pending_hash = pending.hash(alice.p.crypto()).unwrap();
+    assert!(matches!(
+        alice
+            .account
+            .roster()
+            .apply_with_events(
+                pending,
+                sample(t0 + 500),
+                alice.p.crypto(),
+                &mut alice_events
+            )
+            .unwrap(),
+        RosterChange::PendingRecovery { .. }
+    ));
+
+    let veto = alice
+        .account
+        .roster()
+        .deny_pending(
+            pending_hash,
+            alice.device.signer(),
+            sample(t0 + 1000),
+            alice.p.crypto(),
+            &mut alice_events,
+        )
+        .unwrap();
+    assert!(alice_events
+        .0
+        .iter()
+        .any(|e| matches!(e, SecurityEvent::RecoveryCancelled { account: a } if *a == account)));
+
+    // Before t0 + 259_200, new_view applies the PendingVeto and complete_recovery returns RecoveryCancelled.
+    new_view
+        .apply_pending_veto(&veto, sample(t0 + 1000), p_new.crypto(), &mut new_events)
+        .unwrap();
+    let raw_seal = server.get_blob(&recovery_seal_blob_key(account)).unwrap();
+    let seal: RecoverySeal = decode_exact(&raw_seal).unwrap();
+    let (_, acct_gi) = open_recovery_seal(&code, &seal, account, p_new.crypto()).unwrap();
+    let err = complete_recovery_with_events(
+        &p_new,
+        &new_device,
+        &mut new_view,
+        &[],
+        &acct_gi,
+        sample(t0 + 1000),
+        &mut new_events,
+    )
+    .err()
+    .expect("vetoed recovery must fail");
+    assert_eq!(err, CoreError::RecoveryCancelled);
+    assert!(new_events
+        .0
+        .iter()
+        .any(|e| matches!(e, SecurityEvent::RecoveryCancelled { account: a } if *a == account)));
+
+    // Even after t0 + 259_200, complete_recovery still returns RecoveryCancelled.
+    assert_eq!(
+        complete_recovery(
+            &p_new,
+            &new_device,
+            &mut new_view,
+            &[],
+            &acct_gi,
+            sample(t0 + RECOVERY_DELAY_SECS),
+        )
+        .err()
+        .unwrap(),
+        CoreError::RecoveryCancelled
+    );
+
+    // Even if the attacker ignores the veto and crafts raw external commits against both the
+    // account group and the space, the surviving device rejects both with ExternalJoinNotAllowed.
+    let MlsMessageBodyIn::GroupInfo(gi_acct) =
+        decode_exact::<MlsMessageIn>(&acct_gi).unwrap().extract()
+    else {
+        panic!("expected account GroupInfo");
+    };
+    let (_, acct_bundle) = MlsGroup::external_commit_builder()
+        .build_group(&p_new, gi_acct, new_device.credential_with_key())
+        .unwrap()
+        .load_psks(p_new.storage())
+        .unwrap()
+        .build(p_new.rand(), p_new.crypto(), new_device.signer(), |_| true)
+        .unwrap()
+        .finalize(&p_new)
+        .unwrap();
+    let rogue_acct_commit = acct_bundle.commit().tls_serialize_detached().unwrap();
+    assert_eq!(
+        alice
+            .account
+            .process(
+                &alice.p,
+                &rogue_acct_commit,
+                sample(t0 + RECOVERY_DELAY_SECS)
+            )
+            .unwrap_err(),
+        CoreError::AdmissionDenied(AdmissionReason::ExternalJoinNotAllowed)
+    );
+
+    let space_gi = alice.spaces[&personal]
+        .export_group_info(&alice.p, &alice.device)
+        .unwrap();
+    let MlsMessageBodyIn::GroupInfo(gi_space) =
+        decode_exact::<MlsMessageIn>(&space_gi).unwrap().extract()
+    else {
+        panic!("expected space GroupInfo");
+    };
+    let caps = new_device
+        .key_package(&p_new)
+        .unwrap()
+        .leaf_node()
+        .capabilities()
+        .clone();
+    let params = LeafNodeParameters::builder()
+        .with_capabilities(caps)
+        .build();
+    let (_, space_bundle) = MlsGroup::external_commit_builder()
+        .build_group(&p_new, gi_space, new_device.credential_with_key())
+        .unwrap()
+        .leaf_node_parameters(params)
+        .load_psks(p_new.storage())
+        .unwrap()
+        .build(p_new.rand(), p_new.crypto(), new_device.signer(), |_| true)
+        .unwrap()
+        .finalize(&p_new)
+        .unwrap();
+    let rogue_space_commit = space_bundle.commit().tls_serialize_detached().unwrap();
+    let mut dir = BTreeMap::new();
+    dir.insert(account, alice.account.roster().clone());
+    assert_eq!(
+        alice
+            .spaces
+            .get_mut(&personal)
+            .unwrap()
+            .process(
+                &alice.p,
+                &rogue_space_commit,
+                &mut dir,
+                sample(t0 + RECOVERY_DELAY_SECS),
+            )
+            .unwrap_err(),
+        CoreError::AdmissionDenied(AdmissionReason::ExternalJoinNotAllowed)
+    );
+}
+
+#[test]
+fn recovery_walks_history_across_deny_break_using_archive() {
+    let mut server = HonestServer::default();
+    let (mut alice, code) = TestClient::first_device(&mut server, sample(10));
+    let (mut bob, _) = TestClient::first_device(&mut server, sample(10));
+    let alice_account = alice.device.account;
+
+    // Deny space: epoch 0 -> update to epoch 1 -> post pre-break item -> add Bob at epoch 2 (Deny break!) -> update to epoch 3.
+    let space = alice.create_space(&mut server, DENY);
+    alice.update_space(&mut server, space).unwrap();
+    assert_eq!(alice.spaces[&space].epoch(), 1);
+    let pre_break_pt = b"pre-deny-break item preserved by archive";
+    let pre_break_item = alice.post_item(&mut server, space, pre_break_pt);
+
+    // Adding Bob in a Deny space emits NO wrap on edge 1 -> 2.
+    alice
+        .add_person(&mut server, space, bob.device.account)
+        .unwrap();
+    bob.sync(&mut server, sample(20)).unwrap();
+    assert!(server.list_blobs(&wrap_edge_prefix(space, 2)).is_empty());
+
+    let post_break_pt = b"post-deny-break item";
+    let post_break_item = alice.post_item(&mut server, space, post_break_pt);
+    alice.update_space(&mut server, space).unwrap();
+    bob.sync(&mut server, sample(30)).unwrap();
+
+    let mut bob_view_of_alice = RosterView::from_chain(
+        &fetch_rosters(&mut server, alice_account),
+        sample(30),
+        bob.p.crypto(),
+    )
+    .unwrap();
+
+    drop(alice);
+    let t0 = 80_000;
+    let t_done = sample(t0 + RECOVERY_DELAY_SECS);
+    let (mut recovered, _new_code) =
+        TestClient::recover(&mut server, &code, alice_account, sample(t0), t_done).unwrap();
+
+    // Bob adds recovered Alice back to the shared Deny space.
+    let rec_roster = fetch_rosters(&mut server, alice_account).pop().unwrap();
+    bob_view_of_alice
+        .apply(rec_roster, sample(t0), bob.p.crypto())
+        .unwrap();
+    bob.sync_person(
+        &mut server,
+        space,
+        alice_account,
+        &mut bob_view_of_alice,
+        t_done,
+    )
+    .unwrap();
+    recovered.sync(&mut server, t_done).unwrap();
+
+    // Recovery MUST NOT have fabricated a wrap across the Deny break at edge 1 -> 2.
+    assert!(server.list_blobs(&wrap_edge_prefix(space, 2)).is_empty());
+
+    // Recovered Alice reads both the post-break item and the pre-break item via her account archive,
+    // while Bob still cannot read the pre-break item.
+    assert_eq!(
+        recovered
+            .read_item(&mut server, space, post_break_item)
+            .unwrap(),
+        post_break_pt
+    );
+    assert_eq!(
+        recovered
+            .read_item(&mut server, space, pre_break_item)
+            .unwrap(),
+        pre_break_pt
+    );
+    assert_eq!(
+        bob.read_item(&mut server, space, pre_break_item)
+            .unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+}
+
+#[test]
+fn complete_recovery_emits_pending_and_completed_events() {
+    let mut server = HonestServer::default();
+    let (alice, code) = TestClient::first_device(&mut server, sample(10));
+    let account = alice.device.account;
+    drop(alice);
+
+    let chain = fetch_rosters(&mut server, account);
+    let raw_seal = server.get_blob(&recovery_seal_blob_key(account)).unwrap();
+    let seal: RecoverySeal = decode_exact(&raw_seal).unwrap();
+    let p = Provider::new().unwrap();
+    let (_, acct_gi) = open_recovery_seal(&code, &seal, account, p.crypto()).unwrap();
+    let new_device = Device::generate(&p, account).unwrap();
+
+    let t0 = 90_000;
+    let (proposal, _) = start_recovery(&p, &code, &chain, &new_device, sample(t0)).unwrap();
+    let mut sink = VecSink::default();
+    let mut view = observe_recovery(&chain, proposal, sample(t0), p.crypto(), &mut sink).unwrap();
+    assert!(sink.0.iter().any(|e| matches!(
+        e,
+        SecurityEvent::RecoveryPending {
+            account: a,
+            effective_at,
+            signer_kind: SignerKind::Recovery,
+        } if *a == account && *effective_at == t0 + RECOVERY_DELAY_SECS
+    )));
+
+    // Calling complete_recovery directly (non-event wrapper) before delay refuses cleanly.
+    assert_eq!(
+        complete_recovery(
+            &p,
+            &new_device,
+            &mut view,
+            &[],
+            &acct_gi,
+            sample(t0 + RECOVERY_DELAY_SECS - 1)
+        )
+        .err()
+        .unwrap(),
+        CoreError::RecoveryNotYetEffective {
+            at: t0 + RECOVERY_DELAY_SECS
+        }
+    );
+
+    // After delay, complete_recovery_with_events succeeds and emits RecoveryCompleted.
+    let (_acct, commits) = complete_recovery_with_events(
+        &p,
+        &new_device,
+        &mut view,
+        &[],
+        &acct_gi,
+        sample(t0 + RECOVERY_DELAY_SECS),
+        &mut sink,
+    )
+    .unwrap();
+    assert_eq!(commits.len(), 2); // external join commit + removal of lost device
+    assert!(sink
+        .0
+        .iter()
+        .any(|e| matches!(e, SecurityEvent::RecoveryCompleted { account: a } if *a == account)));
+}
+
+#[test]
+fn recovery_seal_and_archive_bounds_and_tamper_rejected() {
+    let mut server = HonestServer::default();
+    let (alice, code) = TestClient::first_device(&mut server, sample(10));
+    let account = alice.device.account;
+
+    let raw_seal = server.get_blob(&recovery_seal_blob_key(account)).unwrap();
+    let seal: RecoverySeal = decode_exact(&raw_seal).unwrap();
+
+    // Unsupported version -> UnsupportedVersion.
+    let mut bad_ver = seal.clone();
+    bad_ver.version_tag = PROTOCOL_VERSION + 1;
+    assert_eq!(
+        open_recovery_seal(&code, &bad_ver, account, alice.p.crypto()).err(),
+        Some(CoreError::UnsupportedVersion(PROTOCOL_VERSION + 1))
+    );
+
+    // Wrong account -> RecoveryKeyMismatch.
+    let other_account = AccountId::random(alice.p.rand()).unwrap();
+    assert_eq!(
+        open_recovery_seal(&code, &seal, other_account, alice.p.crypto()).err(),
+        Some(CoreError::RecoveryKeyMismatch)
+    );
+
+    // Wrong recovery code -> RecoveryKeyMismatch.
+    let (wrong_code, _) = generate_recovery_key(&alice.p).unwrap();
+    assert_eq!(
+        open_recovery_seal(&wrong_code, &seal, account, alice.p.crypto()).err(),
+        Some(CoreError::RecoveryKeyMismatch)
+    );
+
+    // Tampered ciphertext -> RecoveryKeyMismatch.
+    let mut tampered = seal.clone();
+    tampered.ciphertext[0] ^= 0xff;
+    assert_eq!(
+        open_recovery_seal(&code, &tampered, account, alice.p.crypto()).err(),
+        Some(CoreError::RecoveryKeyMismatch)
+    );
+
+    // Conflicting archive entries for the same (space, epoch) -> HistoryWrapInvalid.
+    let sp = SpaceId::random(alice.p.rand()).unwrap();
+    let k1 = HistoryKey::from_bytes(sp, 3, [0x11; 32]);
+    let k2 = HistoryKey::from_bytes(sp, 3, [0x22; 32]);
+    let e1 = alice.account.seal_archive(&alice.p, &k1, b"gi-1").unwrap();
+    let e2 = alice.account.seal_archive(&alice.p, &k2, b"gi-2").unwrap();
+    assert_eq!(
+        alice
+            .account
+            .archives_to_rejoin(&[e1.clone(), e2], alice.p.crypto())
+            .err(),
+        Some(CoreError::HistoryWrapInvalid)
+    );
+
+    // Over-limit archive list -> LimitExceeded before allocating.
+    let over_limit: Vec<ArchiveEntry> = vec![e1; MAX_HISTORY_WALK + 1];
+    assert_eq!(
+        alice
+            .account
+            .archives_to_rejoin(&over_limit, alice.p.crypto())
+            .err(),
+        Some(CoreError::LimitExceeded {
+            what: "history edges"
+        })
+    );
+}
+
+#[test]
+fn recovered_account_seals_and_restores_via_state_store() {
+    let mut server = HonestServer::default();
+    let (alice, code) = TestClient::first_device(&mut server, sample(10));
+    let account_id = alice.device.account;
+    drop(alice);
+
+    let t0 = 100_000;
+    let t_done = t0 + RECOVERY_DELAY_SECS;
+    let (recovered, _new_code) =
+        TestClient::recover(&mut server, &code, account_id, sample(t0), sample(t_done)).unwrap();
+
+    // Seal the recovered account state immediately after recovery via A6 StateStore.
+    let mut ks = InMemoryKeyStore::new().unwrap();
+    let mut store = StateStore::new(&mut ks, recovered.device.id);
+    let snap = recovered
+        .account
+        .snapshot(b"recovered-mls-bytes".to_vec())
+        .unwrap();
+    let sealed = store.seal(None, &snap, &recovered.p).unwrap();
+    store.commit(1).unwrap();
+
+    let mut sink = VecSink::default();
+    let mut restored = store
+        .open(&sealed, recovered.p.crypto(), &mut sink)
+        .unwrap();
+    assert_eq!(restored.mls.as_slice(), b"recovered-mls-bytes");
+    assert_eq!(
+        restored.roster.effective(sample(t_done)).account,
+        account_id
+    );
+    assert_eq!(restored.roster.effective(sample(t_done)).devices.len(), 1);
+    assert_eq!(
+        restored.roster.effective(sample(t_done)).devices[0].device,
+        recovered.device.id
+    );
+    // Cool-off for the recovered device started at t_done and survives StateStore roundtrip.
+    assert!(restored.roster.in_cool_off(
+        recovered.device.id,
+        sample(t_done + NEW_DEVICE_COOL_OFF_SECS - 1)
+    ));
+    assert!(!restored.roster.in_cool_off(
+        recovered.device.id,
+        sample(t_done + NEW_DEVICE_COOL_OFF_SECS)
+    ));
+
+    // A second save advances the counter and makes the first recovery snapshot non-replayable.
+    let snap2 = recovered
+        .account
+        .snapshot(b"post-recovery-mls-bytes".to_vec())
+        .unwrap();
+    let sealed2 = store.seal(Some(&sealed), &snap2, &recovered.p).unwrap();
+    store.commit(2).unwrap();
+    assert_eq!(
+        store.open(&sealed, recovered.p.crypto(), &mut sink).err(),
+        Some(CoreError::StateRollback {
+            found: 1,
+            expected: 2,
+        })
+    );
+    let restored2 = store
+        .open(&sealed2, recovered.p.crypto(), &mut sink)
+        .unwrap();
+    assert_eq!(restored2.mls.as_slice(), b"post-recovery-mls-bytes");
+}
+
+#[test]
+fn rejoin_external_initialises_freshness_at_rejoin_sample() {
+    let mut server = HonestServer::default();
+    let (alice, code) = TestClient::first_device(&mut server, sample(10));
+    let account = alice.device.account;
+    // Create a space without publishing its archive so TestClient::recover leaves it untouched
+    // and Space::rejoin_external joins it for the first time below.
+    let space_orig = Space::create(&alice.p, &alice.device, ALLOW, sample(10)).unwrap();
+    let space_id = space_orig.id();
+    let space_gi = space_orig
+        .export_group_info(&alice.p, &alice.device)
+        .unwrap();
+    drop(space_orig);
+    drop(alice);
+
+    let start = clocks(1_000_000, 100, 3);
+    let complete = clocks(
+        start.wall_secs + RECOVERY_DELAY_SECS,
+        start.mono_secs + RECOVERY_DELAY_SECS,
+        3,
+    );
+    let (mut recovered, _) =
+        TestClient::recover(&mut server, &code, account, start, complete).unwrap();
+
+    // Call Space::rejoin_external directly at a distinct timestamp after recovery completion.
+    let rejoin_at = clocks(complete.wall_secs + 3_600, complete.mono_secs + 3_600, 3);
+    let mut dir = BTreeMap::from([(account, recovered.account.roster().clone())]);
+    let (mut space, _commit) = Space::rejoin_external(
+        &recovered.p,
+        &recovered.device,
+        &space_gi,
+        &mut dir,
+        rejoin_at,
+    )
+    .unwrap();
+    assert_eq!(space.id(), space_id);
+
+    // Sending a heartbeat works (signer initialised) and never resets own silence.
+    let _beat = space
+        .heartbeat(
+            &recovered.p,
+            clocks(rejoin_at.wall_secs + 60, rejoin_at.mono_secs + 60, 3),
+        )
+        .unwrap();
+
+    // One second short of elapsed threshold (even with a forward wall jump): no warning.
+    let mut sink = VecSink::default();
+    let early = clocks(
+        rejoin_at.wall_secs + FRESHNESS_WARN_SECS + 500,
+        rejoin_at.mono_secs + FRESHNESS_WARN_SECS - 1,
+        3,
+    );
+    space.check_freshness(early, &mut sink);
+    assert!(sink.0.is_empty());
+
+    // At the elapsed threshold: warns once with last_commit_at == rejoin_at.wall_secs.
+    let due = TimeSample {
+        mono_secs: early.mono_secs + 1,
+        ..early
+    };
+    space.check_freshness(due, &mut sink);
+    space.check_freshness(
+        TimeSample {
+            mono_secs: due.mono_secs + 10,
+            ..due
+        },
+        &mut sink,
+    );
+    assert_eq!(
+        sink.0,
+        [SecurityEvent::FreshnessWarning {
+            group: space_id,
+            last_commit_at: rejoin_at.wall_secs,
+        }]
+    );
+}

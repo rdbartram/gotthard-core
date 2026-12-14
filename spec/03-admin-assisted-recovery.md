@@ -32,9 +32,20 @@ A person who has lost their devices and their recovery code can still get back i
    K_pair = HKDF-Expand(p, "gotthard/v1/pairing-code" ‖ account_id ‖ request_id, Nk)
    msg    = AEAD(K_pair, pk_D')
    ```
-   with associated data `struct { uint16 version; opaque account_id[32]; opaque request_id[32]; }`. The admin's device accepts `pk_D'` only if `msg` opens. The server, which never sees `p`, cannot substitute its own key.
+   The associated data follows [02](02-device-group.md#ordinary-device-addition-q212).
+
+   ```
+   struct {
+       uint16 version = PROTOCOL_VERSION;
+       opaque account_id[32];
+       opaque request_id[32];
+       uint8 direction;
+   } PairingAAD;
+   ```
+
+   Use direction `1` from the new device to the approver (the admin here) and `2` from the approver to the new device. The receiver supplies the expected direction when opening the message. The admin accepts `pk_D'` only if `msg` opens with direction `1`. The server, which never sees `p`, cannot substitute its own key.
 4. **The admin signs.** The admin device builds roster `n+1` from the person's latest effective roster: it adds `pk_D'`, removes the lost devices, keeps `recovery_signers`, signs it with the tenant recovery key (`signer_kind = recovery`), and writes the signed roster (or its hash) to the tenant change log.
-5. **Pending for 72 h.** Every device of the person, and every other member deciding whether to add `D'` to a shared space, applies [02](02-device-group.md)'s rules: the update is pending until `RECOVERY_DELAY_SECS` after that device first saw it, the person's devices notify the person at once, and any device-signed `n+1` cancels it.
+5. **Pending for 72 h.** Every device of the person, and every other member deciding whether to add `D'` to a shared space, applies [02](02-device-group.md)'s rules: the update is pending until `RECOVERY_DELAY_SECS` after that device first saw it, the person's devices notify the person at once, and any current device can deny it with a signed `PendingVeto` (leaving the tip unchanged) or supersede it with an ordinary device-signed `n+1`.
 6. **Finish.** Once the roster is effective, `D'` rejoins spaces as in [02](02-device-group.md). The person then prints a new recovery code (a device-signed roster update replacing the `user_recovery` signer).
 
 ## Security goals (malicious server)
@@ -83,8 +94,8 @@ Abstraction: as in `device_group.pv`, with a tenant recovery signer whose key li
 
 Queries it must prove:
 
-- The same injective correspondence as `device_group.pv`, with the tenant recovery signer: `event(DeviceAccepted(a,d)) ==> event(SignedByDevice(a,d')) || (event(SignedByRecovery(a,d)) && event(DelayElapsed(a,d)))`.
-- `event(DeviceAccepted(a,d)) ==> event(LoggedToTenant(a,d)) && event(NotifiedUser(a,d))`, with the meanings given in Q3.4.
+- The G0 non-injective correspondence from `device_group.pv`, with the tenant recovery signer: `event(DeviceAccepted(a,d)) ==> event(SignedByDevice(a,d)) || (event(SignedByRecovery(a,d)) && event(DelayElapsed(a,d)))`.
+- `event(DeviceAcceptedViaTenant(a,d)) ==> event(LoggedToTenant(a,d)) && event(NotifiedUser(a,d))`, with the meanings given in Q3.4.
 - Sanity (must report `is false`): admin-assisted recovery is reachable.
 
 Not modelled in S0: a malicious admin (out of scope by design), real time, and the pairing step as a separate secrecy query (it follows from the ideal AEAD and a high-entropy `p`).

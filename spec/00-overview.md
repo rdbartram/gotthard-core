@@ -2,13 +2,13 @@
 
 Status: **draft v0.1, awaiting G0 review.** Nothing in `spec/` is final until it passes G0.
 
-This file fixes the rules that every construction in `spec/01`-`05` shares.
+This file fixes the rules that every construction in `spec/01`-`06` shares.
 
 > **Any change to this file is a new protocol version.** That covers the threat model, the suite, the version rules, the wire encoding, the constants and the label table. A change bumps `PROTOCOL_VERSION`. (Proposal, not in the sources: every label prefix then moves from `gotthard/v1/` to the new version.) There is no in-place edit after G0. Before G0, edits are drafts and go through the review log in [README.md](README.md).
 
-## 1. Scope: five constructions, nothing else
+## 1. Scope: six constructions
 
-gotthard-core designs no protocols. It wires audited components together, and only five custom constructions exist:
+gotthard-core designs no protocols. It wires audited components together. D-024 adds chunked item sealing to the five G0 constructions.
 
 | # | Construction | Stub |
 |---|---|---|
@@ -17,8 +17,9 @@ gotthard-core designs no protocols. It wires audited components together, and on
 | 3 | Admin-assisted recovery | [03-admin-assisted-recovery.md](03-admin-assisted-recovery.md) |
 | 4 | The search index segment format | [04-index-segment.md](04-index-segment.md) |
 | 5 | Share links | [05-share-links.md](05-share-links.md) |
+| 6 | Chunked item sealing (D-024) | [06-chunked-sealing.md](06-chunked-sealing.md) |
 
-Anything beyond these is cut. The recovery code is part of construction 2, not a sixth construction. Each construction gets a spec stub and a ProVerif model (`models/proverif/`) before any glue code.
+Anything beyond these is cut. The recovery code remains part of construction 2. Each construction gets a spec stub and a ProVerif model (`models/proverif/`) before any glue code.
 
 ## 2. Threat model: a fully malicious server
 
@@ -89,7 +90,34 @@ The construction briefs list four components: the exporter, HKDF-Expand, AEAD an
 |---|---|---|
 | `PROTOCOL_VERSION` | `1` (`u16`) | Bound into every signature, AAD and wrap |
 | `RECOVERY_DELAY_SECS` | `259_200` (72 h) | A recovery-signed roster update becomes effective this long after **this device first saw** it (constructions 2 and 3) |
+| `FRESHNESS_WARN_SECS` | `604_800` (7 days) | Elapsed credit without authenticated inbound progress before a [freshness warning](01-history-keys.md#freshness) |
 | `NEW_DEVICE_COOL_OFF_SECS` | `86_400` (24 h) | For this long after a device is added, the person's other devices are notified and bulk export *from* the new device needs a passkey step-up (design §5.3; a client and service limit, not a cryptographic guarantee) |
+| `SELF_UPDATE_SECS` | `604_800` (7 days) | Schedule a fresh MLS leaf in each account group and space using both local clocks. |
+| `DEVICE_EXPIRY_SECS` | `7_776_000` (90 days) | Local silence threshold for proposing device expiry. The 72-hour delay starts when each recipient sees the signed proposal. |
+
+The pre-G0 v1 roster change reason is authenticated. Legacy revocations retain their encoding. An expiry inserts TLS byte `0x03` immediately before the signer kind in both the signed input and wire message. Other leading tags outside the two legacy signer kinds are rejected. A server can create apparent silence by withholding traffic. Binding the reason gives each recipient a deny window before removal. See [Key refresh and expiry](02-device-group.md#key-refresh-and-expiry).
+
+### Limits
+
+Limits are inclusive. Reject excess input with `LimitExceeded` before allocating from a declared length or growing a collection. Check the outer wire size before decoding. For encrypted MLS fields, check the decrypted counts as soon as OpenMLS exposes them, before accepting the group or merging a commit.
+
+| Constant | Value | Scope |
+|---|---:|---|
+| `MAX_DEVICES_PER_ACCOUNT` | 32 | Devices per roster or account, and outstanding approvals on an approving account. Approval or cancellation releases a slot. |
+| `MAX_PENDING_VETOES` | 1,032 | Fail-closed resource bound on distinct vetoed proposal hashes retained per effective roster parent (not a protocol maximum; one signer may author multiple distinct proposals). Reserve one slot for an active pending proposal and never evict a guard. When saturated, new delayed proposals fail closed with `LimitExceeded` until an ordinary successor signed by any current device (or a promoted pending proposal) installs version `n+1` and clears the set. |
+| `MAX_RECOVERY_SIGNERS` | 8 | Encoded signer entries. The stricter signer roles and thresholds in spec/02 still apply. |
+| `MAX_SPACE_ACCOUNTS` | 1,024 | Distinct accounts in a space roster or rule set. |
+| `MAX_GROUP_LEAVES` | 4,096 | MLS leaves in a Welcome, commit or external join, including the joining leaf. |
+| `MAX_HISTORY_WALK` | 4,096 | Edges per history open or roster replay or verification call. A genesis plus 4,096 successors fits one batch. Each roster message is bounded separately. Authenticated lifetime roster history stays append-only without a lifetime cap. |
+| `MAX_WRAP_CANDIDATES_PER_EDGE` | 16 | Wrap candidates fetched for one epoch transition. |
+| `MAX_WRAP_SLICE_PER_CALL` | 65,536 | Wraps passed to one `unwrap_chain` call (`MAX_HISTORY_WALK × MAX_WRAP_CANDIDATES_PER_EDGE`). Larger wrap sets page via `HistoryWalker`. |
+| `CHUNK_BYTES` | 65,536 | Fixed chunk size (D-024, A10). |
+| `MAX_SINGLE_ITEM_BYTES` | 983,039 | Plaintext bytes in one single-shot sealed item (960 KiB − 1 B, spec/01). Larger payloads use chunked sealing (A10). |
+| `MAX_ITEM_BYTES` | 4,294,967,296 | 4 GiB, or 65,536 chunks (Task 11 and A10). |
+| `MAX_WIRE_MESSAGE_BYTES` | 1,048,576 | Bytes in one network message, transferred blob or printable input, including separators. |
+| `MAX_SNAPSHOT_BYTES` | 67,108,864 | Bytes in one complete [local sealed snapshot](07-state-store.md), including framing, wrapped key, nonce and tag. Section count limits still apply. |
+| `MAX_FORK_EVENTS_RETAINED` | 64 | Distinct conflicting or cancelled hashes retained per roster view. Evict the oldest first. |
+| `MAX_SEEN_BOOTS` | 64 | Recent boot IDs including the current boot (spec/02). Evict the oldest first. |
 
 ### Compensating control for RUSTSEC-2026-0331
 
@@ -126,26 +154,30 @@ Length-prefixing matters because `gotthard/v1/history` is a prefix of `gotthard/
 
 ## 6. Label registry
 
-Every label is a constant in `crates/core/src/labels.rs` and is listed here. Task 5 copies this table verbatim. No label exists outside it.
+Every implemented label is a constant in `crates/core/src/labels.rs`. This registry also records labels reserved by a spec before implementation.
 
 | Label | Use |
 |---|---|
+| `gotthard/v1/state` | Platform key-wrapping context for [sealed device state](07-state-store.md) |
 | `gotthard/v1/history` | MLS exporter label for history keys |
 | `gotthard/v1/history-wrap` | Wrapping a history key under the next epoch's |
-| `gotthard/v1/item` | Item keys |
+| `gotthard/v1/item` | Single-shot item keys |
+| `gotthard/v1/item-chunk` | Chunked item root key (D-024) |
+| `gotthard/v1/item-chunk-key` | Per-object chunk key (D-024) |
 | `gotthard/v1/account-archive` | Archive entries in the account group |
 | `gotthard/v1/roster` | Roster signatures |
+| `gotthard/v1/pending-veto` | Device signature over a delayed proposal hash and the vetoing device ID (GOT-40, for maintainer review) |
 | `gotthard/v1/pairing-code` | Device pairing codes |
 | `gotthard/v1/recovery-code` | Recovery-code checksum |
 | `gotthard/v1/recovery-bind` | Binding a recovery code to its public key |
 | `gotthard/v1/index-segment` | Index segment keys |
 | `gotthard/v1/share-link` | Share-link wrap keys |
+| `gotthard/v1/index-manifest` | Manifest signatures (search index) |
+| `gotthard/v1/item-sig` | Author signatures on items |
 
-The stubs raise needs that no label covers yet:
-- a signature label for the index segment manifest (04, Q4.2);
-- an authorship signature label for wraps and items (01, Q1.7).
+G0 (2026-12-12, see spec/README.md, G0 decisions 4) adopted two labels, `gotthard/v1/index-manifest` (manifest signatures, 04 Q4.2) and `gotthard/v1/item-sig` (author signatures on items, 01 Q1.7), bringing the G0 registry to 12 labels. The local state store adds `gotthard/v1/state`. D-024 adds the two chunked-sealing labels (`gotthard/v1/item-chunk` for the chunk root and `gotthard/v1/item-chunk-key` for the per-object chunk key) under `PROTOCOL_VERSION = 1` (see [06](06-chunked-sealing.md) Q6.3: stays v1 pre-G0; registry frozen at G0; any later change bumps the version).
 
-The recovery seal of 02 Q2.1(A) reuses `recovery-bind`. These needs are open questions, not labels, until G0 decides.
+A signature label for wraps, if one is needed, is still open and is decided in Task 10. The recovery seal of 02 Q2.1(A) reuses `recovery-bind`.
 
 ## 7. Common rules for every construction
 
@@ -153,9 +185,43 @@ The recovery seal of 02 Q2.1(A) reuses `recovery-bind`. These needs are open que
 - **All public keys authenticated (class A).** A key is used only after it is checked against an MLS credential, a signed roster or key transparency. A key is never trusted because the server returned it. (Key transparency through akd is the next S0 plan.)
 - **No homemade fixes (class G).** If a construction breaks, it is replaced and re-modelled, not patched with an extra check.
 
+## 8. Security events
+
+**Draft for Ryan (S0a A7).** The core reports security-relevant outcomes as typed `SecurityEvent` values through a `SecurityEventSink` that the app supplies. The apps show them to the user, and X10 can monitor them.
+
+| Event | Emitted when |
+|---|---|
+| `StateRollbackRefused { device, found, expected }` | An authenticated local snapshot has a counter below the trusted value or more than one ahead. No snapshot is released. |
+| `RecoveryPending { account, effective_at, signer_kind }` | A recovery-signed roster is accepted as pending (spec/02). |
+| `DeviceChangePending { account, effective_at }` | A sensitive device-signed change is pending (Q2.4). |
+| `DeviceExpiryProposed { group, device, last_seen }` | An expiry enters pending state in a locally known group. The last observation or initial membership baseline is local wall time. |
+| `ExpiryCancelled { account, device }` | A device-signed `PendingVeto` or ordinary update drops the active pending expiry under this parent. |
+| `RecoveryCancelled { account }` | A device-signed `PendingVeto` or ordinary update drops the active pending recovery proposal. |
+| `DeviceChangeCancelled { account }` | A device-signed `PendingVeto` or ordinary update drops the active pending sensitive device change (Q2.4). |
+| `ForkDetected { account, version }` | An **authenticated** conflicting roster is rejected as a fork: a competing version `n` signed by a signer that version `n-1` authorises, or a version `n+1` signed by a signer that version `n` authorises but that does not chain to it. |
+| `DeviceAdded { account, device }` | A device enters the effective roster, including when a pending roster matures. |
+| `DeviceKeyChanged { account, device }` | A known device ID enters the effective roster with a different signature key. It is treated as a new device, with a fresh cool-off. |
+| `RecoveryCompleted { account }` | A pending recovery-signed roster becomes effective. |
+| `DeviceInCoolOff { account, device, until }` | A newly added device is in its `NEW_DEVICE_COOL_OFF_SECS` cool-off. |
+| `DevicesRemoved { space, account, devices, by }` | A space commit removes devices. Report one event per affected account after merge, with sorted device IDs and the committing device ID. |
+| `FreshnessWarning { group, last_commit_at }` | A space or account group reaches `FRESHNESS_WARN_SECS` without authenticated inbound progress. Report the local wall time of the last progress or initial observation once per silence period. |
+| `PairingFailed { account }` | A pairing attempt fails (not yet emitted). |
+
+The wall times `effective_at` and `until` are earliest bounds. Consult the local roster view for actual maturity under [Two clocks](02-device-group.md#two-clocks).
+
+Rules:
+
+- **No event carries key material, signatures or message content.** Events hold identifiers, roles, protocol versions, counters and trusted local timestamps only, so they may be logged.
+- **Input-driven events require authenticated input.** The freshness warning is triggered locally by silence. An unsigned or unauthorised roster is rejected silently, so a server cannot raise alerts at will.
+- A pending event fires when the pending proposal changes in that call (compared by hash), so an exact replay does not repeat it, and a new proposal staged right after an earlier one matures is still reported.
+- A pending version that matures is reported by whichever call notices it: `apply_with_events` or `effective_with_events`. Apps that only poll must call `effective_with_events`.
+- `from_chain_with_events` and `from_history_with_events` report events only if the whole chain is accepted. `from_history_with_events` reports every device of the joined chain as added and in cool-off from the join.
+- A view suppresses repeat fork alerts and replays of cancelled proposals while their hashes remain in the FIFO window. Replays do not refresh a slot. Eviction can cause another alert, without changing fork rejection.
+- Events are informational. Every decision stays in the verifying code; an app that drops events loses alerts, not security checks.
+
 ## Open questions
 
 - **O1. Hash and RNG as components.** The briefs name four components; hash chains and secrets also need the provider's hash and RNG. **Recommendation:** allow `OpenMlsCrypto::hash` and `OpenMlsRand` explicitly. Both are the suite's own, through the same provider, and neither adds a primitive crate.
 - **O2. Encoding of `‖`.** Raw concatenation is ambiguous when a label is a prefix of another. **Recommendation:** the TLS-struct reading in §5, with a length-prefixed label and `PROTOCOL_VERSION` in every info string.
-- **O3. AEAD nonces.** The stubs need one nonce rule. **Recommendation:** a fresh 12-byte nonce from `OpenMlsRand` for every encryption, stored next to the ciphertext and covered by nothing else (AES-GCM's random-nonce bound is far above our per-key message counts). Where a key is provably single-use, a fixed nonce would also be safe, but one rule is easier to review.
+- **O3. AEAD nonces.** The stubs need one nonce rule. **Recommendation:** a fresh 12-byte nonce from `OpenMlsRand` for every encryption, stored next to the ciphertext and covered by nothing else (AES-GCM's random-nonce bound is far above our per-key message counts). Where a key is provably single-use, a fixed nonce would also be safe, but one rule is easier to review. D-024 specifies the per-object prefix and indexed nonce for construction 6.
 - **O4. Version floor storage.** "A client never accepts a lower version" needs the highest seen version stored per device. **Recommendation:** store it with the device state; a fresh device learns it from its account group.

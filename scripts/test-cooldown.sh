@@ -6,6 +6,7 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/scripts" "$tmp/target/cooldown/fake"
 cp scripts/check-cooldown.sh "$tmp/scripts/"
 cd "$tmp"
+unset CARGO_TARGET_DIR
 export COOLDOWN_DAYS=7
 touch cooldown-allow.toml
 for version in 1.0.0 1.0.1; do
@@ -60,3 +61,33 @@ if PATH="$tmp:$PATH" bash scripts/check-cooldown.sh >log 2>&1; then
   exit 1
 fi
 grep -Fq 'cannot verify fake 1.0.1 via crates.io' log || { cat log >&2; exit 1; }
+mv old target/cooldown/fake/1.0.1
+
+# Secondary lockfiles (such as fuzz/Cargo.lock) must also be checked.
+mkdir -p fuzz target/cooldown/fake-fuzz
+cat > fuzz/Cargo.lock <<'TOML'
+[[package]]
+name = "fake-fuzz"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+TOML
+date -u +%FT%TZ > target/cooldown/fake-fuzz/0.1.0
+if bash scripts/check-cooldown.sh >log 2>&1; then
+  echo "expected fuzz/Cargo.lock cooldown rejection" >&2
+  exit 1
+fi
+grep -Fq 'too young: fake-fuzz 0.1.0' log || { cat log >&2; exit 1; }
+echo '2000-01-01T00:00:00Z' > target/cooldown/fake-fuzz/0.1.0
+bash scripts/check-cooldown.sh
+
+# CARGO_TARGET_DIR redirects the cooldown cache out of the tree.
+rm -rf target
+mkdir -p alt-target/cooldown/fake alt-target/cooldown/fake-fuzz
+echo '2000-01-01T00:00:00Z' > alt-target/cooldown/fake/1.0.0
+echo '2000-01-01T00:00:00Z' > alt-target/cooldown/fake/1.0.1
+echo '2000-01-01T00:00:00Z' > alt-target/cooldown/fake-fuzz/0.1.0
+CARGO_TARGET_DIR="$tmp/alt-target" bash scripts/check-cooldown.sh
+if [ -e target ]; then
+  echo "expected no in-tree target/ when CARGO_TARGET_DIR is set" >&2
+  exit 1
+fi

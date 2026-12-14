@@ -1,0 +1,323 @@
+use gotthard_core::{
+    account::PairingOffer,
+    device::Device,
+    history::{wrap, ArchiveEntry, HistoryKey, WrappedHistoryKey},
+    item::{seal_item, ContentType, SealedItem},
+    roster::{RosterView, SignedRoster},
+    space::{Space, SpaceRule},
+    store::{DeviceSnapshot, KeyStore, SealedState, StateStore},
+    AccountId, CoreError, DeviceId, ItemId, RecoveryCode, SpaceId, TimeSample, VecSink,
+    GOTTHARD_SUITE, PROTOCOL_VERSION,
+};
+use gotthard_testkit::{sample, HonestServer, InMemoryKeyStore, TestClient};
+use openmls::prelude::{MlsMessageBodyIn, MlsMessageIn};
+use openmls_libcrux_crypto::Provider;
+use openmls_traits::{crypto::OpenMlsCrypto, random::OpenMlsRand, OpenMlsProvider};
+use std::path::PathBuf;
+use tls_codec::Serialize;
+use zeroize::Zeroizing;
+
+const FIXED_SPACE: SpaceId = SpaceId([0x10; 32]);
+const FIXED_ITEM: ItemId = ItemId([0xAA; 16]);
+const FIXED_DEVICE: DeviceId = DeviceId([0x55; 16]);
+
+fn seeds_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("fuzz")
+        .join("seeds")
+}
+
+/// Alternate keystore whose wrapping key differs from `InMemoryKeyStore`'s `TEST_KEY`
+/// so the `sealed_state` seed parses cleanly in `SealedState::from_bytes` while
+/// `StateStore::open` over `InMemoryKeyStore` reaches AEAD unwrap and still returns `Err`.
+struct SeedKeyStore {
+    p: Provider,
+    counter: std::cell::Cell<u64>,
+}
+
+impl SeedKeyStore {
+    fn new() -> Self {
+        Self {
+            p: Provider::new().unwrap(),
+            counter: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl KeyStore for SeedKeyStore {
+    fn wrap(&self, dek: &[u8]) -> Result<Vec<u8>, CoreError> {
+        let mut nonce = self.p.rand().random_vec(12).unwrap();
+        let ct = self
+            .p
+            .crypto()
+            .aead_encrypt(
+                GOTTHARD_SUITE.aead_algorithm(),
+                &[0x11; 16],
+                dek,
+                &nonce,
+                gotthard_core::labels::STATE.as_bytes(),
+            )
+            .unwrap();
+        nonce.extend(ct);
+        Ok(nonce)
+    }
+    fn unwrap(&self, _wrapped: &[u8]) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        Err(CoreError::Codec)
+    }
+    fn counter(&self) -> Result<u64, CoreError> {
+        Ok(self.counter.get())
+    }
+    fn advance_counter(&self, to: u64) -> Result<(), CoreError> {
+        self.counter.set(to);
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "run manually to regenerate fuzz/seeds fixtures"]
+fn generate_fuzz_seeds() {
+    let base = seeds_dir();
+    let p = Provider::new().unwrap();
+
+    // ids
+    let ids_dir = base.join("ids");
+    std::fs::create_dir_all(&ids_dir).unwrap();
+    std::fs::write(ids_dir.join("item_id.bin"), [0xAAu8; 16]).unwrap();
+    std::fs::write(ids_dir.join("space_id.bin"), [0xBBu8; 32]).unwrap();
+
+    // pairing_offer_parse binary seed
+    let offer_bytes: Vec<u8> = (0u8..96).collect();
+    let offer = PairingOffer::from_bytes(&offer_bytes).unwrap();
+    std::fs::write(
+        base.join("pairing_offer_parse").join("valid_offer.bin"),
+        offer.to_bytes().as_slice(),
+    )
+    .unwrap();
+
+    // sealed_item (sealed with key [0x11; 32], distinct from harness key [0x22; 32])
+    let h0 = HistoryKey::from_bytes(FIXED_SPACE, 0, [0x11; 32]);
+    let sealed = seal_item(&h0, FIXED_ITEM, 1, ContentType::Mail, b"gotthard-seed", &p).unwrap();
+    let sealed_dir = base.join("sealed_item");
+    std::fs::create_dir_all(&sealed_dir).unwrap();
+    std::fs::write(
+        sealed_dir.join("valid_item.bin"),
+        sealed.tls_serialize_detached().unwrap(),
+    )
+    .unwrap();
+
+    // wrapped_history_key (wrapped under key [0x11; 32], distinct from harness key [0x22; 32])
+    let h_old = HistoryKey::from_bytes(FIXED_SPACE, 0, [0x01; 32]);
+    let h_new = HistoryKey::from_bytes(FIXED_SPACE, 1, [0x11; 32]);
+    let wrapped = wrap(&h_old, &h_new, &p).unwrap();
+    let wrap_dir = base.join("wrapped_history_key");
+    std::fs::create_dir_all(&wrap_dir).unwrap();
+    std::fs::write(
+        wrap_dir.join("valid_wrap.bin"),
+        wrapped.tls_serialize_detached().unwrap(),
+    )
+    .unwrap();
+
+    // archive_entry
+    let entry = ArchiveEntry {
+        version_tag: PROTOCOL_VERSION,
+        space: FIXED_SPACE,
+        space_epoch: 3,
+        account_epoch: 1,
+        nonce: [0x24; 12],
+        ct: vec![0x5A; 64],
+    };
+    let archive_dir = base.join("archive_entry");
+    std::fs::create_dir_all(&archive_dir).unwrap();
+    std::fs::write(
+        archive_dir.join("valid_entry.bin"),
+        entry.tls_serialize_detached().unwrap(),
+    )
+    .unwrap();
+
+    // welcome (real MLS Welcome from Space::add_person)
+    let mut server = HonestServer::default();
+    let (alice, _) = TestClient::first_device(&mut server, sample(1_000));
+    let (mut bob, _) = TestClient::first_device(&mut server, sample(1_000));
+    let mut space =
+        Space::create(&alice.p, &alice.device, SpaceRule::default(), sample(1_000)).unwrap();
+    let bob_kp = bob.device.key_package(&bob.p).unwrap();
+    let commit = space
+        .add_person(
+            &alice.p,
+            &alice.device,
+            bob.account.roster(),
+            vec![bob_kp],
+            sample(1_000),
+        )
+        .unwrap();
+    let welcome = commit.welcome.expect("add_person emits Welcome");
+    let welcome_dir = base.join("welcome");
+    std::fs::create_dir_all(&welcome_dir).unwrap();
+    std::fs::write(welcome_dir.join("valid_welcome.bin"), &welcome).unwrap();
+
+    // sealed_state (valid header for FIXED_DEVICE, wrapped under SeedKeyStore)
+    let mut seed_ks = SeedKeyStore::new();
+    let mut seed_store = StateStore::new(&mut seed_ks, FIXED_DEVICE);
+    let mut snap = alice.account.snapshot(vec![1, 2, 3]).unwrap();
+    snap.sections[2].1 = vec![[0x10u8; 32], [0x20; 32]]
+        .tls_serialize_detached()
+        .unwrap();
+    let sealed_state_bytes = seed_store.seal(None, &snap, &alice.p).unwrap();
+    let sealed_state_dir = base.join("sealed_state");
+    std::fs::create_dir_all(&sealed_state_dir).unwrap();
+    std::fs::write(
+        sealed_state_dir.join("valid_state.bin"),
+        &sealed_state_bytes,
+    )
+    .unwrap();
+
+    // All five sections, including a heartbeat sender, an active space and a signed veto.
+    let mut server2 = HonestServer::default();
+    let (mut multi, _) = TestClient::first_device(&mut server2, sample(1_000));
+    let mut second = multi.add_own_device(&mut server2, sample(1_100));
+    let hb = second.account.heartbeat(&second.p, sample(1_150)).unwrap();
+    multi.account.process(&multi.p, &hb, sample(1_160)).unwrap();
+    let at = sample(1_200 + gotthard_core::DEVICE_EXPIRY_SECS);
+    let mut sink = VecSink::default();
+    let expiry_proposal = multi
+        .account
+        .propose_expiry(&multi.p, second.device.id, at, &mut sink)
+        .unwrap();
+    let expiry_hash = expiry_proposal.hash(multi.p.crypto()).unwrap();
+    multi
+        .account
+        .roster()
+        .deny_pending(
+            expiry_hash,
+            multi.device.signer(),
+            at,
+            multi.p.crypto(),
+            &mut sink,
+        )
+        .unwrap();
+    multi.account.roster().effective(TimeSample {
+        wall_secs: 1_200,
+        mono_secs: 200,
+        boot_id: [2; 16],
+    });
+    let space2 =
+        Space::create(&multi.p, &multi.device, SpaceRule::default(), sample(1_200)).unwrap();
+    let mut snap2 = multi
+        .account
+        .snapshot_with_spaces(vec![0xDE, 0xAD, 0xBE, 0xEF], &[&space2])
+        .unwrap();
+    snap2.sections[2].1 = vec![[0x11u8; 32], [0x22; 32]]
+        .tls_serialize_detached()
+        .unwrap();
+    let sections_bytes = snap2.sections.tls_serialize_detached().unwrap();
+    let sections_dir = base.join("snapshot_sections");
+    std::fs::create_dir_all(&sections_dir).unwrap();
+    std::fs::write(sections_dir.join("valid_snapshot.bin"), &sections_bytes).unwrap();
+}
+
+#[test]
+fn committed_fuzz_seeds_are_valid() {
+    let base = seeds_dir();
+    let p = Provider::new().unwrap();
+    let crypto = p.crypto();
+
+    // signed_roster
+    let roster_bytes = std::fs::read(base.join("signed_roster/valid_genesis.bin")).unwrap();
+    let signed: SignedRoster = gotthard_core::decode_exact(&roster_bytes).unwrap();
+    assert_eq!(signed.tls_serialize_detached().unwrap(), roster_bytes);
+    RosterView::genesis(signed, crypto).unwrap();
+
+    // recovery_code_parse
+    let code_txt =
+        std::fs::read_to_string(base.join("recovery_code_parse/valid_code.txt")).unwrap();
+    RecoveryCode::parse(&code_txt, crypto).unwrap();
+
+    // pairing_offer_parse
+    let offer_txt =
+        std::fs::read_to_string(base.join("pairing_offer_parse/valid_offer.txt")).unwrap();
+    PairingOffer::from_printable(&offer_txt).unwrap();
+    let offer_bin = std::fs::read(base.join("pairing_offer_parse/valid_offer.bin")).unwrap();
+    let offer = PairingOffer::from_bytes(&offer_bin).unwrap();
+    assert_eq!(offer.to_bytes().as_slice(), offer_bin.as_slice());
+
+    // ids
+    let item_bin = std::fs::read(base.join("ids/item_id.bin")).unwrap();
+    assert_eq!(
+        gotthard_core::decode_exact::<ItemId>(&item_bin)
+            .unwrap()
+            .tls_serialize_detached()
+            .unwrap(),
+        item_bin
+    );
+    let space_bin = std::fs::read(base.join("ids/space_id.bin")).unwrap();
+    assert_eq!(
+        gotthard_core::decode_exact::<SpaceId>(&space_bin)
+            .unwrap()
+            .tls_serialize_detached()
+            .unwrap(),
+        space_bin
+    );
+
+    // sealed_item
+    let item_wire = std::fs::read(base.join("sealed_item/valid_item.bin")).unwrap();
+    let decoded_item: SealedItem = gotthard_core::decode_exact(&item_wire).unwrap();
+    assert_eq!(decoded_item.tls_serialize_detached().unwrap(), item_wire);
+    assert_eq!(decoded_item.header.space, FIXED_SPACE);
+    assert_eq!(decoded_item.header.item, FIXED_ITEM);
+
+    // wrapped_history_key
+    let wrap_wire = std::fs::read(base.join("wrapped_history_key/valid_wrap.bin")).unwrap();
+    let decoded_wrap: WrappedHistoryKey = gotthard_core::decode_exact(&wrap_wire).unwrap();
+    assert_eq!(decoded_wrap.tls_serialize_detached().unwrap(), wrap_wire);
+    assert_eq!(decoded_wrap.space, FIXED_SPACE);
+
+    // archive_entry
+    let arch_wire = std::fs::read(base.join("archive_entry/valid_entry.bin")).unwrap();
+    let decoded_arch: ArchiveEntry = gotthard_core::decode_exact(&arch_wire).unwrap();
+    assert_eq!(decoded_arch.tls_serialize_detached().unwrap(), arch_wire);
+
+    // welcome
+    let welcome_wire = std::fs::read(base.join("welcome/valid_welcome.bin")).unwrap();
+    let welcome: MlsMessageIn = gotthard_core::decode_exact(&welcome_wire).unwrap();
+    assert!(matches!(welcome.extract(), MlsMessageBodyIn::Welcome(_)));
+    let dev = Device::generate(&p, AccountId([0x33; 32])).unwrap();
+    assert!(Space::join(
+        &p,
+        &dev,
+        &welcome_wire,
+        &mut std::collections::BTreeMap::new(),
+        sample(1_000)
+    )
+    .is_err());
+
+    // sealed_state
+    let state_wire = std::fs::read(base.join("sealed_state/valid_state.bin")).unwrap();
+    let parsed_state = SealedState::from_bytes(&state_wire, FIXED_DEVICE).unwrap();
+    assert_eq!(parsed_state.counter(), 1);
+    let mut ks = InMemoryKeyStore::new().unwrap();
+    let mut store = StateStore::new(&mut ks, FIXED_DEVICE);
+    assert!(store
+        .open(&state_wire, crypto, &mut VecSink::default())
+        .is_err());
+
+    // snapshot_sections
+    let sections_wire = std::fs::read(base.join("snapshot_sections/valid_snapshot.bin")).unwrap();
+    let snapshot = DeviceSnapshot {
+        sections: gotthard_core::decode_exact(&sections_wire).unwrap(),
+    };
+    let envelope = store.seal(None, &snapshot, &p).unwrap();
+    let restored = store
+        .open(&envelope, crypto, &mut VecSink::default())
+        .unwrap();
+    assert_eq!(restored.mls.as_slice(), &[0xDE, 0xAD, 0xBE, 0xEF]);
+    assert_eq!(
+        restored
+            .pending_requests()
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        [[0x11; 32], [0x22; 32]]
+    );
+}

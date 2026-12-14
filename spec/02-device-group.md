@@ -18,17 +18,17 @@ The roster is what the next S0 plan publishes to key transparency (akd). Admin-a
 
 - MLS (OpenMLS): the account group, external commits, Add proposals in spaces.
 - MLS exporter, through [01](01-history-keys.md): the account group's own history keys `H_acct(e)`.
-- Provider HKDF-Expand: recovery-code checksum, recovery key derivation, archive keys.
-- Provider AEAD: archive entries.
+- Provider HKDF-Expand: pairing keys, recovery key derivation, archive keys.
+- Provider AEAD: pairing messages and archive entries.
 - Signatures (Ed25519, through `Signer` and `OpenMlsCrypto::verify_signature`): roster signatures.
-- Provider hash (SHA-256): the roster hash chain (overview O1).
-- Provider RNG: recovery-code entropy, archive entry IDs, nonces.
+- Provider hash (SHA-256): the roster hash chain, Welcome binding and recovery-code checksum.
+- Provider RNG: pairing offers, recovery-code entropy, nonces.
 
 ## Construction
 
 ### Account group
 
-- The account group is an MLS group in the suite of the overview. Its group ID `account_id` is 32 random bytes (D-021).
+- The account group is an MLS group in the suite of the overview. Its group ID is 32 random bytes independent of `account_id` (D-021).
 - Its members are exactly the devices of the accepted roster. A device accepts an MLS commit to the account group only if the resulting member set matches the roster it holds as effective.
 - The account group runs construction 01 with rule `Allow`, so a new device of the person walks the account group's history chain back to the account's first epoch. (This is a consequence of archive entries being sealed under `H_acct`; see Q2.8.)
 
@@ -38,8 +38,15 @@ The roster is what the next S0 plan publishes to key transparency (akd). Admin-a
 enum { user_recovery(1), tenant_recovery(2), (255) } RecoverySignerKind;
 
 struct {
+    opaque device[16];           /* DeviceId in the MLS BasicCredential */
+    opaque signature_key<V>;      /* Ed25519 public key */
+    uint64 added_at;              /* claimed addition time in seconds */
+} RosterEntry;
+
+struct {
     RecoverySignerKind kind;
     opaque signature_key<V>;      /* Ed25519 public key */
+    uint8 threshold;              /* exactly 1 at v1, Q2.9 */
 } RecoverySigner;
 
 struct {
@@ -47,53 +54,216 @@ struct {
     opaque account_id[32];
     uint64 roster_version;        /* n */
     opaque prev_hash[32];         /* RosterHash(n-1); all zero for n = 0 */
-    opaque device_keys<V><V>;     /* Ed25519 public keys of the devices */
+    RosterEntry devices<V>;
     RecoverySigner recovery_signers<V>;
+    opaque recovery_seal_key<V>;  /* recovery HPKE public key, Q2.1(A) */
+    optional<opaque<V>> tenant_seal_key; /* present iff tenant recovery is enabled */
 } RosterTBS;
 
 enum { device(1), recovery(2), (255) } SignerKind;
 
 struct {
     RosterTBS tbs;
+    /* ChangeReason: Revoke uses zero bytes; Expiry uses uint8 3. */
     SignerKind signer_kind;
     opaque signer_key<V>;         /* must be listed in version n-1 */
     opaque signature<V>;
 } SignedRoster;
 ```
 
-- `signature = Sign(signer, "gotthard/v1/roster" ‖ tbs ‖ signer_kind ‖ signer_key)`, using the overview's encoding of `‖`.
-- `RosterHash(n) = Hash("gotthard/v1/roster" ‖ SignedRoster(n))`, over the whole signed roster.
-- `recovery_signers` holds exactly one `user_recovery` signer (the printed recovery code). It may also hold one `tenant_recovery` signer ([03](03-admin-assisted-recovery.md)). The format is the same in both stubs; see Q2.9 for a threshold field.
+- `signature = Sign(signer, "gotthard/v1/roster" ‖ tbs ‖ reason ‖ signer_kind ‖ signer_key)`, using the overview's encoding of `‖`.
+- `RosterHash(n) = Hash("gotthard/v1/roster" ‖ SignedRoster(n))`, over the whole signed roster. Both the signature input and the chain hash use the length-prefixed roster label and protocol version from overview §5.
+- `recovery_signers` holds exactly one `user_recovery` signer (the printed recovery code). It may also hold one `tenant_recovery` signer ([03](03-admin-assisted-recovery.md)). The format is the same in both stubs; each threshold is 1 (Q2.9). The optional tenant key uses a one-byte presence flag (0 absent, 1 present) and is for business tenants only.
 - Device keys are the devices' MLS signature keys, so the roster and the MLS credentials name the same keys.
 
 ### Accepting roster version n+1
 
-A device holds one **effective** roster version `n`. It considers a `SignedRoster` claiming version `n+1` only if `version`, `account_id`, `roster_version = n+1` and `prev_hash = RosterHash(n)` all match, the encoding has no trailing bytes, and the signature verifies under `signer_key`. Then:
+Each device maintains an **append-only effective chain** starting at an authenticated version 0 (zero previous hash, self-signed by a listed device). It holds at most one pending successor. A pending signer or a competing branch never supplies authority for the next update.
 
-1. **Signed by a device** whose key is in `device_keys` of version `n`: **effective at once.**
-2. **Signed by a recovery signer** listed in `recovery_signers` of version `n`: **pending.**
-   - The device records `first_seen`, the moment *this device* first saw this exact roster, in its own persistent state. The server cannot set or shorten it.
-   - The device notifies its user at once ("Recovery started for your account; it completes in 72 h unless you cancel").
-   - It becomes effective when `now − first_seen ≥ RECOVERY_DELAY_SECS` (259 200 s, 72 h), provided no device-signed `n+1` has been seen.
-3. **Cancel.** A device-signed version `n+1` seen before the pending one became effective **cancels** it. The device-signed version becomes effective; the pending one is discarded. Cancelling is how a user who still has a device stops a recovery they did not start.
+Record the first local observation of each valid proposal. Neither server timestamps nor repeated delivery can advance or reset its timer. Before processing an update, promote a pending version only when both clocks below have advanced by `RECOVERY_DELAY_SECS` (259 200 seconds). A cancellation may arrive until then, even after the displayed wall deadline. Under Q2.1(A), this 72-hour delay protects roster membership, admission, and keys for epochs after recovery; it does **not** protect archived history: anyone holding the printed recovery code obtains `H_acct` and the archived space history keys immediately, with no delay and no announcement, so they can read archived history and, until item signatures exist ([01](01-history-keys.md) Q1.7), create records at archived epochs that members accept as valid (see [06](06-chunked-sealing.md#non-goals) and [Recovery code](#recovery-code)).
 
-Each device keeps the chain of effective versions it has accepted; a version that does not extend it is rejected. Two different device-signed versions `n+1` are a fork (Q2.5).
+Check against the resulting effective version `n` in this order.
+
+1. Decode each input exactly with `decode_exact`. Reject trailing bytes and malformed encodings with `Codec`.
+2. An older version or exact replay of the effective tip gives `RosterRollback`. Any different proposal at version `n` gives `RosterFork`. A skip beyond `n+1` gives `RosterChainMissing`, even if the hash also differs.
+3. For `n+1`, a different account or a previous hash other than `RosterHash(n)` gives `RosterFork`. Reject unsupported protocol versions with `UnsupportedVersion` and invalid roster shapes with `Codec`.
+4. A device signature requires a device key from version `n`. A recovery signature requires either listed recovery key from version `n`. A key outside its claimed role gives `RosterUnauthorisedSigner`. A failed signature check gives `RosterBadSignature`.
+
+A device update is **sensitive** if it changes recovery signers, changes either seal key, or removes a peer and leaves no established peer. Compare recovery signers as a set of (role, signature key, threshold) entries. Reordering that set alone leaves the sensitivity classification unchanged. A peer is a device of `n` other than the signer. Count a retained peer only if the same device ID and signature key remain and its local 86 400 second cool-off has ended by `now` under [Two clocks](#two-clocks). Adding a fresh key and immediately removing the last established peer therefore incurs the delay. Adding a device without removing a peer does not by itself incur a delay.
+
+| Pending before delivery | Valid signer and proposal for n+1 | Result |
+|---|---|---|
+| None | Current device, ordinary update | Append immediately and return `Applied`. |
+| None | Listed recovery signer or current device making a sensitive change | Record the proposal and its local deadline, notify the user and return `PendingRecovery`. Reject deadline overflow with `Mls` and leave state unchanged. |
+| Either kind | Byte-identical replay of the pending signed proposal | Return `PendingRecovery` with the original `effective_at`. Leave `first_seen` unchanged. |
+| Either kind | A different recovery-signed proposal or sensitive device change | Return `RosterFork`. Keep the first proposal and its original deadline. |
+| Expiry | Ordinary update (with changed roster content) by any current device | Discard the pending expiry and append the signed update. The signed successor supersedes the proposal. Use a `PendingVeto` to deny just the expiry without advancing the tip. |
+| Other sensitive device change | Ordinary update by the same device | Return `RosterFork`. Keep the first proposal cancellable. |
+| Recovery | Ordinary update (with changed roster content) by any current device | Discard the pending proposal, append the signed update immediately and return `RecoveryCancelled`. Use a `PendingVeto` to deny without advancing the tip. |
+| Sensitive device change | Ordinary update (with changed roster content) by a different current device | Discard the pending proposal, append the signed update immediately and return `RecoveryCancelled`. Use a `PendingVeto` to deny without advancing the tip. |
+| Any pending proposal | Semantic no-op successor (same set of `(device, signature_key)` pairs, recovery signers, and seal keys as parent, ignoring entry order and `added_at` metadata) by any current device | Return `PendingVetoRequired` (checked before the same-signer fork rule, so an unchanged roster never raises `ForkDetected`). Keep the pending proposal intact; denials must use `PendingVeto`. |
+| Any delayed change (Expiry, Recovery, or sensitive) | Valid `PendingVeto` by any current device (on the veto channel) | Drop the matching pending proposal (emitting the corresponding cancellation event only when dropped), retain the veto under the current parent and leave the effective tip unchanged. |
+
+On `RosterFork`, alert the user. Never store the competing proposal, demote the tip, or accept a successor through a rejected branch. To deny a pending delayed change without advancing the tip (and without risking a concurrent-Deny fork when multiple surviving devices deny at once), broadcast a signed `PendingVeto` as specified below. To make a sensitive change while another proposal is pending, first deny or supersede the pending proposal, then sign a new successor.
+
+`from_chain` replays only consecutive effective versions starting at genesis. Missing genesis gives `RosterChainMissing`. A signed history cannot establish elapsed local time. A step requiring a fresh delay gives `RecoveryNotYetEffective` instead of accepting a pending entry or a successor through it. The persistence task must save and restore the authenticated effective tip, pending proposal and local first-seen times for proposals and device memberships. Cold replay treats every device as newly observed at `now`. No peer has completed cool-off, so a history containing a peer removal fails safe with `RecoveryNotYetEffective`. To restore a real account, use persisted local `first_seen` state instead of `from_chain`.
+
+#### Two clocks
+
+The platform supplies a local `TimeSample` with Unix seconds (`wall_secs`), monotonic seconds since boot (`mono_secs`) and a 16-byte boot session identifier (`boot_id`). The core reads no clocks. The first sample sets the baseline with zero elapsed seconds. For each subsequent sample, add the following credit to `elapsed_secs` with saturating arithmetic.
+
+- Current boot — credit `mono_secs.saturating_sub(last_mono)`. Keep the highest monotonic value seen in this boot as `last_mono`, so a dip and return cannot earn time twice.
+- New boot — credit `min(wall_secs.saturating_sub(max_wall), REBOOT_CREDIT_CAP_SECS)`, capped at 21 600 seconds (6 hours). Switch `last_boot` and reset `last_mono` to the new boot's reading. Remember the most recent `MAX_SEEN_BOOTS` (64) accepted boot IDs, including the current one, evicting the oldest first.
+- Previously seen boot other than the current one — credit zero. Leave the boot list, current boot and both high-water marks unchanged. An ID outside the retained window counts as new.
+
+Initialise `max_wall` with the first wall reading and raise it only when a current or new boot reports a higher reading. Keep the raw `last_wall` for every observation, including a backward step, so the wall condition can still delay maturity. Persist this `ElapsedClock` and both coordinates of every timer start together with the roster view (A6). They are local state and never part of the signed roster.
+
+A timer of duration `D` matures only when **both** `wall_secs.saturating_sub(first_seen_wall) >= D` and `elapsed_secs.saturating_sub(first_seen_elapsed) >= D`. This applies to recovery and Q2.4 changes (72 hours) and to device cool-off (24 hours), including peer eligibility. Recovered devices start their full cool-off at the sample that activates recovery. The wall times `effective_at` and `until` are earliest possible deadlines. Callers must consult the roster view for actual maturity.
+
+A forward wall jump alone cannot shorten a delay. An attacker controlling wall time and forcing reboots can gain at most six hours per observed reboot. Honest gaps longer than the cap can extend a delay. The A7 event sink reports `RecoveryPending` immediately on accepting a new pending recovery so the owner can act during the delay.
+
+### Key refresh and expiry
+
+Each device schedules a self-update in each account group and space after `SELF_UPDATE_SECS` (604 800 seconds, seven days). Start at local creation or Welcome acceptance. Use the two-clock rule above. Reset the timer on a successful merge that refreshes this device's MLS leaf. This includes its own Commit with an UpdatePath and a peer Commit covering its authenticated Update. A peer refreshing only its own leaf leaves the timer running. Sending a proposal, clearing a staged commit and processing an application message do not refresh the leaf. Leaf Updates must preserve the roster identity and signing key. The usual membership, history-wrap and space policy checks apply. For ordered delivery supply the local merge time to `merge_pending_commit_at`. Legacy operations without a time argument use the most recent local observation, which can schedule the next refresh early.
+
+Record local receipt of an admitted member Commit or application message against its sender in that group. Start a new leaf's baseline when it first becomes a local member. Discard it on removal, including when the same index is reused. After `DEVICE_EXPIRY_SECS` (7 776 000 seconds, 90 days) on both clocks, the device may list the peer as stale. Exclude self and bound the list by `MAX_GROUP_LEAVES`. An established device of the target's account may propose expiry. Its own roster cool-off must have ended. Use the same authoritative local roster view for authenticated activity across groups and for pending changes.
+
+**Pre-G0 v1 wire change, for maintainer review.** `ChangeReason` has two values. For `Revoke`, encode the empty byte string before `signer_kind`. For `Expiry`, encode the TLS uint8 value 3 there. To decode, a first byte of 1 or 2 is the legacy signer kind and implies `Revoke`. A first byte of 3 requires a following valid signer kind. Reject all other tags, truncation and trailing data. Include these exact bytes in both the signature input and the signed roster hash. Legacy signatures, chain links and ordinary revocation semantics are preserved.
+
+An expiry must be device-signed and remove exactly one other device. All retained entries, their order, recovery signers and seal keys stay identical. Reject attempts to expire the last device, the author, or a recovery signer. Creating a proposal leaves MLS membership and the effective roster intact. A receiver stages a new expiry as a sensitive change, including when another established peer remains. The target immediately signs and broadcasts its veto on receipt and keeps its effective membership. Show the warning while it is pending. Its 72 hours start at first local receipt and require both clocks. Ordinary `Revoke` still follows Q2.4. The remaining devices propagate an MLS Remove only after the roster becomes effective, as described below.
+
+Any current device of this account can veto any pending delayed proposal (Expiry, Recovery-signed change, or sensitive device change) without advancing the roster tip. An owner Deny action on a pending recovery, sensitive change or expiry, receipt of an expiry naming the local device, or authenticated traffic from an expiry target during the window all use the same signing path. For the activity trigger, the observing account device signs, including when it saw the traffic in a shared space. A member of another account has no signing authority here.
+
+```text
+PendingVeto = proposal_hash[32] || signer_device[16] || sig[64]
+proposal_hash = RosterHash(signed delayed proposal)
+sig = Sign(device_key, "gotthard/v1/pending-veto" ‖ proposal_hash ‖ signer_device)
+PendingVetoMessage = SignedRoster || PendingVeto
+```
+
+The signature input uses the overview's length-prefixed label and uint16 protocol version. `proposal_hash` binds the proposal's reason, signer kind, and full signed content, so no separate kind field is needed. Broadcast the message immediately on the account's veto channel, including when user notifications are disabled. The transport carries the signed proposal alongside the 112-byte veto so recipients can verify either delivery order. Decode exactly, using the existing roster and wire bounds. Verify the proposal's signature, shape, parent link, and structural veto eligibility using only signed data and the parent roster (Expiry, Recovery-signed, recovery/seal change, or any peer removal; reject pure additions and no-op updates with `PendingVetoInvalid`), independent of the receiver's local cool-off clock. Match its full signed hash and verify the veto using the signer's device key from that parent. Check signatures on duplicates too.
+
+Before maturity, retain one verified `PendingVetoMessage` per proposal hash under its effective parent. Drop only the matching pending proposal and emit the matching cancellation event (`ExpiryCancelled`, `RecoveryCancelled`, or `DeviceChangeCancelled`) only when that active pending proposal is actually dropped. A retained veto blocks only a proposal that this receiver itself classifies as delayed-pending when the proposal arrives:
+- When a proposal arrives and this receiver classifies it as delayed, return `PendingVetoed` without advancing the tip.
+- When a proposal arrives and this receiver classifies it as ordinary (for example, a peer removal after a retained peer's cool-off has ended), install the ordinary update so an ordinary revocation is never blocked, return `AppliedDespiteVeto` on every public apply path (and emit `ForkDetected` when an event sink is active). Surface the apply result immediately, including when it supersedes an earlier pending proposal. While this version remains current, the first MLS account-group commit merged by `Account::process` also returns `AccountEvent::AppliedDespiteVeto(version)`, even with notifications disabled. This in-memory notification identifies the roster version, can accompany an unrelated commit, and is lost across seal and restore.
+
+Simultaneous vetoes from multiple surviving devices form an idempotent set keyed by `proposal_hash` and leave the roster tip and future chain links identical, avoiding concurrent-Deny forks. Retain the message for retransmission across restart. Bound the set to the fail-closed resource bound `MAX_PENDING_VETOES` = 1,032 entries (not a protocol maximum), reserve a slot for any active pending proposal and reject excess entries with `LimitExceeded` without evicting a guard. When saturated, new delayed proposals fail closed with `LimitExceeded` until any current device installs an ordinary successor (or a pending proposal matures), installing version `n+1` and clearing the previous parent's set. A later proposal with identical signed bytes under that parent remains vetoed while delayed on this receiver.
+
+A malicious server can make a device appear stale by withholding traffic. It can also delay a veto until another device has installed the proposal at version `n+1`. Any authenticated veto valid against parent `n` that matches an already-installed version `n+1` (whether installed immediately as an ordinary update or promoted after a delay) is a detected conflict: keep the effective chain without rolling back or blocking, emit `ForkDetected` when an event sink is active, and return `RosterFork`. Wrong-account or wrong-parent vetoes fail with `PendingVetoInvalid` before returning `RosterFork`, so unauthenticated or cross-account blobs never trigger a fork alert. Two costs follow from this rule: (1) after an ordinary revocation, the revoked device can still raise a `ForkDetected` alert — a power it already had by signing a competing successor at the same version (`authenticated_conflict`) — so integrators must present `ForkDetected` as "investigate", not "compromised"; and (2) denying a peer removal that is delayed only by new-device cool-off blocks that removal only while it remains delayed on the receiver, because once cool-off ends on a retained peer a replay installs with `AppliedDespiteVeto` (`ForkDetected`) — to make the denial stick, the user must also revoke the signing device. This delivery race remains possible even when all devices sign correctly.
+
+### Ordinary device addition (Q2.12)
+
+The approving device transfers an offer in person and keeps its own copy. The QR or long-code channel must protect the offer from the server. Both devices use the same high-entropy pairing mechanism as [03](03-admin-assisted-recovery.md) Q3.1, with a direction byte for the two messages. A short comparison code cannot authenticate this exchange.
+
+1. **Offer.** The approving device independently draws a 32-byte request ID and a 32-byte secret from the provider RNG. The fixed TLS encoding is `opaque account_id[32]`, `opaque request_id[32]`, `opaque secret[32]`, in that order. Never upload or log these offer bytes. Use a fresh offer for each pairing.
+2. **Shared key.** Both devices compute `K_pair = HKDF-Expand(secret, info, Nk)` through the suite provider. The label is `gotthard/v1/pairing-code`. The TLS encodings are
+
+   ```
+   info = struct {
+       opaque label<V>;
+       uint16 version = PROTOCOL_VERSION;
+       opaque account_id[32];
+       opaque request_id[32];
+   };
+   aad = struct {
+       uint16 version = PROTOCOL_VERSION;
+       opaque account_id[32];
+       opaque request_id[32];
+       uint8 direction;
+   };
+   ```
+
+   For each seal, draw a fresh `Nn`-byte nonce from the provider RNG. Send the raw nonce followed by the suite AEAD ciphertext and tag, using `K_pair` and the direction-specific `aad`.
+3. **New device to approver (direction 1).** The new device seals its TLS-encoded MLS KeyPackage and publishes the sealed bytes through the server. The approver opens them with its local offer, decodes exactly one package, validates it and checks the account identity. A failed open returns `PairingCodeMismatch` without changing the roster or MLS group.
+4. **Approver to new device (direction 2).** The approver signs the next roster adding the package's device ID and signature key with the current addition time, and stages the corresponding MLS Add. It seals this TLS confirmation
+
+   ```
+   struct {
+       opaque roster_tip_hash[32];
+       opaque group_id[32];
+       opaque welcome_hash[32];
+   } PairingConfirmation;
+   ```
+
+   The tip hash covers the complete signed successor. The group ID is the independent random MLS group ID. The Welcome hash is SHA-256 over the TLS encoding of `opaque label<V>` (the same pairing label), `uint16 version` and `opaque welcome<V>` (the exact serialized MLS Welcome message). Finish sealing before merging. The server delivers the Welcome, sealed confirmation and signed roster chain, and relays the private commit to existing members.
+5. **Verified join.** The new device opens the confirmation using its scanned offer. It verifies the Welcome hash, the account and the full chain with `from_history`, and requires the resulting tip hash to equal the confirmed tip. It checks the staged Welcome's group ID against the confirmed group ID and checks exact membership by account, device ID and signature key before entering the group. A failed confirmation or binding mismatch gives `AdmissionDenied(PairingConfirmation)`.
+
+The confirmation authenticates the approving device's choice of history and Welcome to the holder of the in-person offer. A server cannot substitute its own self-signed genesis and matching group. The approver remains responsible for observing settlement delays. `from_history` verifies genesis, ordering, account, links, roles, membership and signatures, then starts a fresh local cool-off for all current devices. Only use this settled-history path with a confirmed tip. Account restoration requires persisted local state. Key transparency in the next plan adds an independent check.
+
+#### Printable and QR offer (GP1)
+
+The text and QR payload are identical. Treat both as bearer secrets. Transfer them in person and never log them or send them to the server. A successful approval consumes the request. A failed pairing-code check permits a retry with the same offer.
+
+```
+body = 0x01 ‖ account_id[32] ‖ request_id[32] ‖ secret[32]
+raw  = body ‖ SHA-256(body)[0..2]
+```
+
+The first byte is the GP1 format version. The checksum is the first two digest bytes in order, computed through the provider over the 97-byte body. It detects typing errors and does not authenticate the sender.
+
+Encode the 99 bytes most-significant bit first in uppercase Crockford base32 without `=` padding. The last symbol has three zero low bits. Prefix the result with `GP1-` and separate groups with hyphens. The 159 symbols form 39 groups of four and a final group of three. The app can encode the resulting 202 characters directly in QR alphanumeric mode.
+
+Ignore case, whitespace and hyphens on input. Read `I` and `L` as `1` and `O` as `0`. Reject any other prefix, invalid symbol, incorrect symbol count or nonzero padding bits with `Codec`. Verify the checksum (`PairingCodeMismatch` on failure), then reject any format version other than 1 with `UnsupportedVersion`. The decoded offer bytes are the same 96 bytes used in step 1.
 
 ### Recovery code
 
 The printed recovery code is the offline recovery key. It never stays on a device after setup.
 
-This is a proposal (Q2.3). It is provider-only.
+This construction is provider-only (Q2.3).
 
 1. **Generate.** At setup, the first device calls the provider's `signature_key_gen(ED25519)`, which returns `(sk, pk)` with a 32-byte secret key `sk`.
-2. **Checksum** for typing errors: `c = HKDF-Expand(sk, "gotthard/v1/recovery-code", 4)`. (The briefs fix the label, not this derivation.) The printed code is `encode(sk ‖ c)`; the encoding is Q2.7. A code whose checksum does not match is rejected before any use.
-3. **Binding the code to its public key.** `pk` is the `user_recovery` signer in roster version 0. The roster is signed and names `account_id`, so the code acts only for the account whose roster lists its `pk`. If G0 adopts Q2.1(A), the code is also bound to its HPKE public key: `ikm = HKDF-Expand(sk, "gotthard/v1/recovery-bind" ‖ account_id, 32)`, then `derive_hpke_keypair(suite HPKE config, ikm)`. That is the use of the `recovery-bind` label. Without Q2.1(A), the label is unused.
-4. The first device lists `pk` in roster version 0, shows the code once (to print or store in a password manager), and deletes `sk`.
+2. **Format and checksum.** The raw payload is 35 bytes: format version `0x01` (1 byte), the 32-byte key `sk`, and a 2-byte typing-error checksum `c = SHA-256("gotthard/v1/recovery-code" ‖ version ‖ sk)[0..2]`, computed through `OpenMlsCrypto::hash`. The 35 bytes (280 bits) are encoded as 56 Crockford base32 characters (`0-9A-HJKMNP-TV-Z`, no padding) and printed as `GR1-` followed by 14 groups of 4 separated by `-`. Parsing ignores case, ASCII whitespace and hyphens, maps `O` to `0` and `I`/`L` to `1`, verifies `c` first (rejecting typing errors as a checksum error before any use), and then requires version `0x01`.
+3. **Binding and Q2.1(A) seal keypair.** `pk` is listed as the `user_recovery` signer in roster version 0. Per G0 decision 1 (Q2.1(A)), the recovery code also derives an HPKE seal keypair bound to `account_id`:
+   - `info = TLS(label "gotthard/v1/recovery-bind" as opaque<V>, uint16 version = PROTOCOL_VERSION, account_id)` (encoding per [00-overview.md](00-overview.md) §5);
+   - `okm = HKDF-Expand(sk, info, 32)` via `OpenMlsCrypto::hkdf_expand`;
+   - `(seal_sk, seal_pk) = derive_hpke_keypair(suite HPKE config, okm)` via `OpenMlsCrypto::derive_hpke_keypair`.
+   `seal_pk` is listed in the roster so devices can `hpke_seal` the account group's latest `H_acct` and GroupInfo to it. The stored recovery seal is:
+
+   ```
+   struct {
+       opaque label<V> = "gotthard/v1/recovery-bind";
+       uint16 version = PROTOCOL_VERSION;
+       opaque account_id[32];
+       opaque account_group[32];
+       uint64 account_epoch;
+   } RecoverySealInfo;
+
+   struct {
+       uint16 version = PROTOCOL_VERSION;
+       opaque account_id[32];
+       opaque account_group[32];
+       uint64 account_epoch;
+   } RecoverySealAad;
+
+   struct {
+       opaque account_group[32];
+       uint64 account_epoch;
+       opaque history_key[32];
+       opaque group_info<V>;
+   } RecoverySealPayload;
+
+   struct {
+       uint16 version_tag;
+       opaque account[32];
+       opaque account_group[32];
+       uint64 account_epoch;
+       opaque kem_output<V>;
+       opaque ciphertext<V>;
+   } RecoverySeal;
+   ```
+
+   Devices seal `tls(RecoverySealPayload)` with `OpenMlsCrypto::hpke_seal` under the roster's `recovery_seal_key`, `info = tls(RecoverySealInfo)`, and `aad = tls(RecoverySealAad)`. Opening verifies `version_tag` (`UnsupportedVersion` on mismatch), `account`, and the decrypted `(account_group, account_epoch)` against the outer fields, rejecting any other mismatch with `RecoveryKeyMismatch`.
+4. The first device lists `pk` (and `seal_pk`) in roster version 0, shows the `GR1-` code once (to print or store in a password manager), and deletes `sk`.
 5. **Using it.** On a new device the user enters the code. The device:
-   1. decodes it and checks `c`;
+   1. parses the `GR1-` string, checks `c`, and requires version `0x01`;
    2. fetches the account's latest effective roster (via akd from the next plan);
-   3. signs a test message with the provider's `sign(ED25519, data, sk)` and verifies it with `verify_signature` against the roster's `user_recovery` key, which confirms the code belongs to this account;
-   4. signs roster `n+1`, which lists the new device and typically drops the lost ones.
+   3. binds the code by signing `"gotthard/v1/recovery-bind"` with the provider's `sign(ED25519, data, sk)` and verifying the signature with `verify_signature(ED25519, ...)` against the roster's `user_recovery` public key; only after verification succeeds does it construct the `SignatureKeyPair`;
+   4. signs roster `n+1`, which lists the new device and typically drops the lost ones, and derives `(seal_sk, seal_pk)` via `seal_keypair` to open the account archive.
+
+#### Limits of the recovery delay and code rotation
+
+- **What the 72-hour delay does not cover.** Under Q2.1(A), the holder of the printed recovery code can open the `RecoverySeal` immediately, obtain `H_acct`, and decrypt every archived space history key with **no delay and no announcement** to surviving devices. The 72-hour delay protects roster membership, admission into the account group and shared spaces, and keys for epochs after recovery. It does not protect archived history: the code holder can read it and, until item signatures exist ([01](01-history-keys.md) Q1.7), forge items and create records at archived epochs that members accept as valid ([06](06-chunked-sealing.md#non-goals), Non-goals: a key holder can create valid records). Treat the printed recovery code as sensitive as a master password.
+- **Rotating the code does not revoke older seals.** Rotating the recovery code (during recovery or via a sensitive device update) replaces the roster's `user_recovery` signing key and `recovery_seal_key` for future seals only. Any earlier `RecoverySeal` kept by the server or an attacker still opens with the old code and exposes all history reachable from that seal's epoch back. This is inherent to sealing data to an offline key. When a user rotates a recovery code because it may have been exposed, the client must inform them that rotation stops future takeover and future seals, but does not revoke access to history covered by earlier seals.
 
 ### Account archive entries
 
@@ -104,11 +274,11 @@ Each device of the person seals, into the account group's storage:
 - after a ReInit ([01](01-history-keys.md) Q1.6): the old group's last `H(e)`.
 
 ```
-K_arch = HKDF-Expand(H_acct(a), "gotthard/v1/account-archive" ‖ account_id ‖ a ‖ entry_id, Nk)
+K_arch = HKDF-Expand(H_acct(a), "gotthard/v1/account-archive" ‖ account_id ‖ a ‖ space_id ‖ space_epoch, Nk)
 entry  = AEAD(K_arch, ArchivePayload)
 ```
 
-where `a` is the account group's current epoch, `entry_id` is 32 random bytes, the associated data is `struct { uint16 version; opaque account_id[32]; uint64 a; opaque entry_id[32]; }`, and `ArchivePayload` is `struct { opaque space_id[32]; uint64 epoch; opaque history_key[32]; opaque group_info<V>; }`. How often entries are written is Q2.6.
+where `a` is the account group's current epoch (`account_epoch`), the associated data is `struct { uint16 version; opaque account_id[32]; uint64 account_epoch; opaque space_id[32]; uint64 space_epoch; }`, the stored object is `struct { uint16 version_tag; opaque space[32]; uint64 space_epoch; uint64 account_epoch; opaque nonce[12]; opaque ct<V>; }`, and `ArchivePayload` is `struct { opaque space_id[32]; uint64 epoch; opaque history_key[32]; opaque group_info<V>; }`. Callers pass the expected `(account_id, account_epoch, space_id, space_epoch)` when opening an entry and reject any mismatch. How often entries are written is Q2.6.
 
 ### Rejoining spaces with a new device
 
@@ -125,7 +295,7 @@ When a roster version that drops a device becomes effective, that device must le
 
 ### New-device cool-off
 
-For `NEW_DEVICE_COOL_OFF_SECS` (24 h) after a device is added to the roster, the person's other devices are notified, and bulk export *from* the new device needs a passkey step-up (design §5.3). This is a client and service limit, not a cryptographic property of this construction. Whether key release *to* the new device should also be limited is Q2.14.
+For `NEW_DEVICE_COOL_OFF_SECS` (24 h) after a device is added to the roster, the person's other devices are notified, and bulk export *from* the new device needs a passkey step-up (design §5.3). This is a client and service limit, not a cryptographic property of this construction. Cap the signed `added_at` at local first observation before taking the later of those two times. This starts the clock at local first observation even for backdated or far-future claims. Keep that start across updates retaining the same device ID and key. For a recovered device, enforce a full cool-off from activation before other devices release history wraps or archive seals (G0 Q2.14).
 
 ## Security goals (malicious server)
 
@@ -140,8 +310,9 @@ For `NEW_DEVICE_COOL_OFF_SECS` (24 h) after a device is added to the roster, the
 
 - **Notification against a withholding server.** The server can hide a pending recovery from the person's devices, so nothing cancels it (Q2.2). This stub relies on key transparency (akd, next S0 plan) for the person's devices to see every roster version.
 - **A stolen, unlocked device.** It is a device of the current roster and can sign updates that take effect at once, including cancelling recoveries (Q2.4).
+- **An attacker who waits out cool-off.** A stolen device can add an attacker-controlled device, wait until its 24-hour cool-off ends and then remove the last legitimate device immediately. The new-device notification gives the user those 24 hours to spot the addition and act.
 - **A stolen recovery code with no device left to cancel.** After the delay, the thief controls the account.
-- **Time.** The delay uses the device's clock; a device whose clock is moved forward shortens its own delay.
+- **Time.** The platform must supply a trustworthy monotonic clock and boot ID. Forced reboots combined with a manipulated wall clock can accumulate the bounded credit described in [Two clocks](#two-clocks).
 - **Key transparency itself** (the next S0 plan) and the akd encoding of the roster.
 
 ## Open questions
@@ -150,7 +321,7 @@ For `NEW_DEVICE_COOL_OFF_SECS` (24 h) after a device is added to the roster, the
   - (A) Also derive an HPKE key pair from the code: `derive_hpke_keypair(HKDF-Expand(sk, "gotthard/v1/recovery-bind" ‖ account_id, 32))`. List its public key in the roster, and have devices `hpke_seal` the account group's latest `H_acct` (and its GroupInfo) to it. Devices then hold only a public key, and removed devices learn nothing.
     - **It is buildable in-provider:** `derive_hpke_keypair` and `hpke_seal` are `OpenMlsCrypto` methods (openmls_traits 0.6.0, `crypto.rs`). It reuses the existing `recovery-bind` label, so the label table is unchanged.
     - It does add HPKE to the four listed components.
-  - (B) Devices keep a symmetric key derived from `r` and seal the latest `H_acct` under it. Only listed components plus one label, but every device holds a long-term secret: a removed device could open later seals until the code is reprinted.
+  - (B) Devices keep a symmetric key derived from `sk` and seal the latest `H_acct` under it. Only listed components plus one label, but every device holds a long-term secret: a removed device could open later seals until the code is reprinted.
   - (C) Accept that the code restores the account only, and change the product statement.
 
   Under (A) or (B), anyone with the code reads the data at once; the 72 h delay then protects only roster acceptance (other members, shared spaces), not the person's own archive. **Recommendation:** (A), with that trade-off stated plainly. G0 decides, because it adds a component (HPKE, through the provider).
@@ -161,18 +332,18 @@ For `NEW_DEVICE_COOL_OFF_SECS` (24 h) after a device is added to the roster, the
   - `verify_signature` checks a signature against the roster's `pk`.
 
   So recovery needs no primitive outside the provider and no exception to the provider rule. Deriving the key from a separate `r` would need a seeded Ed25519 key generation, which the provider does not offer. The binding to `account_id` comes from the signed roster. **Recommendation:** adopt the proposal.
-- **Q2.4 Device-signed updates take effect at once.** A stolen, unlocked device can remove the other devices and the recovery signer at once, leaving no way back. **Recommendation:** updates that change `recovery_signers`, or remove every other device, are also pending for `RECOVERY_DELAY_SECS` and can be cancelled by any other device. G0 decides; it trades stolen-device takeover against slower legitimate rotation.
-- **Q2.5 Forks.** Two valid device-signed versions `n+1` can arise from two devices racing, or from a stolen device. **Recommendation:** accept neither, alert the user, and require a device-signed `n+2` that names the chosen branch's hash.
+- **Q2.4 Sensitive device changes.** The acceptance rules above delay recovery changes and protect the last established peer. Any current device can deny a pending recovery or sensitive change with a signed `PendingVeto` without advancing the tip, so concurrent Denies converge instead of forking the roster; a genuine ordinary update by a different current device (or any current device for recovery or expiry) still supersedes the pending proposal.
+- **Q2.5 Forks.** The first effective tip stands. Report the conflict and reject the competing tip. There is no branch selection by a later successor.
 - **Q2.5a Split views from per-device delays.** The delay is counted per device, so the server can time deliveries: device X sees the recovery-signed `n+1` early and accepts it after 72 h, while device Y receives the device-signed cancel first and accepts that instead. Devices (and other members) then disagree on the effective roster. **Recommendation:** treat any two different effective versions `n+1` seen by the person's devices as a fork (Q2.5); with akd, a single published version decides, and until then the split is a stated limit.
 - **Q2.6 Archive frequency and freshness.** Sealing every space epoch is heavy; sealing too rarely leaves GroupInfo stale for external commits. The server can also serve old archive entries. **Recommendation:** seal on every commit to a single-person space and on every `Deny` break; for shared spaces only the break keys (members re-add). Freshness relies on the account group's own history and on akd.
-- **Q2.7 Code encoding.** The code carries the 32-byte Ed25519 secret key plus the 4-byte checksum: 36 bytes, about 58 base32 characters. The 32 bytes also meet RFC 5869's expectation of a PRK of at least the hash length. **Recommendation:** Crockford base32 in groups of four.
+- **Q2.7 Code encoding.** The 35-byte payload contains format version `0x01`, the 32-byte Ed25519 secret key and a 2-byte checksum. It encodes to 56 Crockford base32 characters, printed after `GR1-` in 14 groups of four. The 32-byte key also meets RFC 5869's expectation of a PRK of at least the hash length.
 - **Q2.8 The account group must be `Allow`.** Inferred, not stated in the sources. **Recommendation:** fix it as a rule of construction 2.
 - **Q2.9 Threshold field.** D-011 allows rules that need several approvers. Adding a field later is a new protocol version. **Recommendation:** add `uint8 threshold` (1 today) per signer kind now, see [03](03-admin-assisted-recovery.md) Q3.3.
 - **Q2.10 Genesis.** Roster version 0 is signed by the first device itself; nothing authenticates it before akd. **Recommendation:** trust version 0 through the in-person enrolment invite (§16) and, from the next plan, akd.
 - **Q2.11 External commits before the delay.** A recovered device could make its external commit before its roster is effective anywhere. **Recommendation:** honest devices refuse to merge a commit whose committer is not in an effective roster, treat it as an alert, and the recovered device waits for its own delay before joining.
 - **Q2.13 Who removes a dropped device when the person has no device in a space.** In a shared space where the person's only device was the dropped one, someone else must commit the Remove, and the server can delay telling them. **Recommendation:** any member device that sees the effective roster removes the leaf at once (as above), and each device checks its spaces' leaves against the owners' rosters on every roster change it sees. If the person's only device in a space was dropped, a recovered device rejoins later as in "Rejoining spaces" above. With akd, roster changes reach every member reliably; until then, this is a limit against a withholding server.
 - **Q2.14 Limiting key release to a new device.** Design §5.3 limits bulk *export from* a new device. The detection research (preventive limits) also proposes no bulk key *release to* a new device for 24 h unless an existing device approves it. That condition always holds for ordinary additions, since an existing device approves every further device, so it would only bite for recovered devices. **Recommendation:** for recovered devices (recovery-signed rosters), no history wraps or archive seals are released to the device by other devices until `NEW_DEVICE_COOL_OFF_SECS` after the roster becomes effective. G0 decides; it is not part of the construction.
-- **Q2.12 Ordinary device addition** (an existing device approves a new one with a code). **Recommendation:** reuse the pairing mechanism of [03](03-admin-assisted-recovery.md) under the same `pairing-code` label.
+- **Q2.12 Ordinary device addition.** The two-direction construction above uses the in-person secret from [03](03-admin-assisted-recovery.md) Q3.1. Direction 1 authenticates the KeyPackage. Direction 2 authenticates the signed roster tip, MLS group ID and Welcome hash.
 
 ## Model
 
@@ -182,7 +353,7 @@ Abstraction: signatures are ideal; time is abstracted to an event `DelayElapsed(
 
 Queries it must prove:
 
-- Injective correspondence: `event(DeviceAccepted(a,d)) ==> event(SignedByDevice(a,d')) || (event(SignedByRecovery(a,d)) && event(DelayElapsed(a,d)))`.
+- G0 non-injective correspondence: `event(DeviceAccepted(a,d)) ==> event(SignedByDevice(a,d)) || (event(SignedByRecovery(a,d)) && event(DelayElapsed(a,d)))`.
 - Sanity (must report `is false`): recovery is reachable, meaning `DeviceAccepted` occurs through the recovery path.
 
 Not modelled in S0: real time and clock attacks, cancellation races (a Tamarin model of recovery and revocation is the research recommendation), withholding (Q2.2), and data recovery (Q2.1).

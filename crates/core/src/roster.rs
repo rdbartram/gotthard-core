@@ -1,0 +1,1124 @@
+//! Signed roster chain and device-local delay state (spec 02).
+mod decode;
+mod state;
+mod veto;
+use crate::clock::{ElapsedClock, Observation};
+pub use crate::clock::{TimeSample, REBOOT_CREDIT_CAP_SECS};
+use crate::events::{NoopSink, SecurityEvent, SecurityEventSink, VecSink};
+use crate::limits;
+use crate::{check_version, labels, AccountId, CoreError, DeviceId, PROTOCOL_VERSION};
+use openmls_basic_credential::SignatureKeyPair;
+use openmls_traits::{
+    crypto::OpenMlsCrypto,
+    signatures::Signer,
+    types::{HashType, SignatureScheme},
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use tls_codec::{Serialize, TlsDeserialize, TlsSerialize, TlsSize};
+pub use veto::{PendingVeto, PendingVetoMessage};
+
+pub const RECOVERY_DELAY_SECS: u64 = 259_200;
+pub const NEW_DEVICE_COOL_OFF_SECS: u64 = 86_400;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+#[repr(u8)]
+pub enum RecoverySignerKind {
+    UserRecovery = 1,
+    TenantRecovery = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+#[repr(u8)]
+pub enum SignerKind {
+    Device = 1,
+    Recovery = 2,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsSize)]
+pub struct RecoverySigner {
+    pub kind: RecoverySignerKind,
+    pub signature_key: Vec<u8>,
+    pub threshold: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsSize)]
+pub struct RosterEntry {
+    pub device: DeviceId,
+    pub signature_key: Vec<u8>,
+    pub added_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsSize)]
+pub struct DeviceRoster {
+    pub version_tag: u16,
+    pub account: AccountId,
+    pub version: u64,
+    pub prev: [u8; 32],
+    pub devices: Vec<RosterEntry>,
+    pub recovery_signers: Vec<RecoverySigner>,
+    pub recovery_seal_key: Vec<u8>,
+    pub tenant_seal_key: Option<Vec<u8>>,
+}
+
+/// Legacy changes omit a reason byte. Expiry inserts tag 3 before the
+/// signer kind (the only legacy tags in this position are 1 and 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeReason {
+    Revoke,
+    Expiry,
+}
+
+impl tls_codec::Size for ChangeReason {
+    fn tls_serialized_len(&self) -> usize {
+        usize::from(*self == Self::Expiry)
+    }
+}
+impl Serialize for ChangeReason {
+    fn tls_serialize<W: std::io::Write>(&self, out: &mut W) -> Result<usize, tls_codec::Error> {
+        match self {
+            Self::Revoke => Ok(0),
+            Self::Expiry => 3u8.tls_serialize(out),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsSize)]
+pub struct SignedRoster {
+    pub roster: DeviceRoster,
+    pub reason: ChangeReason,
+    pub signer_kind: SignerKind,
+    pub signer_key: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+fn append(out: &mut Vec<u8>, field: &impl Serialize) -> Result<(), CoreError> {
+    field.tls_serialize(out).map_err(|_| CoreError::Codec)?;
+    Ok(())
+}
+
+fn domain(label: &str) -> Result<Vec<u8>, CoreError> {
+    let mut bytes = Vec::new();
+    append(&mut bytes, &tls_codec::VLByteSlice(label.as_bytes()))?;
+    append(&mut bytes, &PROTOCOL_VERSION)?;
+    Ok(bytes)
+}
+
+const SEAL_LEN: usize = crate::account::HYBRID_LEN;
+
+impl DeviceRoster {
+    fn check_sizes(&self) -> Result<(), CoreError> {
+        limits::devices(self.devices.len())?;
+        limits::check(
+            self.recovery_signers.len(),
+            crate::MAX_RECOVERY_SIGNERS,
+            "recovery signers",
+        )?;
+        for d in &self.devices {
+            limits::check(d.signature_key.len(), 32, "device key")?;
+        }
+        for r in &self.recovery_signers {
+            limits::check(r.signature_key.len(), 32, "recovery key")?;
+        }
+        limits::check(self.recovery_seal_key.len(), SEAL_LEN, "recovery seal key")?;
+        if let Some(key) = &self.tenant_seal_key {
+            limits::check(key.len(), SEAL_LEN, "tenant seal key")?;
+        }
+        Ok(())
+    }
+
+    /// Sign the TBS and the claimed role and public key. Membership is
+    /// checked against the previous version by the receiving view.
+    pub fn sign(
+        self,
+        signer: &SignatureKeyPair,
+        signer_kind: SignerKind,
+    ) -> Result<SignedRoster, CoreError> {
+        self.sign_with_reason(signer, signer_kind, ChangeReason::Revoke)
+    }
+
+    pub fn sign_with_reason(
+        self,
+        signer: &SignatureKeyPair,
+        signer_kind: SignerKind,
+        reason: ChangeReason,
+    ) -> Result<SignedRoster, CoreError> {
+        self.check_sizes()?;
+        if signer.signature_scheme() != SignatureScheme::ED25519 {
+            return Err(CoreError::UnsupportedSuite);
+        }
+        let mut signed = SignedRoster {
+            roster: self,
+            reason,
+            signer_kind,
+            signer_key: signer.to_public_vec(),
+            signature: Vec::new(),
+        };
+        signed.signature = signer
+            .sign(&signed.input()?)
+            .map_err(|_| CoreError::RosterBadSignature)?;
+        Ok(signed)
+    }
+
+    fn validate(&self) -> Result<(), CoreError> {
+        check_version(self.version_tag)?;
+        let mut ids = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        if self.devices.is_empty() {
+            return Err(CoreError::Codec);
+        }
+        for d in &self.devices {
+            if d.signature_key.len() != 32
+                || !ids.insert(d.device)
+                || !keys.insert(&d.signature_key)
+            {
+                return Err(CoreError::Codec);
+            }
+        }
+        let (mut users, mut tenants) = (0usize, 0usize);
+        for r in &self.recovery_signers {
+            if r.threshold != 1 || r.signature_key.len() != 32 || !keys.insert(&r.signature_key) {
+                return Err(CoreError::Codec);
+            }
+            match r.kind {
+                RecoverySignerKind::UserRecovery => users += 1,
+                RecoverySignerKind::TenantRecovery => tenants += 1,
+            }
+        }
+        if users != 1
+            || tenants > 1
+            || self.recovery_seal_key.len() != SEAL_LEN
+            || self.tenant_seal_key.as_ref().map(Vec::len) != (tenants == 1).then_some(SEAL_LEN)
+        {
+            return Err(CoreError::Codec);
+        }
+        Ok(())
+    }
+
+    fn has_key(&self, key: &[u8]) -> bool {
+        self.devices.iter().any(|d| d.signature_key == key)
+    }
+
+    // Shape validation permits one signer per role and rejects duplicate keys.
+    fn same_recovery_signers(&self, other: &Self) -> bool {
+        self.recovery_signers.len() == other.recovery_signers.len()
+            && self
+                .recovery_signers
+                .iter()
+                .all(|signer| other.recovery_signers.contains(signer))
+    }
+
+    fn same_content(&self, other: &Self) -> bool {
+        if self.devices.len() != other.devices.len()
+            || !self.same_recovery_signers(other)
+            || self.recovery_seal_key != other.recovery_seal_key
+            || self.tenant_seal_key != other.tenant_seal_key
+        {
+            return false;
+        }
+        let lhs_devices: BTreeSet<(DeviceId, &[u8])> = self
+            .devices
+            .iter()
+            .map(|d| (d.device, d.signature_key.as_slice()))
+            .collect();
+        let rhs_devices: BTreeSet<(DeviceId, &[u8])> = other
+            .devices
+            .iter()
+            .map(|d| (d.device, d.signature_key.as_slice()))
+            .collect();
+        lhs_devices == rhs_devices
+    }
+}
+
+impl SignedRoster {
+    fn check_sizes(&self) -> Result<(), CoreError> {
+        self.roster.check_sizes()?;
+        limits::check(self.signer_key.len(), 32, "signer key")?;
+        limits::check(self.signature.len(), 64, "signature")
+    }
+
+    fn input(&self) -> Result<Vec<u8>, CoreError> {
+        let mut bytes = domain(labels::ROSTER)?;
+        append(&mut bytes, &self.roster)?;
+        append(&mut bytes, &self.reason)?;
+        append(&mut bytes, &self.signer_kind)?;
+        append(&mut bytes, &self.signer_key)?;
+        Ok(bytes)
+    }
+    /// Domain-separated hash of the entire signed encoding, including the signature.
+    pub fn hash(&self, crypto: &impl OpenMlsCrypto) -> Result<[u8; 32], CoreError> {
+        self.check_sizes()?;
+        let mut bytes = domain(labels::ROSTER)?;
+        append(&mut bytes, self)?;
+        crypto
+            .hash(HashType::Sha2_256, &bytes)
+            .map_err(|_| CoreError::Mls("roster hash failed"))?
+            .try_into()
+            .map_err(|_| CoreError::Codec)
+    }
+
+    fn verify(
+        &self,
+        authority: &DeviceRoster,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<(), CoreError> {
+        self.check_sizes()?;
+        self.roster.validate()?;
+        let permitted = match self.signer_kind {
+            SignerKind::Device => authority.has_key(&self.signer_key),
+            SignerKind::Recovery => authority
+                .recovery_signers
+                .iter()
+                .any(|r| r.signature_key == self.signer_key),
+        };
+        if !permitted {
+            return Err(CoreError::RosterUnauthorisedSigner);
+        }
+        if self.signature.len() != 64 {
+            return Err(CoreError::RosterBadSignature);
+        }
+        crypto
+            .verify_signature(
+                SignatureScheme::ED25519,
+                &self.input()?,
+                &self.signer_key,
+                &self.signature,
+            )
+            .map_err(|_| CoreError::RosterBadSignature)
+    }
+
+    fn verify_child(&self, parent: &Self, crypto: &impl OpenMlsCrypto) -> Result<(), CoreError> {
+        if parent.roster.version.checked_add(1) != Some(self.roster.version) {
+            return Err(CoreError::RosterChainMissing);
+        }
+        if self.roster.account != parent.roster.account
+            || self.roster.prev != parent.hash(crypto)?
+        {
+            return Err(CoreError::RosterFork);
+        }
+        self.verify(&parent.roster, crypto)?;
+        if self.reason == ChangeReason::Expiry {
+            self.expiry_target(&parent.roster)?;
+        }
+        Ok(())
+    }
+
+    // Expiry authorizes exactly one removed device. No replacement, recovery
+    // key rotation, reordering, or changes to retained membership metadata.
+    fn expiry_target(&self, old: &DeviceRoster) -> Result<DeviceId, CoreError> {
+        let new = &self.roster;
+        if self.signer_kind != SignerKind::Device
+            || new.devices.len() + 1 != old.devices.len()
+            || new.recovery_signers != old.recovery_signers
+            || new.recovery_seal_key != old.recovery_seal_key
+            || new.tenant_seal_key != old.tenant_seal_key
+        {
+            return Err(CoreError::Codec);
+        }
+        let removed = old
+            .devices
+            .iter()
+            .find(|d| !new.devices.contains(d))
+            .ok_or(CoreError::Codec)?;
+        if removed.signature_key == self.signer_key
+            || new.devices.is_empty()
+            || !old
+                .devices
+                .iter()
+                .filter(|d| *d != removed)
+                .eq(new.devices.iter())
+        {
+            return Err(CoreError::Codec);
+        }
+        Ok(removed.device)
+    }
+
+    /// Structural check (independent of local cool-off clocks): true iff `self`
+    /// is an expiry, a recovery-signed change, or a device change that modifies
+    /// recovery keys/seals or removes a peer from `parent`.
+    fn is_potentially_delayed(&self, parent: &DeviceRoster) -> bool {
+        if self.reason == ChangeReason::Expiry || self.signer_kind == SignerKind::Recovery {
+            return true;
+        }
+        let new = &self.roster;
+        if !new.same_recovery_signers(parent)
+            || new.recovery_seal_key != parent.recovery_seal_key
+            || new.tenant_seal_key != parent.tenant_seal_key
+        {
+            return true;
+        }
+        parent.devices.iter().any(|d| {
+            d.signature_key != self.signer_key
+                && !new
+                    .devices
+                    .iter()
+                    .any(|n| n.device == d.device && n.signature_key == d.signature_key)
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RosterChange {
+    /// The caller MUST publish this veto immediately and retry it from
+    /// [`crate::roster::RosterView::pending_vetoes`] until delivered, even with security events
+    /// disabled. A peer that misses it can install the delayed proposal and fork the roster.
+    BroadcastPendingVeto(Box<PendingVetoMessage>),
+    Applied,
+    /// An ordinary (non-delayed) successor was installed despite an authenticated
+    /// veto already retained for it. Ordinary revocations are never blocked, but the
+    /// caller MUST surface the conflict to the user to investigate (and
+    /// [`RosterView::apply_with_events`] emits [`SecurityEvent::ForkDetected`], while
+    /// [`crate::account::Account::process`] surfaces [`crate::account::AccountEvent::AppliedDespiteVeto`]
+    /// on the next commit merged while this version remains current).
+    ///
+    /// Note: if a delayed proposal was pending before this call, installing this ordinary
+    /// successor also superseded that pending proposal (without returning
+    /// [`Self::RecoveryCancelled`]). Callers that need to know whether a pending proposal
+    /// was cancelled can compare [`RosterView::pending`] before and after or observe the
+    /// cancellation event via [`RosterView::apply_with_events`].
+    AppliedDespiteVeto,
+    /// Earliest wall time only. Call `effective` to check both clocks.
+    PendingRecovery {
+        effective_at: u64,
+    },
+    RecoveryCancelled,
+}
+
+/// Device (ID, key) pairs and the pending proposal before an operation.
+struct Snapshot {
+    pairs: BTreeSet<(DeviceId, Vec<u8>)>,
+    pending: Option<([u8; 32], SignerKind, Option<DeviceId>)>,
+    history_len: usize,
+}
+
+#[derive(Clone)]
+struct Pending {
+    signed: SignedRoster,
+    first_seen: Observation,
+    effective_at: u64,
+}
+
+/// Bounded by the current parent and its effective membership.
+#[derive(Clone, Default)]
+struct PendingVetoState {
+    denied: BTreeMap<[u8; 32], PendingVetoMessage>,
+    /// In-memory latch recording a current effective version installed via `AppliedDespiteVeto`
+    /// so `Account::process` surfaces `AccountEvent::AppliedDespiteVeto(version)` when merging
+    /// the next MLS commit while that version is current. Never persisted in section 5.
+    applied_despite_veto_version: Option<u64>,
+    local: Option<(DeviceId, std::sync::Weak<SignatureKeyPair>)>,
+    seen: BTreeMap<DeviceId, (crate::SpaceId, Observation)>,
+    group: Option<crate::SpaceId>,
+}
+
+/// Local verification state. Times are trusted local seconds, never server timestamps.
+#[derive(Clone)]
+pub struct RosterView {
+    vetoes: PendingVetoState,
+    current: SignedRoster,
+    history: Vec<SignedRoster>,
+    // Track the original observation for each uninterrupted device/key pair.
+    starts: BTreeMap<DeviceId, (Vec<u8>, Observation)>,
+    // Genesis has no timestamp until the first local observation.
+    clock: Option<ElapsedClock>,
+    pending: Option<Pending>,
+    // Conflicting roster hashes already reported or just cancelled (S0a A7).
+    quiet_forks: VecDeque<[u8; 32]>,
+}
+
+impl RosterView {
+    pub(crate) fn bind_group(&mut self, group: crate::SpaceId, device: &crate::device::Device) {
+        self.vetoes.group = Some(group);
+        self.vetoes.local = Some((
+            device.id,
+            std::sync::Arc::downgrade(&device.shared_signer()),
+        ));
+    }
+
+    pub(crate) fn received(
+        &mut self,
+        group: crate::SpaceId,
+        member: (DeviceId, &[u8]),
+        signer: Option<&SignatureKeyPair>,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<Option<Box<PendingVetoMessage>>, CoreError> {
+        let (device, key) = member;
+        let observed = self.advance_with_events(now, crypto, sink);
+        if self
+            .current
+            .roster
+            .devices
+            .iter()
+            .any(|d| d.device == device && d.signature_key == key)
+        {
+            self.vetoes.seen.insert(device, (group, observed));
+            if let Some(signer) = signer.filter(|s| {
+                self.pending_expiry() == Some(device) && self.current.roster.has_key(s.public())
+            }) {
+                let hash = self
+                    .pending
+                    .as_ref()
+                    .ok_or(CoreError::NoPendingProposal)?
+                    .signed
+                    .hash(crypto)?;
+                return Ok(Some(Box::new(
+                    self.deny_pending(hash, signer, now, crypto, sink)?,
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    fn pending_expiry(&self) -> Option<DeviceId> {
+        let signed = &self.pending.as_ref()?.signed;
+        (signed.reason == ChangeReason::Expiry)
+            .then(|| signed.expiry_target(&self.current.roster).ok())
+            .flatten()
+    }
+
+    pub(crate) fn propose_expiry(
+        &mut self,
+        device: DeviceId,
+        signer: &SignatureKeyPair,
+        context: (crate::SpaceId, u64),
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<SignedRoster, CoreError> {
+        let mut next = self.effective(now).clone();
+        let author = next
+            .devices
+            .iter()
+            .find(|d| d.signature_key == signer.public())
+            .ok_or(CoreError::NotInRoster)?;
+        if self.pending.is_some() || self.in_cool_off(author.device, now) || next.devices.len() <= 1
+        {
+            return Err(CoreError::NotInRoster);
+        }
+        let observed = self.advance(now);
+        if self
+            .vetoes
+            .seen
+            .get(&device)
+            .is_some_and(|(_, seen)| !observed.matured(*seen, crate::DEVICE_EXPIRY_SECS))
+        {
+            return Err(CoreError::NotInRoster);
+        }
+        next.devices.retain(|d| d.device != device);
+        next.version = next
+            .version
+            .checked_add(1)
+            .ok_or(CoreError::RosterChainMissing)?;
+        next.prev = self.current.hash(crypto)?;
+        let signed = next.sign_with_reason(signer, SignerKind::Device, ChangeReason::Expiry)?;
+        signed.expiry_target(&self.current.roster)?;
+        self.apply_reporting(signed.clone(), now, crypto, sink, Some(context))?;
+        Ok(signed)
+    }
+
+    fn remember_fork(&mut self, hash: [u8; 32]) -> bool {
+        if self.quiet_forks.contains(&hash) {
+            return false;
+        }
+        if self.quiet_forks.len() == crate::MAX_FORK_EVENTS_RETAINED {
+            self.quiet_forks.pop_front();
+        }
+        self.quiet_forks.push_back(hash);
+        true
+    }
+
+    /// The caller authenticates the genesis anchor out of band (Q2.10).
+    /// With no clock argument, first observation is the first timed operation.
+    pub fn genesis(first: SignedRoster, crypto: &impl OpenMlsCrypto) -> Result<Self, CoreError> {
+        if first.roster.version != 0 {
+            return Err(CoreError::RosterChainMissing);
+        }
+        if first.roster.prev != [0; 32] {
+            return Err(CoreError::RosterFork);
+        }
+        if first.signer_kind != SignerKind::Device {
+            return Err(CoreError::RosterUnauthorisedSigner);
+        }
+        first.verify(&first.roster, crypto)?;
+        if first.reason != ChangeReason::Revoke {
+            return Err(CoreError::Codec);
+        }
+        Ok(Self {
+            current: first,
+            vetoes: PendingVetoState::default(),
+            history: Vec::new(),
+            starts: BTreeMap::new(),
+            clock: None,
+            pending: None,
+            quiet_forks: VecDeque::new(),
+        })
+    }
+
+    /// Replay consecutive effective versions from an authenticated genesis.
+    /// Decode each untrusted input with [`crate::decode_exact`] before calling.
+    /// Cold replay treats every device as newly observed at `now`. A peer
+    /// removal therefore fails safe with [`CoreError::RecoveryNotYetEffective`].
+    /// Restore real accounts from persisted local `first_seen` state instead.
+    pub fn from_chain(
+        chain: &[SignedRoster],
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<Self, CoreError> {
+        Self::from_chain_with_events(chain, now, crypto, &mut NoopSink)
+    }
+
+    /// [`Self::from_chain`], reporting each step to `sink` (S0a A7).
+    pub fn from_chain_with_events(
+        chain: &[SignedRoster],
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<Self, CoreError> {
+        let (first, rest) = chain.split_first().ok_or(CoreError::RosterChainMissing)?;
+        limits::history_walk(rest.len())?;
+        first.check_sizes()?;
+        let mut view = Self::genesis(first.clone(), crypto)?;
+        view.effective(now);
+        // Buffer so a chain that fails later reports nothing.
+        let mut buffered = VecSink::default();
+        let step: &mut dyn SecurityEventSink = if sink.wants_events() {
+            &mut buffered
+        } else {
+            &mut NoopSink
+        };
+        for item in rest {
+            item.check_sizes()?;
+            if let RosterChange::PendingRecovery { effective_at } =
+                view.apply_with_events(item.clone(), now, crypto, step)?
+            {
+                return Err(CoreError::RecoveryNotYetEffective { at: effective_at });
+            }
+        }
+        for e in buffered.0 {
+            sink.emit(e);
+        }
+        Ok(view)
+    }
+
+    /// Verify the settled chain and bind its tip to the pairing confirmation in Account::join.
+    /// Never use this for untrusted server replay or account restoration. The
+    /// signatures prove authority and continuity, not that local delays elapsed.
+    /// Decode wire inputs with [`crate::decode_exact`] before calling.
+    pub fn from_history(
+        chain: &[SignedRoster],
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<Self, CoreError> {
+        let (first, rest) = chain.split_first().ok_or(CoreError::RosterChainMissing)?;
+        limits::history_walk(rest.len())?;
+        first.check_sizes()?;
+        let mut view = Self::genesis(first.clone(), crypto)?;
+        for next in rest {
+            next.verify_child(&view.current, crypto)?;
+            view.history
+                .push(std::mem::replace(&mut view.current, next.clone()));
+        }
+        view.effective(now);
+        Ok(view)
+    }
+
+    /// [`Self::from_history`], reporting every device of the accepted chain as
+    /// added and in cool-off from `now` (S0a A7). Nothing is reported on error.
+    pub fn from_history_with_events(
+        chain: &[SignedRoster],
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<Self, CoreError> {
+        let view = Self::from_history(chain, now, crypto)?;
+        if sink.wants_events() {
+            let before = Snapshot {
+                pairs: BTreeSet::new(),
+                pending: None,
+                history_len: view.history.len(),
+            };
+            view.emit_transitions(&before, crypto, sink);
+        }
+        Ok(view)
+    }
+
+    /// Effective chain for transfer to a device approved through pairing.
+    pub fn history(&self) -> impl Iterator<Item = &SignedRoster> {
+        self.history.iter().chain(std::iter::once(&self.current))
+    }
+
+    pub(crate) fn tip(&self) -> &SignedRoster {
+        &self.current
+    }
+
+    fn observe_devices(&mut self, start: Observation) {
+        let mut previous = std::mem::take(&mut self.starts);
+        for d in &self.current.roster.devices {
+            // Signed added_at is capped at first observation. Neither backdating
+            // nor a far-future claim can change this local lower bound.
+            let observed = previous
+                .remove(&d.device)
+                .filter(|(key, _)| key == &d.signature_key)
+                .unwrap_or_else(|| (d.signature_key.clone(), start));
+            self.starts.insert(d.device, observed);
+        }
+    }
+
+    pub(crate) fn take_applied_despite_veto(&mut self) -> Option<u64> {
+        let current = self.current.roster.version;
+        self.vetoes
+            .applied_despite_veto_version
+            .take()
+            .filter(|&version| version == current)
+    }
+
+    fn install(&mut self, next: SignedRoster, start: Observation, despite_veto: bool) {
+        let version = next.roster.version;
+        self.history
+            .push(std::mem::replace(&mut self.current, next));
+        self.vetoes.applied_despite_veto_version = despite_veto.then_some(version);
+        self.vetoes.denied.clear();
+        self.vetoes.seen.retain(|id, _| {
+            self.current.roster.devices.iter().any(|d| {
+                d.device == *id
+                    && self
+                        .starts
+                        .get(id)
+                        .is_some_and(|(key, _)| *key == d.signature_key)
+            })
+        });
+        self.observe_devices(start);
+    }
+
+    fn advance(&mut self, sample: TimeSample) -> Observation {
+        let now = self
+            .clock
+            .get_or_insert_with(|| ElapsedClock::new(sample))
+            .advance(sample);
+        if self.starts.is_empty() {
+            self.observe_devices(now);
+        }
+        if let Some(p) = self
+            .pending
+            .take_if(|p| now.matured(p.first_seen, RECOVERY_DELAY_SECS))
+        {
+            // Q2.14 gives recovered devices a full cool-off from observed
+            // activation, even if the wall deadline passed much earlier.
+            let start = if p.signed.signer_kind == SignerKind::Recovery {
+                now
+            } else {
+                p.first_seen
+            };
+            self.install(p.signed, start, false);
+        }
+        now
+    }
+
+    fn advance_with_events(
+        &mut self,
+        sample: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Observation {
+        if !sink.wants_events() {
+            return self.advance(sample);
+        }
+        let before = self.snapshot(crypto);
+        let observed = self.advance(sample);
+        self.emit_transitions(&before, crypto, sink);
+        observed
+    }
+
+    pub fn effective(&mut self, now: TimeSample) -> &DeviceRoster {
+        self.advance(now);
+        &self.current.roster
+    }
+
+    pub fn contains_key(&mut self, key: &[u8], now: TimeSample) -> bool {
+        self.effective(now).has_key(key)
+    }
+
+    /// The returned wall-clock bound alone never authorizes promotion.
+    pub fn pending(&self) -> Option<(&SignedRoster, u64)> {
+        self.pending.as_ref().map(|p| (&p.signed, p.effective_at))
+    }
+
+    pub fn in_cool_off(&mut self, device: DeviceId, now: TimeSample) -> bool {
+        let now = self.advance(now);
+        self.starts
+            .get(&device)
+            .is_some_and(|(_, start)| !now.matured(*start, NEW_DEVICE_COOL_OFF_SECS))
+    }
+
+    fn is_delayed(&self, next: &SignedRoster, now: Observation) -> bool {
+        next.reason == ChangeReason::Expiry
+            || next.signer_kind == SignerKind::Recovery
+            || self.sensitive(next, now)
+    }
+
+    fn sensitive(&self, next: &SignedRoster, now: Observation) -> bool {
+        let old = &self.current.roster;
+        let new = &next.roster;
+        if !new.same_recovery_signers(old)
+            || new.recovery_seal_key != old.recovery_seal_key
+            || new.tenant_seal_key != old.tenant_seal_key
+        {
+            return true;
+        }
+        // A just-added key cannot stand in for an established peer. A pure
+        // addition without removing a peer is not sensitive.
+        let mut removed = false;
+        for (id, (key, start)) in &self.starts {
+            if key == &next.signer_key {
+                continue;
+            }
+            let retained = new
+                .devices
+                .iter()
+                .any(|d| d.device == *id && d.signature_key == *key);
+            if retained && now.matured(*start, NEW_DEVICE_COOL_OFF_SECS) {
+                return false;
+            }
+            removed |= !retained;
+        }
+        removed
+    }
+
+    /// Decode network inputs with [`crate::decode_exact`] first. A RosterFork
+    /// signals the caller to alert the user. Never switch branches on conflict.
+    /// Emits no events; see [`Self::apply_with_events`].
+    pub fn apply(
+        &mut self,
+        next: SignedRoster,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<RosterChange, CoreError> {
+        self.apply_with_events(next, now, crypto, &mut NoopSink)
+    }
+
+    /// [`Self::apply`], reporting the outcome to `sink` (S0a A7).
+    ///
+    /// Events are emitted only for authenticated input: an unsigned or
+    /// unauthorised roster is rejected exactly as by [`Self::apply`], silently.
+    pub fn apply_with_events(
+        &mut self,
+        next: SignedRoster,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<RosterChange, CoreError> {
+        self.apply_reporting(next, now, crypto, sink, None)
+    }
+
+    fn apply_reporting(
+        &mut self,
+        next: SignedRoster,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+        source: Option<(crate::SpaceId, u64)>,
+    ) -> Result<RosterChange, CoreError> {
+        next.check_sizes()?;
+        if !sink.wants_events() {
+            return self.apply_inner(next, now, crypto);
+        }
+        let before = self.snapshot(crypto);
+        let candidate = next.clone();
+        let result = self.apply_inner(next, now, crypto);
+        let account = self.current.roster.account;
+        // A matured pending version is reported before what this call staged.
+        self.emit_transitions(&before, crypto, sink);
+        match &result {
+            Ok(RosterChange::PendingRecovery { effective_at }) => {
+                // Newly staged means the pending proposal changed in this call; an
+                // exact replay leaves its hash unchanged.
+                let staged = self.pending_hash(crypto);
+                if staged.is_some() && staged != before.pending.map(|(h, _, _)| h) {
+                    if candidate.reason == ChangeReason::Expiry {
+                        let id = candidate.expiry_target(&self.current.roster)?;
+                        let context = source
+                            .or_else(|| {
+                                self.vetoes
+                                    .seen
+                                    .get(&id)
+                                    .map(|(group, seen)| (*group, seen.wall))
+                            })
+                            .or_else(|| Some((self.vetoes.group?, self.starts.get(&id)?.1.wall)));
+                        if let Some((group, last_seen)) = context {
+                            sink.emit(SecurityEvent::DeviceExpiryProposed {
+                                group,
+                                device: id,
+                                last_seen,
+                            });
+                        }
+                    }
+                    sink.emit(match candidate.signer_kind {
+                        SignerKind::Recovery => SecurityEvent::RecoveryPending {
+                            account,
+                            effective_at: *effective_at,
+                            signer_kind: candidate.signer_kind,
+                        },
+                        SignerKind::Device => SecurityEvent::DeviceChangePending {
+                            account,
+                            effective_at: *effective_at,
+                        },
+                    });
+                }
+            }
+            Ok(RosterChange::BroadcastPendingVeto(message)) => {
+                if message.proposal.reason == ChangeReason::Expiry {
+                    let device = message.proposal.expiry_target(&self.current.roster)?;
+                    sink.emit(SecurityEvent::ExpiryCancelled { account, device });
+                } else if message.proposal.signer_kind == SignerKind::Recovery {
+                    sink.emit(SecurityEvent::RecoveryCancelled { account });
+                } else {
+                    sink.emit(SecurityEvent::DeviceChangeCancelled { account });
+                }
+            }
+            Ok(RosterChange::RecoveryCancelled) => {
+                // A replay of the proposal just cancelled is expected, not a fork.
+                if let Some((hash, kind, expiry_target)) = before.pending {
+                    self.remember_fork(hash);
+                    if let Some(device) = expiry_target {
+                        sink.emit(SecurityEvent::ExpiryCancelled { account, device });
+                    } else if kind == SignerKind::Recovery {
+                        sink.emit(SecurityEvent::RecoveryCancelled { account });
+                    } else {
+                        sink.emit(SecurityEvent::DeviceChangeCancelled { account });
+                    }
+                } else {
+                    sink.emit(SecurityEvent::RecoveryCancelled { account });
+                }
+            }
+            Ok(RosterChange::AppliedDespiteVeto) => {
+                if self.history.len() == before.history_len + 1 {
+                    if let Some((hash, kind, expiry_target)) = before.pending {
+                        self.remember_fork(hash);
+                        if let Some(device) = expiry_target {
+                            sink.emit(SecurityEvent::ExpiryCancelled { account, device });
+                        } else if kind == SignerKind::Recovery {
+                            sink.emit(SecurityEvent::RecoveryCancelled { account });
+                        } else {
+                            sink.emit(SecurityEvent::DeviceChangeCancelled { account });
+                        }
+                    }
+                }
+                if let Ok(hash) = candidate.hash(crypto) {
+                    if self.remember_fork(hash) {
+                        sink.emit(SecurityEvent::ForkDetected {
+                            account,
+                            version: candidate.roster.version,
+                        });
+                    }
+                }
+            }
+            Ok(RosterChange::Applied) => {}
+            Err(CoreError::RosterFork) if self.authenticated_conflict(&candidate, crypto) => {
+                // Report each distinct conflicting roster once per retention window.
+                let fresh = candidate
+                    .hash(crypto)
+                    .is_ok_and(|hash| self.remember_fork(hash));
+                if fresh {
+                    sink.emit(SecurityEvent::ForkDetected {
+                        account,
+                        version: candidate.roster.version,
+                    });
+                }
+            }
+            _ => {}
+        }
+        result
+    }
+
+    /// [`Self::effective`], reporting a pending version that matures (S0a A7).
+    pub fn effective_with_events(
+        &mut self,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> &DeviceRoster {
+        if !sink.wants_events() {
+            return self.effective(now);
+        }
+        let before = self.snapshot(crypto);
+        self.effective(now);
+        self.emit_transitions(&before, crypto, sink);
+        &self.current.roster
+    }
+
+    /// A conflict is reported only if the conflicting roster is signed by a
+    /// signer its parent authorises: version n against version n-1, version
+    /// n+1 against version n. Anything else is unauthenticated input.
+    fn authenticated_conflict(&self, next: &SignedRoster, crypto: &impl OpenMlsCrypto) -> bool {
+        let have = self.current.roster.version;
+        if next.roster.version == have {
+            self.history
+                .last()
+                .is_some_and(|parent| next.verify_child(parent, crypto).is_ok())
+        } else if have.checked_add(1) == Some(next.roster.version) {
+            next.verify(&self.current.roster, crypto).is_ok()
+        } else {
+            false
+        }
+    }
+
+    fn pending_hash(&self, crypto: &impl OpenMlsCrypto) -> Option<[u8; 32]> {
+        self.pending
+            .as_ref()
+            .and_then(|p| p.signed.hash(crypto).ok())
+    }
+
+    fn snapshot(&self, crypto: &impl OpenMlsCrypto) -> Snapshot {
+        // Before the first timed operation `starts` is empty; the current roster is the baseline.
+        let pairs = if self.starts.is_empty() {
+            self.current
+                .roster
+                .devices
+                .iter()
+                .map(|d| (d.device, d.signature_key.clone()))
+                .collect()
+        } else {
+            self.starts
+                .iter()
+                .map(|(id, (key, _))| (*id, key.clone()))
+                .collect()
+        };
+        let pending = self.pending_hash(crypto).and_then(|hash| {
+            let p = self.pending.as_ref()?;
+            Some((hash, p.signed.signer_kind, self.pending_expiry()))
+        });
+        Snapshot {
+            pairs,
+            pending,
+            history_len: self.history.len(),
+        }
+    }
+
+    fn emit_transitions(
+        &self,
+        before: &Snapshot,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) {
+        let account = self.current.roster.account;
+        if let Some((hash, SignerKind::Recovery, _)) = before.pending {
+            // The proposal was installed in this call if it is now current, or if a
+            // child applied in the same call already pushed it into history.
+            let installed = self
+                .history
+                .get(before.history_len..)
+                .unwrap_or_default()
+                .iter()
+                .chain(std::iter::once(&self.current))
+                .any(|r| r.hash(crypto).ok() == Some(hash));
+            if installed {
+                sink.emit(SecurityEvent::RecoveryCompleted { account });
+            }
+        }
+        for (device, (key, start)) in &self.starts {
+            if before.pairs.contains(&(*device, key.clone())) {
+                continue;
+            }
+            // A new key under a known device ID is a key change and gets a fresh cool-off.
+            sink.emit(if before.pairs.iter().any(|(id, _)| id == device) {
+                SecurityEvent::DeviceKeyChanged {
+                    account,
+                    device: *device,
+                }
+            } else {
+                SecurityEvent::DeviceAdded {
+                    account,
+                    device: *device,
+                }
+            });
+            let until = start.wall.saturating_add(NEW_DEVICE_COOL_OFF_SECS);
+            if self
+                .clock
+                .as_ref()
+                .is_some_and(|clock| !clock.current().matured(*start, NEW_DEVICE_COOL_OFF_SECS))
+            {
+                sink.emit(SecurityEvent::DeviceInCoolOff {
+                    account,
+                    device: *device,
+                    until,
+                });
+            }
+        }
+    }
+
+    fn apply_inner(
+        &mut self,
+        next: SignedRoster,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<RosterChange, CoreError> {
+        let now = self.advance(now);
+        let have = self.current.roster.version;
+        let got = next.roster.version;
+        if got < have || next == self.current {
+            return Err(CoreError::RosterRollback { have, got });
+        }
+        if got == have {
+            return Err(CoreError::RosterFork);
+        }
+        next.verify_child(&self.current, crypto)?;
+        let hash = next.hash(crypto)?;
+        let delayed = self.is_delayed(&next, now);
+        let vetoed = self.vetoes.denied.contains_key(&hash);
+        if vetoed && delayed {
+            return Err(CoreError::PendingVetoed);
+        }
+        if delayed && next.reason == ChangeReason::Expiry {
+            let target = next.expiry_target(&self.current.roster)?;
+            if let Some((_, key)) = self.vetoes.local.as_ref().filter(|(id, _)| *id == target) {
+                let signer = key.upgrade().ok_or(CoreError::NotInRoster)?;
+                let message = self.sign_veto(next, &signer, crypto)?;
+                return Ok(RosterChange::BroadcastPendingVeto(Box::new(message)));
+            }
+        }
+        if let Some(p) = &self.pending {
+            // Equality includes the entire signed proposal, including the signature.
+            if p.signed == next {
+                return Ok(RosterChange::PendingRecovery {
+                    effective_at: p.effective_at,
+                });
+            }
+            if next.roster.same_content(&self.current.roster) {
+                return Err(CoreError::PendingVetoRequired);
+            }
+            if delayed
+                || (p.signed.signer_key == next.signer_key
+                    && p.signed.reason != ChangeReason::Expiry)
+            {
+                return Err(CoreError::RosterFork);
+            }
+            self.pending = None;
+            self.install(next, now, vetoed);
+            return Ok(if vetoed {
+                RosterChange::AppliedDespiteVeto
+            } else {
+                RosterChange::RecoveryCancelled
+            });
+        }
+        if delayed {
+            self.check_veto_capacity(false)?;
+            let effective_at = now
+                .wall
+                .checked_add(RECOVERY_DELAY_SECS)
+                .ok_or(CoreError::Mls("roster delay timestamp overflow"))?;
+            self.pending = Some(Pending {
+                signed: next,
+                first_seen: now,
+                effective_at,
+            });
+            return Ok(RosterChange::PendingRecovery { effective_at });
+        }
+        self.install(next, now, vetoed);
+        Ok(if vetoed {
+            RosterChange::AppliedDespiteVeto
+        } else {
+            RosterChange::Applied
+        })
+    }
+}

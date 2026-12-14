@@ -21,6 +21,49 @@ No signatures: authenticity of a wrap comes from the AEAD, because only members 
 
 Notation: `space_id` is the space's 32-byte MLS group ID. `e` is an epoch (`uint64`). `Nh = 32`, `Nk = 16`.
 
+### Space admission
+
+A space uses a fresh 32-byte MLS group ID from the provider RNG. Its GroupContext carries private-use extension `0xF0A1` in the required capabilities. Its payload is one byte, `0x01` for `Allow` (family default) or `0x00` for `Deny`. Reject a missing or malformed rule. Change the rule only by an authenticated MLS commit.
+
+Check admission against the receiver's authenticated [roster views](02-device-group.md#accepting-roster-version-n1) at local time. Match the credential's account and device ID and the leaf signature key together. A device in cool-off is effective. A key found only in the pending successor gives `PendingDevice`. An unlisted key gives `KeyNotInRoster` and a missing account gives `UnknownAccount`.
+
+- Adding a person requires one KeyPackage per effective device. When syncing an existing person, retain matching leaves, add new devices and remove dropped leaves in the same commit. For accounts receiving Adds, the resulting leaves must cover the effective roster exactly once or admission fails with `IncompleteDeviceSet`.
+- A Welcome recipient checks its own identity and requires the leaves of each represented account to match its effective roster exactly once per device. A member receiving a private commit or application message checks the sender against the effective roster. A member update path must preserve the sender's identity and signature key.
+- Only an external commit can use a public handshake. The account must already have a leaf in the pre-commit group and the joining device must be effective, otherwise return `ExternalJoinNotAllowed`. Count the joining leaf and retained leaves together. They must cover that account’s effective roster exactly once per device, as for Adds.
+- Check the staged commit before merging. Rejection preserves the epoch, membership, pending commit and receive ratchet. Removing a person removes all their leaves.
+
+#### Membership and rule authority
+
+Any current member may add a person, remove a whole person or change the history rule. A rule change must preserve the exact extension set created for the space, including the required capabilities. Only the rule byte may change.
+
+A member may remove a subset of their own account’s leaves. To remove only some of another account’s leaves, each removed device ID and signature key pair must already be absent from that account’s locally effective roster. A pending revocation grants no authority. After an authenticated removal commit passes admission and merges, report one `DevicesRemoved` event per affected account with the space ID, account ID, removed device IDs and committing device ID.
+
+### Freshness
+
+A delivery server can withhold a removal or recovery announcement while serving other traffic. Each device tracks silence separately for each space and its account group. At creation or join, initialise `last_progress` to the local [two-clock observation](02-device-group.md#two-clocks). Only two kinds of inbound progress replace it with the local observation at receipt and re-arm the warning.
+
+- An authenticated commit that passes admission and merges successfully.
+- An authenticated MLS application message from an admitted member carrying a heartbeat. Both the MLS epoch and the embedded epoch must equal the receiver’s current epoch, and the sender time must pass both checks below.
+
+The reserved heartbeat frame is exactly 20 bytes of MLS application plaintext. Encode `GHB1 ‖ uint64 epoch ‖ uint64 sent_at` with the four-byte ASCII tag and both integers in network byte order. The sender sets `sent_at` to its wall clock in Unix seconds. Consume the authenticated frame internally, including when it fails a freshness check.
+
+1. Accept the first timestamp for a sender leaf, then require `sent_at` to strictly exceed the last accepted timestamp for that leaf.
+2. Require `|local_wall − sent_at| ≤ FRESHNESS_WARN_SECS / 2` (3.5 days) at receipt.
+
+Only a heartbeat that passes all checks updates the leaf’s timestamp and resets the warning timer. Keep one timestamp per admitted sender leaf across epochs and discard it when that leaf is removed. The map is bounded by `MAX_GROUP_LEAVES` per space and `MAX_DEVICES_PER_ACCOUNT` per account group. Clients persist the map, elapsed clock, `last_progress` and warning latch together in [snapshot section 4](07-state-store.md#freshness) so silence continues across restarts.
+
+The caller schedules at most one heartbeat per device per group every `FRESHNESS_WARN_SECS / 4` (42 hours). Use normal MLS application encryption. There is no shared control-message padding helper. The cleartext MLS content type lets the server distinguish commits from application messages even with padding.
+
+Local merges and sends give no evidence of delivery. Ordinary application traffic, server metadata, rejected commits and unauthenticated frames also leave the timer running.
+
+Poll `check_freshness` periodically even when offline. At the first check with elapsed credit since `last_progress` **at least** `FRESHNESS_WARN_SECS` (seven days), emit `FreshnessWarning` once for that silence period. Report `last_progress.wall` as `last_commit_at`, including when a heartbeat set it. Within a boot a wall jump adds no credit and rollback cannot suppress the warning. Across boots the A2 credit cap of six hours applies. Privilege changes use `matured()` and require both wall and elapsed time. The warning threshold uses elapsed credit alone. Trusting local wall time to accept or ignore a heartbeat can suppress or allow an advisory warning. It never grants privileges.
+
+The warning measures silence in the member’s local epoch. Consider a member who misses a commit and whose only remaining source of progress is heartbeats sent before that commit. With aligned wall clocks, the last of those heartbeats can count at most 3.5 days after the commit. The warning is due seven days of elapsed credit after its receipt. With continuous elapsed credit, that gives a bound of about 10.5 days from the commit to the warning becoming due. The next poll emits it.
+
+If two or more members miss the same commit, fresh heartbeats from one another can reset each other’s timers indefinitely. From inside that partition, those members have no evidence of the newer epoch. The committer and any other member who received the commit warn at their first poll after seven days of elapsed credit without qualifying inbound progress in their own epoch. If peers at the newer epoch also keep one another fresh, their timers can remain quiet too.
+
+Detecting the split from inside a partition requires independent evidence of the newer epoch, such as out-of-band gossip of epoch authenticators or a transparency log. Both are future work outside S0.
+
 ### History key
 
 ```
@@ -66,13 +109,46 @@ Adding a further device of a person who is already a member is not a "join" for 
 
 ### Item keys
 
-Item keys derive from the epoch's history key:
+Single-shot items are sealed with an item key derived from the space's epoch history key `H(e)`:
 
 ```
-K_item = HKDF-Expand(H(e), "gotthard/v1/item" ‖ space_id ‖ e ‖ item_id ‖ item_version, Nk)
+enum {
+    mail(1),
+    file(2),
+    doc_update(3),
+    chat(4),
+    calendar(5),
+    contact(6),
+} ContentType;
+
+struct {
+    uint16 version_tag = PROTOCOL_VERSION;
+    uint16 suite = GOTTHARD_SUITE;
+    opaque space[32];
+    uint64 epoch;
+    opaque item[16];
+    uint32 item_version;
+    ContentType content_type;
+} ItemHeader;
+
+struct {
+    opaque label<V> = "gotthard/v1/item";
+    ItemHeader header;
+} ItemKeyInfo;
+
+struct {
+    ItemHeader header;
+    opaque nonce[12];
+    opaque ct<V>;
+} SealedItem;
 ```
 
-This line is a **proposal**: the briefs fix the label but not the info fields. `item_id` and its format are Q1.5. Every version of an item (`uint64 item_version`) gets its own key, so a key handed out for one version (for example in a share link, [05](05-share-links.md)) opens no other version. The item ciphertext's associated data carries `PROTOCOL_VERSION`, `space_id`, `e`, `item_id` and `item_version`.
+- **Key derivation:** `K_item = HKDF-Expand(H(epoch), tls(ItemKeyInfo), Nk)` (`Nk = 16`). `ItemKeyInfo` puts the length-prefixed label before `ItemHeader` (which begins with `uint16 version_tag = PROTOCOL_VERSION`, matching overview §5). `K_item` is used exclusively as a single-shot AEAD key and is never reused as an HKDF PRK for chunked sealing ([06](06-chunked-sealing.md)).
+- **Single-shot vs chunked exclusivity:** a given item revision `(space, epoch, item, item_version, content_type)` is sealed either as a single-shot item (this section) or as a chunked object ([06](06-chunked-sealing.md)), never both. The sealing primitives alone cannot prevent a publisher from sealing the same revision twice (just as they cannot prevent two single-shot seals of the same revision); the publication layer (the S1 item store) owns the "one object per revision" invariant. The trusted item reference (the publisher-signed item metadata) carries `format ∈ {single_shot, chunked}` and, for `chunked`, the `object_id`, so one reference names exactly one object per revision. The primitives guarantee cryptographic domain separation (`gotthard/v1/item` vs `gotthard/v1/item-chunk` / `gotthard/v1/item-chunk-key`), and given a trusted item reference, single-shot and chunked readers refuse any object whose format or `object_id` differs.
+- **AEAD:** `ct = AEAD(K_item, nonce, padded_plaintext, tls(ItemHeader))`, where `nonce` is 12 random bytes from the provider RNG and the associated data is `tls(ItemHeader)`.
+- **Version and suite checks:** all single-shot openers check `header.version_tag` (`UnsupportedVersion`) and `header.suite` (`UnsupportedSuite`) before looking up the history key. Both `open_item_with_ref` and `open_item_version` require the caller's authenticated format to be `ItemFormat::SingleShot` and the revision to match. The full-reference opener also checks epoch and content type. A reference mismatch returns `ItemOpenFailed`.
+- **Single-shot size cap:** single-shot `seal_item` accepts plaintext of at most `983_039` bytes. This leaves one delimiter byte in the 960 KiB bucket and room for the header, nonce, length and tag under the 1 MiB wire limit. Larger inputs return `LimitExceeded { what: "item" }` and require chunked sealing (A10).
+- **Authenticated padding (A4):** before encryption, pad the plaintext with ISO/IEC 7816-4 padding: append `0x80` followed by `0x00` bytes up to the smallest bucket that fits `plaintext.len() + 1`. The buckets are **256 B, 1 KiB, 4 KiB, 16 KiB, 64 KiB**, and above 64 KiB the **next multiple of 64 KiB**. Padding sits inside the AEAD ciphertext (so it is authenticated and `ItemHeader` carries no length). `open_item` checks that the decrypted buffer has a valid bucket length, strips trailing `0x00` bytes and the mandatory `0x80` delimiter, verifies the stripped length maps canonically to that bucket (and fits the single-shot cap), and rejects any bad padding with `ItemOpenFailed` without revealing whether key lookup, AEAD verification, or padding failed. (Index segments in [04](04-index-segment.md) are specified separately; item padding lives here.)
 
 ## Security goals (malicious server)
 
@@ -92,16 +168,17 @@ Against a server that drops, replays, reorders, forges and substitutes everythin
 - **Hiding metadata.** The server sees how many epochs a space has, when wraps are uploaded, and their sizes.
 - **Fine-grained access to history** (per item or per date). The rule is per space.
 - **Past members forging past content.** A device that was a member at epoch `e` (including one removed since) holds `H(e)`. With the server's help, it can forge wraps into `e` and items under any `K_item` of `e`, and members cannot tell them from genuine ones. Only authorship signatures would close this (Q1.7).
+- **Archive entry authorship.** Account archive entries ([02](02-device-group.md)) are authenticated only by the account epoch key `H_acct(a)`. Any device that ever held `H_acct(a)` (including a device removed later) can forge archive entries for account epoch `a` with an arbitrary history key or GroupInfo. Item sealing (Task 11) must not treat AEAD decryption under `H(e)` as authorship, and any GroupInfo read from an account archive must have its MLS signature verified before running an external commit.
 
 ## Open questions
 
 - **Q1.1 Nonces.** `K_wrap(e→e+1)` is meant for one plaintext, but more than one member may upload a wrap for the same pair (Q1.2). **Recommendation:** a fresh random 12-byte nonce for every wrap and every item encryption (overview O3).
-- **Q1.2 Missing or bad wraps.** The committer may go offline before uploading, and the server may store garbage. **Recommendation:** any member device that holds both `H(e)` and `H(e+1)` and finds `W(e→e+1)` missing or failing uploads a fresh one. A wrap that fails to open is reported in the security overview as server misbehaviour. Readers do **not** take "the first that opens". Two wraps for the same `(e, e+1)` that both open but yield different values are a fork: the reader raises an alarm and uses neither. Only a past member of `e+1` can produce such a pair (goal 4). If only one wrap is stored, a forged one cannot be detected without authorship (Q1.7). Under `Deny`, no device ever uploads a wrap across a join epoch.
+- **Q1.2 Missing or bad wraps.** The committer may go offline before uploading, and the server may store garbage. **Recommendation:** any member device that holds both `H(e)` and `H(e+1)` and finds `W(e→e+1)` missing or failing uploads a fresh one. A wrap that fails to open on a visited edge (for example from a losing concurrent commit branch) is skipped when another candidate on that edge opens cleanly, and may be reported in the security overview. Readers still check every candidate on the edge rather than stopping at the first that opens: two wraps for the same `(e, e+1)` that both open but yield different values are a fork, and the reader raises an alarm and uses neither. Only a past member of `e+1` can produce such a pair (goal 4). If only one wrap is stored, a forged one cannot be detected without authorship (Q1.7). Under `Deny`, no device ever uploads a wrap across a join epoch: a wrap-repair step must refuse `Deny` break edges, and receivers must compute and retain break epochs before any repair path is enabled.
 - **Q1.3 Where the rule lives.** The rule must be agreed by all members and changed only through the group. **Recommendation:** a GroupContext extension of the space group, so that every change is a commit that all members see and the server cannot alter. Its encoding joins the overview at G0.
 - **Q1.4 Changing the rule.** If a space switches from `Deny` to `Allow`, may members upload wraps across past breaks, giving earlier joiners history from before their join? **Recommendation:** no. A switch applies from the next epoch only; past breaks stay broken.
-- **Q1.5 Item key info.** The briefs fix `gotthard/v1/item` but not the info fields or the item identifier. **Recommendation:** the proposal above. `item_id` is 32 random bytes from the RNG. `item_version` is in **both** the HKDF info (one key per version) and the associated data.
-- **Q1.7 Authorship of wraps and items.** Wraps and items are authenticated only by AEAD under keys that every member of the epoch shares, and that removed members keep for the epochs they were in. So any past member of an epoch can, with the server, forge history keys and items for that epoch. Share links ([05](05-share-links.md) Q5.2) are one more holder of such a key; the problem is the general one stated here. **Recommendation:** the author signs each wrap and item with its MLS signature key. The signature covers the AAD and a hash of the ciphertext, and readers check that the signer was a member at that epoch. This needs a signature label at G0 (for example `gotthard/v1/item-sig`). Until then, the limit stands in the Non-goals.
+- **Q1.5 Item key info.** Decision for review. Use the 16-byte random `ItemId` and a separate `uint32 item_version`. The writer assigns a fresh version for each revision of an item. The entire header enters both the HKDF info and the AEAD associated data, so a key shared for one version cannot decrypt another version in the same epoch. Detecting rollback to an older authentic revision requires a trusted version reference—supplied from an authenticated source such as the [04](04-index-segment.md) manifest or an MLS announcement, never from an untrusted server listing—checked for exact equality via `open_item_with_ref` (preferred, binding the full `TrustedItemRef` including epoch and content type) or `open_item_version` with the authenticated format and revision.
 - **Q1.6 Suite migration (MLS ReInit).** ReInit creates a new group with a new `space_id` and epoch 0, so the chain stops. **Recommendation:** no cross-group wrap (that would be a new construction). Members carry the old group's last `H(e)` into their account archives ([02](02-device-group.md)) and reach old content through it.
+- **Q1.7 Authorship of wraps and items.** Wraps and items are authenticated only by AEAD under keys that every member of the epoch shares, and that removed members keep for the epochs they were in. So any past member of an epoch can, with the server, forge history keys and items for that epoch. Share links ([05](05-share-links.md) Q5.2) are one more holder of such a key; the problem is the general one stated here. **Recommendation:** the author signs each wrap and item with its MLS signature key. The signature covers the AAD and a hash of the ciphertext, and readers check that the signer was a member at that epoch. This needs a signature label at G0 (for example `gotthard/v1/item-sig`). Until then, the limit stands in the Non-goals.
 
 ## Model
 

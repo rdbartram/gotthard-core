@@ -1,0 +1,1604 @@
+//! Honest fixtures for pairing and processing account-group delivery.
+mod reports;
+
+use self::reports::{Report, ReportScan, SyncReports};
+use crate::DeliveryServer;
+use gotthard_core::{
+    account::{seal_key_package, Account, AccountEvent, PairingOffer},
+    chunked::{
+        open_object, seal_object, validate_descriptor, ChunkDescriptor, ItemFormat, TrustedItemRef,
+        DESCRIPTOR_WIRE_LEN,
+    },
+    decode_exact,
+    device::Device,
+    generate_recovery_key,
+    history::{wrap, ArchiveEntry, HistoryKey, HistoryWalker, WalkStep, WrappedHistoryKey},
+    item::{open_item_with_ref, seal_item, ContentType, SealedItem},
+    policy::RosterDirectory,
+    recovery::{
+        complete_recovery, is_single_account_group_info, observe_recovery, open_recovery_seal,
+        start_recovery, RecoverySeal,
+    },
+    roster::{PendingVetoMessage, RosterChange, RosterView, SignedRoster},
+    space::{Space, SpaceEvent, SpaceRule},
+    AccountId, AdmissionReason, CoreError, DeviceId, ItemId, RecoveryCode, SpaceId, TimeSample,
+    VecSink, GOTTHARD_SUITE,
+};
+use openmls::prelude::{
+    tls_codec::Serialize, KeyPackageIn, OpenMlsCrypto, OpenMlsProvider, ProtocolVersion,
+};
+use openmls_libcrux_crypto::Provider;
+
+use std::collections::BTreeMap;
+
+pub struct TestClient {
+    pub spaces: BTreeMap<SpaceId, Space>,
+    archived_space_keys: BTreeMap<SpaceId, Vec<HistoryKey>>,
+    sync_reports: SyncReports,
+    /// Completed work from the most recent sync that returned an error. Cleared on success.
+    pub last_sync_error_events: Vec<String>,
+    /// Work error displaced by an owed report in the latest sync or veto-only sync.
+    pub last_displaced_sync_error: Option<CoreError>,
+    pub last_security_events: Vec<gotthard_core::SecurityEvent>,
+    now: TimeSample,
+    pub p: Provider,
+    pub device: Device,
+    pub account: Account,
+    cursor: u64,
+}
+
+#[derive(Default)]
+struct SyncEvents {
+    events: Vec<String>,
+    awaiting_remove: Option<u64>,
+    applied_despite_veto: u64,
+    pending_veto: u64,
+}
+
+impl SyncEvents {
+    fn record_veto(&mut self) {
+        self.pending_veto += 1;
+        self.events.push("PendingVeto".into());
+    }
+
+    fn account_changes(&mut self, changes: Vec<AccountEvent>) {
+        for event in changes {
+            match event {
+                AccountEvent::DeviceAdded(_) => self.events.push("DeviceAdded".into()),
+                AccountEvent::DeviceRemoved(_) => self.events.push("DeviceRemoved".into()),
+                AccountEvent::AppliedDespiteVeto(version) => {
+                    if self.awaiting_remove == Some(version) {
+                        self.awaiting_remove = None;
+                    }
+                    self.applied_despite_veto += 1;
+                    self.events.push("AppliedDespiteVeto".into());
+                }
+                AccountEvent::BroadcastPendingVeto(_) => self.record_veto(),
+                AccountEvent::Other => {}
+            }
+        }
+    }
+}
+
+fn forward_events(
+    events: Vec<gotthard_core::SecurityEvent>,
+    sink: &mut dyn gotthard_core::SecurityEventSink,
+) {
+    if sink.wants_events() {
+        for event in events {
+            sink.emit(event);
+        }
+    }
+}
+
+fn provider() -> Result<Provider, CoreError> {
+    Provider::new().map_err(|_| CoreError::Mls("test provider unavailable"))
+}
+
+fn bytes(value: &impl Serialize) -> Result<Vec<u8>, CoreError> {
+    value.tls_serialize_detached().map_err(|_| CoreError::Codec)
+}
+
+fn hex(raw: &[u8]) -> String {
+    let mut out = String::with_capacity(raw.len() * 2);
+    for b in raw {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Blob key for the Q2.1(A) HPKE recovery seal: `recovery_seal/<account id>`.
+pub fn recovery_seal_blob_key(account: AccountId) -> Vec<u8> {
+    format!("recovery_seal/{}", hex(&account.0)).into_bytes()
+}
+
+/// Blob key for a sealed item: `item/<space id>/<item id>`.
+pub fn item_blob_key(space: SpaceId, item: ItemId) -> Vec<u8> {
+    format!("item/{}/{}", hex(&space.0), hex(&item.0)).into_bytes()
+}
+
+/// Blob key for a chunked sealed object: `chunked/<space id>/<item id>`.
+pub fn chunked_blob_key(space: SpaceId, item: ItemId) -> Vec<u8> {
+    format!("chunked/{}/{}", hex(&space.0), hex(&item.0)).into_bytes()
+}
+
+/// Blob key for a member device's account archive entry: `archive/<account id>/<space id>/<epoch>`.
+pub fn archive_blob_key(account: AccountId, space: SpaceId, epoch: u64) -> Vec<u8> {
+    format!("archive/{}/{}/{}", hex(&account.0), hex(&space.0), epoch).into_bytes()
+}
+
+/// Blob key prefix for all history wraps targeting `(space, to_epoch)`: `wrap/<space id>/<to_epoch>/`.
+pub fn wrap_edge_prefix(space: SpaceId, to_epoch: u64) -> Vec<u8> {
+    format!("wrap/{}/{}/", hex(&space.0), to_epoch).into_bytes()
+}
+
+/// Content-addressed blob key for a history wrap: `wrap/<space id>/<to_epoch>/<sha256>`.
+///
+/// Keying by the wrap hash ensures a losing-branch wrap cannot overwrite the winning wrap.
+pub fn wrap_blob_key(
+    space: SpaceId,
+    to_epoch: u64,
+    wrap_bytes: &[u8],
+    crypto: &impl OpenMlsCrypto,
+) -> Result<Vec<u8>, CoreError> {
+    let digest = crypto
+        .hash(GOTTHARD_SUITE.hash_algorithm(), wrap_bytes)
+        .map_err(|_| CoreError::Mls("wrap hash failed"))?;
+    Ok(format!("wrap/{}/{}/{}", hex(&space.0), to_epoch, hex(&digest)).into_bytes())
+}
+
+/// Vetoes use a separate transport channel from the append-only roster log.
+fn broadcast_veto(
+    s: &mut dyn DeliveryServer,
+    message: &PendingVetoMessage,
+) -> Result<(), CoreError> {
+    let key = format!(
+        "pending-veto/{}/{}/{}",
+        hex(&message.proposal.roster.account.0),
+        hex(&message.veto.proposal_hash),
+        hex(&message.veto.signer_device.0)
+    );
+    s.put_blob(key.into_bytes(), bytes(message)?);
+    Ok(())
+}
+
+/// Errors that identify an unauthenticated, malformed, or inapplicable remote veto blob.
+/// Genuine authenticated conflicts (`RosterFork`) and local errors (e.g. `LimitExceeded`,
+/// provider errors) are never classified as invalid input and MUST propagate to the caller.
+fn is_invalid_pending_veto_input(err: &CoreError) -> bool {
+    matches!(
+        err,
+        CoreError::Codec
+            | CoreError::UnsupportedVersion { .. }
+            | CoreError::UnsupportedSuite
+            | CoreError::RosterChainMissing
+            | CoreError::RosterUnauthorisedSigner
+            | CoreError::RosterBadSignature
+            | CoreError::PendingVetoInvalid
+    )
+}
+
+fn load_wraps(
+    s: &mut dyn DeliveryServer,
+    space: SpaceId,
+) -> Result<Vec<WrappedHistoryKey>, CoreError> {
+    let prefix = format!("wrap/{}/", hex(&space.0)).into_bytes();
+    let mut wraps = Vec::new();
+    for key in s.list_blobs(&prefix) {
+        if let Some(raw) = s.get_blob(&key) {
+            wraps.push(decode_exact(&raw)?);
+        }
+    }
+    Ok(wraps)
+}
+
+fn load_archives(
+    s: &mut dyn DeliveryServer,
+    account: AccountId,
+) -> Result<Vec<ArchiveEntry>, CoreError> {
+    let prefix = format!("archive/{}/", hex(&account.0)).into_bytes();
+    let mut entries = Vec::new();
+    for key in s.list_blobs(&prefix) {
+        if let Some(raw) = s.get_blob(&key) {
+            entries.push(decode_exact(&raw)?);
+        }
+    }
+    Ok(entries)
+}
+
+/// Walk a wrap chain backward in bounded pages using [`HistoryWalker`].
+fn unwrap_chain_paginated(
+    newest: &HistoryKey,
+    wraps: &[WrappedHistoryKey],
+    down_to: u64,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<Vec<HistoryKey>, CoreError> {
+    let mut walker = HistoryWalker::new(newest.clone(), wraps, down_to)?;
+    let mut out = vec![newest.clone()];
+    while let Some(page) = walker.next_page(crypto)? {
+        out.extend(page);
+    }
+    Ok(out)
+}
+
+/// Walk backward from `start_epoch` toward `down_to` in bounded pages, stepping across
+/// any `Deny` breaks using archived keys already stored in `space.history()` without
+/// fabricating wraps.
+fn unwrap_space_history(
+    space: &mut Space,
+    wraps: &[WrappedHistoryKey],
+    start_epoch: u64,
+    down_to: u64,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<(), CoreError> {
+    if start_epoch <= down_to {
+        return Ok(());
+    }
+    let Some(start_key) = space.history().get(space.id(), start_epoch).cloned() else {
+        return Ok(());
+    };
+    let mut walker = HistoryWalker::new(start_key, wraps, down_to)?;
+    while walker.next_page_into(space.history_mut(), crypto)? == WalkStep::More {}
+    Ok(())
+}
+
+impl TestClient {
+    /// Infallible convenience for trusted test fixture setup only.
+    pub fn first_device(s: &mut dyn DeliveryServer, now: TimeSample) -> (Self, RecoveryCode) {
+        match Self::try_first_device(s, now) {
+            Ok(pair) => pair,
+            Err(_) => panic!("first-device test fixture failed"),
+        }
+    }
+
+    pub fn try_first_device(
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+    ) -> Result<(Self, RecoveryCode), CoreError> {
+        let p = provider()?;
+        let id = AccountId::random(p.rand())?;
+        let device = Device::generate(&p, id)?;
+        let (code, public) = generate_recovery_key(&p)?;
+        let seal = code.seal_keypair(id, p.crypto())?.public;
+        let (account, first) = Account::create(&p, &device, public, seal, None, now)?;
+        s.publish_roster(id, bytes(&first)?);
+        s.publish_key_package(device.id, bytes(&device.key_package(&p)?)?);
+        let client = Self {
+            p,
+            device,
+            account,
+            cursor: 0,
+            spaces: BTreeMap::new(),
+            archived_space_keys: BTreeMap::new(),
+            sync_reports: SyncReports::default(),
+            last_sync_error_events: Vec::new(),
+            last_displaced_sync_error: None,
+            last_security_events: Vec::new(),
+            now,
+        };
+        client.publish_account_recovery_state(s)?;
+        Ok((client, code))
+    }
+
+    /// Convenience for an honest test fixture. Use `try_add_own_device`
+    /// when exercising failed or adversarial deliveries.
+    pub fn add_own_device(&mut self, s: &mut dyn DeliveryServer, now: TimeSample) -> Self {
+        match self.try_add_own_device(s, now) {
+            Ok(client) => client,
+            Err(_) => panic!("device pairing test fixture failed"),
+        }
+    }
+
+    pub fn try_add_own_device(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+    ) -> Result<Self, CoreError> {
+        // Simulate the QR scan. This is the only out-of-band transfer.
+        let offer = self.account.start_pairing(&self.p)?;
+        let scanned = PairingOffer::from_bytes(&offer.to_bytes())?;
+        let p = provider()?;
+        let device = Device::generate(&p, scanned.account)?;
+        let kp = device.key_package(&p)?;
+        s.publish_key_package(device.id, seal_key_package(&p, &scanned, &kp)?);
+        let incoming = s
+            .claim_key_package(device.id)
+            .ok_or(CoreError::PairingCodeMismatch)?;
+        let approval = self
+            .account
+            .approve_device(&self.p, &offer, &incoming, now)?;
+        let wrap_bytes = bytes(&approval.history_wrap)?;
+        s.put_blob(
+            wrap_blob_key(
+                self.account.id(),
+                approval.history_wrap.to_epoch,
+                &wrap_bytes,
+                self.p.crypto(),
+            )?,
+            wrap_bytes,
+        );
+        s.publish_roster(self.device.account, bytes(&approval.roster)?);
+        self.cursor = s.post(self.account.id().0, approval.commit);
+        // Carry the delivery cursor as queue metadata alongside the paired response.
+        s.send_welcome(
+            device.id,
+            bytes(&(self.cursor, (approval.welcome, approval.confirmation)))?,
+        );
+        let deliveries = s.take_welcomes(device.id);
+        let [envelope] = deliveries.as_slice() else {
+            return Err(CoreError::Codec);
+        };
+        let (cursor, (welcome, confirmation)): (u64, (Vec<u8>, Vec<u8>)) = decode_exact(envelope)?;
+        let raw_rosters = s.rosters_for(device.account, device.id);
+        if raw_rosters.len() > gotthard_core::MAX_WRAP_SLICE_PER_CALL {
+            return Err(CoreError::LimitExceeded {
+                what: "history edges",
+            });
+        }
+        let all = raw_rosters
+            .iter()
+            .map(|raw| decode_exact(raw))
+            .collect::<Result<Vec<SignedRoster>, _>>()?;
+        let chain = select_settled_chain(all, p.crypto())?;
+        let mut account =
+            Account::join(&p, &device, &scanned, &welcome, &chain, &confirmation, now)?;
+        if account.epoch() > 0 {
+            let wraps = load_wraps(s, account.id())?;
+            if let Some(newest) = account.current_history_key().cloned() {
+                match unwrap_chain_paginated(&newest, &wraps, 0, p.crypto()) {
+                    Ok(recovered) => account.history_mut().extend(recovered),
+                    Err(CoreError::HistoryGap { epoch }) => {
+                        if epoch < newest.epoch {
+                            let partial =
+                                unwrap_chain_paginated(&newest, &wraps, epoch + 1, p.crypto())?;
+                            account.history_mut().extend(partial);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        s.publish_key_package(device.id, bytes(&device.key_package(&p)?)?);
+        self.now = now;
+        self.publish_account_recovery_state(s)?;
+        Ok(Self {
+            p,
+            device,
+            cursor,
+            spaces: BTreeMap::new(),
+            archived_space_keys: BTreeMap::new(),
+            sync_reports: SyncReports::default(),
+            last_sync_error_events: Vec::new(),
+            last_displaced_sync_error: None,
+            last_security_events: Vec::new(),
+            now,
+            account,
+        })
+    }
+
+    pub fn receive_roster(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        proposal: SignedRoster,
+        now: TimeSample,
+    ) -> Result<RosterChange, CoreError> {
+        let change = self
+            .account
+            .roster()
+            .apply(proposal, now, self.p.crypto())?;
+        if let RosterChange::BroadcastPendingVeto(message) = &change {
+            broadcast_veto(s, message)?;
+        }
+        Ok(change)
+    }
+
+    pub fn deny_pending(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        proposal_hash: [u8; 32],
+        now: TimeSample,
+        sink: &mut dyn gotthard_core::SecurityEventSink,
+    ) -> Result<PendingVetoMessage, CoreError> {
+        let message = self.account.roster().deny_pending(
+            proposal_hash,
+            self.device.signer(),
+            now,
+            self.p.crypto(),
+            sink,
+        )?;
+        broadcast_veto(s, &message)?;
+        self.sync_reports.remember(proposal_hash, Report::Vetoed);
+        Ok(message)
+    }
+
+    pub fn receive_account_message(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        msg: &[u8],
+        now: TimeSample,
+    ) -> Result<Vec<AccountEvent>, CoreError> {
+        self.receive_account_message_with_events(s, msg, now, &mut VecSink::default())
+    }
+
+    pub fn receive_account_message_with_events(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        msg: &[u8],
+        now: TimeSample,
+        sink: &mut dyn gotthard_core::SecurityEventSink,
+    ) -> Result<Vec<AccountEvent>, CoreError> {
+        let events = self.account.process_with_events(&self.p, msg, now, sink)?;
+        for event in &events {
+            if let AccountEvent::BroadcastPendingVeto(message) = event {
+                broadcast_veto(s, message)?;
+            }
+        }
+        Ok(events)
+    }
+
+    /// Republish retained vetoes on each sync so a lost broadcast can be delivered.
+    pub fn retry_pending_vetoes(&mut self, s: &mut dyn DeliveryServer) -> Result<(), CoreError> {
+        for veto in self.account.roster().pending_vetoes() {
+            broadcast_veto(s, veto)?;
+        }
+        Ok(())
+    }
+
+    pub fn sync_pending_vetoes(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+        sink: &mut dyn gotthard_core::SecurityEventSink,
+    ) -> Result<(), CoreError> {
+        let retry = self.sync_reports.pending();
+        let mut deferred = None;
+        let work = self.poll_veto_blobs(s, now, sink, &mut deferred);
+        self.finish_sync(work.and_then(|()| deferred.map_or(Ok(()), Err)), retry)
+    }
+
+    fn broadcast_batch_veto(
+        &mut self,
+        server: &mut dyn DeliveryServer,
+        message: &PendingVetoMessage,
+        batch: &mut SyncEvents,
+    ) -> Result<(), CoreError> {
+        broadcast_veto(server, message)?;
+        self.sync_reports
+            .remember(message.veto.proposal_hash, Report::Vetoed);
+        batch.record_veto();
+        Ok(())
+    }
+
+    fn finish_sync(&mut self, work: Result<(), CoreError>, retry: bool) -> Result<(), CoreError> {
+        // Preserve a queue failure on first encounter. On retry, attempt work again but give
+        // an outstanding report its return slot even if the queue still fails.
+        self.last_displaced_sync_error = None;
+        if retry || work.is_ok() {
+            if let Some(err) = self.sync_reports.deliver() {
+                self.last_displaced_sync_error = work.err();
+                return Err(err);
+            }
+        }
+        work
+    }
+
+    fn poll_veto_blobs(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+        sink: &mut dyn gotthard_core::SecurityEventSink,
+        deferred_err: &mut Option<CoreError>,
+    ) -> Result<(), CoreError> {
+        self.retry_pending_vetoes(s)?;
+        let prefix = format!("pending-veto/{}/", hex(&self.device.account.0));
+        let mut scan = ReportScan::new(self.sync_reports.last_veto_scan, &self.sync_reports);
+        for key in s.list_blobs_for(prefix.as_bytes(), self.device.id) {
+            let Some(wire) = s.get_blob_for(&key, self.device.id) else {
+                eprintln!("testkit: skipping missing pending-veto blob");
+                continue;
+            };
+            let message: PendingVetoMessage = match decode_exact(&wire) {
+                Ok(msg) => msg,
+                Err(err) => {
+                    eprintln!("testkit: skipping malformed pending-veto blob: {err}");
+                    continue;
+                }
+            };
+            match self
+                .account
+                .roster()
+                .apply_pending_veto(&message, now, self.p.crypto(), sink)
+            {
+                Ok(()) => {}
+                Err(err) if is_invalid_pending_veto_input(&err) => {
+                    eprintln!("testkit: skipping invalid pending-veto blob: {err}");
+                }
+                Err(CoreError::RosterFork) => {
+                    scan.observe(
+                        &mut self.sync_reports,
+                        message.veto.proposal_hash,
+                        Report::Fork,
+                        self.p.crypto(),
+                    )?;
+                }
+                Err(err) => {
+                    deferred_err.get_or_insert(err);
+                }
+            }
+        }
+        self.sync_reports.last_veto_scan = scan.prefix();
+        Ok(())
+    }
+
+    /// Honest pairing publishes one signed successor per account commit.
+    pub fn sync(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+    ) -> Result<Vec<String>, CoreError> {
+        let mut sink = VecSink::default();
+        let res = self.sync_with_events(s, now, &mut sink);
+        self.last_security_events = sink.0;
+        res
+    }
+
+    /// Like [`Self::sync`], forwarding security events to `sink`. When several reports
+    /// coincide, successive calls deliver them one at a time while continuing queued work.
+    /// On error, [`Self::last_sync_error_events`] contains the completed work from this call.
+    /// An owed report can take the return slot on retry. [`Self::last_displaced_sync_error`]
+    /// then holds any work error from the same call, including a one-off failure.
+    /// Reordering more than 64 distinct authenticated conflicts can repeat previously
+    /// delivered `RosterFork` reports after eviction from the replay cache.
+    pub fn sync_with_events(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+        sink: &mut dyn gotthard_core::SecurityEventSink,
+    ) -> Result<Vec<String>, CoreError> {
+        let retry = self.sync_reports.pending();
+        let mut batch = SyncEvents::default();
+        let work = self.sync_work(s, now, sink, &mut batch);
+        if batch.awaiting_remove.is_some() {
+            self.sync_reports.defer(Report::Fork, 1);
+        }
+        match self.finish_sync(work, retry) {
+            Ok(()) => {
+                self.last_sync_error_events.clear();
+                Ok(batch.events)
+            }
+            Err(err) => {
+                // The completed work survives a queue or deferred error. Its conflict strings
+                // did not reach the return value, so also owe the corresponding typed reports.
+                self.sync_reports
+                    .defer(Report::Fork, batch.applied_despite_veto);
+                self.sync_reports.defer(Report::Vetoed, batch.pending_veto);
+                self.last_sync_error_events = batch.events;
+                Err(err)
+            }
+        }
+    }
+
+    fn sync_work(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+        sink: &mut dyn gotthard_core::SecurityEventSink,
+        batch: &mut SyncEvents,
+    ) -> Result<(), CoreError> {
+        self.now = now;
+        let mut deferred_err: Option<CoreError> = None;
+        // Poll the veto channel up front without blocking queued work on a retained historical
+        // conflict or persistent overflow veto (S2).
+        self.poll_veto_blobs(s, now, sink, &mut deferred_err)?;
+        let rosters = s.rosters_for(self.device.account, self.device.id);
+        for (seq, msg) in s.fetch(self.account.id().0, self.cursor) {
+            // Re-poll vetoes for the current parent before each queued commit so multi-commit
+            // catch-up applies deferred vetoes as soon as their parent is installed (S1).
+            self.poll_veto_blobs(s, now, sink, &mut deferred_err)?;
+            let _ = self
+                .account
+                .roster()
+                .effective_with_events(now, self.p.crypto(), sink);
+            // If a delayed roster change (such as a matured expiry) already promoted ahead of
+            // its MLS Remove commit, process the commit directly against the promoted roster (S4).
+            if !self.account.members_match_roster(now) {
+                let changes = self.receive_account_message_with_events(s, &msg, now, sink)?;
+                batch.account_changes(changes);
+                self.cursor = seq;
+                if self.account.current_history_key().is_some() {
+                    self.publish_account_recovery_state(s)?;
+                }
+                continue;
+            }
+            // Select the authenticated effective successor by version and parent,
+            // not by append index, so a published vetoed proposal never blocks progress.
+            let version = self.account.roster().effective(now).version;
+            let next_version = version
+                .checked_add(1)
+                .ok_or(CoreError::RosterChainMissing)?;
+            let parent_hash = self
+                .account
+                .roster()
+                .history()
+                .last()
+                .ok_or(CoreError::RosterChainMissing)?
+                .hash(self.p.crypto())?;
+            let mut chosen: Option<(
+                RosterView,
+                Option<[u8; 32]>,
+                Vec<gotthard_core::SecurityEvent>,
+            )> = None;
+            let mut auto_veto: Option<RosterView> = None;
+            let mut pending_at: Option<u64> = None;
+            let mut first_err: Option<CoreError> = None;
+            let mut saw_vetoed = false;
+            for raw in &rosters {
+                let next: SignedRoster = match decode_exact(raw) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        continue;
+                    }
+                };
+                if next.roster.version != next_version {
+                    continue;
+                }
+                let mut view = auto_veto
+                    .as_ref()
+                    .unwrap_or_else(|| self.account.roster())
+                    .clone();
+                let mut cand_sink = VecSink::default();
+                match view.apply_with_events(next.clone(), now, self.p.crypto(), &mut cand_sink) {
+                    Ok(RosterChange::Applied | RosterChange::RecoveryCancelled)
+                        if next.roster.prev == parent_hash =>
+                    {
+                        if chosen.is_none() {
+                            chosen = Some((view, None, cand_sink.0));
+                        }
+                    }
+                    Ok(RosterChange::AppliedDespiteVeto) if next.roster.prev == parent_hash => {
+                        if chosen.is_none() {
+                            let conflict_hash = Some(next.hash(self.p.crypto())?);
+                            chosen = Some((view, conflict_hash, cand_sink.0));
+                        }
+                    }
+                    Ok(RosterChange::BroadcastPendingVeto(message)) => {
+                        self.broadcast_batch_veto(s, &message, batch)?;
+                        forward_events(cand_sink.0, sink);
+                        auto_veto = Some(view);
+                    }
+                    Ok(RosterChange::PendingRecovery { effective_at }) => {
+                        if pending_at.is_none() {
+                            pending_at = Some(effective_at);
+                        }
+                    }
+                    Ok(
+                        RosterChange::Applied
+                        | RosterChange::AppliedDespiteVeto
+                        | RosterChange::RecoveryCancelled,
+                    ) => {}
+                    Err(CoreError::PendingVetoed) => {
+                        saw_vetoed = true;
+                    }
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+            let (view, conflict_hash, chosen_events) = if let Some(selected) = chosen {
+                selected
+            } else if let Some(view) = auto_veto {
+                *self.account.roster() = view;
+                // The return slot reports one of this batch's automatic vetoes directly.
+                batch.pending_veto -= 1;
+                self.sync_reports.defer(Report::Vetoed, 1);
+                return Ok(());
+            } else if let Some(at) = pending_at {
+                return Err(CoreError::RecoveryNotYetEffective { at });
+            } else if let Some(err) = first_err {
+                return Err(err);
+            } else if saw_vetoed {
+                return Err(CoreError::PendingVetoed);
+            } else {
+                return Err(CoreError::RosterChainMissing);
+            };
+            let old = std::mem::replace(self.account.roster(), view);
+            let changes = match self.receive_account_message_with_events(s, &msg, now, sink) {
+                Ok(event) => event,
+                Err(e) => {
+                    *self.account.roster() = auto_veto.unwrap_or(old);
+                    return Err(e);
+                }
+            };
+            forward_events(chosen_events, sink);
+            if let Some(hash) = conflict_hash {
+                // An authenticated application or proposal can succeed before the matching
+                // Remove. Only the merge event below discharges this provisional report.
+                if self.sync_reports.remember(hash, Report::Fork) {
+                    if batch.awaiting_remove.is_some() {
+                        self.sync_reports.defer(Report::Fork, 1);
+                    }
+                    batch.awaiting_remove = Some(next_version);
+                }
+            }
+            batch.account_changes(changes);
+            self.cursor = seq;
+            if self.account.current_history_key().is_some() {
+                self.publish_account_recovery_state(s)?;
+            }
+        }
+        // Poll vetoes again now that any newly installed commits have advanced the parent tip.
+        self.poll_veto_blobs(s, now, sink, &mut deferred_err)?;
+        // Observe any published delayed proposals or self-targeted expiries at next_version
+        // even when no account MLS commit is queued yet, forwarding security events and
+        // preserving authenticated fork/veto outcomes (S3).
+        let version = self
+            .account
+            .roster()
+            .effective_with_events(now, self.p.crypto(), sink)
+            .version;
+        if let Some(next_version) = version.checked_add(1) {
+            let parent_hash = self
+                .account
+                .roster()
+                .history()
+                .last()
+                .ok_or(CoreError::RosterChainMissing)?
+                .hash(self.p.crypto())?;
+            let mut scan = ReportScan::new(self.sync_reports.last_roster_scan, &self.sync_reports);
+            for raw in &rosters {
+                let Ok(next) = decode_exact::<SignedRoster>(raw) else {
+                    continue;
+                };
+                if next.roster.account != self.device.account
+                    || next.roster.version != next_version
+                    || next.roster.prev != parent_hash
+                {
+                    continue;
+                }
+                let had_pending = self.account.roster().pending().is_some();
+                let mut view = self.account.roster().clone();
+                let mut step_sink = VecSink::default();
+                match view.apply_with_events(next.clone(), now, self.p.crypto(), &mut step_sink) {
+                    Ok(RosterChange::BroadcastPendingVeto(message)) => {
+                        *self.account.roster() = view;
+                        self.broadcast_batch_veto(s, &message, batch)?;
+                        forward_events(step_sink.0, sink);
+                    }
+                    Ok(RosterChange::PendingRecovery { .. }) => {
+                        if !had_pending {
+                            *self.account.roster() = view;
+                            forward_events(step_sink.0, sink);
+                            batch.events.push("PendingRecovery".into());
+                        }
+                    }
+                    Ok(
+                        RosterChange::Applied
+                        | RosterChange::AppliedDespiteVeto
+                        | RosterChange::RecoveryCancelled,
+                    ) => {
+                        // Ordinary successor waits for its matching MLS account commit.
+                    }
+                    Err(
+                        err @ (CoreError::RosterFork
+                        | CoreError::PendingVetoed
+                        | CoreError::PendingVetoRequired),
+                    ) => {
+                        let kind = match err {
+                            CoreError::RosterFork => {
+                                *self.account.roster() = view;
+                                forward_events(step_sink.0, sink);
+                                Report::Fork
+                            }
+                            CoreError::PendingVetoed => Report::Vetoed,
+                            _ => Report::VetoRequired,
+                        };
+                        scan.observe(
+                            &mut self.sync_reports,
+                            next.hash(self.p.crypto())?,
+                            kind,
+                            self.p.crypto(),
+                        )?;
+                    }
+                    Err(
+                        CoreError::Codec
+                        | CoreError::UnsupportedVersion { .. }
+                        | CoreError::UnsupportedSuite
+                        | CoreError::RosterChainMissing
+                        | CoreError::RosterUnauthorisedSigner
+                        | CoreError::RosterBadSignature
+                        | CoreError::RosterRollback { .. },
+                    ) => {
+                        // Skip malformed, unauthenticated, or stale entries.
+                    }
+                    Err(err) => {
+                        deferred_err.get_or_insert(err);
+                    }
+                }
+            }
+            self.sync_reports.last_roster_scan = scan.prefix();
+        }
+        for welcome in s.take_welcomes(self.device.id) {
+            let own_roster = self.account.roster().clone();
+            let mut dir = Directory::new(s, &self.p, self.device.id, now);
+            dir.views.insert(self.device.account, own_roster);
+            let mut space = Space::join(&self.p, &self.device, &welcome, &mut dir, now)?;
+            if let Some(archived) = self.archived_space_keys.remove(&space.id()) {
+                space.history_mut().extend(archived);
+            }
+            self.write_archive(s, &space)?;
+            self.spaces.insert(space.id(), space);
+            s.publish_key_package(self.device.id, bytes(&self.device.key_package(&self.p)?)?);
+        }
+        // Honest space queues, like account queues, carry one commit per epoch.
+        let space_ids: Vec<SpaceId> = self.spaces.keys().copied().collect();
+        for space_id in space_ids {
+            let since = self.spaces[&space_id].epoch();
+            for (_, msg) in s.fetch(space_id.0, since) {
+                let mut dir = Directory::new(s, &self.p, self.device.id, now);
+                dir.own = Some((self.device.account, self.account.roster()));
+                let space = self
+                    .spaces
+                    .get_mut(&space_id)
+                    .ok_or(CoreError::NotInRoster)?;
+                let epoch_before = space.epoch();
+                let changes = space.process(&self.p, &msg, &mut dir, now)?;
+                let epoch_after = space.epoch();
+                let has_key = space.current_history_key().is_some();
+                if epoch_after > epoch_before && has_key {
+                    let space = &self.spaces[&space_id];
+                    self.write_archive(s, space)?;
+                }
+                for event in changes {
+                    let name = match event {
+                        SpaceEvent::PersonAdded(_) => "PersonAdded",
+                        SpaceEvent::PersonRemoved(_) => "PersonRemoved",
+                        SpaceEvent::Application(_) => "Application",
+                        SpaceEvent::RuleChanged => "RuleChanged",
+                        SpaceEvent::BroadcastPendingVeto(message) => {
+                            self.broadcast_batch_veto(s, &message, batch)?;
+                            continue;
+                        }
+                        SpaceEvent::Other => "Other",
+                    };
+                    batch.events.push(name.into());
+                }
+            }
+        }
+        self.retry_pending_vetoes(s)?;
+        if let Some(err) = deferred_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn publish_account_recovery_state(&self, s: &mut dyn DeliveryServer) -> Result<(), CoreError> {
+        let seal = self.account.seal_recovery(&self.p)?;
+        s.put_blob(recovery_seal_blob_key(self.device.account), bytes(&seal)?);
+        Ok(())
+    }
+
+    fn write_archive(&self, s: &mut dyn DeliveryServer, space: &Space) -> Result<(), CoreError> {
+        let Some(key) = space.current_history_key() else {
+            return Ok(());
+        };
+        let group_info = space.export_group_info(&self.p, &self.device)?;
+        let entry = self.account.seal_archive(&self.p, key, &group_info)?;
+        s.put_blob(
+            archive_blob_key(self.device.account, space.id(), space.epoch()),
+            bytes(&entry)?,
+        );
+        Ok(())
+    }
+
+    /// Infallible setup for honest fixtures, like first_device.
+    pub fn create_space(&mut self, s: &mut dyn DeliveryServer, rule: SpaceRule) -> SpaceId {
+        let Ok(space) = Space::create(&self.p, &self.device, rule, self.now) else {
+            panic!("space fixture creation failed")
+        };
+        if self.write_archive(s, &space).is_err() {
+            panic!("space fixture archive failed")
+        }
+        let id = space.id();
+        self.spaces.insert(id, space);
+        id
+    }
+
+    pub fn add_person(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        id: SpaceId,
+        other: AccountId,
+    ) -> Result<(), CoreError> {
+        let mut person = load_roster(s, &self.p, other, self.device.id, self.now)?;
+        let devices: Vec<_> = person
+            .effective(self.now)
+            .devices
+            .iter()
+            .map(|d| d.device)
+            .collect();
+        let mut kps = Vec::new();
+        for device in &devices {
+            let raw = s
+                .claim_key_package(*device)
+                .ok_or(CoreError::AdmissionDenied(
+                    AdmissionReason::IncompleteDeviceSet,
+                ))?;
+            let kp = decode_exact::<KeyPackageIn>(&raw)?
+                .validate(self.p.crypto(), ProtocolVersion::Mls10)
+                .map_err(|_| CoreError::Codec)?;
+            kps.push(kp);
+        }
+        let result = {
+            let space = self.spaces.get_mut(&id).ok_or(CoreError::NotInRoster)?;
+            space.add_person(&self.p, &self.device, &mut person, kps, self.now)?
+        };
+        let welcome = result.welcome.ok_or(CoreError::Codec)?;
+        if let Some(wrap) = &result.history_wrap {
+            let wrap_bytes = bytes(wrap)?;
+            s.put_blob(
+                wrap_blob_key(id, wrap.to_epoch, &wrap_bytes, self.p.crypto())?,
+                wrap_bytes,
+            );
+        }
+        self.write_archive(s, &self.spaces[&id])?;
+        s.post(id.0, result.commit);
+        for device in devices {
+            s.send_welcome(device, welcome.clone())
+        }
+        Ok(())
+    }
+
+    /// Stage, merge, and publish a self-update commit in `id` along with its history wrap.
+    pub fn update_space(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        id: SpaceId,
+    ) -> Result<(), CoreError> {
+        let result = {
+            let space = self.spaces.get_mut(&id).ok_or(CoreError::NotInRoster)?;
+            let commit = space.stage_update(&self.p, &self.device)?;
+            space.merge_pending_commit_at(&self.p, self.now)?;
+            commit
+        };
+        if let Some(wrap) = &result.history_wrap {
+            let wrap_bytes = bytes(wrap)?;
+            s.put_blob(
+                wrap_blob_key(id, wrap.to_epoch, &wrap_bytes, self.p.crypto())?,
+                wrap_bytes,
+            );
+        }
+        self.write_archive(s, &self.spaces[&id])?;
+        s.post(id.0, result.commit);
+        Ok(())
+    }
+
+    /// Remove `other` from `id`, publish the commit and history wrap, and update the archive.
+    pub fn remove_person(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        id: SpaceId,
+        other: AccountId,
+    ) -> Result<(), CoreError> {
+        let result = {
+            let space = self.spaces.get_mut(&id).ok_or(CoreError::NotInRoster)?;
+            space.remove_person(&self.p, &self.device, other)?
+        };
+        if let Some(wrap) = &result.history_wrap {
+            let wrap_bytes = bytes(wrap)?;
+            s.put_blob(
+                wrap_blob_key(id, wrap.to_epoch, &wrap_bytes, self.p.crypto())?,
+                wrap_bytes,
+            );
+        }
+        self.write_archive(s, &self.spaces[&id])?;
+        s.post(id.0, result.commit);
+        Ok(())
+    }
+
+    /// Seal `pt` under the space's current history key and store it at `item/<space>/<item>`.
+    pub fn try_post_item(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        space: SpaceId,
+        ct: ContentType,
+        pt: &[u8],
+    ) -> Result<ItemId, CoreError> {
+        let sp = self.spaces.get(&space).ok_or(CoreError::NotInRoster)?;
+        let key = sp.current_history_key().ok_or(CoreError::ItemOpenFailed)?;
+        let item = ItemId::random(self.p.rand())?;
+        let sealed = seal_item(key, item, 1, ct, pt, &self.p)?;
+        s.put_blob(item_blob_key(space, item), bytes(&sealed)?);
+        Ok(item)
+    }
+
+    /// Infallible convenience for honest fixtures; seals `pt` as [`ContentType::Mail`].
+    pub fn post_item(&mut self, s: &mut dyn DeliveryServer, space: SpaceId, pt: &[u8]) -> ItemId {
+        match self.try_post_item(s, space, ContentType::Mail, pt) {
+            Ok(id) => id,
+            Err(_) => panic!("post_item test fixture failed"),
+        }
+    }
+
+    /// Unauthenticated-reference convenience path for fixtures. The caller supplies the space
+    /// and item IDs. The served object supplies the revision, epoch and content type.
+    /// Use [`Self::read_item_version`] to pin a revision or [`Self::read_item_with_ref`] to
+    /// validate a publisher-authenticated reference, including its format.
+    pub fn read_item(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        space: SpaceId,
+        item: ItemId,
+    ) -> Result<Vec<u8>, CoreError> {
+        let raw = s
+            .get_blob(&item_blob_key(space, item))
+            .ok_or(CoreError::ItemOpenFailed)?;
+        let sealed: SealedItem = decode_exact(&raw)?;
+        let mut expected = sealed.trusted_ref();
+        expected.space = space;
+        expected.item = item;
+        self.open_decoded_item(s, &sealed, &expected)
+    }
+
+    /// Fetch `item/<space>/<item>`, require the authenticated `expected_item_version`, unwrap
+    /// earlier history keys if needed, and open the item through [`open_item_with_ref`].
+    pub fn read_item_version(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        space: SpaceId,
+        item: ItemId,
+        expected_item_version: u32,
+    ) -> Result<Vec<u8>, CoreError> {
+        let raw = s
+            .get_blob(&item_blob_key(space, item))
+            .ok_or(CoreError::ItemOpenFailed)?;
+        let sealed: SealedItem = decode_exact(&raw)?;
+        let mut expected = sealed.trusted_ref();
+        expected.space = space;
+        expected.item = item;
+        expected.item_version = expected_item_version;
+        self.open_decoded_item(s, &sealed, &expected)
+    }
+
+    /// Fetch `item/<space>/<item>`, validate the header against an authenticated single-shot
+    /// [`TrustedItemRef`] before touching history wraps, unwrap earlier history keys if needed,
+    /// and open the item through [`open_item_with_ref`].
+    pub fn read_item_with_ref(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        expected: &TrustedItemRef,
+    ) -> Result<Vec<u8>, CoreError> {
+        if expected.format != ItemFormat::SingleShot {
+            return Err(CoreError::ItemOpenFailed);
+        }
+        let raw = s
+            .get_blob(&item_blob_key(expected.space, expected.item))
+            .ok_or(CoreError::ItemOpenFailed)?;
+        let sealed: SealedItem = decode_exact(&raw)?;
+        self.open_decoded_item(s, &sealed, expected)
+    }
+
+    fn open_decoded_item(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        sealed: &SealedItem,
+        expected: &TrustedItemRef,
+    ) -> Result<Vec<u8>, CoreError> {
+        if expected.format != ItemFormat::SingleShot {
+            return Err(CoreError::ItemOpenFailed);
+        }
+        gotthard_core::check_version(sealed.header.version_tag)?;
+        let suite = openmls::prelude::Ciphersuite::try_from(sealed.header.suite)
+            .map_err(|_| CoreError::UnsupportedSuite)?;
+        gotthard_core::check_suite(suite)?;
+        if sealed.header.space != expected.space
+            || sealed.header.epoch != expected.epoch
+            || sealed.header.item != expected.item
+            || sealed.header.item_version != expected.item_version
+            || sealed.header.content_type != expected.content_type
+        {
+            return Err(CoreError::ItemOpenFailed);
+        }
+        let target_epoch = expected.epoch;
+        let need_unwrap = {
+            let sp = self
+                .spaces
+                .get(&expected.space)
+                .ok_or(CoreError::ItemOpenFailed)?;
+            sp.history().get(expected.space, target_epoch).is_none() && target_epoch < sp.epoch()
+        };
+        if need_unwrap {
+            let wraps = load_wraps(s, expected.space)?;
+            let sp = self
+                .spaces
+                .get_mut(&expected.space)
+                .ok_or(CoreError::ItemOpenFailed)?;
+            let start_epoch = sp.epoch();
+            unwrap_space_history(sp, &wraps, start_epoch, target_epoch, self.p.crypto())?;
+        }
+        let sp = self
+            .spaces
+            .get(&expected.space)
+            .ok_or(CoreError::ItemOpenFailed)?;
+        open_item_with_ref(sealed, expected, sp.history(), self.p.crypto()).map(|pt| pt.to_vec())
+    }
+
+    /// Seal `pt` as a chunked object under the space's current history key and store it at `chunked/<space>/<item>`.
+    pub fn post_chunked_item(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        space: SpaceId,
+        ct: ContentType,
+        pt: &[u8],
+    ) -> Result<TrustedItemRef, CoreError> {
+        let sp = self.spaces.get(&space).ok_or(CoreError::NotInRoster)?;
+        let key = sp.current_history_key().ok_or(CoreError::ItemOpenFailed)?;
+        let item = ItemId::random(self.p.rand())?;
+        let mut wire = Vec::new();
+        let desc = seal_object(key, item, 1, ct, pt.len() as u64, pt, &mut wire, &self.p)?;
+        s.put_blob(chunked_blob_key(space, item), wire);
+        Ok(desc.trusted_ref(ct))
+    }
+
+    /// Fetch `chunked/<space>/<item>`, validate the fixed descriptor against `expected`,
+    /// unwrap earlier history keys if needed, and open the chunked object.
+    pub fn read_chunked_item(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        expected: &TrustedItemRef,
+    ) -> Result<Vec<u8>, CoreError> {
+        if !matches!(expected.format, ItemFormat::Chunked { .. }) {
+            return Err(CoreError::ItemOpenFailed);
+        }
+        let raw = s
+            .get_blob(&chunked_blob_key(expected.space, expected.item))
+            .ok_or(CoreError::ItemOpenFailed)?;
+        let desc_bytes = raw
+            .get(..DESCRIPTOR_WIRE_LEN as usize)
+            .ok_or(CoreError::ItemOpenFailed)?;
+        let desc: ChunkDescriptor = decode_exact(desc_bytes)?;
+        validate_descriptor(&desc, expected)?;
+        let need_unwrap = {
+            let sp = self
+                .spaces
+                .get(&expected.space)
+                .ok_or(CoreError::ItemOpenFailed)?;
+            sp.history().get(expected.space, expected.epoch).is_none()
+                && expected.epoch < sp.epoch()
+        };
+        if need_unwrap {
+            let wraps = load_wraps(s, expected.space)?;
+            let sp = self
+                .spaces
+                .get_mut(&expected.space)
+                .ok_or(CoreError::ItemOpenFailed)?;
+            let start_epoch = sp.epoch();
+            unwrap_space_history(sp, &wraps, start_epoch, expected.epoch, self.p.crypto())?;
+        }
+        let sp = self
+            .spaces
+            .get(&expected.space)
+            .ok_or(CoreError::ItemOpenFailed)?;
+        let mut out = Vec::new();
+        open_object(expected, &raw[..], &mut out, sp.history(), self.p.crypto())?;
+        Ok(out)
+    }
+
+    /// Sync `other`'s effective roster devices into `id` (adding new devices and removing dropped ones).
+    pub fn sync_person(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        id: SpaceId,
+        other: AccountId,
+        person: &mut RosterView,
+        now: TimeSample,
+    ) -> Result<(), CoreError> {
+        let effective = person.effective(now).clone();
+        if effective.account != other {
+            return Err(CoreError::AdmissionDenied(AdmissionReason::UnknownAccount));
+        }
+        let current_devices: std::collections::BTreeSet<DeviceId> = self
+            .spaces
+            .get(&id)
+            .ok_or(CoreError::NotInRoster)?
+            .member_devices()
+            .into_iter()
+            .collect();
+        let mut added_devices = Vec::new();
+        let mut kps = Vec::new();
+        for entry in &effective.devices {
+            if !current_devices.contains(&entry.device) {
+                let raw = s
+                    .claim_key_package(entry.device)
+                    .ok_or(CoreError::AdmissionDenied(
+                        AdmissionReason::IncompleteDeviceSet,
+                    ))?;
+                let kp = decode_exact::<KeyPackageIn>(&raw)?
+                    .validate(self.p.crypto(), ProtocolVersion::Mls10)
+                    .map_err(|_| CoreError::Codec)?;
+                added_devices.push(entry.device);
+                kps.push(kp);
+            }
+        }
+        let maybe_commit = {
+            let space = self.spaces.get_mut(&id).ok_or(CoreError::NotInRoster)?;
+            space.sync_person(&self.p, &self.device, person, kps, now)?
+        };
+        if let Some(result) = maybe_commit {
+            if let Some(wrap) = &result.history_wrap {
+                let wrap_bytes = bytes(wrap)?;
+                s.put_blob(
+                    wrap_blob_key(id, wrap.to_epoch, &wrap_bytes, self.p.crypto())?,
+                    wrap_bytes,
+                );
+            }
+            self.write_archive(s, &self.spaces[&id])?;
+            s.post(id.0, result.commit);
+            if let Some(welcome) = result.welcome {
+                for device in added_devices {
+                    s.send_welcome(device, welcome.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Recover `account` using only the printed `code`, observing the two-clock delay from
+    /// `start` to `complete`, rejoining single-person spaces, and restoring archived history.
+    pub fn recover(
+        s: &mut dyn DeliveryServer,
+        code: &RecoveryCode,
+        account: AccountId,
+        start: TimeSample,
+        complete: TimeSample,
+    ) -> Result<(Self, RecoveryCode), CoreError> {
+        let p = provider()?;
+        let device = Device::generate(&p, account)?;
+        let initial_chain = s
+            .rosters(account)
+            .iter()
+            .map(|r| decode_exact(r))
+            .collect::<Result<Vec<SignedRoster>, _>>()?;
+
+        let (proposal, new_code) = start_recovery(&p, code, &initial_chain, &device, start)?;
+        // Open Q2.1(A) recovery seal using the printed code alone to recover H_acct and account GroupInfo.
+        let raw_seal = s
+            .get_blob(&recovery_seal_blob_key(account))
+            .ok_or(CoreError::Codec)?;
+        let seal: RecoverySeal = decode_exact(&raw_seal)?;
+        let (h_acct_prev, acct_gi) = open_recovery_seal(code, &seal, account, p.crypto())?;
+
+        s.publish_roster(account, bytes(&proposal)?);
+        let mut sink = VecSink::default();
+        let mut view = observe_recovery(&initial_chain, proposal, start, p.crypto(), &mut sink)?;
+
+        let veto_prefix = format!("pending-veto/{}/", hex(&account.0));
+        for key in s.list_blobs_for(veto_prefix.as_bytes(), device.id) {
+            let Some(wire) = s.get_blob_for(&key, device.id) else {
+                continue;
+            };
+            let Ok(msg) = decode_exact(&wire) else {
+                continue;
+            };
+            match view.apply_pending_veto(&msg, complete, p.crypto(), &mut sink) {
+                Ok(()) => {}
+                Err(err) if is_invalid_pending_veto_input(&err) => {}
+                Err(err) => return Err(err),
+            }
+        }
+
+        let updates = s
+            .rosters(account)
+            .iter()
+            .map(|r| decode_exact(r))
+            .collect::<Result<Vec<SignedRoster>, _>>()?;
+        let (mut account_grp, commits) =
+            complete_recovery(&p, &device, &mut view, &updates, &acct_gi, complete)?;
+
+        let mut cursor = 0;
+        for commit in commits {
+            cursor = s.post(account_grp.id().0, commit);
+        }
+
+        // Walk account history from the recovered H_acct(a) down to epoch 0 and publish wraps
+        // bridging the external join and lost-device removal commits in the Allow account group.
+        let acct_wraps = load_wraps(s, account_grp.id())?;
+        let recovered_acct = unwrap_chain_paginated(&h_acct_prev, &acct_wraps, 0, p.crypto())?;
+        account_grp.history_mut().extend(recovered_acct);
+        for ep in h_acct_prev.epoch.saturating_add(1)..=account_grp.epoch() {
+            if let (Some(older), Some(newer)) = (
+                account_grp.history().get(account_grp.id(), ep - 1),
+                account_grp.history().get(account_grp.id(), ep),
+            ) {
+                let w = wrap(older, newer, &p)?;
+                let wrap_bytes = bytes(&w)?;
+                s.put_blob(
+                    wrap_blob_key(account_grp.id(), ep, &wrap_bytes, p.crypto())?,
+                    wrap_bytes,
+                );
+            }
+        }
+
+        // Open all account archive entries (preserving pre-Deny-break keys) and latest per space.
+        let entries = load_archives(s, account)?;
+        let all_archives = account_grp.open_all_archives(&entries, p.crypto())?;
+        let latest_spaces = account_grp.archives_to_rejoin(&entries, p.crypto())?;
+
+        let mut archived_by_space: BTreeMap<SpaceId, Vec<HistoryKey>> = BTreeMap::new();
+        for (space_id, key, _) in all_archives {
+            archived_by_space.entry(space_id).or_default().push(key);
+        }
+
+        let mut client = Self {
+            p,
+            device,
+            account: account_grp,
+            cursor,
+            spaces: BTreeMap::new(),
+            archived_space_keys: BTreeMap::new(),
+            sync_reports: SyncReports::default(),
+            last_sync_error_events: Vec::new(),
+            last_displaced_sync_error: None,
+            last_security_events: Vec::new(),
+            now: complete,
+        };
+
+        for (space_id, latest_key, space_gi) in latest_spaces {
+            let space_keys = archived_by_space.remove(&space_id).unwrap_or_default();
+            if is_single_account_group_info(&space_gi, account)? {
+                let mut dir = BTreeMap::new();
+                dir.insert(account, client.account.roster().clone());
+                let (mut space, ext_commit) = Space::rejoin_external(
+                    &client.p,
+                    &client.device,
+                    &space_gi,
+                    &mut dir,
+                    complete,
+                )?;
+                if let Some(h_ext) = space.current_history_key() {
+                    if latest_key.epoch.checked_add(1) == Some(h_ext.epoch) {
+                        let w = wrap(&latest_key, h_ext, &client.p)?;
+                        let wrap_bytes = bytes(&w)?;
+                        s.put_blob(
+                            wrap_blob_key(space_id, h_ext.epoch, &wrap_bytes, client.p.crypto())?,
+                            wrap_bytes,
+                        );
+                    }
+                }
+                space.history_mut().insert(latest_key.clone());
+                space.history_mut().extend(space_keys);
+                let wraps = load_wraps(s, space_id)?;
+                unwrap_space_history(&mut space, &wraps, latest_key.epoch, 0, client.p.crypto())?;
+                s.post(space_id.0, ext_commit);
+
+                // Immediately remove dropped/lost leaves from the single-person space.
+                let mut own_view = client.account.roster().clone();
+                if let Some(rm) =
+                    space.sync_person(&client.p, &client.device, &mut own_view, vec![], complete)?
+                {
+                    if let Some(wrap) = &rm.history_wrap {
+                        let wrap_bytes = bytes(wrap)?;
+                        s.put_blob(
+                            wrap_blob_key(space_id, wrap.to_epoch, &wrap_bytes, client.p.crypto())?,
+                            wrap_bytes,
+                        );
+                    }
+                    s.post(space_id.0, rm.commit);
+                }
+                client.write_archive(s, &space)?;
+                client.spaces.insert(space_id, space);
+            } else {
+                // Shared space: wait for another member's sync_person; retain archived keys across Deny breaks.
+                let mut retained = space_keys;
+                retained.push(latest_key);
+                client.archived_space_keys.insert(space_id, retained);
+            }
+        }
+
+        s.publish_key_package(
+            client.device.id,
+            bytes(&client.device.key_package(&client.p)?)?,
+        );
+        client.publish_account_recovery_state(s)?;
+        Ok((client, new_code))
+    }
+}
+
+/// Reconstruct the hash-linked chain ending at the latest entry when an append-only
+/// roster log contains both a vetoed proposal and a later successor at the same version.
+/// Bounds total entries and walked history edges before indexing, indexes candidate
+/// parents once, and moves winning entries without cloning. Preserves linear
+/// single-entry-per-version logs verbatim so tamper tests reach `Account::join` unmodified.
+pub fn select_settled_chain(
+    all: Vec<SignedRoster>,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<Vec<SignedRoster>, CoreError> {
+    if all.is_empty() {
+        return Ok(all);
+    }
+    if all.len() > gotthard_core::MAX_WRAP_SLICE_PER_CALL {
+        return Err(CoreError::LimitExceeded {
+            what: "history edges",
+        });
+    }
+    let linear = all
+        .iter()
+        .enumerate()
+        .all(|(i, r)| r.roster.version == i as u64);
+    if linear {
+        if all.len().saturating_sub(1) > gotthard_core::MAX_HISTORY_WALK {
+            return Err(CoreError::LimitExceeded {
+                what: "history edges",
+            });
+        }
+        return Ok(all);
+    }
+    let tip_idx = all.len() - 1;
+    let tip_version = all[tip_idx].roster.version;
+    if tip_version > gotthard_core::MAX_HISTORY_WALK as u64 {
+        return Err(CoreError::LimitExceeded {
+            what: "history edges",
+        });
+    }
+    // Index candidate parents once in O(n log n) with no SignedRoster cloning.
+    let mut index: BTreeMap<(u64, [u8; 32]), usize> = BTreeMap::new();
+    for (idx, entry) in all.iter().enumerate() {
+        if entry.roster.version >= tip_version {
+            continue;
+        }
+        if let Ok(hash) = entry.hash(crypto) {
+            index.entry((entry.roster.version, hash)).or_insert(idx);
+        }
+    }
+    let mut indices = Vec::with_capacity(usize::try_from(tip_version).unwrap_or(0) + 1);
+    let mut cur_idx = tip_idx;
+    indices.push(cur_idx);
+    while all[cur_idx].roster.version > 0 {
+        if indices.len() > gotthard_core::MAX_HISTORY_WALK {
+            return Err(CoreError::LimitExceeded {
+                what: "history edges",
+            });
+        }
+        let parent_version = all[cur_idx].roster.version - 1;
+        let parent_prev = all[cur_idx].roster.prev;
+        let Some(&parent_idx) = index.get(&(parent_version, parent_prev)) else {
+            if all.len().saturating_sub(1) > gotthard_core::MAX_HISTORY_WALK {
+                return Err(CoreError::LimitExceeded {
+                    what: "history edges",
+                });
+            }
+            return Ok(all);
+        };
+        cur_idx = parent_idx;
+        indices.push(cur_idx);
+    }
+    indices.reverse();
+    let mut slots: Vec<Option<SignedRoster>> = all.into_iter().map(Some).collect();
+    let mut chain = Vec::with_capacity(indices.len());
+    for idx in indices {
+        if let Some(item) = slots[idx].take() {
+            chain.push(item);
+        }
+    }
+    Ok(chain)
+}
+
+// Honest fixture only. Cold replay fails closed on delayed transitions.
+// A production directory needs authenticated roots and persisted local timers.
+fn load_roster(
+    s: &mut dyn DeliveryServer,
+    p: &Provider,
+    id: AccountId,
+    recipient: DeviceId,
+    now: TimeSample,
+) -> Result<RosterView, CoreError> {
+    let chain = s
+        .rosters_for(id, recipient)
+        .iter()
+        .map(|r| decode_exact(r))
+        .collect::<Result<Vec<SignedRoster>, _>>()?;
+    let mut view = RosterView::from_chain(&chain, now, p.crypto())?;
+    if view.effective(now).account != id {
+        return Err(CoreError::AdmissionDenied(AdmissionReason::UnknownAccount));
+    }
+    Ok(view)
+}
+
+struct Directory<'a> {
+    server: &'a mut dyn DeliveryServer,
+    p: &'a Provider,
+    recipient: DeviceId,
+    now: TimeSample,
+    views: BTreeMap<AccountId, RosterView>,
+    own: Option<(AccountId, &'a mut RosterView)>,
+}
+impl<'a> Directory<'a> {
+    fn new(
+        server: &'a mut dyn DeliveryServer,
+        p: &'a Provider,
+        recipient: DeviceId,
+        now: TimeSample,
+    ) -> Self {
+        Self {
+            server,
+            recipient,
+            p,
+            now,
+            views: BTreeMap::new(),
+            own: None,
+        }
+    }
+}
+impl RosterDirectory for Directory<'_> {
+    fn view(&mut self, id: &AccountId) -> Option<&mut RosterView> {
+        if let Some((_, view)) = self.own.as_mut().filter(|(account, _)| account == id) {
+            return Some(view);
+        }
+        if let std::collections::btree_map::Entry::Vacant(slot) = self.views.entry(*id) {
+            slot.insert(load_roster(self.server, self.p, *id, self.recipient, self.now).ok()?);
+        }
+        self.views.get_mut(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{sample, HonestServer};
+
+    #[test]
+    fn retry_exposes_work_error_displaced_by_an_owed_report() {
+        let (mut client, _) = TestClient::first_device(&mut HonestServer::default(), sample(1000));
+        client.sync_reports.defer(Report::Fork, 1);
+        assert_eq!(
+            client.finish_sync(Err(CoreError::Codec), true),
+            Err(CoreError::RosterFork)
+        );
+        assert_eq!(client.last_displaced_sync_error, Some(CoreError::Codec));
+        assert_eq!(client.finish_sync(Ok(()), false), Ok(()));
+        assert_eq!(client.last_displaced_sync_error, None);
+    }
+
+    #[test]
+    fn space_veto_is_reported_when_an_older_report_uses_the_return_slot() {
+        let now = sample(1000);
+        let mut server = HonestServer::default();
+        let (mut a, _) = TestClient::first_device(&mut server, now);
+        let id = a.create_space(&mut server, SpaceRule::default());
+        let mut b = a.add_own_device(&mut server, now);
+        let account = a.device.account;
+        let mut view = a.account.roster().clone();
+        a.sync_person(&mut server, id, account, &mut view, now)
+            .unwrap();
+        b.sync(&mut server, now).unwrap();
+
+        let later = sample(1000 + gotthard_core::DEVICE_EXPIRY_SECS);
+        let space = &a.spaces[&id];
+        let stale = space.stale_devices(later);
+        assert_eq!(stale.len(), 1);
+        let proposal = space
+            .propose_expiry(
+                &a.p,
+                &a.device,
+                stale[0],
+                a.account.roster(),
+                later,
+                &mut VecSink::default(),
+            )
+            .unwrap();
+        let hash = proposal.hash(a.p.crypto()).unwrap();
+        b.update_space(&mut server, id).unwrap();
+
+        a.sync_reports.defer(Report::Fork, 1);
+        assert_eq!(a.sync(&mut server, later), Err(CoreError::RosterFork));
+        assert_eq!(a.last_sync_error_events, ["Other", "PendingVeto"]);
+        assert_eq!(a.sync(&mut server, later), Err(CoreError::PendingVetoed));
+        assert!(!a.sync_reports.remember(hash, Report::Vetoed));
+        assert!(a.sync(&mut server, later).unwrap().is_empty());
+    }
+}

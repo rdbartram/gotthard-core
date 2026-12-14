@@ -21,14 +21,14 @@ A member shares one item (a file version, a document, a message) with someone ou
    K_link  = HKDF-Expand(link_secret, "gotthard/v1/share-link" ‖ share_id, Nk)
    wrapped = AEAD(K_link, ShareRecord)
    ```
-   - `ShareRecord` is `struct { opaque item_key[16]; opaque item_ref<V>; opaque metadata<V>; }`, where `item_ref` names the item version and `metadata` holds the name, type and size the recipient sees (class B: inside the AEAD, never as plain server fields).
+   - `ShareRecord` is `struct { opaque item_key[16]; opaque item_ref<V>; opaque metadata<V>; }`, where `item_ref` names the space, epoch, 16-byte item ID and uint32 item version from [01](01-history-keys.md#item-keys) and `metadata` holds the name, type and size the recipient sees (class B: inside the AEAD, never as plain server fields).
    - The associated data is `struct { uint16 version = PROTOCOL_VERSION; opaque share_id[32]; }`.
 3. It uploads `share_id`, `wrapped` and the server-side settings (expiry, optional access code) to the server.
 4. The link is `https://<host>/s/<share_id>#<link_secret>` (exact format Q5.5). Only the part before `#` reaches the server.
 5. **Opening.** The recipient's client:
    1. fetches `wrapped` and the item ciphertext by `share_id`;
    2. opens `wrapped` under `K_link`;
-   3. checks that the item ciphertext's associated data (`space_id`, epoch, `item_id`, `item_version`, [01](01-history-keys.md)) matches `item_ref`;
+   3. checks that the item ciphertext's associated data (`space`, `epoch`, `item`, `item_version`, [01](01-history-keys.md#item-keys)) matches `item_ref`;
    4. opens the item under `K_item`.
 
    Anything that fails to open or does not match is rejected.

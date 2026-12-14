@@ -1,0 +1,95 @@
+//! Roster vectors use TLS byte lengths. Every valid element has a fixed
+//! encoded width in this suite, so the count is known before allocating.
+use super::*;
+use crate::wire::bounded_length;
+use std::io::Read;
+use tls_codec::{Deserialize, Error};
+
+fn fixed<const N: usize>(input: &mut impl Read) -> Result<Vec<u8>, Error> {
+    let bytes = bounded_length(input, N)?;
+    if bytes != N {
+        return Err(Error::InvalidInput);
+    }
+    let mut value = [0; N];
+    input.read_exact(&mut value)?;
+    Ok(value.to_vec())
+}
+
+fn entries<T: Deserialize>(
+    input: &mut impl Read,
+    width: usize,
+    max: usize,
+) -> Result<Vec<T>, Error> {
+    let bytes = bounded_length(input, width * max)?;
+    if !bytes.is_multiple_of(width) {
+        return Err(Error::InvalidInput);
+    }
+    let mut body = input.take(bytes as u64);
+    let count = bytes / width;
+    let mut values = Vec::with_capacity(count);
+    for _ in 0..count {
+        values.push(T::tls_deserialize(&mut body)?);
+    }
+    if body.limit() != 0 {
+        return Err(Error::InvalidInput);
+    }
+    Ok(values)
+}
+
+impl Deserialize for RosterEntry {
+    fn tls_deserialize<R: Read>(r: &mut R) -> Result<Self, Error> {
+        Ok(Self {
+            device: DeviceId::tls_deserialize(r)?,
+            signature_key: fixed::<32>(r)?,
+            added_at: u64::tls_deserialize(r)?,
+        })
+    }
+}
+
+impl Deserialize for RecoverySigner {
+    fn tls_deserialize<R: Read>(r: &mut R) -> Result<Self, Error> {
+        Ok(Self {
+            kind: RecoverySignerKind::tls_deserialize(r)?,
+            signature_key: fixed::<32>(r)?,
+            threshold: u8::tls_deserialize(r)?,
+        })
+    }
+}
+
+impl Deserialize for DeviceRoster {
+    fn tls_deserialize<R: Read>(r: &mut R) -> Result<Self, Error> {
+        Ok(Self {
+            version_tag: u16::tls_deserialize(r)?,
+            account: AccountId::tls_deserialize(r)?,
+            version: u64::tls_deserialize(r)?,
+            prev: <[u8; 32]>::tls_deserialize(r)?,
+            devices: entries(r, 16 + 1 + 32 + 8, crate::MAX_DEVICES_PER_ACCOUNT)?,
+            recovery_signers: entries(r, 1 + 1 + 32 + 1, crate::MAX_RECOVERY_SIGNERS)?,
+            recovery_seal_key: fixed::<SEAL_LEN>(r)?,
+            tenant_seal_key: match u8::tls_deserialize(r)? {
+                0 => None,
+                1 => Some(fixed::<SEAL_LEN>(r)?),
+                _ => return Err(Error::InvalidInput),
+            },
+        })
+    }
+}
+
+impl Deserialize for SignedRoster {
+    fn tls_deserialize<R: Read>(r: &mut R) -> Result<Self, Error> {
+        let roster = DeviceRoster::tls_deserialize(r)?;
+        let (reason, signer_kind) = match u8::tls_deserialize(r)? {
+            1 => (ChangeReason::Revoke, SignerKind::Device),
+            2 => (ChangeReason::Revoke, SignerKind::Recovery),
+            3 => (ChangeReason::Expiry, SignerKind::tls_deserialize(r)?),
+            _ => return Err(Error::InvalidInput),
+        };
+        Ok(Self {
+            roster,
+            reason,
+            signer_kind,
+            signer_key: fixed::<32>(r)?,
+            signature: fixed::<64>(r)?,
+        })
+    }
+}

@@ -736,11 +736,13 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 name = "gotthard-core"
 version = "0.0.0"
 dependencies = [
+ "gotthard-testkit",
  "openmls",
  "openmls_basic_credential",
  "openmls_libcrux_crypto",
  "openmls_traits",
  "proptest",
+ "regex-lite",
  "thiserror",
  "tls_codec",
  "zeroize",
@@ -749,6 +751,11 @@ dependencies = [
 [[package]]
 name = "gotthard-testkit"
 version = "0.0.0"
+dependencies = [
+ "gotthard-core",
+ "openmls",
+ "openmls_libcrux_crypto",
+]
 
 [[package]]
 name = "group"
@@ -2042,6 +2049,12 @@ dependencies = [
  "memchr",
  "regex-syntax",
 ]
+
+[[package]]
+name = "regex-lite"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
 
 [[package]]
 name = "regex-syntax"

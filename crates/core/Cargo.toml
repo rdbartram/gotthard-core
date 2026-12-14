@@ -19,3 +19,13 @@ thiserror = "=2.0.21"
 
 [dev-dependencies]
 proptest = "=1.12.0"
+regex-lite = "=0.1.9"
+gotthard-testkit = { path = "../testkit" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+
+[features]
+kat-gen = []
+# Unstable test-only feature exposing the unchecked item opener. Never enable in production.
+testkit = []

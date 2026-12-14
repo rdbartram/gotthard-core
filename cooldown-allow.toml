@@ -36,13 +36,6 @@ approver = "Ryan 2026-12-12"
 expires = 2026-12-16
 
 [[allow]]
-crate = "ctutils"
-version = "0.4.9"
-reason = "pinned in Task 1 before the cooldown check existed"
-approver = "Ryan 2026-12-12"
-expires = 2026-12-13
-
-[[allow]]
 crate = "find-msvc-tools"
 version = "0.1.18"
 reason = "pinned in Task 1 before the cooldown check existed"
@@ -76,13 +69,6 @@ version = "0.2.3"
 reason = "pinned in Task 1 before the cooldown check existed"
 approver = "Ryan 2026-12-12"
 expires = 2026-12-17
-
-[[allow]]
-crate = "memchr"
-version = "2.8.4"
-reason = "pinned in Task 1 before the cooldown check existed"
-approver = "Ryan 2026-12-12"
-expires = 2026-12-13
 
 [[allow]]
 crate = "ml-dsa"
