@@ -23,6 +23,7 @@ pub mod roster;
 pub mod space;
 pub mod store;
 pub mod suite;
+mod trial;
 pub mod wire;
 
 pub use clock::{TimeSample, REBOOT_CREDIT_CAP_SECS};

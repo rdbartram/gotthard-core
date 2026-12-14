@@ -45,6 +45,12 @@ impl RosterView {
         for hash in &self.quiet_forks {
             put(&mut out, hash)?;
         }
+        if !self.matured_versions.is_empty() {
+            put(&mut out, &(self.matured_versions.len() as u16))?;
+            for &version in &self.matured_versions {
+                put(&mut out, &(version as u16))?;
+            }
+        }
         Ok(out)
     }
 
@@ -120,6 +126,22 @@ impl RosterView {
         for _ in 0..count(&mut bytes, MAX_FORK_EVENTS_RETAINED)? {
             if !view.remember_fork(read(&mut bytes)?) {
                 return Err(CoreError::Codec);
+            }
+        }
+        if !bytes.is_empty() {
+            let n = usize::from(read::<u16>(&mut bytes)?);
+            if n == 0 || n > edges {
+                return Err(CoreError::Codec);
+            }
+            for _ in 0..n {
+                let version = u64::from(read::<u16>(&mut bytes)?);
+                if version == 0
+                    || version > edges as u64
+                    || view.matured_versions.last().is_some_and(|v| *v >= version)
+                {
+                    return Err(CoreError::Codec);
+                }
+                view.matured_versions.insert(version);
             }
         }
         if !bytes.is_empty() {

@@ -627,6 +627,14 @@ fn restored_veto_retried_and_applied_by_missed_peer() {
         Err(CoreError::PendingVetoed)
     );
 
+    let (retry, _) = start_recovery(&p_new, &code, &chain, &new_device, sample(t1 + 16)).unwrap();
+    assert_eq!(
+        a.account
+            .roster()
+            .apply(retry.clone(), sample(t1 + 16), a.p.crypto()),
+        Err(CoreError::RecoveryRateLimited)
+    );
+
     // After restore, A retries its persisted vetoes onto a fresh transport, and B receives it.
     let mut fresh = HonestServer::default();
     a.retry_pending_vetoes(&mut fresh).unwrap();
@@ -640,6 +648,20 @@ fn restored_veto_retried_and_applied_by_missed_peer() {
         .any(|e| matches!(e, SecurityEvent::RecoveryCancelled { account: id } if *id == account)));
     assert!(b.account.roster().pending().is_none());
     assert_eq!(b.account.roster().pending_vetoes().count(), 1);
+
+    fresh.publish_roster(account, retry.tls_serialize_detached().unwrap());
+    assert_eq!(
+        b.sync_with_events(&mut fresh, sample(t1 + 21), &mut b_sink),
+        Err(CoreError::RecoveryRateLimited)
+    );
+    assert!(b_sink.0.contains(&SecurityEvent::RecoveryRateLimited {
+        account,
+        parent: parent.roster.version
+    }));
+    let mut replay = VecSink::default();
+    b.sync_with_events(&mut fresh, sample(t1 + 22), &mut replay)
+        .unwrap();
+    assert!(replay.0.is_empty());
 
     // After 72 h, both restored A and B converge on the original parent with no fork.
     let after = sample(t1 + RECOVERY_DELAY_SECS);
@@ -2185,6 +2207,54 @@ fn s3_standalone_scan_emits_pending_notification_and_surfaces_competing_delayed_
         sink.0
     );
     assert_eq!(c.account.roster().pending().map(|(r, _)| r), Some(&p1));
+}
+
+#[test]
+fn early_mls_remove_retries_after_local_maturity() {
+    let (mut server, mut a, b, mut c, _) = three_devices();
+    let start = T + DEVICE_EXPIRY_SECS + 100;
+    let expiry = a
+        .account
+        .propose_expiry(&a.p, b.device.id, sample(start), &mut VecSink::default())
+        .unwrap();
+    let sender_ready = start + RECOVERY_DELAY_SECS;
+    assert_eq!(
+        a.account.roster().effective(sample(sender_ready)),
+        &expiry.roster
+    );
+    post_mls_remove_only(&mut server, &mut a, &b);
+    let (_, ciphertext) = server.fetch(a.account.id().0, 0).pop().unwrap();
+
+    let mut sink = VecSink::default();
+    // A signed MLS Remove alone cannot change the receiver's roster.
+    assert_eq!(
+        c.account
+            .process_with_events(&c.p, &ciphertext, sample(sender_ready), &mut sink),
+        Err(CoreError::RemoveTargetStillEffective)
+    );
+    c.account
+        .roster()
+        .apply(expiry, sample(sender_ready), c.p.crypto())
+        .unwrap();
+    let receiver_ready = sender_ready + RECOVERY_DELAY_SECS;
+    let before = c.account.snapshot(Vec::new()).unwrap();
+    let storage = c.p.storage().values.read().unwrap().clone();
+    assert_eq!(
+        c.account
+            .process_with_events(&c.p, &ciphertext, sample(receiver_ready - 1), &mut sink),
+        Err(CoreError::RemoveTargetStillEffective)
+    );
+    assert!(before.sections == c.account.snapshot(Vec::new()).unwrap().sections);
+    assert!(storage == *c.p.storage().values.read().unwrap());
+    assert!(sink.0.is_empty());
+
+    assert_eq!(
+        c.account
+            .process(&c.p, &ciphertext, sample(receiver_ready))
+            .unwrap(),
+        vec![AccountEvent::DeviceRemoved(b.device.id)]
+    );
+    assert!(c.account.members_match_roster(sample(receiver_ready)));
 }
 
 #[test]

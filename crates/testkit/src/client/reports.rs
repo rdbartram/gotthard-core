@@ -8,6 +8,7 @@ pub(super) enum Report {
     Fork,
     Vetoed,
     VetoRequired,
+    RecoveryRateLimited,
 }
 
 impl Report {
@@ -16,6 +17,7 @@ impl Report {
             Self::Fork => CoreError::RosterFork,
             Self::Vetoed => CoreError::PendingVetoed,
             Self::VetoRequired => CoreError::PendingVetoRequired,
+            Self::RecoveryRateLimited => CoreError::RecoveryRateLimited,
         }
     }
 }
@@ -43,10 +45,12 @@ impl SyncReports {
         true
     }
 
-    pub(super) fn observe(&mut self, hash: [u8; 32], kind: Report) {
-        if self.remember(hash, kind) {
+    pub(super) fn observe(&mut self, hash: [u8; 32], kind: Report) -> bool {
+        let fresh = self.remember(hash, kind);
+        if fresh {
             self.defer(kind, 1);
         }
+        fresh
     }
 
     pub(super) fn defer(&mut self, kind: Report, count: u64) {
@@ -99,9 +103,9 @@ impl ReportScan {
         hash: [u8; 32],
         kind: Report,
         crypto: &impl OpenMlsCrypto,
-    ) -> Result<(), CoreError> {
+    ) -> Result<bool, CoreError> {
         // Queue first, so an interrupted scan retains every report it has authenticated.
-        reports.observe(hash, kind);
+        let fresh = reports.observe(hash, kind);
         let mut entry = [0; 65];
         entry[..32].copy_from_slice(&self.current.0);
         entry[32..64].copy_from_slice(&hash);
@@ -118,7 +122,7 @@ impl ReportScan {
             // undelivered counts, and continue normally for newly appended observations.
             reports.due.clone_from(&self.due_before);
         }
-        Ok(())
+        Ok(fresh)
     }
 
     pub(super) fn prefix(self) -> ScanPrefix {

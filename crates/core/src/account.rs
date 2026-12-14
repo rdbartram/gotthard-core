@@ -21,6 +21,7 @@ use crate::{
 };
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
+use openmls_libcrux_crypto::Provider;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
@@ -410,7 +411,20 @@ impl Account {
         {
             return Err(CoreError::NotInRoster);
         }
-        check_members(group.members(), &state.roster.tip().roster)?;
+        limits::devices(
+            group
+                .members()
+                .take(crate::MAX_DEVICES_PER_ACCOUNT + 1)
+                .count(),
+        )?;
+        let mut retained = BTreeSet::new();
+        for member in group.members() {
+            if member.encryption_key.len() != HYBRID_LEN
+                || !retained.insert(retained_id(&member, &state.roster)?)
+            {
+                return Err(CoreError::Codec);
+            }
+        }
         state.roster.bind_group(id, device);
         let mut history = HistoryChain::new();
         history.insert(HistoryKey::current(&group, id, p.crypto())?);
@@ -512,8 +526,7 @@ impl Account {
             .group
             .member_at(self.group.own_leaf_index())
             .ok_or(CoreError::NotInRoster)?;
-        let roster = self.roster.effective(now);
-        check_members(self.group.members(), roster)?;
+        self.roster.effective(now);
         let prev = HistoryKey::current(&self.group, self.id, p.crypto())?;
         let bundle = self
             .group
@@ -521,7 +534,7 @@ impl Account {
             .map_err(mls)?;
         let result = (|| {
             let staged = self.group.pending_commit().ok_or_else(|| mls(()))?;
-            check_commit(&self.group, staged, roster, &member)?;
+            check_commit(&self.group, staged, &self.roster, &member)?;
             let next = HistoryKey::from_staged(
                 staged,
                 self.id,
@@ -957,7 +970,8 @@ impl Account {
     }
 
     /// Apply the signed roster update first. Only merge a private commit if
-    /// its resulting leaf identities and keys match that effective roster.
+    /// its sender and changed leaves are admitted by the effective roster.
+    /// Trial decryption requires the in-memory storage used by the suite provider.
     ///
     /// Surface [`RosterChange::AppliedDespiteVeto`] when [`RosterView::apply`] returns it.
     /// As a second notification, the first commit merged while that version is current
@@ -966,7 +980,7 @@ impl Account {
     /// and restoring a snapshot clears it.
     pub fn process(
         &mut self,
-        p: &impl OpenMlsProvider,
+        p: &impl OpenMlsProvider<StorageProvider = <Provider as OpenMlsProvider>::StorageProvider>,
         msg: &[u8],
         now: TimeSample,
     ) -> Result<Vec<AccountEvent>, CoreError> {
@@ -976,7 +990,7 @@ impl Account {
     /// [`Self::process`], forwarding roster transitions and activity-triggered veto events to `sink`.
     pub fn process_with_events(
         &mut self,
-        p: &impl OpenMlsProvider,
+        p: &impl OpenMlsProvider<StorageProvider = <Provider as OpenMlsProvider>::StorageProvider>,
         msg: &[u8],
         now: TimeSample,
         sink: &mut dyn SecurityEventSink,
@@ -1000,93 +1014,124 @@ impl Account {
         if message.group_id() != self.group.group_id() || message.epoch() != self.group.epoch() {
             return Err(mls(()));
         }
-        let processed = self.group.process_message(p, message).map_err(mls)?;
+        let mut buffered = crate::VecSink::default();
+        let events: &mut dyn SecurityEventSink = if sink.wants_events() {
+            &mut buffered
+        } else {
+            &mut NoopSink
+        };
+        // Keep other groups' concurrent writes out of the snapshot/publish interval.
+        // Event callbacks run after releasing the store.
+        let mut live = p.storage().values.write().map_err(mls)?;
+        let scratch = crate::trial::Trial::copy(&live)?;
+        let mut group = MlsGroup::load(scratch.0.storage(), self.group.group_id())
+            .map_err(mls)?
+            .ok_or_else(|| mls(()))?;
+        if group.own_leaf_index() != self.group.own_leaf_index()
+            || group.epoch() != self.group.epoch()
+            || group.epoch_authenticator().as_slice() != self.group.epoch_authenticator().as_slice()
+        {
+            return Err(mls(()));
+        }
+        let processed = group.process_message(&scratch.0, message).map_err(mls)?;
         let Sender::Member(sender) = *processed.sender() else {
             return Err(deny(AdmissionReason::ExternalJoinNotAllowed));
         };
-        let roster = self.roster.effective_with_events(now, p.crypto(), sink);
-        let member = self.group.member_at(sender).ok_or(CoreError::NotInRoster)?;
+        let mut view = self.roster.clone();
+        let roster = view.effective_with_events(now, p.crypto(), events);
+        let member = group.member_at(sender).ok_or(CoreError::NotInRoster)?;
         let id = entry_for(&member.credential, &member.signature_key, roster)?;
-        let current = processed.epoch() == self.group.epoch();
-        let commit = match processed.into_content() {
-            ProcessedMessageContent::StagedCommitMessage(commit) => commit,
-            ProcessedMessageContent::ApplicationMessage(data) => {
-                if current {
-                    self.freshness.receive(
-                        &data.into_bytes(),
-                        self.group.epoch().as_u64(),
-                        sender,
-                        now,
-                    );
+        let mut result = Vec::new();
+        match processed.into_content() {
+            ProcessedMessageContent::StagedCommitMessage(commit) => {
+                crate::wire::check_staged_commit_tree(&commit, &group, p.crypto())?;
+                result = check_commit(&group, &commit, &view, &member)?;
+                let key = if commit.self_removed() {
+                    None
+                } else {
+                    Some(HistoryKey::from_staged(
+                        &commit,
+                        self.id,
+                        commit.group_context().epoch().as_u64(),
+                        p.crypto(),
+                    )?)
+                };
+                let (removed, refreshed) = changes(&group, &commit, false);
+                group
+                    .merge_staged_commit(&scratch.0, *commit)
+                    .map_err(mls)?;
+                if let Some(version) = view.take_applied_despite_veto() {
+                    result.push(AccountEvent::AppliedDespiteVeto(version));
                 }
-                self.activity.received(sender, now);
-                let veto = self.roster.received(
+                if let Some(veto) = view.received(
                     self.id,
                     (id, &member.signature_key),
                     Some(&self.signer),
                     now,
                     p.crypto(),
-                    sink,
-                )?;
-                return Ok(veto
-                    .into_iter()
-                    .map(AccountEvent::BroadcastPendingVeto)
-                    .collect());
+                    events,
+                )? {
+                    result.push(AccountEvent::BroadcastPendingVeto(veto));
+                }
+                self.activity.received(sender, now);
+                self.activity.reconcile(&group, &removed, refreshed);
+                self.freshness.forget_removed(removed);
+                self.freshness.progress(now);
+                if let Some(key) = key {
+                    self.history.insert(key);
+                }
+            }
+            ProcessedMessageContent::ApplicationMessage(data) => {
+                if let Some(veto) = view.received(
+                    self.id,
+                    (id, &member.signature_key),
+                    Some(&self.signer),
+                    now,
+                    p.crypto(),
+                    events,
+                )? {
+                    result.push(AccountEvent::BroadcastPendingVeto(veto));
+                }
+                self.freshness
+                    .receive(&data.into_bytes(), group.epoch().as_u64(), sender, now);
+                self.activity.received(sender, now);
             }
             ProcessedMessageContent::ProposalMessage(q)
                 if matches!(q.proposal(), Proposal::Update(_)) =>
             {
-                check_update(&self.group, &q)?;
-                if self
-                    .group
-                    .pending_proposals()
-                    .any(|p| p.sender() == q.sender())
-                {
+                check_update(&group, &q)?;
+                if group.pending_proposals().any(|p| p.sender() == q.sender()) {
                     return Err(CoreError::Codec);
                 }
-                self.group
-                    .store_pending_proposal(p.storage(), *q)
+                group
+                    .store_pending_proposal(scratch.0.storage(), *q)
                     .map_err(mls)?;
-                return Ok(Vec::new());
             }
-            _ => return Ok(Vec::new()),
-        };
-        crate::wire::check_staged_commit_tree(&commit, &self.group, p.crypto())?;
-        let mut event = check_commit(&self.group, &commit, roster, &member)?;
-        let next_key = if commit.self_removed() {
-            None
-        } else {
-            let next_epoch = commit.group_context().epoch().as_u64();
-            Some(HistoryKey::from_staged(
-                &commit,
-                self.id,
-                next_epoch,
-                p.crypto(),
-            )?)
-        };
-        let (removed, refreshed) = changes(&self.group, &commit, false);
-        self.group.merge_staged_commit(p, *commit).map_err(mls)?;
-        self.activity.received(sender, now);
-        self.activity.reconcile(&self.group, &removed, refreshed);
-        self.freshness.forget_removed(removed);
-        self.freshness.progress(now);
-        if let Some(key) = next_key {
-            self.history.insert(key);
+            _ => {}
         }
-        if let Some(version) = self.roster.take_applied_despite_veto() {
-            event.push(AccountEvent::AppliedDespiteVeto(version));
+        scratch.publish(&mut live);
+        self.group = group;
+        self.roster = view;
+        drop(live);
+        for event in buffered.0 {
+            sink.emit(event);
         }
-        if let Some(veto) = self.roster.received(
-            self.id,
-            (id, &member.signature_key),
-            Some(&self.signer),
-            now,
-            p.crypto(),
-            sink,
-        )? {
-            event.push(AccountEvent::BroadcastPendingVeto(veto));
+        Ok(result)
+    }
+}
+
+fn retained_id(member: &Member, view: &RosterView) -> Result<DeviceId, CoreError> {
+    let roster = &view.tip().roster;
+    match entry_for(&member.credential, &member.signature_key, roster) {
+        Err(CoreError::AdmissionDenied(AdmissionReason::KeyNotInRoster)) => {
+            let (_, id) = identity_of(&member.credential)?;
+            if view.removed_after_delay(id, &member.signature_key) {
+                Ok(id)
+            } else {
+                Err(deny(AdmissionReason::KeyNotInRoster))
+            }
         }
-        Ok(event)
+        other => other,
     }
 }
 
@@ -1094,9 +1139,11 @@ impl Account {
 fn check_commit(
     group: &MlsGroup,
     commit: &StagedCommit,
-    roster: &DeviceRoster,
+    view: &RosterView,
     sender: &Member,
 ) -> Result<Vec<AccountEvent>, CoreError> {
+    let roster = &view.tip().roster;
+    entry_for(&sender.credential, &sender.signature_key, roster)?;
     let cap = crate::MAX_DEVICES_PER_ACCOUNT;
     let adds = commit.add_proposals().take(cap + 1).count();
     let removes = commit.remove_proposals().take(cap + 1).count();
@@ -1125,7 +1172,8 @@ fn check_commit(
                 events.push(AccountEvent::DeviceAdded(id));
             }
             Proposal::Update(_) => {
-                check_update(group, q)?;
+                let m = check_update(group, q)?;
+                entry_for(&m.credential, &m.signature_key, roster)?;
             }
             Proposal::Remove(remove) => {
                 let m = group
@@ -1135,6 +1183,13 @@ fn check_commit(
                 if account != roster.account {
                     return Err(deny(AdmissionReason::UnknownAccount));
                 }
+                if roster
+                    .devices
+                    .iter()
+                    .any(|d| d.device == id && d.signature_key == m.signature_key)
+                {
+                    return Err(CoreError::RemoveTargetStillEffective);
+                }
                 removed.insert(remove.removed());
                 events.push(AccountEvent::DeviceRemoved(id));
             }
@@ -1143,7 +1198,7 @@ fn check_commit(
     }
     let mut ids = BTreeSet::new();
     for m in group.members().filter(|m| !removed.contains(&m.index)) {
-        if !ids.insert(entry_for(&m.credential, &m.signature_key, roster)?) {
+        if !ids.insert(retained_id(&m, view)?) {
             return Err(deny(AdmissionReason::IncompleteDeviceSet));
         }
     }
@@ -1151,9 +1206,6 @@ fn check_commit(
         if !ids.insert(id) {
             return Err(deny(AdmissionReason::IncompleteDeviceSet));
         }
-    }
-    if ids.len() != roster.devices.len() {
-        return Err(deny(AdmissionReason::IncompleteDeviceSet));
     }
     Ok(events)
 }

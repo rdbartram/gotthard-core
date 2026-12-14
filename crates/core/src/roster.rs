@@ -414,6 +414,8 @@ struct PendingVetoState {
 pub struct RosterView {
     vetoes: PendingVetoState,
     current: SignedRoster,
+    // Successor versions actually promoted by this view's local delay timer.
+    matured_versions: BTreeSet<u64>,
     history: Vec<SignedRoster>,
     // Track the original observation for each uninterrupted device/key pair.
     starts: BTreeMap<DeviceId, (Vec<u8>, Observation)>,
@@ -547,6 +549,7 @@ impl RosterView {
             current: first,
             vetoes: PendingVetoState::default(),
             history: Vec::new(),
+            matured_versions: BTreeSet::new(),
             starts: BTreeMap::new(),
             clock: None,
             pending: None,
@@ -655,6 +658,22 @@ impl RosterView {
         self.history.last()
     }
 
+    /// Called only for a retained MLS leaf that is absent from the effective roster.
+    /// Its most recent removal must have gone through this view's delay timer.
+    pub(crate) fn removed_after_delay(&self, id: DeviceId, key: &[u8]) -> bool {
+        self.history
+            .iter()
+            .rev()
+            .find(|parent| {
+                parent
+                    .roster
+                    .devices
+                    .iter()
+                    .any(|d| d.device == id && d.signature_key == key)
+            })
+            .is_some_and(|parent| self.matured_versions.contains(&(parent.roster.version + 1)))
+    }
+
     fn observe_devices(&mut self, start: Observation) {
         let mut previous = std::mem::take(&mut self.starts);
         for d in &self.current.roster.devices {
@@ -713,6 +732,7 @@ impl RosterView {
             } else {
                 p.first_seen
             };
+            self.matured_versions.insert(p.signed.roster.version);
             self.install(p.signed, start, false);
         }
         now
@@ -917,6 +937,12 @@ impl RosterView {
                 }
             }
             Ok(RosterChange::Applied) => {}
+            Err(CoreError::RecoveryRateLimited) => {
+                sink.emit(SecurityEvent::RecoveryRateLimited {
+                    account,
+                    parent: self.current.roster.version,
+                });
+            }
             Err(CoreError::RosterFork) if self.authenticated_conflict(&candidate, crypto) => {
                 // Report each distinct conflicting roster once per retention window.
                 let fresh = candidate
@@ -1071,6 +1097,16 @@ impl RosterView {
         let vetoed = self.vetoes.denied.contains_key(&hash);
         if vetoed && delayed {
             return Err(CoreError::PendingVetoed);
+        }
+        if next.signer_kind == SignerKind::Recovery
+            && self.pending.as_ref().is_none_or(|p| p.signed != next)
+            && self
+                .vetoes
+                .denied
+                .values()
+                .any(|v| v.proposal.signer_kind == SignerKind::Recovery)
+        {
+            return Err(CoreError::RecoveryRateLimited);
         }
         if delayed && next.reason == ChangeReason::Expiry {
             let target = next.expiry_target(&self.current.roster)?;

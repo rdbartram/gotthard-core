@@ -50,6 +50,8 @@ pub enum CoreError {
     PairingCodeMismatch,
     #[error("admission denied: {0}")]
     AdmissionDenied(AdmissionReason),
+    #[error("MLS Remove target is still in the effective roster")]
+    RemoveTargetStillEffective,
     #[error("history gap at epoch {epoch}")]
     HistoryGap { epoch: u64 },
     #[error("history wrap invalid")]
@@ -64,6 +66,8 @@ pub enum CoreError {
     RecoveryKeyMismatch,
     #[error("recovery not yet effective until {at}")]
     RecoveryNotYetEffective { at: u64 },
+    #[error("recovery vetoed under the current roster parent")]
+    RecoveryRateLimited,
     #[error("pending proposal already vetoed")]
     PendingVetoed,
     #[error("veto does not name a delayed proposal")]

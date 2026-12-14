@@ -23,6 +23,8 @@ pub enum SecurityEvent {
         effective_at: u64,
         signer_kind: SignerKind,
     },
+    /// Another authenticated recovery attempt followed a veto under this parent.
+    RecoveryRateLimited { account: AccountId, parent: u64 },
     /// A device-signed veto or ordinary update cancelled a pending recovery proposal.
     RecoveryCancelled { account: AccountId },
     /// A sensitive device-signed change (Q2.4) is pending until `effective_at`.

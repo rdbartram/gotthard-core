@@ -1,5 +1,6 @@
 //! Shared MLS groups. The history rule travels in the authenticated GroupContext.
 use crate::freshness::Freshness;
+use crate::trial::Trial;
 use crate::{
     device::{identity_of, Device},
     events::{NoopSink, SecurityEvent, SecurityEventSink},
@@ -22,7 +23,6 @@ use openmls::prelude::*;
 use openmls_libcrux_crypto::Provider;
 use std::collections::{BTreeMap, BTreeSet};
 use tls_codec::Serialize;
-use zeroize::Zeroize;
 
 const RULE: u16 = 0xF0A1;
 pub(crate) fn capabilities() -> Capabilities {
@@ -924,7 +924,7 @@ impl Space {
         if message.group_id() != self.group.group_id() || message.epoch() != self.group.epoch() {
             return Err(mls(()));
         }
-        let scratch = Trial::new(p)?;
+        let scratch = Trial::copy(&*p.storage().values.read().map_err(mls)?)?;
         let mut trial = MlsGroup::load(scratch.0.storage(), self.group.group_id())
             .map_err(mls)?
             .ok_or_else(|| mls(()))?;
@@ -1155,29 +1155,6 @@ impl Space {
     }
 }
 
-// OpenMLS 0.9.2 process_message writes the ratchet before admission.
-// Its unprotect_message and epoch key types are private. MemoryStorage has
-// no per-group transaction, so loading a second group on the live provider
-// would still consume the ciphertext on denial. Keep an isolated copy until
-// storage supports scoped transactions, and erase its values on drop.
-struct Trial(Provider);
-impl Trial {
-    fn new(p: &Provider) -> Result<Self, CoreError> {
-        let trial = Self(Provider::new().map_err(mls)?);
-        *trial.0.storage().values.write().map_err(mls)? =
-            p.storage().values.read().map_err(mls)?.clone();
-        Ok(trial)
-    }
-}
-impl Drop for Trial {
-    fn drop(&mut self) {
-        if let Ok(mut values) = self.0.storage().values.write() {
-            for value in values.values_mut() {
-                value.zeroize()
-            }
-        }
-    }
-}
 #[cfg(test)]
 mod rule_tests {
     use super::*;
