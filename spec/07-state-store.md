@@ -85,6 +85,7 @@ Use `Account::snapshot_with_spaces` and `from_restored_with_spaces` for a device
 - **The values themselves** are kept in an append-only sealed **side store** that the platform supplies, in acceptance order and deduplicated. It is sealed like the snapshot, but stored outside it and so not subject to `MAX_SNAPSHOT_BYTES`.
   - On open, the core recomputes each author's peaks from the side store and requires them to equal section 6. A mismatch is treated as rollback, like `StateRollbackRefused`.
   - Building a removal seal reads the side store and checks it against the peaks.
+  - **Draft for Ryan (GOT-42, Q2.16 ruling 2026-12-15).** The side store is also escrowed incrementally into the account archive (`AuthoredIndexArchive`, [02](02-device-group.md#account-archive-entries)). After a recovery, a removal seal for a dropped device is built only from that escrowed pre-loss index. Otherwise the build fails with `RemovalSealNotEscrowed`.
 - **No cap** (GOT-42 O3, decided 2026-12-14). Entries are never dropped or truncated, so a removal seal always covers every object this device accepted from that author.
 - The roster view (section 2) also carries each `RemovalSeal` and the tenant `TenantRecoveryPolicy`.
 

@@ -368,6 +368,14 @@ where `a` is the account group's current epoch (`account_epoch`), the associated
 
 **Draft for Ryan (GOT-42).** Archive entries carry an `AuthorSig` (`kind = archive_entry`) by a device of the **same** account. A reader rejects entries that are not signed, or that are signed by another account. This closes forgery by `H_acct` holders: a code holder or a removed own device.
 
+**Escrowed authored index (draft for Ryan, GOT-42, Q2.16 ruling 2026-12-15).**
+- **What is archived.** With every archive write (Q2.6), and at least once per account epoch in which it authored anything, each device also archives its authored-object index ([07](07-state-store.md) section 6 side store).
+  - Format: `ArchivePayload` variant `struct { opaque device[16]; RemovalManifestPage pages<V>; } AuthoredIndexArchive`, carrying only the hashes appended since its previous index entry.
+  - It is sealed under `K_arch` with `space_id` set to all zeroes, and signed by **that** device (`AuthorSig`, `kind = archive_entry`).
+- **Pre-loss cut-off.** For a device dropped by a recovery- or tenant-signed version, its escrowed pre-loss index is the union of index entries that it signed itself and that are sealed at an account epoch `a ≤ a_loss`.
+  - `a_loss` is the `account_epoch` bound in the `RecoverySeal` (or tenant seal) used for the recovery: the F1 binding.
+  - Entries sealed after `a_loss` are ignored.
+
 ### Rejoining spaces with a new device
 
 - **Single-person spaces:** the new device opens the archive entry, takes the GroupInfo and joins by **external commit** (the only public handshake message allowed, D-021).
@@ -442,6 +450,14 @@ For `NEW_DEVICE_COOL_OFF_SECS` (24 h) after a device is added to the roster, the
   - The first device-signed version after the history release adds the roots, as a sensitive change.
   - Until then, readers hold, not accept, those devices' objects and emit `RemovalSealMissing`.
   - The alternative is to reject them outright, which loses honest pre-loss content.
+  - **Ruling 2026-12-15 (history-bridge review; draft for Ryan): only escrowed items can be covered.**
+    - A post-release removal seal for a device dropped by recovery or a tenant may cover **only** the `ObjectHash`es in that device's escrowed pre-loss authored index (see [Escrowed authored index](#account-archive-entries)). Never anything the server or any other source presents.
+    - The sealing device builds `authored_root` from those hashes alone, in the order they were archived.
+    - A request to cover any other hash fails closed with `RemovalSealNotEscrowed`. That is an error, not an event, because it comes from unauthenticated input.
+    - Readers then reject the uncovered objects (`AuthorNotCovered`, [01](01-history-keys.md) step 5).
+    - **What this stops:** a stolen device, dropped later by recovery, backdating items after the theft. Those items are not in the escrow before `a_loss`, so they can never be covered.
+    - **Residual:** items such a device archived before `a_loss`, in the window between the theft and the recovery, are still covered. This is the same window as the F1/GOT-50 residual, and it closes with the S0b key-transparency anchor.
+    - **Availability cost:** honest items authored after the device's last index archive are lost to readers. Q2.6's cadence bounds how many.
 
 ## Model
 

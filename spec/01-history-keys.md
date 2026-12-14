@@ -181,7 +181,7 @@ struct { opaque account[32]; opaque device[16]; uint64 roster_version; opaque si
   6. Only then run the AEAD.
 - **Never authors:** recovery signers and tenant signers.
 - Wraps carry an `AuthorSig` (`kind = history_wrap`) by the committer, or by the repairing member (Q1.2). Under Q1.2, a wrap with an invalid signature counts as one that does not open. Two validly signed wraps for the same edge that yield different values are a fork.
-- Failures are errors (`AuthorSignatureInvalid`, `AuthorUnknown`, `AuthorNotCovered`), not events, because they come from unauthenticated input (overview §8).
+- Failures are errors (`AuthorSignatureInvalid`, `AuthorUnknown`, `AuthorNotCovered`; when building a seal, `RemovalSealNotEscrowed`, 02 Q2.16), not events, because they come from unauthenticated input (overview §8).
 
 ## Security goals (malicious server)
 
