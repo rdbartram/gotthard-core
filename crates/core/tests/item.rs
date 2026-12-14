@@ -635,6 +635,11 @@ fn open_item_version_checks_revision_and_format() {
         open(&v2, 2, chunked, &chain).unwrap_err(),
         CoreError::ItemOpenFailed
     );
+    let empty = HistoryChain::new();
+    assert_eq!(
+        open(&v2, 2, chunked, &empty).unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
     // Serving genuine v1 when v2 is expected fails.
     assert_eq!(
         open(&v1, 2, ItemFormat::SingleShot, &chain).unwrap_err(),
@@ -648,7 +653,6 @@ fn open_item_version_checks_revision_and_format() {
         CoreError::ItemOpenFailed
     );
     // Protocol version and suite checks still run before item_version and key lookup.
-    let empty = HistoryChain::new();
     let mut bad_proto = v1.clone();
     bad_proto.header.version_tag = PROTOCOL_VERSION + 1;
     assert_eq!(

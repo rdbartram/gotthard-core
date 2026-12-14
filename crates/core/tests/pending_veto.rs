@@ -2313,8 +2313,7 @@ fn publish_test_veto(
     );
 }
 
-#[test]
-fn sync_retries_first_conflict_after_queue_error() {
+fn queued_conflict_and_missing_roster() -> (TestClient, HonestServer, gotthard_core::TimeSample) {
     let (mut server, mut a, b, mut c, _) = three_devices();
     let now = sample(T + NEW_DEVICE_COOL_OFF_SECS + 100);
     let removed = publish_ordinary_removal(&mut server, &mut a, &b, now.wall_secs);
@@ -2322,6 +2321,12 @@ fn sync_retries_first_conflict_after_queue_error() {
     publish_test_veto(&mut server, &removed, &b);
     // The roster for the next queued operation is unavailable.
     server.post(a.account.id().0, Vec::new());
+    (c, server, now)
+}
+
+#[test]
+fn sync_retries_first_conflict_after_queue_error() {
+    let (mut c, mut server, now) = queued_conflict_and_missing_roster();
     assert_eq!(
         c.sync_with_events(&mut server, now, &mut DisabledEvents),
         Err(CoreError::RosterChainMissing)
@@ -2334,6 +2339,20 @@ fn sync_retries_first_conflict_after_queue_error() {
         c.sync_with_events(&mut server, now, &mut DisabledEvents),
         Err(CoreError::RosterChainMissing)
     );
+}
+
+#[test]
+fn sync_exposes_queue_error_displaced_by_a_conflict_report() {
+    let (mut c, mut server, now) = queued_conflict_and_missing_roster();
+    assert_eq!(c.sync(&mut server, now), Err(CoreError::RosterChainMissing));
+    assert_eq!(c.last_displaced_sync_error, None);
+    assert_eq!(c.sync(&mut server, now), Err(CoreError::RosterFork));
+    assert_eq!(
+        c.last_displaced_sync_error,
+        Some(CoreError::RosterChainMissing)
+    );
+    assert_eq!(c.sync(&mut server, now), Err(CoreError::RosterChainMissing));
+    assert_eq!(c.last_displaced_sync_error, None);
 }
 
 #[test]

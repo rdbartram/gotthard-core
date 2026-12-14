@@ -340,7 +340,7 @@ impl SignedRoster {
             return true;
         }
         let new = &self.roster;
-        if new.recovery_signers != parent.recovery_signers
+        if !new.same_recovery_signers(parent)
             || new.recovery_seal_key != parent.recovery_seal_key
             || new.tenant_seal_key != parent.tenant_seal_key
         {
