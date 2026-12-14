@@ -243,12 +243,14 @@ impl crate::authorship::AuthorDirectory for RosterView {
         device: DeviceId,
         roster_version: u64,
         now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
     ) -> crate::authorship::AuthorStatus {
         use crate::authorship::AuthorStatus;
         if self.current.roster.account != account {
             return AuthorStatus::Unknown;
         }
-        self.effective(now);
+        self.effective_with_events(now, crypto, sink);
         let tip_version = self.current.roster.version;
         if roster_version > tip_version || tip_version - roster_version > MAX_HISTORY_WALK as u64 {
             return AuthorStatus::Unknown;
@@ -301,10 +303,12 @@ impl crate::authorship::AuthorDirectory for std::collections::BTreeMap<AccountId
         device: DeviceId,
         roster_version: u64,
         now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
     ) -> crate::authorship::AuthorStatus {
         self.get_mut(&account)
             .map_or(crate::authorship::AuthorStatus::Unknown, |view| {
-                view.status(account, device, roster_version, now)
+                view.status(account, device, roster_version, now, crypto, sink)
             })
     }
 }

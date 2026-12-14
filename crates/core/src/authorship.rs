@@ -13,7 +13,7 @@
 
 use crate::{
     account::check_ed25519_key, labels, limits, wire::bounded_length, AccountId, CoreError,
-    DeviceId, TimeSample, GOTTHARD_SUITE, PROTOCOL_VERSION,
+    DeviceId, SecurityEventSink, TimeSample, GOTTHARD_SUITE, PROTOCOL_VERSION,
 };
 use openmls_traits::{crypto::OpenMlsCrypto, signatures::Signer, types::SignatureScheme};
 use std::io::Read;
@@ -118,8 +118,9 @@ pub enum AuthorStatus {
 /// Resolves `(account, device, roster_version)` against authenticated roster state at `now`.
 ///
 /// Implementations MUST advance any pending delayed roster changes that have matured by `now`
-/// (matching [`crate::roster::RosterView::effective`]) and MUST NEVER return recovery or tenant
-/// signer keys as valid authors.
+/// through [`crate::roster::RosterView::effective_with_events`] (emitting the same roster
+/// transition events to `sink`) and MUST NEVER return recovery or tenant signer keys as valid
+/// authors.
 pub trait AuthorDirectory {
     fn status(
         &mut self,
@@ -127,6 +128,8 @@ pub trait AuthorDirectory {
         device: DeviceId,
         roster_version: u64,
         now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
     ) -> AuthorStatus;
 }
 
@@ -275,9 +278,11 @@ pub fn sign_object(
 /// objects (O1) or checking removal-seal coverage (T6).
 ///
 /// Verification order (`spec/01`): signature length → directory lookup (advancing roster
-/// maturity at `now`, returning [`CoreError::AuthorUnknown`] if unknown) → public-key validation
+/// maturity at `now` and forwarding any roster transition events to `sink`, returning
+/// [`CoreError::AuthorUnknown`] if unknown) → public-key validation
 /// ([`CoreError::AuthorKeyInvalid`]) → signature verification
 /// ([`CoreError::AuthorSignatureInvalid`]) → listed / held / needs-coverage classification.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_object_or_hold(
     kind: SignedKind,
     object_aad: &[u8],
@@ -286,6 +291,7 @@ pub fn verify_object_or_hold(
     dir: &mut impl AuthorDirectory,
     now: TimeSample,
     crypto: &impl OpenMlsCrypto,
+    sink: &mut dyn SecurityEventSink,
 ) -> Result<AuthorVerification, CoreError> {
     let scheme = suite_signature_scheme();
     let expected_len = signature_len(scheme)?;
@@ -298,7 +304,14 @@ pub fn verify_object_or_hold(
         roster_version: sig.roster_version,
     };
     let input = encode_author_sig_input(kind, object_aad, ct_hash, author)?;
-    let status = dir.status(sig.account, sig.device, sig.roster_version, now);
+    let status = dir.status(
+        sig.account,
+        sig.device,
+        sig.roster_version,
+        now,
+        crypto,
+        sink,
+    );
     let pk = match &status {
         AuthorStatus::Listed(pk) | AuthorStatus::Removed { pk, .. } => pk.as_slice(),
         AuthorStatus::Unknown => return Err(CoreError::AuthorUnknown),
@@ -332,9 +345,11 @@ pub fn verify_object_or_hold(
 ///
 /// Only currently listed authors return `Ok(VerifiedAuthor)`. Removed authors with no removal
 /// seal return [`CoreError::AuthorRemovedUnsealed`]; removed authors with a seal whose coverage
-/// has not been proven return [`CoreError::AuthorNotCovered`]. Callers that need to hold
+/// has not been proven return [`CoreError::AuthorNotCovered`]. Any roster transition that
+/// matures at `now` during directory lookup is emitted to `sink`. Callers that need to hold
 /// unsealed post-recovery objects (O1) or check a removal-seal proof (T6) should use
 /// [`verify_object_or_hold`].
+#[allow(clippy::too_many_arguments)]
 pub fn verify_object(
     kind: SignedKind,
     object_aad: &[u8],
@@ -343,8 +358,9 @@ pub fn verify_object(
     dir: &mut impl AuthorDirectory,
     now: TimeSample,
     crypto: &impl OpenMlsCrypto,
+    sink: &mut dyn SecurityEventSink,
 ) -> Result<VerifiedAuthor, CoreError> {
-    match verify_object_or_hold(kind, object_aad, ct_hash, sig, dir, now, crypto)? {
+    match verify_object_or_hold(kind, object_aad, ct_hash, sig, dir, now, crypto, sink)? {
         AuthorVerification::Accepted(verified) => Ok(verified),
         AuthorVerification::Held(_) => Err(CoreError::AuthorRemovedUnsealed),
         AuthorVerification::NeedsCoverage { .. } => Err(CoreError::AuthorNotCovered),

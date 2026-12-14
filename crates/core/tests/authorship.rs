@@ -15,7 +15,8 @@ use gotthard_core::{
         DeviceRoster, RecoverySigner, RecoverySignerKind, RosterEntry, RosterView, SignerKind,
         RECOVERY_DELAY_SECS,
     },
-    AccountId, CoreError, DeviceId, TimeSample, VecSink, GOTTHARD_SUITE, PROTOCOL_VERSION,
+    AccountId, CoreError, DeviceId, SecurityEvent, SecurityEventSink, TimeSample, VecSink,
+    GOTTHARD_SUITE, PROTOCOL_VERSION,
 };
 use gotthard_testkit::{sample, HonestServer, TestClient};
 use openmls_basic_credential::SignatureKeyPair;
@@ -50,6 +51,7 @@ fn round_trip_all_signed_kinds() {
     let mut view = alice.account.roster().clone();
     let mut dir: BTreeMap<AccountId, RosterView> =
         BTreeMap::from([(alice.device.account, view.clone())]);
+    let mut sink = VecSink::default();
 
     for kind in ALL_KINDS {
         let (sig, signed_hash) =
@@ -64,8 +66,28 @@ fn round_trip_all_signed_kinds() {
 
         // Direct RosterView lookup and BTreeMap lookup both succeed.
         for verified in [
-            verify_object(kind, aad, ct_hash, &sig, &mut view, sample(1_100), crypto).unwrap(),
-            verify_object(kind, aad, ct_hash, &sig, &mut dir, sample(1_100), crypto).unwrap(),
+            verify_object(
+                kind,
+                aad,
+                ct_hash,
+                &sig,
+                &mut view,
+                sample(1_100),
+                crypto,
+                &mut sink,
+            )
+            .unwrap(),
+            verify_object(
+                kind,
+                aad,
+                ct_hash,
+                &sig,
+                &mut dir,
+                sample(1_100),
+                crypto,
+                &mut sink,
+            )
+            .unwrap(),
         ] {
             assert_eq!(verified.account, author.account);
             assert_eq!(verified.device, author.device);
@@ -73,9 +95,17 @@ fn round_trip_all_signed_kinds() {
             assert_eq!(verified.object_hash, expected_hash);
         }
 
-        let outcome =
-            verify_object_or_hold(kind, aad, ct_hash, &sig, &mut view, sample(1_100), crypto)
-                .unwrap();
+        let outcome = verify_object_or_hold(
+            kind,
+            aad,
+            ct_hash,
+            &sig,
+            &mut view,
+            sample(1_100),
+            crypto,
+            &mut sink,
+        )
+        .unwrap();
         assert_eq!(
             outcome,
             AuthorVerification::Accepted(gotthard_core::authorship::VerifiedAuthor {
@@ -86,6 +116,7 @@ fn round_trip_all_signed_kinds() {
             })
         );
     }
+    assert!(sink.0.is_empty());
 }
 
 #[test]
@@ -123,6 +154,7 @@ fn recovery_or_tenant_key_rejected_as_author() {
     )
     .unwrap();
     let mut view = account.roster().clone();
+    let mut sink = VecSink::default();
 
     let author = AuthorRef {
         account: account_id,
@@ -143,7 +175,8 @@ fn recovery_or_tenant_key_rejected_as_author() {
             &rec_sig,
             &mut view,
             sample(1_000),
-            crypto
+            crypto,
+            &mut sink,
         ),
         Err(CoreError::AuthorSignatureInvalid)
     );
@@ -166,7 +199,8 @@ fn recovery_or_tenant_key_rejected_as_author() {
             &tenant_sig,
             &mut view,
             sample(1_000),
-            crypto
+            crypto,
+            &mut sink,
         ),
         Err(CoreError::AuthorSignatureInvalid)
     );
@@ -206,9 +240,17 @@ fn recovery_or_tenant_key_rejected_as_author() {
         Some(CoreError::Codec)
     );
     assert_eq!(
-        view.status(account_id, rogue_device, 0, sample(1_000)),
+        view.status(
+            account_id,
+            rogue_device,
+            0,
+            sample(1_000),
+            crypto,
+            &mut sink
+        ),
         AuthorStatus::Unknown
     );
+    assert!(sink.0.is_empty());
 }
 
 #[test]
@@ -217,6 +259,7 @@ fn unknown_device_rejected() {
     let (mut alice, code) = TestClient::first_device(&mut server, sample(1_000));
     let crypto = alice.p.crypto();
     let mut view = alice.account.roster().clone();
+    let mut sink = VecSink::default();
 
     let aad = b"aad";
     let ct_hash = [0x22u8; 32];
@@ -244,7 +287,8 @@ fn unknown_device_rejected() {
             &sig_unknown_dev,
             &mut view,
             sample(1_000),
-            crypto
+            crypto,
+            &mut sink,
         ),
         Err(CoreError::AuthorUnknown)
     );
@@ -273,7 +317,8 @@ fn unknown_device_rejected() {
             &sig_other_acct,
             &mut view,
             sample(1_000),
-            crypto
+            crypto,
+            &mut sink,
         ),
         Err(CoreError::AuthorUnknown)
     );
@@ -312,10 +357,12 @@ fn unknown_device_rejected() {
             &sig_pending,
             &mut pending_view,
             sample(2_000),
-            p_new.crypto()
+            p_new.crypto(),
+            &mut sink,
         ),
         Err(CoreError::AuthorUnknown)
     );
+    assert!(sink.0.is_empty());
 
     // 4. Old device claiming v1 after recovery matures is AuthorUnknown.
     let (sig_old_at_v1, _) = sign_object(
@@ -339,7 +386,8 @@ fn unknown_device_rejected() {
             &sig_old_at_v1,
             &mut pending_view,
             sample(2_000 + RECOVERY_DELAY_SECS),
-            p_new.crypto()
+            p_new.crypto(),
+            &mut sink,
         ),
         Err(CoreError::AuthorUnknown)
     );
@@ -362,6 +410,7 @@ fn removed_author_fails_closed_and_hold_requires_opt_in() {
         &mut VecSink::default(),
     )
     .unwrap();
+    let mut sink = VecSink::default();
 
     let aad = b"removed-author-aad";
     let ct_hash = [0x44u8; 32];
@@ -403,6 +452,7 @@ fn removed_author_fails_closed_and_hold_requires_opt_in() {
         &mut pending_view,
         just_before,
         p_new.crypto(),
+        &mut sink,
     )
     .unwrap();
     assert_eq!(verified_before.object_hash, old_obj_hash);
@@ -414,10 +464,12 @@ fn removed_author_fails_closed_and_hold_requires_opt_in() {
             &sig_new_v1,
             &mut pending_view,
             just_before,
-            p_new.crypto()
+            p_new.crypto(),
+            &mut sink,
         ),
         Err(CoreError::AuthorUnknown)
     );
+    assert!(sink.0.is_empty());
 
     // At maturation (WITHOUT manually calling pending_view.effective first — m1),
     // the directory advances maturity: old v0 device is now Removed with no seal, so
@@ -431,7 +483,8 @@ fn removed_author_fails_closed_and_hold_requires_opt_in() {
             &sig_old_v0,
             &mut pending_view,
             at_maturity,
-            p_new.crypto()
+            p_new.crypto(),
+            &mut sink,
         ),
         Err(CoreError::AuthorRemovedUnsealed)
     );
@@ -445,6 +498,7 @@ fn removed_author_fails_closed_and_hold_requires_opt_in() {
         &mut pending_view,
         at_maturity,
         p_new.crypto(),
+        &mut sink,
     )
     .unwrap();
     assert_eq!(
@@ -469,7 +523,8 @@ fn removed_author_fails_closed_and_hold_requires_opt_in() {
             &forged_old,
             &mut pending_view,
             at_maturity,
-            p_new.crypto()
+            p_new.crypto(),
+            &mut sink,
         ),
         Err(CoreError::AuthorSignatureInvalid)
     );
@@ -481,7 +536,8 @@ fn removed_author_fails_closed_and_hold_requires_opt_in() {
             &forged_old,
             &mut pending_view,
             at_maturity,
-            p_new.crypto()
+            p_new.crypto(),
+            &mut sink,
         ),
         Err(CoreError::AuthorSignatureInvalid)
     );
@@ -495,6 +551,7 @@ fn removed_author_fails_closed_and_hold_requires_opt_in() {
         &mut pending_view,
         at_maturity,
         p_new.crypto(),
+        &mut sink,
     )
     .unwrap();
     assert_eq!(verified_new.device, new_dev.id);
@@ -507,7 +564,15 @@ fn removed_author_fails_closed_and_hold_requires_opt_in() {
         seal: RemovalSealRef,
     }
     impl AuthorDirectory for SealedDir {
-        fn status(&mut self, _: AccountId, _: DeviceId, _: u64, _: TimeSample) -> AuthorStatus {
+        fn status(
+            &mut self,
+            _: AccountId,
+            _: DeviceId,
+            _: u64,
+            _: TimeSample,
+            _: &impl OpenMlsCrypto,
+            _: &mut dyn SecurityEventSink,
+        ) -> AuthorStatus {
             AuthorStatus::Removed {
                 pk: self.pk.clone(),
                 seal: Some(self.seal.clone()),
@@ -530,7 +595,8 @@ fn removed_author_fails_closed_and_hold_requires_opt_in() {
             &sig_old_v0,
             &mut sealed_dir,
             at_maturity,
-            p_new.crypto()
+            p_new.crypto(),
+            &mut sink,
         ),
         Err(CoreError::AuthorNotCovered)
     );
@@ -542,6 +608,7 @@ fn removed_author_fails_closed_and_hold_requires_opt_in() {
         &mut sealed_dir,
         at_maturity,
         p_new.crypto(),
+        &mut sink,
     )
     .unwrap();
     assert_eq!(
@@ -564,10 +631,111 @@ fn removed_author_fails_closed_and_hold_requires_opt_in() {
             &forged_old,
             &mut sealed_dir,
             at_maturity,
-            p_new.crypto()
+            p_new.crypto(),
+            &mut sink,
         ),
         Err(CoreError::AuthorSignatureInvalid)
     );
+}
+
+#[test]
+fn matured_roster_promotion_during_verify_emits_roster_events() {
+    let mut server = HonestServer::default();
+    let (mut alice, code) = TestClient::first_device(&mut server, sample(1_000));
+    let chain: Vec<_> = alice.account.roster().history().cloned().collect();
+
+    let p_new = Provider::new().unwrap();
+    let new_dev = Device::generate(&p_new, alice.device.account).unwrap();
+    let (proposal, _) = start_recovery(&p_new, &code, &chain, &new_dev, sample(2_000)).unwrap();
+    let pending_view = observe_recovery(
+        &chain,
+        proposal,
+        sample(2_000),
+        p_new.crypto(),
+        &mut VecSink::default(),
+    )
+    .unwrap();
+
+    let aad = b"event-parity-aad";
+    let ct_hash = [0x88u8; 32];
+    let (sig_old_v0, _) = sign_object(
+        SignedKind::Item,
+        aad,
+        ct_hash,
+        alice.device.signer(),
+        AuthorRef {
+            account: alice.device.account,
+            device: alice.device.id,
+            roster_version: 0,
+        },
+        p_new.crypto(),
+    )
+    .unwrap();
+
+    let at_maturity = sample(2_000 + RECOVERY_DELAY_SECS);
+
+    // Baseline: advancing directly through RosterView::effective_with_events.
+    let mut direct_view = pending_view.clone();
+    let mut direct_sink = VecSink::default();
+    direct_view.effective_with_events(at_maturity, p_new.crypto(), &mut direct_sink);
+    assert!(direct_sink.0.contains(&SecurityEvent::RecoveryCompleted {
+        account: alice.device.account,
+    }));
+    assert!(direct_sink.0.contains(&SecurityEvent::DeviceAdded {
+        account: alice.device.account,
+        device: new_dev.id,
+    }));
+
+    // Advancing via verify_object on a RosterView emits the exact same roster events.
+    let mut verify_view = pending_view.clone();
+    let mut verify_sink = VecSink::default();
+    assert_eq!(
+        verify_object(
+            SignedKind::Item,
+            aad,
+            ct_hash,
+            &sig_old_v0,
+            &mut verify_view,
+            at_maturity,
+            p_new.crypto(),
+            &mut verify_sink,
+        ),
+        Err(CoreError::AuthorRemovedUnsealed)
+    );
+    assert_eq!(verify_sink.0, direct_sink.0);
+
+    // Subsequent verification against the already-promoted view emits no duplicate events.
+    let _ = verify_object_or_hold(
+        SignedKind::Item,
+        aad,
+        ct_hash,
+        &sig_old_v0,
+        &mut verify_view,
+        at_maturity,
+        p_new.crypto(),
+        &mut verify_sink,
+    )
+    .unwrap();
+    assert_eq!(verify_sink.0, direct_sink.0);
+
+    // Advancing via a BTreeMap<AccountId, RosterView> directory also emits the exact same events.
+    let mut map_dir: BTreeMap<AccountId, RosterView> =
+        BTreeMap::from([(alice.device.account, pending_view)]);
+    let mut map_sink = VecSink::default();
+    assert_eq!(
+        verify_object(
+            SignedKind::Item,
+            aad,
+            ct_hash,
+            &sig_old_v0,
+            &mut map_dir,
+            at_maturity,
+            p_new.crypto(),
+            &mut map_sink,
+        ),
+        Err(CoreError::AuthorRemovedUnsealed)
+    );
+    assert_eq!(map_sink.0, direct_sink.0);
 }
 
 #[test]
@@ -592,7 +760,15 @@ fn bad_author_key_returns_typed_error() {
 
     struct BadKeyDir(Vec<u8>);
     impl AuthorDirectory for BadKeyDir {
-        fn status(&mut self, _: AccountId, _: DeviceId, _: u64, _: TimeSample) -> AuthorStatus {
+        fn status(
+            &mut self,
+            _: AccountId,
+            _: DeviceId,
+            _: u64,
+            _: TimeSample,
+            _: &impl OpenMlsCrypto,
+            _: &mut dyn SecurityEventSink,
+        ) -> AuthorStatus {
             AuthorStatus::Listed(self.0.clone())
         }
     }
@@ -604,6 +780,7 @@ fn bad_author_key_returns_typed_error() {
     let mut identity_point = [0u8; 32];
     identity_point[0] = 1;
 
+    let mut sink = VecSink::default();
     for bad_pk in [
         vec![0xAA; 16],          // wrong length
         vec![0x00; 32],          // small-order Ed25519 torsion point (y = 0)
@@ -619,7 +796,8 @@ fn bad_author_key_returns_typed_error() {
                 &sig,
                 &mut dir,
                 sample(1_000),
-                crypto
+                crypto,
+                &mut sink,
             ),
             Err(CoreError::AuthorKeyInvalid)
         );
@@ -631,11 +809,13 @@ fn bad_author_key_returns_typed_error() {
                 &sig,
                 &mut dir,
                 sample(1_000),
-                crypto
+                crypto,
+                &mut sink,
             ),
             Err(CoreError::AuthorKeyInvalid)
         );
     }
+    assert!(sink.0.is_empty());
 }
 
 #[test]
@@ -668,6 +848,7 @@ fn wrong_kind_or_aad_or_ct_hash_fails() {
     let (mut alice, _code) = TestClient::first_device(&mut server, sample(1_000));
     let crypto = alice.p.crypto();
     let mut view = alice.account.roster().clone();
+    let mut sink = VecSink::default();
 
     let author = AuthorRef {
         account: alice.device.account,
@@ -700,7 +881,8 @@ fn wrong_kind_or_aad_or_ct_hash_fails() {
                 &sig,
                 &mut view,
                 sample(1_000),
-                crypto
+                crypto,
+                &mut sink,
             ),
             Err(CoreError::AuthorSignatureInvalid)
         );
@@ -715,7 +897,8 @@ fn wrong_kind_or_aad_or_ct_hash_fails() {
             &sig,
             &mut view,
             sample(1_000),
-            crypto
+            crypto,
+            &mut sink,
         ),
         Err(CoreError::AuthorSignatureInvalid)
     );
@@ -731,7 +914,8 @@ fn wrong_kind_or_aad_or_ct_hash_fails() {
             &sig,
             &mut view,
             sample(1_000),
-            crypto
+            crypto,
+            &mut sink,
         ),
         Err(CoreError::AuthorSignatureInvalid)
     );
@@ -747,7 +931,8 @@ fn wrong_kind_or_aad_or_ct_hash_fails() {
             &bad_sig,
             &mut view,
             sample(1_000),
-            crypto
+            crypto,
+            &mut sink,
         ),
         Err(CoreError::AuthorSignatureInvalid)
     );
@@ -763,10 +948,12 @@ fn wrong_kind_or_aad_or_ct_hash_fails() {
             &short_sig,
             &mut view,
             sample(1_000),
-            crypto
+            crypto,
+            &mut sink,
         ),
         Err(CoreError::Codec)
     );
+    assert!(sink.0.is_empty());
 }
 
 #[test]
