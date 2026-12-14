@@ -535,13 +535,15 @@ fn existing_device_veto_blocks_recovery() {
         .unwrap();
     let raw_seal = server.get_blob(&recovery_seal_blob_key(account)).unwrap();
     let seal: RecoverySeal = decode_exact(&raw_seal).unwrap();
-    let (_, acct_gi) = open_recovery_seal(&code, &seal, account, p_new.crypto()).unwrap();
+    let (h_acct, acct_gi) = open_recovery_seal(&code, &seal, account, p_new.crypto()).unwrap();
     let err = complete_recovery_with_events(
         &p_new,
         &new_device,
         &mut new_view,
         &[],
         &acct_gi,
+        h_acct.space,
+        h_acct.epoch,
         sample(t0 + 1000),
         &mut new_events,
     )
@@ -561,6 +563,8 @@ fn existing_device_veto_blocks_recovery() {
             &mut new_view,
             &[],
             &acct_gi,
+            h_acct.space,
+            h_acct.epoch,
             sample(t0 + RECOVERY_DELAY_SECS),
         )
         .err()
@@ -732,7 +736,7 @@ fn complete_recovery_emits_pending_and_completed_events() {
     let raw_seal = server.get_blob(&recovery_seal_blob_key(account)).unwrap();
     let seal: RecoverySeal = decode_exact(&raw_seal).unwrap();
     let p = Provider::new().unwrap();
-    let (_, acct_gi) = open_recovery_seal(&code, &seal, account, p.crypto()).unwrap();
+    let (h_acct, acct_gi) = open_recovery_seal(&code, &seal, account, p.crypto()).unwrap();
     let new_device = Device::generate(&p, account).unwrap();
 
     let t0 = 90_000;
@@ -756,6 +760,8 @@ fn complete_recovery_emits_pending_and_completed_events() {
             &mut view,
             &[],
             &acct_gi,
+            h_acct.space,
+            h_acct.epoch,
             sample(t0 + RECOVERY_DELAY_SECS - 1)
         )
         .err()
@@ -772,6 +778,8 @@ fn complete_recovery_emits_pending_and_completed_events() {
         &mut view,
         &[],
         &acct_gi,
+        h_acct.space,
+        h_acct.epoch,
         sample(t0 + RECOVERY_DELAY_SECS),
         &mut sink,
     )
@@ -924,6 +932,7 @@ fn rejoin_external_initialises_freshness_at_rejoin_sample() {
     // and Space::rejoin_external joins it for the first time below.
     let space_orig = Space::create(&alice.p, &alice.device, ALLOW, sample(10)).unwrap();
     let space_id = space_orig.id();
+    let space_epoch = space_orig.epoch();
     let space_gi = space_orig
         .export_group_info(&alice.p, &alice.device)
         .unwrap();
@@ -939,13 +948,15 @@ fn rejoin_external_initialises_freshness_at_rejoin_sample() {
     let (mut recovered, _) =
         TestClient::recover(&mut server, &code, account, start, complete).unwrap();
 
-    // Call Space::rejoin_external directly at a distinct timestamp after recovery completion.
+    // Call Space::rejoin_external_for_recovery directly at a distinct timestamp after recovery completion.
     let rejoin_at = clocks(complete.wall_secs + 3_600, complete.mono_secs + 3_600, 3);
     let mut dir = BTreeMap::from([(account, recovered.account.roster().clone())]);
-    let (mut space, _commit) = Space::rejoin_external(
+    let (mut space, _commit) = Space::rejoin_external_for_recovery(
         &recovered.p,
         &recovered.device,
         &space_gi,
+        space_id,
+        space_epoch,
         &mut dir,
         rejoin_at,
     )

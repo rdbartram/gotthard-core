@@ -1,7 +1,7 @@
 //! Admission against the receiver's authenticated, locally timed roster views.
 use crate::limits;
 use crate::{
-    account::{check_leaf, check_package, HYBRID_LEN},
+    account::{check_ed25519_key, check_leaf, check_package, HYBRID_LEN},
     device::identity_of,
     roster::{DeviceRoster, RosterView},
     space::SpaceRule,
@@ -65,10 +65,82 @@ pub(crate) fn check_member(
     if m.encryption_key.len() != HYBRID_LEN {
         return Err(CoreError::Codec);
     }
+    check_ed25519_key(&m.signature_key)?;
     let (account, id) = identity_of(&m.credential)?;
     let view = dir.view(&account).ok_or(AdmissionDenied(UnknownAccount))?;
     check(view, account, id, &m.signature_key, now)?;
     Ok((account, id))
+}
+
+/// Authenticate the `GroupInfo` signer leaf against `view`.
+///
+/// - Normal path (`allow_recovery_predecessor == false`): the signer MUST be in
+///   the current effective roster.
+/// - Recovery path (`allow_recovery_predecessor == true`): the signer MUST be in
+///   the current effective roster, OR — ONLY when the current effective roster
+///   was installed by [`crate::roster::SignerKind::Recovery`] — in the immediate
+///   predecessor roster (`version - 1`).
+pub(crate) fn check_group_info_signer(
+    view: &mut RosterView,
+    account: AccountId,
+    id: DeviceId,
+    key: &[u8],
+    now: TimeSample,
+    allow_recovery_predecessor: bool,
+) -> Result<(), CoreError> {
+    check_ed25519_key(key)?;
+    let _ = view.effective(now);
+    let tip = view.tip();
+    if tip.roster.account != account {
+        return Err(AdmissionDenied(UnknownAccount));
+    }
+    if listed(&tip.roster, id, key) {
+        return Ok(());
+    }
+    if allow_recovery_predecessor
+        && tip.signer_kind == crate::roster::SignerKind::Recovery
+        && view.previous().is_some_and(|prev| {
+            prev.roster.version.checked_add(1) == Some(tip.roster.version)
+                && listed(&prev.roster, id, key)
+        })
+    {
+        return Ok(());
+    }
+    if view
+        .pending()
+        .is_some_and(|(s, _)| listed(&s.roster, id, key))
+    {
+        return Err(AdmissionDenied(PendingDevice));
+    }
+    Err(AdmissionDenied(KeyNotInRoster))
+}
+
+/// Authenticate a non-signer leaf from an archived `GroupInfo` against `view`'s
+/// effective roster chain (accepting both currently effective devices and devices
+/// from an earlier effective epoch prior to recovery, while rejecting unmatured
+/// pending devices and unauthenticated keys).
+pub(crate) fn check_archived_leaf(
+    view: &mut RosterView,
+    account: AccountId,
+    id: DeviceId,
+    key: &[u8],
+    now: TimeSample,
+) -> Result<(), CoreError> {
+    check_ed25519_key(key)?;
+    let current = view.effective(now);
+    if current.account != account {
+        return Err(AdmissionDenied(UnknownAccount));
+    }
+    if view.history().any(|signed| listed(&signed.roster, id, key)) {
+        return Ok(());
+    }
+    if view
+        .pending()
+        .is_some_and(|(s, _)| listed(&s.roster, id, key))
+    {
+        return Err(AdmissionDenied(PendingDevice));
+    }
+    Err(AdmissionDenied(KeyNotInRoster))
 }
 
 pub(crate) fn check_add(

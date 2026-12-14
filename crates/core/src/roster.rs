@@ -167,16 +167,15 @@ impl DeviceRoster {
             return Err(CoreError::Codec);
         }
         for d in &self.devices {
-            if d.signature_key.len() != 32
-                || !ids.insert(d.device)
-                || !keys.insert(&d.signature_key)
-            {
+            crate::account::check_ed25519_key(&d.signature_key)?;
+            if !ids.insert(d.device) || !keys.insert(&d.signature_key) {
                 return Err(CoreError::Codec);
             }
         }
         let (mut users, mut tenants) = (0usize, 0usize);
         for r in &self.recovery_signers {
-            if r.threshold != 1 || r.signature_key.len() != 32 || !keys.insert(&r.signature_key) {
+            crate::account::check_ed25519_key(&r.signature_key)?;
+            if r.threshold != 1 || !keys.insert(&r.signature_key) {
                 return Err(CoreError::Codec);
             }
             match r.kind {
@@ -650,6 +649,10 @@ impl RosterView {
 
     pub(crate) fn tip(&self) -> &SignedRoster {
         &self.current
+    }
+
+    pub(crate) fn previous(&self) -> Option<&SignedRoster> {
+        self.history.last()
     }
 
     fn observe_devices(&mut self, start: Observation) {

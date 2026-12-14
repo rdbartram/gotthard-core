@@ -107,6 +107,8 @@ impl RecoveryCode {
         crypto: &impl OpenMlsCrypto,
     ) -> Result<SignatureKeyPair, CoreError> {
         crate::limits::wire(expected_public.len())?;
+        crate::account::check_ed25519_key(expected_public)
+            .map_err(|_| CoreError::RecoveryKeyMismatch)?;
         let sig = crypto
             .sign(
                 SignatureScheme::ED25519,

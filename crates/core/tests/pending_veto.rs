@@ -131,11 +131,20 @@ fn concurrent_recovery_denies_converge() {
         .unwrap();
     let raw_seal = server.get_blob(&recovery_seal_blob_key(account)).unwrap();
     let seal: RecoverySeal = gotthard_core::decode_exact(&raw_seal).unwrap();
-    let (_, acct_gi) = open_recovery_seal(&code, &seal, account, p_new.crypto()).unwrap();
+    let (h_acct, acct_gi) = open_recovery_seal(&code, &seal, account, p_new.crypto()).unwrap();
     assert_eq!(
-        complete_recovery(&p_new, &new_device, &mut rec_view, &[], &acct_gi, after)
-            .err()
-            .unwrap(),
+        complete_recovery(
+            &p_new,
+            &new_device,
+            &mut rec_view,
+            &[],
+            &acct_gi,
+            h_acct.space,
+            h_acct.epoch,
+            after
+        )
+        .err()
+        .unwrap(),
         CoreError::RecoveryCancelled
     );
 

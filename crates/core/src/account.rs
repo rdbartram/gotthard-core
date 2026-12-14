@@ -85,6 +85,54 @@ fn encode(value: &impl tls_codec::Serialize) -> Result<Vec<u8>, CoreError> {
 // RUSTSEC-2026-0331: ML-KEM-768 plus X25519. OpenMLS exposes a leaf's
 // encryption key as an opaque TLS vector, without a public byte accessor.
 pub(crate) const HYBRID_LEN: usize = 1184 + 32;
+
+// All 8 canonical Ed25519 torsion points (orders 1, 2, 4, 8) share these five
+// little-endian y-coordinates (with the top sign bit cleared). Rejecting them
+// together with non-canonical y >= p (= 2^255 - 19) excludes every small-order
+// Ed25519 public-key encoding without adding a curve crate dependency.
+const SMALL_ORDER_ED25519_Y: [[u8; 32]; 5] = [
+    // y = 0: order-4 points (+/- sqrt(-1), 0)
+    [0x00; 32],
+    // y = 1: identity (0, 1) and its non-canonical sign=1 encoding
+    [
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ],
+    // y = p - 1: order-2 point (0, -1) and its non-canonical sign=1 encoding
+    [
+        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+    // y = y1: order-8 points (+/- x1, y1)
+    [
+        0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67,
+        0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac,
+        0x03, 0x7a,
+    ],
+    // y = p - y1: order-8 points (+/- x1, -y1)
+    [
+        0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98,
+        0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53,
+        0xfc, 0x05,
+    ],
+];
+
+/// Reject malformed, non-canonical (`y >= 2^255 - 19`), and small-order Ed25519
+/// signature public keys.
+pub(crate) fn check_ed25519_key(key: &[u8]) -> Result<(), CoreError> {
+    let bytes: &[u8; 32] = key.try_into().map_err(|_| CoreError::Codec)?;
+    let mut y = *bytes;
+    y[31] &= 0x7f;
+    // Non-canonical y >= p = 2^255 - 19 ([0xed, 0xff, ..., 0xff, 0x7f]).
+    let non_canonical = y[31] == 0x7f && y[1..31].iter().all(|&b| b == 0xff) && y[0] >= 0xed;
+    if non_canonical || SMALL_ORDER_ED25519_Y.contains(&y) {
+        return Err(CoreError::Codec);
+    }
+    Ok(())
+}
+
 pub(crate) fn check_leaf(leaf: &LeafNode) -> Result<(), CoreError> {
     let encoded = encode(leaf.encryption_key())?;
     let mut rest = encoded.as_slice();
@@ -92,7 +140,7 @@ pub(crate) fn check_leaf(leaf: &LeafNode) -> Result<(), CoreError> {
     if !rest.is_empty() || key.len() != HYBRID_LEN {
         return Err(CoreError::Codec);
     }
-    Ok(())
+    check_ed25519_key(leaf.signature_key().as_slice())
 }
 
 pub(crate) fn check_package(kp: &KeyPackage) -> Result<(), CoreError> {
@@ -132,6 +180,7 @@ pub(crate) fn check_members(
         if member.encryption_key.len() != HYBRID_LEN {
             return Err(CoreError::Codec);
         }
+        check_ed25519_key(&member.signature_key)?;
         let id = entry_for(&member.credential, &member.signature_key, roster)?;
         if !seen.insert(id) {
             return Err(deny(AdmissionReason::IncompleteDeviceSet));
@@ -855,20 +904,33 @@ impl Account {
             effective,
         )?;
 
-        let staged = crate::wire::stage_welcome(p, welcome, crate::MAX_DEVICES_PER_ACCOUNT)?;
-        let id =
-            SpaceId::from_group_id(staged.group_context().group_id()).map_err(|_| mismatch())?;
-        if id.0 != binding.group_id {
-            return Err(mismatch());
-        }
-        check_members(staged.members(), effective)?;
-        if !staged
-            .members()
-            .any(|m| m.index == staged.own_leaf_index() && m.signature_key == device.public_key())
-        {
-            return Err(CoreError::NotInRoster);
-        }
-        let group = staged.into_group(p).map_err(mls)?;
+        let (staged, kp_guard) =
+            crate::wire::stage_welcome(p, welcome, crate::MAX_DEVICES_PER_ACCOUNT)?;
+        let result = (|| {
+            let id = SpaceId::from_group_id(staged.group_context().group_id())
+                .map_err(|_| mismatch())?;
+            if id.0 != binding.group_id {
+                return Err(mismatch());
+            }
+            check_members(staged.members(), effective)?;
+            if !staged.members().any(|m| {
+                m.index == staged.own_leaf_index() && m.signature_key == device.public_key()
+            }) {
+                return Err(CoreError::NotInRoster);
+            }
+            let group = staged.into_group(p).map_err(mls)?;
+            Ok((id, group))
+        })();
+        let (id, group) = match result {
+            Ok(ok) => {
+                kp_guard.consume();
+                ok
+            }
+            Err(err) => {
+                kp_guard.restore()?;
+                return Err(err);
+            }
+        };
         let h = HistoryKey::current(&group, id, p.crypto())?;
         let mut history = HistoryChain::new();
         history.insert(h);
@@ -989,6 +1051,7 @@ impl Account {
             }
             _ => return Ok(Vec::new()),
         };
+        crate::wire::check_staged_commit_tree(&commit, &self.group, p.crypto())?;
         let mut event = check_commit(&self.group, &commit, roster, &member)?;
         let next_key = if commit.self_removed() {
             None

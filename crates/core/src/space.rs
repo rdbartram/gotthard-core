@@ -5,7 +5,8 @@ use crate::{
     events::{NoopSink, SecurityEvent, SecurityEventSink},
     history::{wrap, HistoryChain, HistoryKey, WrappedHistoryKey},
     policy::{
-        admit, check_add, check_cover, check_member, listed, MembershipBudget, RosterDirectory,
+        admit, check_add, check_archived_leaf, check_cover, check_group_info_signer, check_member,
+        listed, MembershipBudget, RosterDirectory,
     },
     roster::RosterView,
     AccountId,
@@ -382,7 +383,9 @@ impl Space {
     /// Rejoin a space by MLS external commit from an archived `GroupInfo` (spec/02).
     ///
     /// Requires `device` to be in `dir`'s effective roster for `device.account` at `now`,
-    /// and `device.account` to already have a leaf in the archived group's ratchet tree.
+    /// `device.account` to already have a leaf in the archived group's ratchet tree,
+    /// and the `GroupInfo` signer leaf to be in the current effective roster
+    /// (non-signer leaves are authenticated against the trusted roster history).
     pub fn rejoin_external(
         p: &impl OpenMlsProvider,
         device: &Device,
@@ -390,11 +393,62 @@ impl Space {
         dir: &mut dyn RosterDirectory,
         now: TimeSample,
     ) -> Result<(Space, Vec<u8>), CoreError> {
+        Self::rejoin_external_inner(p, device, group_info, None, dir, now)
+    }
+
+    /// Rejoin a space by MLS external commit during post-recovery restore (spec/02).
+    ///
+    /// Binds the `GroupInfo`'s `(group_id, epoch)` to `(expected_space, expected_epoch)`
+    /// from the opened archive entry. Identical to [`Self::rejoin_external`], except when
+    /// `device.account`'s current effective roster was installed by
+    /// [`crate::roster::SignerKind::Recovery`], the `GroupInfo` signer leaf may also match
+    /// that account's immediate predecessor roster (`version - 1`). Once any subsequent
+    /// roster update is installed, or for devices removed earlier than `version - 1`, the
+    /// signer must be in the current effective roster.
+    pub fn rejoin_external_for_recovery(
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        group_info: &[u8],
+        expected_space: SpaceId,
+        expected_epoch: u64,
+        dir: &mut dyn RosterDirectory,
+        now: TimeSample,
+    ) -> Result<(Space, Vec<u8>), CoreError> {
+        Self::rejoin_external_inner(
+            p,
+            device,
+            group_info,
+            Some((expected_space, expected_epoch)),
+            dir,
+            now,
+        )
+    }
+
+    fn rejoin_external_inner(
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        group_info: &[u8],
+        expected: Option<(SpaceId, u64)>,
+        dir: &mut dyn RosterDirectory,
+        now: TimeSample,
+    ) -> Result<(Space, Vec<u8>), CoreError> {
+        let recovery = expected.is_some();
         let gi = crate::wire::decode_group_info(group_info, crate::MAX_GROUP_LEAVES)?;
         let id = SpaceId::from_group_id(gi.group_id())?;
         let rule = SpaceRule::read(gi.group_context().extensions())?;
 
         let denied = AdmissionDenied(ExternalJoinNotAllowed);
+        if let Some((expected_space, expected_epoch)) = expected {
+            if id != expected_space || gi.epoch().as_u64() != expected_epoch {
+                return Err(denied);
+            }
+        }
+        if MlsGroup::load(p.storage(), gi.group_id())
+            .map_err(mls)?
+            .is_some()
+        {
+            return Err(denied);
+        }
         let view = dir.view(&device.account).ok_or_else(|| denied.clone())?;
         let effective = view.effective(now);
         if effective.account != device.account || !listed(effective, device.id, device.public_key())
@@ -402,18 +456,45 @@ impl Space {
             return Err(denied);
         }
 
+        let signer_idx = crate::wire::group_info_signer(&gi)?;
         let tree = gi
             .extensions()
             .ratchet_tree()
             .ok_or(CoreError::Codec)?
             .ratchet_tree();
+        // Authenticate the GroupInfo signer leaf against the current effective
+        // roster (or, on the recovery path only when the current roster was
+        // installed by Recovery, its immediate predecessor), and non-signer
+        // leaves against the trusted roster history.
+        let mut seen = BTreeSet::<(AccountId, DeviceId)>::new();
         let mut account_present = false;
-        for leaf in tree.leaves() {
-            let (owner, _) = identity_of(leaf.credential())?;
+        let mut saw_signer = false;
+        for leaf in crate::wire::ratchet_tree_leaves(tree)? {
+            let (owner, device_id) = identity_of(leaf.credential)?;
+            if !seen.insert((owner, device_id)) {
+                return Err(AdmissionDenied(IncompleteDeviceSet));
+            }
+            let view = dir.view(&owner).ok_or(AdmissionDenied(UnknownAccount))?;
+            if leaf.index == signer_idx {
+                let allow_prev = recovery && owner == device.account;
+                check_group_info_signer(
+                    view,
+                    owner,
+                    device_id,
+                    leaf.signature_key,
+                    now,
+                    allow_prev,
+                )?;
+                saw_signer = true;
+            } else {
+                check_archived_leaf(view, owner, device_id, leaf.signature_key, now)?;
+            }
             if owner == device.account {
                 account_present = true;
-                break;
             }
+        }
+        if !saw_signer {
+            return Err(CoreError::Codec);
         }
         if !account_present {
             return Err(denied);
@@ -465,28 +546,41 @@ impl Space {
         dir: &mut dyn RosterDirectory,
         now: TimeSample,
     ) -> Result<Self, CoreError> {
-        let staged = crate::wire::stage_welcome(p, welcome, crate::MAX_GROUP_LEAVES)?;
-        let id = SpaceId::from_group_id(staged.group_context().group_id())?;
-        let rule = SpaceRule::read(staged.group_context().extensions())?;
-        let mut devices = BTreeMap::<AccountId, BTreeSet<DeviceId>>::new();
-        let mut own = false;
-        for m in staged.members() {
-            let (account, id) = check_member(&m, dir, now)?;
-            if !devices.entry(account).or_default().insert(id) {
-                return Err(AdmissionDenied(IncompleteDeviceSet));
+        let (staged, kp_guard) = crate::wire::stage_welcome(p, welcome, crate::MAX_GROUP_LEAVES)?;
+        let result = (|| {
+            let id = SpaceId::from_group_id(staged.group_context().group_id())?;
+            let rule = SpaceRule::read(staged.group_context().extensions())?;
+            let mut devices = BTreeMap::<AccountId, BTreeSet<DeviceId>>::new();
+            let mut own = false;
+            for m in staged.members() {
+                let (account, id) = check_member(&m, dir, now)?;
+                if !devices.entry(account).or_default().insert(id) {
+                    return Err(AdmissionDenied(IncompleteDeviceSet));
+                }
+                if m.index == staged.own_leaf_index() {
+                    own = m.signature_key == device.public_key()
+                        && (account, id) == (device.account, device.id);
+                }
             }
-            if m.index == staged.own_leaf_index() {
-                own = m.signature_key == device.public_key()
-                    && (account, id) == (device.account, device.id);
+            if !own {
+                return Err(AdmissionDenied(KeyNotInRoster));
             }
-        }
-        if !own {
-            return Err(AdmissionDenied(KeyNotInRoster));
-        }
-        for (account, ids) in devices {
-            check_cover(account, &ids, dir, now)?;
-        }
-        let group = staged.into_group(p).map_err(mls)?;
+            for (account, ids) in devices {
+                check_cover(account, &ids, dir, now)?;
+            }
+            let group = staged.into_group(p).map_err(mls)?;
+            Ok((id, rule, group))
+        })();
+        let (id, rule, group) = match result {
+            Ok(ok) => {
+                kp_guard.consume();
+                ok
+            }
+            Err(err) => {
+                kp_guard.restore()?;
+                return Err(err);
+            }
+        };
         let h = HistoryKey::current(&group, id, p.crypto())?;
         let mut history = HistoryChain::new();
         history.insert(h);
@@ -866,6 +960,7 @@ impl Space {
                         return Err(AdmissionDenied(KeyNotInRoster));
                     }
                 }
+                crate::wire::check_staged_commit_tree(&commit, &trial, p.crypto())?;
                 admit(&commit, &self.group, dir, now)?;
                 let rule = SpaceRule::read(commit.group_context().extensions())?;
                 let mut events = self.events(&commit, rule)?;

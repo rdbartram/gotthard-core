@@ -2,6 +2,7 @@
 
 use crate::{check_suite, limits, CoreError};
 use openmls::prelude::*;
+use openmls_traits::storage::StorageProvider;
 use tls_codec::{Deserialize, Error as TlsError, Size, TlsVarInt};
 
 // InvalidVectorLength also represents non-minimal varints in tls_codec.
@@ -102,14 +103,60 @@ pub(crate) fn protocol(bytes: &[u8]) -> Result<MlsMessageIn, CoreError> {
     decode_exact(bytes)
 }
 
+/// Restores a non-last-resort [`KeyPackageBundle`] if Welcome processing or
+/// admission fails after OpenMLS eagerly deleted it during `new_from_welcome`.
+pub(crate) struct KeyPackageGuard<'a, P: OpenMlsProvider> {
+    provider: &'a P,
+    saved: Option<(KeyPackageRef, KeyPackageBundle)>,
+}
+
+impl<P: OpenMlsProvider> KeyPackageGuard<'_, P> {
+    /// Mark the key package permanently consumed after the group is committed.
+    pub(crate) fn consume(mut self) {
+        self.saved = None;
+    }
+
+    /// Explicitly restore the snapshotted key package and propagate any storage failure.
+    pub(crate) fn restore(mut self) -> Result<(), CoreError> {
+        if let Some((hash_ref, bundle)) = self.saved.take() {
+            self.provider
+                .storage()
+                .write_key_package(&hash_ref, &bundle)
+                .map_err(|_| CoreError::Mls("key package restore failed"))?;
+        }
+        Ok(())
+    }
+}
+
+impl<P: OpenMlsProvider> Drop for KeyPackageGuard<'_, P> {
+    fn drop(&mut self) {
+        if let Some((hash_ref, bundle)) = self.saved.take() {
+            if self
+                .provider
+                .storage()
+                .write_key_package(&hash_ref, &bundle)
+                .is_err()
+            {
+                // Explicit error paths call `restore()?`; this fallback only runs
+                // on unwind. Keep provider details out of stderr.
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "welcome processing: key package restore failed"
+                );
+            }
+        }
+    }
+}
+
 // RFC 9420 Welcome: version, format, suite, then a vector of triples
 // (KeyPackageRef, KEM output, ciphertext). Walk borrowed slices so the TLS
 // decoder never constructs a recipient list beyond the admission budget.
-pub(crate) fn stage_welcome(
-    p: &impl OpenMlsProvider,
+pub(crate) fn stage_welcome<'a, P: OpenMlsProvider>(
+    p: &'a P,
     bytes: &[u8],
     max: usize,
-) -> Result<StagedWelcome, CoreError> {
+) -> Result<(StagedWelcome, KeyPackageGuard<'a, P>), CoreError> {
     limits::wire(bytes.len())?;
     let [0, 1, 0, 3, _, _, body @ ..] = bytes else {
         return Err(CoreError::Codec);
@@ -132,21 +179,87 @@ pub(crate) fn stage_welcome(
         return Err(CoreError::Codec);
     };
     check_suite(w.ciphersuite())?;
+    fn failed<E>(_: E) -> CoreError {
+        CoreError::Mls("Welcome processing failed")
+    }
+    // OpenMLS deletes a matching non-last-resort KeyPackageBundle inside
+    // `ProcessedWelcome::new_from_welcome` before decryption or admission.
+    // Snapshot the same first matching bundle so any failure restores it.
+    let mut saved = None;
+    for egs in w.secrets() {
+        let hash_ref = egs.new_member();
+        if let Some(bundle) = p
+            .storage()
+            .key_package::<KeyPackageRef, KeyPackageBundle>(&hash_ref)
+            .map_err(failed)?
+        {
+            if !bundle.key_package().last_resort() {
+                let stored_ref = bundle.key_package().hash_ref(p.crypto()).map_err(failed)?;
+                saved = Some((stored_ref, bundle));
+            }
+            break;
+        }
+    }
+    let guard = KeyPackageGuard { provider: p, saved };
     let config = MlsGroupJoinConfig::builder()
         .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
         .use_ratchet_tree_extension(true)
         .build();
-    let failed = |_| CoreError::Mls("Welcome processing failed");
-    let processed = ProcessedWelcome::new_from_welcome(p, &config, w).map_err(failed)?;
-    // This tree was encrypted. Check it before tree verification and group construction.
-    let tree = processed
-        .unverified_group_info()
-        .extensions()
-        .ratchet_tree()
-        .ok_or(CoreError::Codec)?
-        .ratchet_tree();
-    check_ratchet_tree(tree, max, "Welcome leaves")?;
-    processed.into_staged_welcome(p, None).map_err(failed)
+    let result = (|| {
+        let processed = ProcessedWelcome::new_from_welcome(p, &config, w).map_err(failed)?;
+        // This tree was encrypted. Check it before tree verification and group construction.
+        let tree = processed
+            .unverified_group_info()
+            .extensions()
+            .ratchet_tree()
+            .ok_or(CoreError::Codec)?
+            .ratchet_tree();
+        check_ratchet_tree(tree, max, "Welcome leaves")?;
+        processed.into_staged_welcome(p, None).map_err(failed)
+    })();
+    match result {
+        Ok(staged) => Ok((staged, guard)),
+        Err(err) => {
+            guard.restore()?;
+            Err(err)
+        }
+    }
+}
+
+/// RUSTSEC-2026-0331: verify a ratchet-tree parent node's hybrid encryption key
+/// length before OpenMLS can ever pass it to libcrux HPKE.
+pub(crate) fn check_parent_node(parent: &ParentNode) -> Result<(), CoreError> {
+    let encoded =
+        tls_codec::Serialize::tls_serialize_detached(parent).map_err(|_| CoreError::Codec)?;
+    let mut rest = encoded.as_slice();
+    let key = vector(&mut rest)?;
+    if key.len() != crate::account::HYBRID_LEN {
+        return Err(CoreError::Codec);
+    }
+    Ok(())
+}
+
+/// RUSTSEC-2026-0331: verify every parent and leaf encryption key (and leaf
+/// Ed25519 key) in the post-commit ratchet tree before merging a staged commit.
+pub(crate) fn check_staged_commit_tree(
+    commit: &StagedCommit,
+    group: &MlsGroup,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<(), CoreError> {
+    if commit.update_path_leaf_node().is_none() || commit.self_removed() {
+        return Ok(());
+    }
+    let tree = commit
+        .export_ratchet_tree(crypto, group.export_ratchet_tree())
+        .map_err(|_| CoreError::Codec)?
+        .ok_or(CoreError::Codec)?;
+    for parent in tree.parents() {
+        check_parent_node(parent)?;
+    }
+    for leaf in tree.leaves() {
+        crate::account::check_leaf(leaf)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn check_ratchet_tree(
@@ -168,6 +281,9 @@ pub(crate) fn check_ratchet_tree(
         max_body + prefix,
         "ratchet tree slots",
     )?;
+    for parent in tree.parents() {
+        check_parent_node(parent)?;
+    }
     let mut budget = crate::policy::MembershipBudget::default();
     for leaf in tree.leaves() {
         // RUSTSEC-2026-0331: check hybrid encryption key length before OpenMLS touches the tree.
@@ -177,7 +293,113 @@ pub(crate) fn check_ratchet_tree(
         if key.as_slice().len() != crate::account::HYBRID_LEN {
             return Err(CoreError::Codec);
         }
+        crate::account::check_ed25519_key(leaf.signature_key().as_slice())?;
         budget.include(leaf.credential())?;
+    }
+    Ok(())
+}
+
+/// Non-blank leaf extracted from a [`RatchetTreeIn`] with its true MLS [`LeafNodeIndex`].
+pub(crate) struct TreeLeaf<'a> {
+    pub(crate) index: LeafNodeIndex,
+    pub(crate) credential: &'a Credential,
+    pub(crate) signature_key: &'a [u8],
+}
+
+/// Return every non-blank leaf in `tree` paired with its true MLS [`LeafNodeIndex`],
+/// preserving indices across blank slots.
+pub(crate) fn ratchet_tree_leaves(tree: &RatchetTreeIn) -> Result<Vec<TreeLeaf<'_>>, CoreError> {
+    let encoded =
+        tls_codec::Serialize::tls_serialize_detached(tree).map_err(|_| CoreError::Codec)?;
+    let mut rest = encoded.as_slice();
+    let mut body = vector(&mut rest)?;
+    if !rest.is_empty() {
+        return Err(CoreError::Codec);
+    }
+    let mut nodes = tree.nodes();
+    let mut leaves = tree.leaves();
+    let mut slot: usize = 0;
+    let mut out = Vec::new();
+    while !body.is_empty() {
+        let (&present, tail) = body.split_first().ok_or(CoreError::Codec)?;
+        body = tail;
+        match present {
+            0 => {}
+            1 => {
+                let node = nodes.next().ok_or(CoreError::Codec)?;
+                let len = node.tls_serialized_len();
+                let (node_bytes, tail) = body.split_at_checked(len).ok_or(CoreError::Codec)?;
+                body = tail;
+                if slot.is_multiple_of(2) {
+                    // RFC 9420 §7.1: even slots hold leaf nodes (NodeType::LeafNode = 1).
+                    if node_bytes.first() != Some(&1) {
+                        return Err(CoreError::Codec);
+                    }
+                    let leaf = leaves.next().ok_or(CoreError::Codec)?;
+                    let idx = u32::try_from(slot / 2).map_err(|_| CoreError::Codec)?;
+                    out.push(TreeLeaf {
+                        index: LeafNodeIndex::new(idx),
+                        credential: leaf.credential(),
+                        signature_key: leaf.signature_key().as_slice(),
+                    });
+                } else {
+                    // Odd slots hold parent nodes (NodeType::ParentNode = 2).
+                    if node_bytes.first() != Some(&2) {
+                        return Err(CoreError::Codec);
+                    }
+                }
+            }
+            _ => return Err(CoreError::Codec),
+        }
+        slot = slot.checked_add(1).ok_or(CoreError::Codec)?;
+    }
+    if nodes.next().is_some() || leaves.next().is_some() {
+        return Err(CoreError::Codec);
+    }
+    Ok(out)
+}
+
+/// Extract the `signer` leaf index from `gi`'s RFC 9420 `GroupInfo` encoding.
+pub(crate) fn group_info_signer(
+    gi: &openmls::messages::group_info::VerifiableGroupInfo,
+) -> Result<LeafNodeIndex, CoreError> {
+    let encoded = tls_codec::Serialize::tls_serialize_detached(gi).map_err(|_| CoreError::Codec)?;
+    let prefix = gi
+        .group_context()
+        .tls_serialized_len()
+        .checked_add(gi.extensions().tls_serialized_len())
+        .ok_or(CoreError::Codec)?;
+    let mut rest = encoded.get(prefix..).ok_or(CoreError::Codec)?;
+    vector(&mut rest)?; // confirmation_tag
+    let (signer_bytes, tail) = rest.split_at_checked(4).ok_or(CoreError::Codec)?;
+    rest = tail;
+    vector(&mut rest)?; // signature
+    if !rest.is_empty() {
+        return Err(CoreError::Codec);
+    }
+    let idx = u32::from_be_bytes(signer_bytes.try_into().map_err(|_| CoreError::Codec)?);
+    Ok(LeafNodeIndex::new(idx))
+}
+
+/// If `bytes` decodes as an MLS `GroupInfo` message, verify its `group_id` and
+/// `epoch` match `(expected_group, expected_epoch)`. Non-`GroupInfo` payloads
+/// return `Ok(())` so frozen opaque KAT fixtures continue to open, while actual
+/// rejoin paths decode with [`decode_group_info`] and check `(group_id, epoch)`
+/// unconditionally.
+pub(crate) fn check_optional_group_info_binding(
+    bytes: &[u8],
+    expected_group: crate::SpaceId,
+    expected_epoch: u64,
+) -> Result<(), CoreError> {
+    let Ok(msg) = decode_exact::<MlsMessageIn>(bytes) else {
+        return Ok(());
+    };
+    let MlsMessageBodyIn::GroupInfo(gi) = msg.extract() else {
+        return Ok(());
+    };
+    let id = crate::SpaceId::from_group_id(gi.group_id())?;
+    if id != expected_group || gi.epoch().as_u64() != expected_epoch {
+        return Err(CoreError::Codec);
     }
     Ok(())
 }
@@ -193,6 +415,11 @@ pub(crate) fn decode_group_info(
     };
     check_suite(gi.ciphersuite())?;
     crate::SpaceId::from_group_id(gi.group_id())?;
+    // RUSTSEC-2026-0331: external_pub is passed directly to HPKE during external commit.
+    let external_pub = gi.extensions().external_pub().ok_or(CoreError::Codec)?;
+    if external_pub.external_pub().as_slice().len() != crate::account::HYBRID_LEN {
+        return Err(CoreError::Codec);
+    }
     let tree = gi
         .extensions()
         .ratchet_tree()
