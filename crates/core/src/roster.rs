@@ -198,9 +198,18 @@ impl DeviceRoster {
         self.devices.iter().any(|d| d.signature_key == key)
     }
 
+    // Shape validation permits one signer per role and rejects duplicate keys.
+    fn same_recovery_signers(&self, other: &Self) -> bool {
+        self.recovery_signers.len() == other.recovery_signers.len()
+            && self
+                .recovery_signers
+                .iter()
+                .all(|signer| other.recovery_signers.contains(signer))
+    }
+
     fn same_content(&self, other: &Self) -> bool {
         if self.devices.len() != other.devices.len()
-            || self.recovery_signers.len() != other.recovery_signers.len()
+            || !self.same_recovery_signers(other)
             || self.recovery_seal_key != other.recovery_seal_key
             || self.tenant_seal_key != other.tenant_seal_key
         {
@@ -216,20 +225,7 @@ impl DeviceRoster {
             .iter()
             .map(|d| (d.device, d.signature_key.as_slice()))
             .collect();
-        if lhs_devices != rhs_devices {
-            return false;
-        }
-        let lhs_recovery: BTreeSet<(u8, &[u8], u8)> = self
-            .recovery_signers
-            .iter()
-            .map(|r| (r.kind as u8, r.signature_key.as_slice(), r.threshold))
-            .collect();
-        let rhs_recovery: BTreeSet<(u8, &[u8], u8)> = other
-            .recovery_signers
-            .iter()
-            .map(|r| (r.kind as u8, r.signature_key.as_slice(), r.threshold))
-            .collect();
-        lhs_recovery == rhs_recovery
+        lhs_devices == rhs_devices
     }
 }
 
@@ -372,7 +368,7 @@ pub enum RosterChange {
     /// caller MUST surface the conflict to the user to investigate (and
     /// [`RosterView::apply_with_events`] emits [`SecurityEvent::ForkDetected`], while
     /// [`crate::account::Account::process`] surfaces [`crate::account::AccountEvent::AppliedDespiteVeto`]
-    /// when merging the matching MLS commit).
+    /// on the next commit merged while this version remains current).
     ///
     /// Note: if a delayed proposal was pending before this call, installing this ordinary
     /// successor also superseded that pending proposal (without returning
@@ -407,7 +403,7 @@ struct PendingVetoState {
     denied: BTreeMap<[u8; 32], PendingVetoMessage>,
     /// In-memory latch recording a current effective version installed via `AppliedDespiteVeto`
     /// so `Account::process` surfaces `AccountEvent::AppliedDespiteVeto(version)` when merging
-    /// the matching MLS commit. Never persisted in section 5.
+    /// the next MLS commit while that version is current. Never persisted in section 5.
     applied_despite_veto_version: Option<u64>,
     local: Option<(DeviceId, std::sync::Weak<SignatureKeyPair>)>,
     seen: BTreeMap<DeviceId, (crate::SpaceId, Observation)>,
@@ -764,7 +760,7 @@ impl RosterView {
     fn sensitive(&self, next: &SignedRoster, now: Observation) -> bool {
         let old = &self.current.roster;
         let new = &next.roster;
-        if new.recovery_signers != old.recovery_signers
+        if !new.same_recovery_signers(old)
             || new.recovery_seal_key != old.recovery_seal_key
             || new.tenant_seal_key != old.tenant_seal_key
         {

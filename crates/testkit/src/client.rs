@@ -37,6 +37,8 @@ pub struct TestClient {
     sync_reports: SyncReports,
     /// Completed work from the most recent sync that returned an error. Cleared on success.
     pub last_sync_error_events: Vec<String>,
+    /// Work error displaced by an owed report in the latest sync or veto-only sync.
+    pub last_displaced_sync_error: Option<CoreError>,
     pub last_security_events: Vec<gotthard_core::SecurityEvent>,
     now: TimeSample,
     pub p: Provider,
@@ -271,6 +273,7 @@ impl TestClient {
             archived_space_keys: BTreeMap::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),
+            last_displaced_sync_error: None,
             last_security_events: Vec::new(),
             now,
         };
@@ -367,6 +370,7 @@ impl TestClient {
             archived_space_keys: BTreeMap::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),
+            last_displaced_sync_error: None,
             last_security_events: Vec::new(),
             now,
             account,
@@ -453,11 +457,26 @@ impl TestClient {
         self.finish_sync(work.and_then(|()| deferred.map_or(Ok(()), Err)), retry)
     }
 
+    fn broadcast_batch_veto(
+        &mut self,
+        server: &mut dyn DeliveryServer,
+        message: &PendingVetoMessage,
+        batch: &mut SyncEvents,
+    ) -> Result<(), CoreError> {
+        broadcast_veto(server, message)?;
+        self.sync_reports
+            .remember(message.veto.proposal_hash, Report::Vetoed);
+        batch.record_veto();
+        Ok(())
+    }
+
     fn finish_sync(&mut self, work: Result<(), CoreError>, retry: bool) -> Result<(), CoreError> {
         // Preserve a queue failure on first encounter. On retry, attempt work again but give
         // an outstanding report its return slot even if the queue still fails.
+        self.last_displaced_sync_error = None;
         if retry || work.is_ok() {
             if let Some(err) = self.sync_reports.deliver() {
+                self.last_displaced_sync_error = work.err();
                 return Err(err);
             }
         }
@@ -527,6 +546,10 @@ impl TestClient {
     /// Like [`Self::sync`], forwarding security events to `sink`. When several reports
     /// coincide, successive calls deliver them one at a time while continuing queued work.
     /// On error, [`Self::last_sync_error_events`] contains the completed work from this call.
+    /// An owed report can take the return slot on retry. [`Self::last_displaced_sync_error`]
+    /// then holds any work error from the same call, including a one-off failure.
+    /// Reordering more than 64 distinct authenticated conflicts can repeat previously
+    /// delivered `RosterFork` reports after eviction from the replay cache.
     pub fn sync_with_events(
         &mut self,
         s: &mut dyn DeliveryServer,
@@ -643,11 +666,8 @@ impl TestClient {
                         }
                     }
                     Ok(RosterChange::BroadcastPendingVeto(message)) => {
-                        broadcast_veto(s, &message)?;
-                        self.sync_reports
-                            .remember(message.veto.proposal_hash, Report::Vetoed);
+                        self.broadcast_batch_veto(s, &message, batch)?;
                         forward_events(cand_sink.0, sink);
-                        batch.record_veto();
                         auto_veto = Some(view);
                     }
                     Ok(RosterChange::PendingRecovery { effective_at }) => {
@@ -747,11 +767,8 @@ impl TestClient {
                 match view.apply_with_events(next.clone(), now, self.p.crypto(), &mut step_sink) {
                     Ok(RosterChange::BroadcastPendingVeto(message)) => {
                         *self.account.roster() = view;
-                        broadcast_veto(s, &message)?;
-                        self.sync_reports
-                            .remember(message.veto.proposal_hash, Report::Vetoed);
+                        self.broadcast_batch_veto(s, &message, batch)?;
                         forward_events(step_sink.0, sink);
-                        batch.record_veto();
                     }
                     Ok(RosterChange::PendingRecovery { .. }) => {
                         if !had_pending {
@@ -838,20 +855,18 @@ impl TestClient {
                     self.write_archive(s, space)?;
                 }
                 for event in changes {
-                    batch.events.push(
-                        match event {
-                            SpaceEvent::PersonAdded(_) => "PersonAdded",
-                            SpaceEvent::PersonRemoved(_) => "PersonRemoved",
-                            SpaceEvent::Application(_) => "Application",
-                            SpaceEvent::RuleChanged => "RuleChanged",
-                            SpaceEvent::BroadcastPendingVeto(message) => {
-                                broadcast_veto(s, &message)?;
-                                "PendingVeto"
-                            }
-                            SpaceEvent::Other => "Other",
+                    let name = match event {
+                        SpaceEvent::PersonAdded(_) => "PersonAdded",
+                        SpaceEvent::PersonRemoved(_) => "PersonRemoved",
+                        SpaceEvent::Application(_) => "Application",
+                        SpaceEvent::RuleChanged => "RuleChanged",
+                        SpaceEvent::BroadcastPendingVeto(message) => {
+                            self.broadcast_batch_veto(s, &message, batch)?;
+                            continue;
                         }
-                        .into(),
-                    );
+                        SpaceEvent::Other => "Other",
+                    };
+                    batch.events.push(name.into());
                 }
             }
         }
@@ -1010,8 +1025,10 @@ impl TestClient {
         }
     }
 
-    /// Fetch `item/<space>/<item>`, unwrap earlier history keys if needed, and open the item
-    /// through [`open_item_with_ref`].
+    /// Unauthenticated-reference convenience path for fixtures. The caller supplies the space
+    /// and item IDs. The served object supplies the revision, epoch and content type.
+    /// Use [`Self::read_item_version`] to pin a revision or [`Self::read_item_with_ref`] to
+    /// validate a publisher-authenticated reference, including its format.
     pub fn read_item(
         &mut self,
         s: &mut dyn DeliveryServer,
@@ -1326,6 +1343,7 @@ impl TestClient {
             archived_space_keys: BTreeMap::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),
+            last_displaced_sync_error: None,
             last_security_events: Vec::new(),
             now: complete,
         };
@@ -1525,5 +1543,62 @@ impl RosterDirectory for Directory<'_> {
             slot.insert(load_roster(self.server, self.p, *id, self.recipient, self.now).ok()?);
         }
         self.views.get_mut(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{sample, HonestServer};
+
+    #[test]
+    fn retry_exposes_work_error_displaced_by_an_owed_report() {
+        let (mut client, _) = TestClient::first_device(&mut HonestServer::default(), sample(1000));
+        client.sync_reports.defer(Report::Fork, 1);
+        assert_eq!(
+            client.finish_sync(Err(CoreError::Codec), true),
+            Err(CoreError::RosterFork)
+        );
+        assert_eq!(client.last_displaced_sync_error, Some(CoreError::Codec));
+        assert_eq!(client.finish_sync(Ok(()), false), Ok(()));
+        assert_eq!(client.last_displaced_sync_error, None);
+    }
+
+    #[test]
+    fn space_veto_is_reported_when_an_older_report_uses_the_return_slot() {
+        let now = sample(1000);
+        let mut server = HonestServer::default();
+        let (mut a, _) = TestClient::first_device(&mut server, now);
+        let id = a.create_space(&mut server, SpaceRule::default());
+        let mut b = a.add_own_device(&mut server, now);
+        let account = a.device.account;
+        let mut view = a.account.roster().clone();
+        a.sync_person(&mut server, id, account, &mut view, now)
+            .unwrap();
+        b.sync(&mut server, now).unwrap();
+
+        let later = sample(1000 + gotthard_core::DEVICE_EXPIRY_SECS);
+        let space = &a.spaces[&id];
+        let stale = space.stale_devices(later);
+        assert_eq!(stale.len(), 1);
+        let proposal = space
+            .propose_expiry(
+                &a.p,
+                &a.device,
+                stale[0],
+                a.account.roster(),
+                later,
+                &mut VecSink::default(),
+            )
+            .unwrap();
+        let hash = proposal.hash(a.p.crypto()).unwrap();
+        b.update_space(&mut server, id).unwrap();
+
+        a.sync_reports.defer(Report::Fork, 1);
+        assert_eq!(a.sync(&mut server, later), Err(CoreError::RosterFork));
+        assert_eq!(a.last_sync_error_events, ["Other", "PendingVeto"]);
+        assert_eq!(a.sync(&mut server, later), Err(CoreError::PendingVetoed));
+        assert!(!a.sync_reports.remember(hash, Report::Vetoed));
+        assert!(a.sync(&mut server, later).unwrap().is_empty());
     }
 }

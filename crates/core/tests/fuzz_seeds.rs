@@ -5,11 +5,12 @@ use gotthard_core::{
     item::{seal_item, ContentType, SealedItem},
     roster::{RosterView, SignedRoster},
     space::{Space, SpaceRule},
-    store::{KeyStore, SealedState, StateStore},
+    store::{DeviceSnapshot, KeyStore, SealedState, StateStore},
     AccountId, CoreError, DeviceId, ItemId, RecoveryCode, SpaceId, TimeSample, VecSink,
     GOTTHARD_SUITE, PROTOCOL_VERSION,
 };
 use gotthard_testkit::{sample, HonestServer, InMemoryKeyStore, TestClient};
+use openmls::prelude::{MlsMessageBodyIn, MlsMessageIn};
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::{crypto::OpenMlsCrypto, random::OpenMlsRand, OpenMlsProvider};
 use std::path::PathBuf;
@@ -279,6 +280,8 @@ fn committed_fuzz_seeds_are_valid() {
 
     // welcome
     let welcome_wire = std::fs::read(base.join("welcome/valid_welcome.bin")).unwrap();
+    let welcome: MlsMessageIn = gotthard_core::decode_exact(&welcome_wire).unwrap();
+    assert!(matches!(welcome.extract(), MlsMessageBodyIn::Welcome(_)));
     let dev = Device::generate(&p, AccountId([0x33; 32])).unwrap();
     assert!(Space::join(
         &p,
@@ -301,5 +304,20 @@ fn committed_fuzz_seeds_are_valid() {
 
     // snapshot_sections
     let sections_wire = std::fs::read(base.join("snapshot_sections/valid_snapshot.bin")).unwrap();
-    assert!(!sections_wire.is_empty());
+    let snapshot = DeviceSnapshot {
+        sections: gotthard_core::decode_exact(&sections_wire).unwrap(),
+    };
+    let envelope = store.seal(None, &snapshot, &p).unwrap();
+    let restored = store
+        .open(&envelope, crypto, &mut VecSink::default())
+        .unwrap();
+    assert_eq!(restored.mls.as_slice(), &[0xDE, 0xAD, 0xBE, 0xEF]);
+    assert_eq!(
+        restored
+            .pending_requests()
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        [[0x11; 32], [0x22; 32]]
+    );
 }

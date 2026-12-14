@@ -72,7 +72,7 @@ struct {
 ```
 
 - `signature = Sign(signer, "gotthard/v1/roster" ‖ tbs ‖ reason ‖ signer_kind ‖ signer_key)`, using the overview's encoding of `‖`.
-- `RosterHash(n) = Hash("gotthard/v1/roster" ‖ SignedRoster(n))`, over the whole signed roster.
+- `RosterHash(n) = Hash("gotthard/v1/roster" ‖ SignedRoster(n))`, over the whole signed roster. Both the signature input and the chain hash use the length-prefixed roster label and protocol version from overview §5.
 - `recovery_signers` holds exactly one `user_recovery` signer (the printed recovery code). It may also hold one `tenant_recovery` signer ([03](03-admin-assisted-recovery.md)). The format is the same in both stubs; each threshold is 1 (Q2.9). The optional tenant key uses a one-byte presence flag (0 absent, 1 present) and is for business tenants only.
 - Device keys are the devices' MLS signature keys, so the roster and the MLS credentials name the same keys.
 
@@ -89,7 +89,7 @@ Check against the resulting effective version `n` in this order.
 3. For `n+1`, a different account or a previous hash other than `RosterHash(n)` gives `RosterFork`. Reject unsupported protocol versions with `UnsupportedVersion` and invalid roster shapes with `Codec`.
 4. A device signature requires a device key from version `n`. A recovery signature requires either listed recovery key from version `n`. A key outside its claimed role gives `RosterUnauthorisedSigner`. A failed signature check gives `RosterBadSignature`.
 
-A device update is **sensitive** if it changes recovery signers, changes either seal key, or removes a peer and leaves no established peer. A peer is a device of `n` other than the signer. Count a retained peer only if the same device ID and signature key remain and its local 86 400 second cool-off has ended by `now` under [Two clocks](#two-clocks). Adding a fresh key and immediately removing the last established peer therefore incurs the delay. Adding a device without removing a peer does not by itself incur a delay.
+A device update is **sensitive** if it changes recovery signers, changes either seal key, or removes a peer and leaves no established peer. Compare recovery signers as a set of (role, signature key, threshold) entries. Reordering that set alone leaves the sensitivity classification unchanged. A peer is a device of `n` other than the signer. Count a retained peer only if the same device ID and signature key remain and its local 86 400 second cool-off has ended by `now` under [Two clocks](#two-clocks). Adding a fresh key and immediately removing the last established peer therefore incurs the delay. Adding a device without removing a peer does not by itself incur a delay.
 
 | Pending before delivery | Valid signer and proposal for n+1 | Result |
 |---|---|---|
@@ -145,7 +145,7 @@ The signature input uses the overview's length-prefixed label and uint16 protoco
 
 Before maturity, retain one verified `PendingVetoMessage` per proposal hash under its effective parent. Drop only the matching pending proposal and emit the matching cancellation event (`ExpiryCancelled`, `RecoveryCancelled`, or `DeviceChangeCancelled`) only when that active pending proposal is actually dropped. A retained veto blocks only a proposal that this receiver itself classifies as delayed-pending when the proposal arrives:
 - When a proposal arrives and this receiver classifies it as delayed, return `PendingVetoed` without advancing the tip.
-- When a proposal arrives and this receiver classifies it as ordinary (for example, a peer removal after a retained peer's cool-off has ended), install the ordinary update so an ordinary revocation is never blocked, return `AppliedDespiteVeto` on every public apply path (and emit `ForkDetected` when an event sink is active). When the caller then merges the matching MLS account-group commit via `Account::process`, `Account::process` also returns `AccountEvent::AppliedDespiteVeto(version)` directly so the conflict is visible on the MLS processing boundary even with notifications disabled.
+- When a proposal arrives and this receiver classifies it as ordinary (for example, a peer removal after a retained peer's cool-off has ended), install the ordinary update so an ordinary revocation is never blocked, return `AppliedDespiteVeto` on every public apply path (and emit `ForkDetected` when an event sink is active). Surface the apply result immediately, including when it supersedes an earlier pending proposal. While this version remains current, the first MLS account-group commit merged by `Account::process` also returns `AccountEvent::AppliedDespiteVeto(version)`, even with notifications disabled. This in-memory notification identifies the roster version, can accompany an unrelated commit, and is lost across seal and restore.
 
 Simultaneous vetoes from multiple surviving devices form an idempotent set keyed by `proposal_hash` and leave the roster tip and future chain links identical, avoiding concurrent-Deny forks. Retain the message for retransmission across restart. Bound the set to the fail-closed resource bound `MAX_PENDING_VETOES` = 1,032 entries (not a protocol maximum), reserve a slot for any active pending proposal and reject excess entries with `LimitExceeded` without evicting a guard. When saturated, new delayed proposals fail closed with `LimitExceeded` until any current device installs an ordinary successor (or a pending proposal matures), installing version `n+1` and clearing the previous parent's set. A later proposal with identical signed bytes under that parent remains vetoed while delayed on this receiver.
 
@@ -321,7 +321,7 @@ For `NEW_DEVICE_COOL_OFF_SECS` (24 h) after a device is added to the roster, the
   - (A) Also derive an HPKE key pair from the code: `derive_hpke_keypair(HKDF-Expand(sk, "gotthard/v1/recovery-bind" ‖ account_id, 32))`. List its public key in the roster, and have devices `hpke_seal` the account group's latest `H_acct` (and its GroupInfo) to it. Devices then hold only a public key, and removed devices learn nothing.
     - **It is buildable in-provider:** `derive_hpke_keypair` and `hpke_seal` are `OpenMlsCrypto` methods (openmls_traits 0.6.0, `crypto.rs`). It reuses the existing `recovery-bind` label, so the label table is unchanged.
     - It does add HPKE to the four listed components.
-  - (B) Devices keep a symmetric key derived from `r` and seal the latest `H_acct` under it. Only listed components plus one label, but every device holds a long-term secret: a removed device could open later seals until the code is reprinted.
+  - (B) Devices keep a symmetric key derived from `sk` and seal the latest `H_acct` under it. Only listed components plus one label, but every device holds a long-term secret: a removed device could open later seals until the code is reprinted.
   - (C) Accept that the code restores the account only, and change the product statement.
 
   Under (A) or (B), anyone with the code reads the data at once; the 72 h delay then protects only roster acceptance (other members, shared spaces), not the person's own archive. **Recommendation:** (A), with that trade-off stated plainly. G0 decides, because it adds a component (HPKE, through the provider).
@@ -353,7 +353,7 @@ Abstraction: signatures are ideal; time is abstracted to an event `DelayElapsed(
 
 Queries it must prove:
 
-- Injective correspondence: `event(DeviceAccepted(a,d)) ==> event(SignedByDevice(a,d')) || (event(SignedByRecovery(a,d)) && event(DelayElapsed(a,d)))`.
+- G0 non-injective correspondence: `event(DeviceAccepted(a,d)) ==> event(SignedByDevice(a,d)) || (event(SignedByRecovery(a,d)) && event(DelayElapsed(a,d)))`.
 - Sanity (must report `is false`): recovery is reachable, meaning `DeviceAccepted` occurs through the recovery path.
 
 Not modelled in S0: real time and clock attacks, cancellation races (a Tamarin model of recovery and revocation is the research recommendation), withholding (Q2.2), and data recovery (Q2.1).

@@ -85,6 +85,25 @@ fn device(n: DeviceRoster, d: &Device) -> SignedRoster {
 }
 
 #[test]
+fn reordering_recovery_signers_is_an_ordinary_device_update() {
+    let mut f = Setup::new();
+    let mut genesis = f.g.roster.clone();
+    genesis.recovery_signers.push(RecoverySigner {
+        kind: RecoverySignerKind::TenantRecovery,
+        signature_key: f.c.public_key().to_vec(),
+        threshold: 1,
+    });
+    genesis.tenant_seal_key = Some(vec![2; 1216]);
+    f.g = device(genesis, &f.a);
+    let mut next = f.next();
+    next.recovery_signers.reverse();
+    assert_eq!(
+        f.view().apply(device(next, &f.a), sample(T), f.p.crypto()),
+        Ok(RosterChange::Applied)
+    );
+}
+
+#[test]
 fn genesis_roster_verifies() {
     let f = Setup::new();
     assert_eq!(f.view().effective(sample(T)), &f.g.roster);

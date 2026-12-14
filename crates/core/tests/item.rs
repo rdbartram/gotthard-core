@@ -600,7 +600,8 @@ fn read_item_reports_history_failure() {
 }
 
 #[test]
-fn open_item_version_rejects_old_or_mismatched_revision() {
+fn open_item_version_checks_revision_and_format() {
+    use gotthard_core::chunked::{ItemFormat, ObjectId};
     let p = Provider::new().unwrap();
     let space = SpaceId::random(p.rand()).unwrap();
     let key = test_key(&p, space, 1, 0x88);
@@ -611,28 +612,39 @@ fn open_item_version_rejects_old_or_mismatched_revision() {
     let v1 = seal_item(&key, item_id, 1, ContentType::Mail, b"rev 1", &p).unwrap();
     let v2 = seal_item(&key, item_id, 2, ContentType::Mail, b"rev 2", &p).unwrap();
 
+    let open = |sealed: &SealedItem, revision, format, keys: &HistoryChain| {
+        open_item_version(sealed, space, item_id, revision, format, keys, p.crypto())
+    };
+
     assert_eq!(
-        open_item_version(&v1, space, item_id, 1, &chain, p.crypto())
+        open(&v1, 1, ItemFormat::SingleShot, &chain)
             .unwrap()
             .as_slice(),
         b"rev 1"
     );
     assert_eq!(
-        open_item_version(&v2, space, item_id, 2, &chain, p.crypto())
+        open(&v2, 2, ItemFormat::SingleShot, &chain)
             .unwrap()
             .as_slice(),
         b"rev 2"
     );
+    let chunked = ItemFormat::Chunked {
+        object_id: ObjectId([1; 32]),
+    };
+    assert_eq!(
+        open(&v2, 2, chunked, &chain).unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
     // Serving genuine v1 when v2 is expected fails.
     assert_eq!(
-        open_item_version(&v1, space, item_id, 2, &chain, p.crypto()).unwrap_err(),
+        open(&v1, 2, ItemFormat::SingleShot, &chain).unwrap_err(),
         CoreError::ItemOpenFailed
     );
     // Rewriting header version on v1 to 2 also fails AEAD.
     let mut forged = v1.clone();
     forged.header.item_version = 2;
     assert_eq!(
-        open_item_version(&forged, space, item_id, 2, &chain, p.crypto()).unwrap_err(),
+        open(&forged, 2, ItemFormat::SingleShot, &chain).unwrap_err(),
         CoreError::ItemOpenFailed
     );
     // Protocol version and suite checks still run before item_version and key lookup.
@@ -640,13 +652,13 @@ fn open_item_version_rejects_old_or_mismatched_revision() {
     let mut bad_proto = v1.clone();
     bad_proto.header.version_tag = PROTOCOL_VERSION + 1;
     assert_eq!(
-        open_item_version(&bad_proto, space, item_id, 2, &empty, p.crypto()).unwrap_err(),
+        open(&bad_proto, 2, ItemFormat::SingleShot, &empty).unwrap_err(),
         CoreError::UnsupportedVersion(PROTOCOL_VERSION + 1)
     );
     let mut bad_suite = v1;
     bad_suite.header.suite = u16::from(Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519);
     assert_eq!(
-        open_item_version(&bad_suite, space, item_id, 2, &empty, p.crypto()).unwrap_err(),
+        open(&bad_suite, 2, ItemFormat::SingleShot, &empty).unwrap_err(),
         CoreError::UnsupportedSuite
     );
 }
