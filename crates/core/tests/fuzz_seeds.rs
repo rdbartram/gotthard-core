@@ -180,14 +180,21 @@ fn generate_fuzz_seeds() {
     multi.account.process(&multi.p, &hb, sample(1_160)).unwrap();
     let at = sample(1_200 + gotthard_core::DEVICE_EXPIRY_SECS);
     let mut sink = VecSink::default();
-    multi
+    let expiry_proposal = multi
         .account
         .propose_expiry(&multi.p, second.device.id, at, &mut sink)
         .unwrap();
+    let expiry_hash = expiry_proposal.hash(multi.p.crypto()).unwrap();
     multi
         .account
         .roster()
-        .deny_expiry(multi.device.signer(), at, multi.p.crypto(), &mut sink)
+        .deny_pending(
+            expiry_hash,
+            multi.device.signer(),
+            at,
+            multi.p.crypto(),
+            &mut sink,
+        )
         .unwrap();
     multi.account.roster().effective(TimeSample {
         wall_secs: 1_200,

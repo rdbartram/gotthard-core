@@ -261,11 +261,19 @@ fn d_suppressed_veto_still_blocks_join_at_honest_devices() {
     let mut seen = observe(&mut s, &b);
     let isolated = observe(&mut s, &c);
     let current = a.account.roster().history().last().unwrap();
-    let mut veto = current.roster.clone();
-    veto.version += 1;
-    veto.prev = current.hash(a.p.crypto()).unwrap();
-    let veto = veto.sign(a.device.signer(), SignerKind::Device).unwrap();
-    s.publish_roster(account, veto.tls_serialize_detached().unwrap());
+    let extra = Device::generate(&a.p, account).unwrap();
+    let mut supersede = current.roster.clone();
+    supersede.version += 1;
+    supersede.prev = current.hash(a.p.crypto()).unwrap();
+    supersede.devices.push(gotthard_core::roster::RosterEntry {
+        device: extra.id,
+        signature_key: extra.public_key().to_vec(),
+        added_at: T + 1,
+    });
+    let supersede = supersede
+        .sign(a.device.signer(), SignerKind::Device)
+        .unwrap();
+    s.publish_roster(account, supersede.tls_serialize_detached().unwrap());
     s.attack(Attack::SuppressRoster {
         account,
         version: 1,
@@ -425,7 +433,7 @@ fn b_partial_withhold_leaves_client_at_last_good_epoch() {
 }
 
 #[test]
-fn d_per_entry_suppressed_veto_still_blocks_join_at_honest_devices() {
+fn d_per_entry_suppressed_supersession_still_blocks_join_at_honest_devices() {
     let mut s = MaliciousServer::default();
     let (mut a, code) = TestClient::first_device(&mut s, sample(T));
     let mut b = client(&mut s);
@@ -440,14 +448,22 @@ fn d_per_entry_suppressed_veto_still_blocks_join_at_honest_devices() {
     }
     let d = recovery(&mut s, &mut a, &code);
     let current = a.account.roster().history().last().unwrap();
-    let mut veto = current.roster.clone();
-    veto.version += 1;
-    veto.prev = current.hash(a.p.crypto()).unwrap();
-    let veto = veto.sign(a.device.signer(), SignerKind::Device).unwrap();
-    s.publish_roster(account, veto.tls_serialize_detached().unwrap());
+    let extra = Device::generate(&a.p, account).unwrap();
+    let mut supersede = current.roster.clone();
+    supersede.version += 1;
+    supersede.prev = current.hash(a.p.crypto()).unwrap();
+    supersede.devices.push(gotthard_core::roster::RosterEntry {
+        device: extra.id,
+        signature_key: extra.public_key().to_vec(),
+        added_at: T + 1,
+    });
+    let supersede = supersede
+        .sign(a.device.signer(), SignerKind::Device)
+        .unwrap();
+    s.publish_roster(account, supersede.tls_serialize_detached().unwrap());
 
-    // Suppress ONLY the device-signed veto at version 1 from c, leaving the recovery
-    // proposal at version 1 visible on a cold read.
+    // Suppress ONLY the device-signed superseding update at version 1 from c, leaving
+    // the recovery proposal at version 1 visible on a cold read.
     s.attack(Attack::SuppressRoster {
         account,
         version: 1,
@@ -461,8 +477,8 @@ fn d_per_entry_suppressed_veto_still_blocks_join_at_honest_devices() {
     assert_eq!(partial, visible[..2]);
     assert_eq!(s.rosters(account).len(), 3);
 
-    // Cold read AFTER both proposal and veto are published:
-    // c receives [v0, v1-recovery] (veto suppressed) and sees a pending recovery.
+    // Cold read AFTER both proposal and superseding update are published:
+    // c receives [v0, v1-recovery] (superseding update suppressed) and sees a pending recovery.
     let [genesis_c, proposal_c] = partial.as_slice() else {
         panic!("expected genesis and recovery proposal for c");
     };
@@ -472,9 +488,9 @@ fn d_per_entry_suppressed_veto_still_blocks_join_at_honest_devices() {
         Ok(RosterChange::PendingRecovery { .. })
     ));
 
-    // b receives [v0, v1-recovery, v1-veto] and records the cancellation.
-    let [genesis_b, proposal_b, veto_b] = visible.as_slice() else {
-        panic!("expected genesis, recovery proposal, and veto for b");
+    // b receives [v0, v1-recovery, v1-supersede] and records the cancellation.
+    let [genesis_b, proposal_b, supersede_b] = visible.as_slice() else {
+        panic!("expected genesis, recovery proposal, and superseding update for b");
     };
     let mut view_b = RosterView::genesis(decode_exact(genesis_b).unwrap(), b.p.crypto()).unwrap();
     assert!(matches!(
@@ -482,14 +498,18 @@ fn d_per_entry_suppressed_veto_still_blocks_join_at_honest_devices() {
         Ok(RosterChange::PendingRecovery { .. })
     ));
     assert_eq!(
-        view_b.apply(decode_exact(veto_b).unwrap(), sample(T + 1), b.p.crypto()),
+        view_b.apply(
+            decode_exact(supersede_b).unwrap(),
+            sample(T + 1),
+            b.p.crypto()
+        ),
         Ok(RosterChange::RecoveryCancelled)
     );
 
     post_unlisted(&mut s, &a, id, &d);
 
-    // Isolated c (missing only the veto) refuses during the 72 h delay, while honest b
-    // (which received the veto) refuses even after it.
+    // Isolated c (missing only the superseding update) refuses during the 72 h delay, while
+    // honest b (which received the superseding update) refuses even after it.
     let mut dir_c = std::collections::BTreeMap::from([(account, view_c)]);
     {
         let before = state(&mut c);
@@ -814,4 +834,83 @@ fn f_history_wrap_key_never_opens_item() {
     );
 
     assert!(state(&mut b) == before);
+}
+
+#[test]
+fn d_suppressed_pending_veto_leaves_recipient_unchanged_until_delivered() {
+    let mut s = MaliciousServer::default();
+    let (mut a, code) = TestClient::first_device(&mut s, sample(T));
+    let mut b = a.add_own_device(&mut s, sample(T));
+    let mut c = a.add_own_device(&mut s, sample(T));
+    b.sync(&mut s, sample(T)).unwrap();
+    let account = a.device.account;
+    let parent = a.account.roster().history().last().unwrap().clone();
+
+    let _d = recovery(&mut s, &mut a, &code);
+    let proposal: SignedRoster = decode_exact(s.rosters(account).last().unwrap()).unwrap();
+    let proposal_hash = proposal.hash(a.p.crypto()).unwrap();
+
+    // All surviving devices stage the pending recovery.
+    for peer in [&mut a, &mut b, &mut c] {
+        assert!(matches!(
+            peer.account
+                .roster()
+                .apply(proposal.clone(), sample(T + 10), peer.p.crypto()),
+            Ok(RosterChange::PendingRecovery { .. })
+        ));
+    }
+
+    // A denies the recovery and broadcasts the PendingVeto on pending-veto/.
+    a.deny_pending(
+        &mut s,
+        proposal_hash,
+        sample(T + 20),
+        &mut gotthard_core::VecSink::default(),
+    )
+    .unwrap();
+    assert_eq!(s.list_blobs(b"pending-veto/").len(), 1);
+
+    // Malicious server suppresses the device-signed veto from C only.
+    s.attack(Attack::SuppressRoster {
+        account,
+        version: proposal.roster.version,
+        signer_kind: Some(SignerKind::Device),
+        from_device: c.device.id,
+    });
+
+    // B (not targeted) receives the veto and cancels its pending recovery.
+    let mut b_sink = gotthard_core::VecSink::default();
+    b.sync_pending_vetoes(&mut s, sample(T + 30), &mut b_sink)
+        .unwrap();
+    assert!(b.account.roster().pending().is_none());
+    assert_eq!(b.account.roster().pending_vetoes().count(), 1);
+
+    // C (targeted) sees no veto: its state and pending proposal remain unchanged.
+    let c_before = state(&mut c);
+    let mut c_sink = gotthard_core::VecSink::default();
+    c.sync_pending_vetoes(&mut s, sample(T + 30), &mut c_sink)
+        .unwrap();
+    assert!(state(&mut c) == c_before);
+    assert_eq!(
+        c.account.roster().pending().map(|(r, _)| r),
+        Some(&proposal)
+    );
+    assert_eq!(c.account.roster().pending_vetoes().count(), 0);
+    assert!(c_sink.0.is_empty());
+
+    // Once the server delivers the veto before 72 h, C applies it and all peers converge.
+    s.clear_attacks();
+    c.sync_pending_vetoes(&mut s, sample(T + 40), &mut c_sink)
+        .unwrap();
+    assert!(c.account.roster().pending().is_none());
+    assert_eq!(c.account.roster().pending_vetoes().count(), 1);
+    let after = sample(T + 10 + gotthard_core::roster::RECOVERY_DELAY_SECS);
+    for peer in [&mut a, &mut b, &mut c] {
+        assert_eq!(peer.account.roster().effective(after), &parent.roster);
+        assert_eq!(peer.account.roster().history().last(), Some(&parent));
+    }
+    assert!(!c_sink
+        .0
+        .iter()
+        .any(|e| matches!(e, gotthard_core::SecurityEvent::ForkDetected { .. })));
 }

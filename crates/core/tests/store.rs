@@ -282,7 +282,18 @@ fn restored_snapshot_keeps_veto_and_delay_state() {
         .bind(&next.recovery_signers[0].signature_key, a.p.crypto())
         .unwrap();
     let proposal = next.clone().sign(&signer, SignerKind::Recovery).unwrap();
-    let veto = next.sign(a.device.signer(), SignerKind::Device).unwrap();
+    let extra = gotthard_core::device::Device::generate(&a.p, a.device.account).unwrap();
+    let mut supersede_roster = next;
+    supersede_roster
+        .devices
+        .push(gotthard_core::roster::RosterEntry {
+            device: extra.id,
+            signature_key: extra.public_key().to_vec(),
+            added_at: T + H,
+        });
+    let supersede = supersede_roster
+        .sign(a.device.signer(), SignerKind::Device)
+        .unwrap();
     let started = T + H;
     v.apply(proposal.clone(), sample(started), a.p.crypto())
         .unwrap();
@@ -304,7 +315,7 @@ fn restored_snapshot_keeps_veto_and_delay_state() {
     assert_eq!(matured.effective(sample(deadline - 1)).version, 0);
     assert_eq!(matured.effective(sample(deadline)).version, 1);
     assert_eq!(
-        restored.apply(veto, sample(deadline - 1), a.p.crypto()),
+        restored.apply(supersede, sample(deadline - 1), a.p.crypto()),
         Ok(RosterChange::RecoveryCancelled)
     );
     *a.account.roster() = restored;
@@ -481,6 +492,24 @@ fn request_window_is_bounded_and_never_silently_truncated() {
     assert_eq!(decoded.pending_requests(), &ids);
     ids.insert([32; 32]);
     assert!(DeviceSnapshot::new(vec![], a.account.roster(), &ids, freshness).is_err());
+}
+
+#[test]
+fn roster_only_snapshot_new_is_rejected_by_account_restore() {
+    let (mut a, mut k) = fixture();
+    let mut store = StateStore::new(&mut k, a.device.id);
+    let (id, freshness) = a.account.snapshot(vec![]).unwrap().sections.remove(3);
+    assert_eq!(id, FRESHNESS);
+    let snap =
+        DeviceSnapshot::new(vec![], a.account.roster(), &BTreeSet::new(), freshness).unwrap();
+    let msg = store.seal(None, &snap, &a.p).unwrap();
+    let restored = store
+        .open(&msg, a.p.crypto(), &mut VecSink::default())
+        .unwrap();
+    assert!(matches!(
+        gotthard_core::account::Account::from_restored(&a.p, &a.device, a.account.id(), restored),
+        Err(CoreError::Codec)
+    ));
 }
 
 fn authenticated_fixture(
@@ -928,7 +957,7 @@ fn missing_or_out_of_order_expiry_section_is_rejected() {
         let (a, mut k) = fixture();
         let mut snapshot = a.account.snapshot(vec![]).unwrap();
         if missing {
-            assert_eq!(snapshot.sections.pop().unwrap().0, EXPIRY_STATE);
+            assert_eq!(snapshot.sections.pop().unwrap().0, PENDING_VETO_STATE);
         } else {
             let last = snapshot.sections.len() - 1;
             snapshot.sections.swap(last - 1, last);
@@ -954,9 +983,11 @@ fn excessive_veto_count_is_rejected_before_reading_entries() {
     let section = snapshot
         .sections
         .iter_mut()
-        .find(|(id, _)| *id == EXPIRY_STATE)
+        .find(|(id, _)| *id == PENDING_VETO_STATE)
         .unwrap();
-    section.1 = 993u16.to_be_bytes().to_vec();
+    section.1 = (gotthard_core::MAX_PENDING_VETOES as u16 + 1)
+        .to_be_bytes()
+        .to_vec();
     let mut store = StateStore::new(&mut k, a.device.id);
     assert!(matches!(
         store.seal(None, &snapshot, &a.p),

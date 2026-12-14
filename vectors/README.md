@@ -13,7 +13,8 @@ Start with the named positive case for a construction. Decode its hex fields to 
 | `archive_entry.json` | An account history key seals a space history key and opaque GroupInfo bytes using HKDF-SHA256 / AES-128-GCM. | One changed ciphertext bit. |
 | `recovery_code.json` | Canonical printed code, account-bound recipient key, and an HPKE recovery seal. | Bad printed checksum, one changed bit in ciphertext or encapsulation, and seals made with the wrong info, label or AAD. |
 | `roster_sign.json` | An Ed25519-signed genesis with its roster hash, and an expiry proposal with the signed reason byte and parent roster. | One changed signature bit. |
-| `state_store.json` | First save of a live account with one pending pairing request and all five sections, including account freshness and expiry state. | Flipped ciphertext bit, wrong expected device and authenticated out-of-order sections. |
+| `pending_veto.json` | A deterministic Ed25519 `PendingVetoMessage` cancelling a pending recovery proposal under `gotthard/v1/pending-veto`, with exact `signed_input` and 112-byte `veto_wire`. | Veto carried with a different proposal (`RosterBadSignature`), unauthorised signer (`RosterUnauthorisedSigner`), flipped signature bit (`RosterBadSignature`), and a valid signature under `gotthard/v1/roster` (`RosterBadSignature`). |
+| `state_store.json` | First save of a live account with one pending pairing request and all five sections, including account freshness and pending-veto/maintenance state. | Flipped ciphertext bit, wrong expected device and authenticated out-of-order sections. |
 | `labels.json` | Label bytes, TLS-encoded HKDF info and 16-byte HKDF results for every label in the core registry. | An item sealed with the history-wrap label. |
 
 ## JSON and wire conventions
@@ -49,6 +50,4 @@ cargo test -p gotthard-core --features kat-gen --lib --test kat generate_ -- --i
 
 To deliberately sample new HPKE recovery seals, run `cargo test -p gotthard-core --features kat-gen --test kat resample_recovery_code -- --ignored --exact`. Review changes to frozen answers before committing them.
 
-The registry also covers `index-segment`, `index-manifest`, `share-link`, `item-sig` and `pairing-code`. Their construction-specific vectors are pending.
-
-TODO: `pending_veto.json` after GOT-40.
+The registry also covers `index-segment`, `index-manifest`, `share-link`, `item-sig` and `pairing-code`. Their construction-specific vectors are pending (all other 11 registry labels are covered by the files above).

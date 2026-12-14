@@ -1,6 +1,6 @@
 use gotthard_core::{
     account::AccountEvent,
-    roster::{ExpiryVeto, RosterChange, RECOVERY_DELAY_SECS},
+    roster::{PendingVeto, RosterChange, RECOVERY_DELAY_SECS},
     space::{Space, SpaceRule},
     CoreError, SecurityEvent, VecSink, DEVICE_EXPIRY_SECS, SELF_UPDATE_SECS,
 };
@@ -142,7 +142,7 @@ fn self_expiry_broadcasts_veto_and_both_keep_the_parent() {
         .propose_expiry(&a.p, b.device.id, at, &mut sink)
         .unwrap();
     // The first transport accepts the broadcast, then loses it before delivery.
-    let RosterChange::BroadcastExpiryVeto(message) = b
+    let RosterChange::BroadcastPendingVeto(message) = b
         .receive_roster(&mut HonestServer::default(), proposal.clone(), at)
         .unwrap()
     else {
@@ -152,17 +152,17 @@ fn self_expiry_broadcasts_veto_and_both_keep_the_parent() {
     let wire = message.veto.tls_serialize_detached().unwrap();
     assert_eq!(wire.len(), 112);
     assert_eq!(
-        gotthard_core::decode_exact::<ExpiryVeto>(&wire).unwrap(),
+        gotthard_core::decode_exact::<PendingVeto>(&wire).unwrap(),
         message.veto
     );
-    assert!(gotthard_core::decode_exact::<ExpiryVeto>(&wire[..111]).is_err());
+    assert!(gotthard_core::decode_exact::<PendingVeto>(&wire[..111]).is_err());
     let mut trailing = wire;
     trailing.push(0);
-    assert!(gotthard_core::decode_exact::<ExpiryVeto>(&trailing).is_err());
+    assert!(gotthard_core::decode_exact::<PendingVeto>(&trailing).is_err());
     // Retry through a fresh transport from the veto retained by B.
     let mut retry = HonestServer::default();
-    b.retry_expiry_vetoes(&mut retry).unwrap();
-    a.sync_expiry_vetoes(&mut retry, at, &mut sink).unwrap();
+    b.retry_pending_vetoes(&mut retry).unwrap();
+    a.sync_pending_vetoes(&mut retry, at, &mut sink).unwrap();
     let target_key = b.device.public_key().to_vec();
     for peer in [&mut a, &mut b] {
         let now = sample(at.wall_secs + RECOVERY_DELAY_SECS);
@@ -172,7 +172,7 @@ fn self_expiry_broadcasts_veto_and_both_keep_the_parent() {
             peer.account
                 .roster()
                 .apply(proposal.clone(), now, peer.p.crypto()),
-            Err(CoreError::ExpiryVetoed)
+            Err(CoreError::PendingVetoed)
         );
     }
     assert!(!sink
@@ -201,7 +201,7 @@ fn concurrent_vetoes_converge_and_only_a_late_veto_reports_a_fork() {
         .apply_with_events(proposal.clone(), at, c.p.crypto(), &mut sink)
         .unwrap();
     let mut late = c.account.roster().clone();
-    let RosterChange::BroadcastExpiryVeto(from_b) =
+    let RosterChange::BroadcastPendingVeto(from_b) =
         b.receive_roster(&mut server, proposal.clone(), at).unwrap()
     else {
         panic!("missing self veto")
@@ -209,16 +209,16 @@ fn concurrent_vetoes_converge_and_only_a_late_veto_reports_a_fork() {
     let activity = a
         .receive_account_message(&mut server, &app(&b), at)
         .unwrap();
-    let [AccountEvent::BroadcastExpiryVeto(from_a)] = activity.as_slice() else {
+    let [AccountEvent::BroadcastPendingVeto(from_a)] = activity.as_slice() else {
         panic!("missing activity veto")
     };
     assert_eq!(from_a.veto.signer_device, a.device.id);
     assert_eq!(from_b.veto.signer_device, b.device.id);
     use gotthard_testkit::DeliveryServer;
-    assert_eq!(server.list_blobs(b"expiry-veto/").len(), 2);
+    assert_eq!(server.list_blobs(b"pending-veto/").len(), 2);
     let mut observer = c.account.roster().clone();
     observer
-        .apply_expiry_veto(from_a, at, c.p.crypto(), &mut sink)
+        .apply_pending_veto(from_a, at, c.p.crypto(), &mut sink)
         .unwrap();
     assert_eq!(
         observer.effective(sample(at.wall_secs + RECOVERY_DELAY_SECS)),
@@ -229,29 +229,29 @@ fn concurrent_vetoes_converge_and_only_a_late_veto_reports_a_fork() {
     assert_eq!(
         c.account
             .roster()
-            .apply_expiry_veto(&invalid, at, c.p.crypto(), &mut sink),
-        Err(CoreError::ExpiryVetoInvalid)
+            .apply_pending_veto(&invalid, at, c.p.crypto(), &mut sink),
+        Err(CoreError::PendingVetoInvalid)
     );
     invalid.proposal = proposal.clone();
     invalid.veto.sig[0] ^= 1;
     assert_eq!(
         c.account
             .roster()
-            .apply_expiry_veto(&invalid, at, c.p.crypto(), &mut sink),
+            .apply_pending_veto(&invalid, at, c.p.crypto(), &mut sink),
         Err(CoreError::RosterBadSignature)
     );
     let outsider = first();
-    invalid.veto = ExpiryVeto::sign(from_a.veto.proposal_hash, &outsider.device).unwrap();
+    invalid.veto = PendingVeto::sign(from_a.veto.proposal_hash, &outsider.device).unwrap();
     assert_eq!(
         c.account
             .roster()
-            .apply_expiry_veto(&invalid, at, c.p.crypto(), &mut sink),
+            .apply_pending_veto(&invalid, at, c.p.crypto(), &mut sink),
         Err(CoreError::RosterUnauthorisedSigner)
     );
     assert!(c.account.roster().pending().is_some());
     let mut other = early.clone();
     other
-        .apply_expiry_veto(from_a, at, c.p.crypto(), &mut sink)
+        .apply_pending_veto(from_a, at, c.p.crypto(), &mut sink)
         .unwrap();
     // Another established author can propose expiry of the same target at this parent.
     let distinct = proposal
@@ -268,15 +268,16 @@ fn concurrent_vetoes_converge_and_only_a_late_veto_reports_a_fork() {
         Ok(RosterChange::PendingRecovery { .. })
     ));
     early
-        .apply_expiry_veto(from_a, at, c.p.crypto(), &mut sink)
+        .apply_pending_veto(from_a, at, c.p.crypto(), &mut sink)
         .unwrap();
     assert_eq!(
         early.apply(proposal.clone(), at, c.p.crypto()),
-        Err(CoreError::ExpiryVetoed)
+        Err(CoreError::PendingVetoed)
     );
     let after = sample(at.wall_secs + RECOVERY_DELAY_SECS);
     for peer in [&mut a, &mut b, &mut c] {
-        peer.sync_expiry_vetoes(&mut server, at, &mut sink).unwrap();
+        peer.sync_pending_vetoes(&mut server, at, &mut sink)
+            .unwrap();
         assert_eq!(peer.account.roster().effective(after), &parent.roster);
         assert_eq!(peer.account.roster().history().last(), Some(&parent));
     }
@@ -285,7 +286,7 @@ fn concurrent_vetoes_converge_and_only_a_late_veto_reports_a_fork() {
         .iter()
         .any(|e| matches!(e, SecurityEvent::ForkDetected { .. })));
     assert_eq!(
-        late.apply_expiry_veto(from_b.as_ref(), after, c.p.crypto(), &mut sink),
+        late.apply_pending_veto(from_b.as_ref(), after, c.p.crypto(), &mut sink),
         Err(CoreError::RosterFork)
     );
     assert!(
@@ -328,10 +329,10 @@ fn snapshot_restores_vetoes_and_group_timers() {
         restored.stale_devices(sample(at.wall_secs + DEVICE_EXPIRY_SECS)),
         vec![b.device.id]
     );
-    assert_eq!(restored.roster().expiry_vetoes().count(), 1);
+    assert_eq!(restored.roster().pending_vetoes().count(), 1);
     assert_eq!(
         restored.roster().apply(proposal, at, a.p.crypto()),
-        Err(CoreError::ExpiryVetoed)
+        Err(CoreError::PendingVetoed)
     );
 }
 
@@ -358,25 +359,35 @@ fn owner_veto_must_verify_before_it_cancels_locally() {
         std::mem::take(&mut *secret),
         a.device.public_key().to_vec(),
     );
+    let proposal_hash = proposal.hash(a.p.crypto()).unwrap();
     let view = a.account.roster();
     assert_eq!(
-        view.deny_expiry(&mismatched, at, a.p.crypto(), &mut sink),
+        view.deny_pending(proposal_hash, &mismatched, at, a.p.crypto(), &mut sink),
         Err(CoreError::RosterBadSignature)
     );
     assert_eq!(view.pending().unwrap().0, &proposal);
-    assert_eq!(view.expiry_vetoes().count(), 0);
+    assert_eq!(view.pending_vetoes().count(), 0);
     let message = view
-        .deny_expiry(a.device.signer(), at, a.p.crypto(), &mut sink)
+        .deny_pending(
+            proposal_hash,
+            a.device.signer(),
+            at,
+            a.p.crypto(),
+            &mut sink,
+        )
         .unwrap();
     assert_eq!(
-        view.deny_expiry(a.device.signer(), at, a.p.crypto(), &mut sink),
-        Err(CoreError::NoPendingExpiry)
+        view.deny_pending(
+            proposal_hash,
+            a.device.signer(),
+            at,
+            a.p.crypto(),
+            &mut sink
+        ),
+        Err(CoreError::NoPendingProposal)
     );
-    assert_eq!(
-        message.veto.proposal_hash,
-        proposal.hash(a.p.crypto()).unwrap()
-    );
-    let mut input = b"gotthard/v1/expiry-veto"
+    assert_eq!(message.veto.proposal_hash, proposal_hash);
+    let mut input = b"gotthard/v1/pending-veto"
         .to_vec()
         .tls_serialize_detached()
         .unwrap();

@@ -23,13 +23,15 @@ pub enum SecurityEvent {
         effective_at: u64,
         signer_kind: SignerKind,
     },
-    /// A device-signed update cancelled the pending roster change.
+    /// A device-signed veto or ordinary update cancelled a pending recovery proposal.
     RecoveryCancelled { account: AccountId },
     /// A sensitive device-signed change (Q2.4) is pending until `effective_at`.
     DeviceChangePending {
         account: AccountId,
         effective_at: u64,
     },
+    /// A device-signed veto or ordinary update cancelled a pending sensitive device change (Q2.4).
+    DeviceChangeCancelled { account: AccountId },
     /// An expiry is pending. Both the group and last observation are local context.
     DeviceExpiryProposed {
         group: SpaceId,

@@ -7,7 +7,15 @@ pub trait DeliveryServer {
     fn fetch(&mut self, group: [u8; 32], since: u64) -> Vec<(u64, Vec<u8>)>;
     fn put_blob(&mut self, key: Vec<u8>, bytes: Vec<u8>);
     fn get_blob(&mut self, key: &[u8]) -> Option<Vec<u8>>;
+    /// A recipient-aware read lets test servers model selective withholding of veto blobs.
+    fn get_blob_for(&mut self, key: &[u8], _recipient: DeviceId) -> Option<Vec<u8>> {
+        self.get_blob(key)
+    }
     fn list_blobs(&mut self, prefix: &[u8]) -> Vec<Vec<u8>>;
+    /// A recipient-aware listing lets test servers model selective withholding of veto blobs.
+    fn list_blobs_for(&mut self, prefix: &[u8], _recipient: DeviceId) -> Vec<Vec<u8>> {
+        self.list_blobs(prefix)
+    }
     fn send_welcome(&mut self, device: DeviceId, bytes: Vec<u8>);
     fn take_welcomes(&mut self, device: DeviceId) -> Vec<Vec<u8>>;
     fn publish_roster(&mut self, account: AccountId, r: Vec<u8>);

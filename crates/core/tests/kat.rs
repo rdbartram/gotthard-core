@@ -8,7 +8,7 @@ use gotthard_core::{
     item::*,
     labels,
     recovery::*,
-    roster::{RosterView, SignedRoster},
+    roster::{PendingVeto, PendingVetoMessage, RosterView, SignedRoster},
     AccountId, CoreError, DeviceId, ItemId, RecoveryCode, SpaceId, GOTTHARD_SUITE,
     MAX_SINGLE_ITEM_BYTES, PROTOCOL_VERSION,
 };
@@ -411,6 +411,197 @@ fn roster_cases(v: &mut Vectors) {
     ));
 }
 
+fn pending_veto_input(label: &str, proposal_hash: &[u8; 32], signer_device: DeviceId) -> Vec<u8> {
+    let mut bytes = info(label, &PROTOCOL_VERSION.to_be_bytes());
+    bytes.extend(proposal_hash);
+    bytes.extend(signer_device.0);
+    bytes
+}
+
+fn pending_veto_cases(v: &mut Vectors) {
+    use gotthard_core::{
+        roster::{RosterChange, RosterEntry, SignerKind},
+        VecSink,
+    };
+    use openmls_traits::{signatures::Signer, types::SignatureScheme};
+
+    let p = SeededProvider::new("pending_veto");
+    let id = Identity::new();
+    let account = AccountId(p.draw());
+    let device_a = DeviceId(p.draw());
+    let device_b = DeviceId(p.draw());
+    let recovered_device = DeviceId(p.draw());
+    let outsider_device = DeviceId(p.draw());
+    let mut base = id.roster(&p, account, device_a).roster;
+    base.devices.push(RosterEntry {
+        device: device_b,
+        signature_key: unhex("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"),
+        added_at: base.devices[0].added_at,
+    });
+    let parent = base.clone().sign(&id.signer, SignerKind::Device).unwrap();
+    let parent_hash = parent.hash(p.crypto()).unwrap();
+
+    let recovery_signer = id.code.bind(&unhex(RECOVERY_PUBLIC), p.crypto()).unwrap();
+    let mut rec_roster = base.clone();
+    rec_roster.version = 1;
+    rec_roster.prev = parent_hash;
+    rec_roster.devices = vec![RosterEntry {
+        device: recovered_device,
+        signature_key: unhex("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"),
+        added_at: 1_700_000_100,
+    }];
+    let proposal = rec_roster
+        .clone()
+        .sign(&recovery_signer, SignerKind::Recovery)
+        .unwrap();
+    let proposal_hash = proposal.hash(p.crypto()).unwrap();
+
+    let now = gotthard_testkit::sample(1_700_000_100);
+    let mut signer_view = RosterView::genesis(parent.clone(), p.crypto()).unwrap();
+    assert!(matches!(
+        signer_view
+            .apply(proposal.clone(), now, p.crypto())
+            .unwrap(),
+        RosterChange::PendingRecovery { .. }
+    ));
+    let message = signer_view
+        .deny_pending(
+            proposal_hash,
+            &id.signer,
+            now,
+            p.crypto(),
+            &mut VecSink::default(),
+        )
+        .unwrap();
+    let signed_input = pending_veto_input(labels::PENDING_VETO, &proposal_hash, device_a);
+
+    let case = "recovery_veto";
+    v.text(case, "expect", "ok");
+    v.bytes(case, "signing_seed", id.signing_seed.as_slice());
+    v.bytes(case, "public_key", id.signer.public());
+    v.bytes(case, "signer_device", &device_a.0);
+    v.bytes(case, "parent", &wire(&parent));
+    v.bytes(case, "proposal", &wire(&proposal));
+    v.bytes(case, "proposal_hash", &proposal_hash);
+    v.bytes(case, "signed_input", &signed_input);
+    v.bytes(case, "signature", &message.veto.sig);
+    v.bytes(case, "veto_wire", &wire(&message.veto));
+    let frozen: PendingVetoMessage = decode_exact(&v.sealed(case, &wire(&message))).unwrap();
+
+    let mut receiver = RosterView::genesis(parent.clone(), p.crypto()).unwrap();
+    assert!(matches!(
+        receiver.apply(proposal.clone(), now, p.crypto()).unwrap(),
+        RosterChange::PendingRecovery { .. }
+    ));
+    receiver
+        .apply_pending_veto(&frozen, now, p.crypto(), &mut VecSink::default())
+        .unwrap();
+    assert!(receiver.pending().is_none());
+    assert_eq!(
+        receiver.apply(proposal.clone(), now, p.crypto()),
+        Err(CoreError::PendingVetoed)
+    );
+
+    // Wrong proposal: veto signed for P1 carried alongside a distinct recovery proposal P2.
+    let mut rec_roster_2 = rec_roster;
+    rec_roster_2.devices[0].added_at += 1;
+    let proposal_2 = rec_roster_2
+        .sign(&recovery_signer, SignerKind::Recovery)
+        .unwrap();
+    let wrong_prop = PendingVetoMessage {
+        proposal: proposal_2,
+        veto: message.veto.clone(),
+    };
+    let frozen_wrong_prop: PendingVetoMessage =
+        decode_exact(&v.sealed("wrong_proposal", &wire(&wrong_prop))).unwrap();
+    let mut v1 = RosterView::genesis(parent.clone(), p.crypto()).unwrap();
+    v.error(
+        "wrong_proposal",
+        v1.apply_pending_veto(&frozen_wrong_prop, now, p.crypto(), &mut VecSink::default()),
+        CoreError::RosterBadSignature,
+    );
+
+    // Wrong signer: validly signed by a key/device not listed in the parent roster.
+    let outsider_input = pending_veto_input(labels::PENDING_VETO, &proposal_hash, outsider_device);
+    let outsider_sig: [u8; 64] = recovery_signer
+        .sign(&outsider_input)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let wrong_signer = PendingVetoMessage {
+        proposal: proposal.clone(),
+        veto: PendingVeto {
+            proposal_hash,
+            signer_device: outsider_device,
+            sig: outsider_sig,
+        },
+    };
+    let frozen_wrong_signer: PendingVetoMessage =
+        decode_exact(&v.sealed("wrong_signer", &wire(&wrong_signer))).unwrap();
+    let mut v2 = RosterView::genesis(parent.clone(), p.crypto()).unwrap();
+    v.error(
+        "wrong_signer",
+        v2.apply_pending_veto(
+            &frozen_wrong_signer,
+            now,
+            p.crypto(),
+            &mut VecSink::default(),
+        ),
+        CoreError::RosterUnauthorisedSigner,
+    );
+
+    // Tamper: single-bit flip in the veto signature.
+    let mut tampered = message.clone();
+    tampered.veto.sig[0] ^= 1;
+    let frozen_tampered: PendingVetoMessage =
+        decode_exact(&v.sealed("signature_bit", &wire(&tampered))).unwrap();
+    let mut v3 = RosterView::genesis(parent.clone(), p.crypto()).unwrap();
+    v.error(
+        "signature_bit",
+        v3.apply_pending_veto(&frozen_tampered, now, p.crypto(), &mut VecSink::default()),
+        CoreError::RosterBadSignature,
+    );
+
+    // Label separation: genuine signature by the authorised parent device under gotthard/v1/roster.
+    let wrong_label_input = pending_veto_input(labels::ROSTER, &proposal_hash, device_a);
+    let wrong_label_sig: [u8; 64] = id
+        .signer
+        .sign(&wrong_label_input)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    p.crypto()
+        .verify_signature(
+            SignatureScheme::ED25519,
+            &wrong_label_input,
+            id.signer.public(),
+            &wrong_label_sig,
+        )
+        .unwrap();
+    let wrong_label_msg = PendingVetoMessage {
+        proposal,
+        veto: PendingVeto {
+            proposal_hash,
+            signer_device: device_a,
+            sig: wrong_label_sig,
+        },
+    };
+    v.bytes("wrong_label", "signed_input", &wrong_label_input);
+    let frozen_wrong_label: PendingVetoMessage =
+        decode_exact(&v.sealed("wrong_label", &wire(&wrong_label_msg))).unwrap();
+    let mut v4 = RosterView::genesis(parent, p.crypto()).unwrap();
+    v.error(
+        "wrong_label",
+        v4.apply_pending_veto(
+            &frozen_wrong_label,
+            now,
+            p.crypto(),
+            &mut VecSink::default(),
+        ),
+        CoreError::RosterBadSignature,
+    );
+}
+
 #[path = "kat_support/chunked.rs"]
 mod chunked;
 #[path = "kat_support/heartbeat.rs"]
@@ -517,7 +708,7 @@ macro_rules! fixtures {
 }
 fixtures! {
     item_seal => item_cases, history_wrap => history_cases, archive_entry => archive_cases,
-    roster_sign => roster_cases, labels => label_cases,
+    roster_sign => roster_cases, pending_veto => pending_veto_cases, labels => label_cases,
     chunked_item => chunked::cases, heartbeat => heartbeat_frame::cases
 }
 

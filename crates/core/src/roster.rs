@@ -15,7 +15,7 @@ use openmls_traits::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tls_codec::{Serialize, TlsDeserialize, TlsSerialize, TlsSize};
-pub use veto::{ExpiryVeto, ExpiryVetoMessage};
+pub use veto::{PendingVeto, PendingVetoMessage};
 
 pub const RECOVERY_DELAY_SECS: u64 = 259_200;
 pub const NEW_DEVICE_COOL_OFF_SECS: u64 = 86_400;
@@ -197,6 +197,40 @@ impl DeviceRoster {
     fn has_key(&self, key: &[u8]) -> bool {
         self.devices.iter().any(|d| d.signature_key == key)
     }
+
+    fn same_content(&self, other: &Self) -> bool {
+        if self.devices.len() != other.devices.len()
+            || self.recovery_signers.len() != other.recovery_signers.len()
+            || self.recovery_seal_key != other.recovery_seal_key
+            || self.tenant_seal_key != other.tenant_seal_key
+        {
+            return false;
+        }
+        let lhs_devices: BTreeSet<(DeviceId, &[u8])> = self
+            .devices
+            .iter()
+            .map(|d| (d.device, d.signature_key.as_slice()))
+            .collect();
+        let rhs_devices: BTreeSet<(DeviceId, &[u8])> = other
+            .devices
+            .iter()
+            .map(|d| (d.device, d.signature_key.as_slice()))
+            .collect();
+        if lhs_devices != rhs_devices {
+            return false;
+        }
+        let lhs_recovery: BTreeSet<(u8, &[u8], u8)> = self
+            .recovery_signers
+            .iter()
+            .map(|r| (r.kind as u8, r.signature_key.as_slice(), r.threshold))
+            .collect();
+        let rhs_recovery: BTreeSet<(u8, &[u8], u8)> = other
+            .recovery_signers
+            .iter()
+            .map(|r| (r.kind as u8, r.signature_key.as_slice(), r.threshold))
+            .collect();
+        lhs_recovery == rhs_recovery
+    }
 }
 
 impl SignedRoster {
@@ -301,15 +335,51 @@ impl SignedRoster {
         }
         Ok(removed.device)
     }
+
+    /// Structural check (independent of local cool-off clocks): true iff `self`
+    /// is an expiry, a recovery-signed change, or a device change that modifies
+    /// recovery keys/seals or removes a peer from `parent`.
+    fn is_potentially_delayed(&self, parent: &DeviceRoster) -> bool {
+        if self.reason == ChangeReason::Expiry || self.signer_kind == SignerKind::Recovery {
+            return true;
+        }
+        let new = &self.roster;
+        if new.recovery_signers != parent.recovery_signers
+            || new.recovery_seal_key != parent.recovery_seal_key
+            || new.tenant_seal_key != parent.tenant_seal_key
+        {
+            return true;
+        }
+        parent.devices.iter().any(|d| {
+            d.signature_key != self.signer_key
+                && !new
+                    .devices
+                    .iter()
+                    .any(|n| n.device == d.device && n.signature_key == d.signature_key)
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RosterChange {
     /// The caller MUST publish this veto immediately and retry it from
-    /// [`crate::roster::RosterView::expiry_vetoes`] until delivered, even with security events
-    /// disabled. A peer that misses it can install the expiry and fork the roster.
-    BroadcastExpiryVeto(Box<ExpiryVetoMessage>),
+    /// [`crate::roster::RosterView::pending_vetoes`] until delivered, even with security events
+    /// disabled. A peer that misses it can install the delayed proposal and fork the roster.
+    BroadcastPendingVeto(Box<PendingVetoMessage>),
     Applied,
+    /// An ordinary (non-delayed) successor was installed despite an authenticated
+    /// veto already retained for it. Ordinary revocations are never blocked, but the
+    /// caller MUST surface the conflict to the user to investigate (and
+    /// [`RosterView::apply_with_events`] emits [`SecurityEvent::ForkDetected`], while
+    /// [`crate::account::Account::process`] surfaces [`crate::account::AccountEvent::AppliedDespiteVeto`]
+    /// when merging the matching MLS commit).
+    ///
+    /// Note: if a delayed proposal was pending before this call, installing this ordinary
+    /// successor also superseded that pending proposal (without returning
+    /// [`Self::RecoveryCancelled`]). Callers that need to know whether a pending proposal
+    /// was cancelled can compare [`RosterView::pending`] before and after or observe the
+    /// cancellation event via [`RosterView::apply_with_events`].
+    AppliedDespiteVeto,
     /// Earliest wall time only. Call `effective` to check both clocks.
     PendingRecovery {
         effective_at: u64,
@@ -320,7 +390,7 @@ pub enum RosterChange {
 /// Device (ID, key) pairs and the pending proposal before an operation.
 struct Snapshot {
     pairs: BTreeSet<(DeviceId, Vec<u8>)>,
-    pending: Option<([u8; 32], SignerKind)>,
+    pending: Option<([u8; 32], SignerKind, Option<DeviceId>)>,
     history_len: usize,
 }
 
@@ -333,8 +403,12 @@ struct Pending {
 
 /// Bounded by the current parent and its effective membership.
 #[derive(Clone, Default)]
-struct ExpiryState {
-    denied: BTreeMap<[u8; 32], ExpiryVetoMessage>,
+struct PendingVetoState {
+    denied: BTreeMap<[u8; 32], PendingVetoMessage>,
+    /// In-memory latch recording a current effective version installed via `AppliedDespiteVeto`
+    /// so `Account::process` surfaces `AccountEvent::AppliedDespiteVeto(version)` when merging
+    /// the matching MLS commit. Never persisted in section 5.
+    applied_despite_veto_version: Option<u64>,
     local: Option<(DeviceId, std::sync::Weak<SignatureKeyPair>)>,
     seen: BTreeMap<DeviceId, (crate::SpaceId, Observation)>,
     group: Option<crate::SpaceId>,
@@ -343,7 +417,7 @@ struct ExpiryState {
 /// Local verification state. Times are trusted local seconds, never server timestamps.
 #[derive(Clone)]
 pub struct RosterView {
-    expiry: ExpiryState,
+    vetoes: PendingVetoState,
     current: SignedRoster,
     history: Vec<SignedRoster>,
     // Track the original observation for each uninterrupted device/key pair.
@@ -357,8 +431,8 @@ pub struct RosterView {
 
 impl RosterView {
     pub(crate) fn bind_group(&mut self, group: crate::SpaceId, device: &crate::device::Device) {
-        self.expiry.group = Some(group);
-        self.expiry.local = Some((
+        self.vetoes.group = Some(group);
+        self.vetoes.local = Some((
             device.id,
             std::sync::Arc::downgrade(&device.shared_signer()),
         ));
@@ -372,9 +446,9 @@ impl RosterView {
         now: TimeSample,
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
-    ) -> Result<Option<Box<ExpiryVetoMessage>>, CoreError> {
+    ) -> Result<Option<Box<PendingVetoMessage>>, CoreError> {
         let (device, key) = member;
-        let observed = self.advance(now);
+        let observed = self.advance_with_events(now, crypto, sink);
         if self
             .current
             .roster
@@ -382,11 +456,19 @@ impl RosterView {
             .iter()
             .any(|d| d.device == device && d.signature_key == key)
         {
-            self.expiry.seen.insert(device, (group, observed));
+            self.vetoes.seen.insert(device, (group, observed));
             if let Some(signer) = signer.filter(|s| {
                 self.pending_expiry() == Some(device) && self.current.roster.has_key(s.public())
             }) {
-                return Ok(Some(Box::new(self.deny_expiry(signer, now, crypto, sink)?)));
+                let hash = self
+                    .pending
+                    .as_ref()
+                    .ok_or(CoreError::NoPendingProposal)?
+                    .signed
+                    .hash(crypto)?;
+                return Ok(Some(Box::new(
+                    self.deny_pending(hash, signer, now, crypto, sink)?,
+                )));
             }
         }
         Ok(None)
@@ -420,7 +502,7 @@ impl RosterView {
         }
         let observed = self.advance(now);
         if self
-            .expiry
+            .vetoes
             .seen
             .get(&device)
             .is_some_and(|(_, seen)| !observed.matured(*seen, crate::DEVICE_EXPIRY_SECS))
@@ -468,7 +550,7 @@ impl RosterView {
         }
         Ok(Self {
             current: first,
-            expiry: ExpiryState::default(),
+            vetoes: PendingVetoState::default(),
             history: Vec::new(),
             starts: BTreeMap::new(),
             clock: None,
@@ -587,11 +669,21 @@ impl RosterView {
         }
     }
 
-    fn install(&mut self, next: SignedRoster, start: Observation) {
+    pub(crate) fn take_applied_despite_veto(&mut self) -> Option<u64> {
+        let current = self.current.roster.version;
+        self.vetoes
+            .applied_despite_veto_version
+            .take()
+            .filter(|&version| version == current)
+    }
+
+    fn install(&mut self, next: SignedRoster, start: Observation, despite_veto: bool) {
+        let version = next.roster.version;
         self.history
             .push(std::mem::replace(&mut self.current, next));
-        self.expiry.denied.clear();
-        self.expiry.seen.retain(|id, _| {
+        self.vetoes.applied_despite_veto_version = despite_veto.then_some(version);
+        self.vetoes.denied.clear();
+        self.vetoes.seen.retain(|id, _| {
             self.current.roster.devices.iter().any(|d| {
                 d.device == *id
                     && self
@@ -622,9 +714,24 @@ impl RosterView {
             } else {
                 p.first_seen
             };
-            self.install(p.signed, start);
+            self.install(p.signed, start, false);
         }
         now
+    }
+
+    fn advance_with_events(
+        &mut self,
+        sample: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Observation {
+        if !sink.wants_events() {
+            return self.advance(sample);
+        }
+        let before = self.snapshot(crypto);
+        let observed = self.advance(sample);
+        self.emit_transitions(&before, crypto, sink);
+        observed
     }
 
     pub fn effective(&mut self, now: TimeSample) -> &DeviceRoster {
@@ -648,6 +755,12 @@ impl RosterView {
             .is_some_and(|(_, start)| !now.matured(*start, NEW_DEVICE_COOL_OFF_SECS))
     }
 
+    fn is_delayed(&self, next: &SignedRoster, now: Observation) -> bool {
+        next.reason == ChangeReason::Expiry
+            || next.signer_kind == SignerKind::Recovery
+            || self.sensitive(next, now)
+    }
+
     fn sensitive(&self, next: &SignedRoster, now: Observation) -> bool {
         let old = &self.current.roster;
         let new = &next.roster;
@@ -658,7 +771,7 @@ impl RosterView {
             return true;
         }
         // A just-added key cannot stand in for an established peer. A pure
-        // addition or unchanged roster must still be usable as a veto.
+        // addition without removing a peer is not sensitive.
         let mut removed = false;
         for (id, (key, start)) in &self.starts {
             if key == &next.signer_key {
@@ -725,17 +838,17 @@ impl RosterView {
                 // Newly staged means the pending proposal changed in this call; an
                 // exact replay leaves its hash unchanged.
                 let staged = self.pending_hash(crypto);
-                if staged.is_some() && staged != before.pending.map(|(h, _)| h) {
+                if staged.is_some() && staged != before.pending.map(|(h, _, _)| h) {
                     if candidate.reason == ChangeReason::Expiry {
                         let id = candidate.expiry_target(&self.current.roster)?;
                         let context = source
                             .or_else(|| {
-                                self.expiry
+                                self.vetoes
                                     .seen
                                     .get(&id)
                                     .map(|(group, seen)| (*group, seen.wall))
                             })
-                            .or_else(|| Some((self.expiry.group?, self.starts.get(&id)?.1.wall)));
+                            .or_else(|| Some((self.vetoes.group?, self.starts.get(&id)?.1.wall)));
                         if let Some((group, last_seen)) = context {
                             sink.emit(SecurityEvent::DeviceExpiryProposed {
                                 group,
@@ -757,17 +870,54 @@ impl RosterView {
                     });
                 }
             }
-            Ok(RosterChange::BroadcastExpiryVeto(message)) => {
-                let device = message.proposal.expiry_target(&self.current.roster)?;
-                sink.emit(SecurityEvent::ExpiryCancelled { account, device });
+            Ok(RosterChange::BroadcastPendingVeto(message)) => {
+                if message.proposal.reason == ChangeReason::Expiry {
+                    let device = message.proposal.expiry_target(&self.current.roster)?;
+                    sink.emit(SecurityEvent::ExpiryCancelled { account, device });
+                } else if message.proposal.signer_kind == SignerKind::Recovery {
+                    sink.emit(SecurityEvent::RecoveryCancelled { account });
+                } else {
+                    sink.emit(SecurityEvent::DeviceChangeCancelled { account });
+                }
             }
             Ok(RosterChange::RecoveryCancelled) => {
                 // A replay of the proposal just cancelled is expected, not a fork.
-                if let Some((hash, _)) = before.pending {
+                if let Some((hash, kind, expiry_target)) = before.pending {
                     self.remember_fork(hash);
+                    if let Some(device) = expiry_target {
+                        sink.emit(SecurityEvent::ExpiryCancelled { account, device });
+                    } else if kind == SignerKind::Recovery {
+                        sink.emit(SecurityEvent::RecoveryCancelled { account });
+                    } else {
+                        sink.emit(SecurityEvent::DeviceChangeCancelled { account });
+                    }
+                } else {
+                    sink.emit(SecurityEvent::RecoveryCancelled { account });
                 }
-                sink.emit(SecurityEvent::RecoveryCancelled { account });
             }
+            Ok(RosterChange::AppliedDespiteVeto) => {
+                if self.history.len() == before.history_len + 1 {
+                    if let Some((hash, kind, expiry_target)) = before.pending {
+                        self.remember_fork(hash);
+                        if let Some(device) = expiry_target {
+                            sink.emit(SecurityEvent::ExpiryCancelled { account, device });
+                        } else if kind == SignerKind::Recovery {
+                            sink.emit(SecurityEvent::RecoveryCancelled { account });
+                        } else {
+                            sink.emit(SecurityEvent::DeviceChangeCancelled { account });
+                        }
+                    }
+                }
+                if let Ok(hash) = candidate.hash(crypto) {
+                    if self.remember_fork(hash) {
+                        sink.emit(SecurityEvent::ForkDetected {
+                            account,
+                            version: candidate.roster.version,
+                        });
+                    }
+                }
+            }
+            Ok(RosterChange::Applied) => {}
             Err(CoreError::RosterFork) if self.authenticated_conflict(&candidate, crypto) => {
                 // Report each distinct conflicting roster once per retention window.
                 let fresh = candidate
@@ -838,9 +988,10 @@ impl RosterView {
                 .map(|(id, (key, _))| (*id, key.clone()))
                 .collect()
         };
-        let pending = self
-            .pending_hash(crypto)
-            .zip(self.pending.as_ref().map(|p| p.signed.signer_kind));
+        let pending = self.pending_hash(crypto).and_then(|hash| {
+            let p = self.pending.as_ref()?;
+            Some((hash, p.signed.signer_kind, self.pending_expiry()))
+        });
         Snapshot {
             pairs,
             pending,
@@ -855,7 +1006,7 @@ impl RosterView {
         sink: &mut dyn SecurityEventSink,
     ) {
         let account = self.current.roster.account;
-        if let Some((hash, SignerKind::Recovery)) = before.pending {
+        if let Some((hash, SignerKind::Recovery, _)) = before.pending {
             // The proposal was installed in this call if it is now current, or if a
             // child applied in the same call already pushed it into history.
             let installed = self
@@ -916,27 +1067,29 @@ impl RosterView {
             return Err(CoreError::RosterFork);
         }
         next.verify_child(&self.current, crypto)?;
-        if next.reason == ChangeReason::Expiry {
-            if self.expiry.denied.contains_key(&next.hash(crypto)?) {
-                return Err(CoreError::ExpiryVetoed);
-            }
+        let hash = next.hash(crypto)?;
+        let delayed = self.is_delayed(&next, now);
+        let vetoed = self.vetoes.denied.contains_key(&hash);
+        if vetoed && delayed {
+            return Err(CoreError::PendingVetoed);
+        }
+        if delayed && next.reason == ChangeReason::Expiry {
             let target = next.expiry_target(&self.current.roster)?;
-            if let Some((_, key)) = self.expiry.local.as_ref().filter(|(id, _)| *id == target) {
+            if let Some((_, key)) = self.vetoes.local.as_ref().filter(|(id, _)| *id == target) {
                 let signer = key.upgrade().ok_or(CoreError::NotInRoster)?;
                 let message = self.sign_veto(next, &signer, crypto)?;
-                return Ok(RosterChange::BroadcastExpiryVeto(Box::new(message)));
+                return Ok(RosterChange::BroadcastPendingVeto(Box::new(message)));
             }
-            self.check_veto_capacity(false)?;
         }
-        let delayed = next.reason == ChangeReason::Expiry
-            || next.signer_kind == SignerKind::Recovery
-            || self.sensitive(&next, now);
         if let Some(p) = &self.pending {
             // Equality includes the entire signed proposal, including the signature.
             if p.signed == next {
                 return Ok(RosterChange::PendingRecovery {
                     effective_at: p.effective_at,
                 });
+            }
+            if next.roster.same_content(&self.current.roster) {
+                return Err(CoreError::PendingVetoRequired);
             }
             if delayed
                 || (p.signed.signer_key == next.signer_key
@@ -945,10 +1098,15 @@ impl RosterView {
                 return Err(CoreError::RosterFork);
             }
             self.pending = None;
-            self.install(next, now);
-            return Ok(RosterChange::RecoveryCancelled);
+            self.install(next, now, vetoed);
+            return Ok(if vetoed {
+                RosterChange::AppliedDespiteVeto
+            } else {
+                RosterChange::RecoveryCancelled
+            });
         }
         if delayed {
+            self.check_veto_capacity(false)?;
             let effective_at = now
                 .wall
                 .checked_add(RECOVERY_DELAY_SECS)
@@ -960,7 +1118,11 @@ impl RosterView {
             });
             return Ok(RosterChange::PendingRecovery { effective_at });
         }
-        self.install(next, now);
-        Ok(RosterChange::Applied)
+        self.install(next, now, vetoed);
+        Ok(if vetoed {
+            RosterChange::AppliedDespiteVeto
+        } else {
+            RosterChange::Applied
+        })
     }
 }

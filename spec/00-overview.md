@@ -104,7 +104,7 @@ Limits are inclusive. Reject excess input with `LimitExceeded` before allocating
 | Constant | Value | Scope |
 |---|---:|---|
 | `MAX_DEVICES_PER_ACCOUNT` | 32 | Devices per roster or account, and outstanding approvals on an approving account. Approval or cancellation releases a slot. |
-| `MAX_EXPIRY_VETOES` | 992 | Distinct vetoed proposals per effective roster parent. Reserve capacity for the pending expiry. A successor releases these slots. |
+| `MAX_PENDING_VETOES` | 1,032 | Fail-closed resource bound on distinct vetoed proposal hashes retained per effective roster parent (not a protocol maximum; one signer may author multiple distinct proposals). Reserve one slot for an active pending proposal and never evict a guard. When saturated, new delayed proposals fail closed with `LimitExceeded` until an ordinary successor signed by any current device (or a promoted pending proposal) installs version `n+1` and clears the set. |
 | `MAX_RECOVERY_SIGNERS` | 8 | Encoded signer entries. The stricter signer roles and thresholds in spec/02 still apply. |
 | `MAX_SPACE_ACCOUNTS` | 1,024 | Distinct accounts in a space roster or rule set. |
 | `MAX_GROUP_LEAVES` | 4,096 | MLS leaves in a Welcome, commit or external join, including the joining leaf. |
@@ -166,7 +166,7 @@ Every implemented label is a constant in `crates/core/src/labels.rs`. This regis
 | `gotthard/v1/item-chunk-key` | Per-object chunk key (D-024) |
 | `gotthard/v1/account-archive` | Archive entries in the account group |
 | `gotthard/v1/roster` | Roster signatures |
-| `gotthard/v1/expiry-veto` | Device signature over an expiry proposal hash and the vetoing device ID (A5, for maintainer review) |
+| `gotthard/v1/pending-veto` | Device signature over a delayed proposal hash and the vetoing device ID (GOT-40, for maintainer review) |
 | `gotthard/v1/pairing-code` | Device pairing codes |
 | `gotthard/v1/recovery-code` | Recovery-code checksum |
 | `gotthard/v1/recovery-bind` | Binding a recovery code to its public key |
@@ -195,8 +195,9 @@ A signature label for wraps, if one is needed, is still open and is decided in T
 | `RecoveryPending { account, effective_at, signer_kind }` | A recovery-signed roster is accepted as pending (spec/02). |
 | `DeviceChangePending { account, effective_at }` | A sensitive device-signed change is pending (Q2.4). |
 | `DeviceExpiryProposed { group, device, last_seen }` | An expiry enters pending state in a locally known group. The last observation or initial membership baseline is local wall time. |
-| `ExpiryCancelled { account, device }` | A current device signed or delivered the first verified veto of an expiry under this parent. |
-| `RecoveryCancelled { account }` | A device-signed version cancels the pending one. |
+| `ExpiryCancelled { account, device }` | A device-signed `PendingVeto` or ordinary update drops the active pending expiry under this parent. |
+| `RecoveryCancelled { account }` | A device-signed `PendingVeto` or ordinary update drops the active pending recovery proposal. |
+| `DeviceChangeCancelled { account }` | A device-signed `PendingVeto` or ordinary update drops the active pending sensitive device change (Q2.4). |
 | `ForkDetected { account, version }` | An **authenticated** conflicting roster is rejected as a fork: a competing version `n` signed by a signer that version `n-1` authorises, or a version `n+1` signed by a signer that version `n` authorises but that does not chain to it. |
 | `DeviceAdded { account, device }` | A device enters the effective roster, including when a pending roster matures. |
 | `DeviceKeyChanged { account, device }` | A known device ID enters the effective roster with a different signature key. It is treated as a new device, with a fresh cool-off. |

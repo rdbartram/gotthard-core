@@ -289,9 +289,9 @@ pub fn observe_recovery(
     let mut view = RosterView::from_history(chain, now, crypto)?;
     match view.apply_with_events(proposal, now, crypto, sink)? {
         RosterChange::PendingRecovery { .. } => Ok(view),
-        RosterChange::BroadcastExpiryVeto(_) => Err(CoreError::ExpiryVetoed),
+        RosterChange::BroadcastPendingVeto(_) => Err(CoreError::PendingVetoed),
         RosterChange::RecoveryCancelled => Err(CoreError::RecoveryCancelled),
-        RosterChange::Applied => Err(CoreError::RosterFork),
+        RosterChange::Applied | RosterChange::AppliedDespiteVeto => Err(CoreError::RosterFork),
     }
 }
 
@@ -323,8 +323,10 @@ pub fn complete_recovery(
 /// Complete account recovery, reporting transitions (`RecoveryCompleted`, `RecoveryCancelled`,
 /// `DeviceAdded`, `DeviceInCoolOff`) to `sink`.
 ///
-/// Applies any newer `updates` (such as a surviving device's veto) to `view` first:
-/// - If a surviving device vetoed the recovery: returns [`CoreError::RecoveryCancelled`].
+/// Callers MUST apply any incoming [`crate::roster::PendingVetoMessage`]s from the veto channel
+/// via [`RosterView::apply_pending_veto`] before calling this function. `updates` carries genuine
+/// ordinary successor rosters (which may also supersede the pending recovery):
+/// - If a surviving device vetoed or superseded the recovery: returns [`CoreError::RecoveryCancelled`].
 /// - If the two-clock 72 h delay has not yet elapsed: returns
 ///   [`CoreError::RecoveryNotYetEffective`] with the earliest wall-clock bound.
 /// - Otherwise joins the account group by external commit and commits the removal of every leaf
@@ -351,8 +353,9 @@ pub fn complete_recovery_with_events(
             continue;
         }
         match view.apply_with_events(update.clone(), now, p.crypto(), sink) {
-            Ok(RosterChange::BroadcastExpiryVeto(_)) => return Err(CoreError::ExpiryVetoed),
+            Ok(RosterChange::BroadcastPendingVeto(_)) => return Err(CoreError::PendingVetoed),
             Ok(RosterChange::RecoveryCancelled) => return Err(CoreError::RecoveryCancelled),
+            Ok(RosterChange::AppliedDespiteVeto) => return Err(CoreError::RosterFork),
             Ok(RosterChange::PendingRecovery { .. }) => {}
             Ok(RosterChange::Applied) => {}
             Err(CoreError::RosterRollback { .. }) => {}

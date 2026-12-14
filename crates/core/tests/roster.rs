@@ -165,11 +165,23 @@ fn recovery_signed_update_pending_until_delay() {
 fn device_veto_cancels_pending_recovery() {
     let f = Setup::new();
     let mut v = f.view();
-    v.apply(f.recovery(), sample(T), f.p.crypto()).unwrap();
+    let rec = f.recovery();
+    let hash = rec.hash(f.p.crypto()).unwrap();
+    v.apply(rec, sample(T), f.p.crypto()).unwrap();
+    // A no-op successor cannot cancel a pending proposal; callers must use deny_pending.
     assert_eq!(
         v.apply(device(f.next(), &f.a), sample(T + 1), f.p.crypto()),
-        Ok(RosterChange::RecoveryCancelled)
+        Err(CoreError::PendingVetoRequired)
     );
+    assert!(v.pending().is_some());
+    v.deny_pending(
+        hash,
+        f.a.signer(),
+        sample(T + 1),
+        f.p.crypto(),
+        &mut gotthard_core::VecSink::default(),
+    )
+    .unwrap();
     assert!(!v.contains_key(f.c.public_key(), sample(T + 259200)));
 }
 
@@ -233,11 +245,11 @@ fn other_device_cancels_pending_device_change() {
     let mut v = f.view();
     v.apply(f.sensitive(), sample(T), f.p.crypto()).unwrap();
     assert_eq!(
-        v.apply(device(f.next(), &f.b), sample(T + 1), f.p.crypto()),
+        v.apply(device(f.add(), &f.b), sample(T + 1), f.p.crypto()),
         Ok(RosterChange::RecoveryCancelled)
     );
     assert!(v.pending().is_none());
-    assert_eq!(v.effective(sample(T + 259200)), &f.next());
+    assert_eq!(v.effective(sample(T + 259200)), &f.add());
 }
 proptest! {
  #[test] fn any_flipped_byte_breaks_signed_roster(index in any::<u16>(), bit in 0..8u8){
@@ -431,19 +443,25 @@ fn signature_and_hash_bind_the_spec_02_transcripts() {
 }
 
 #[test]
-fn same_device_cannot_veto_and_bad_signatures_leave_pending_intact() {
+fn same_device_cannot_supersede_and_bad_signatures_leave_pending_intact() {
     let f = Setup::new();
     let mut view = f.view();
     view.apply(f.sensitive(), sample(T), f.p.crypto()).unwrap();
-    let mut forged = device(f.next(), &f.b);
+    let mut forged = device(f.add(), &f.b);
     forged.signature[0] ^= 1;
     assert_eq!(
         view.apply(forged, sample(T + 20), f.p.crypto()),
         Err(CoreError::RosterBadSignature)
     );
     assert_eq!(view.pending().unwrap().1, T + 259200);
+    // A no-op successor from another device is also refused while pending.
     assert_eq!(
-        view.apply(device(f.next(), &f.a), sample(T + 30), f.p.crypto()),
+        view.apply(device(f.next(), &f.b), sample(T + 25), f.p.crypto()),
+        Err(CoreError::PendingVetoRequired)
+    );
+    // The same device cannot supersede its own pending sensitive change with an ordinary update.
+    assert_eq!(
+        view.apply(device(f.add(), &f.a), sample(T + 30), f.p.crypto()),
         Err(CoreError::RosterFork)
     );
     assert_eq!(view.effective(sample(T + 259200)), &f.sensitive().roster);
@@ -535,8 +553,11 @@ fn double_recovery_cannot_block_device_cancel() {
         v.apply(r2, sample(T + 1), f.p.crypto()),
         Err(CoreError::RosterFork)
     );
+    let d = Device::generate(&f.p, f.a.account).unwrap();
+    let mut supersede = f.next();
+    supersede.devices.push(entry(&d));
     assert_eq!(
-        v.apply(device(f.next(), &f.b), sample(T + 10), f.p.crypto()),
+        v.apply(device(supersede, &f.b), sample(T + 10), f.p.crypto()),
         Ok(RosterChange::RecoveryCancelled)
     );
     let end = T + RECOVERY_DELAY_SECS;
@@ -565,14 +586,14 @@ fn second_sensitive_device_change_cannot_block_other_device_cancel() {
         assert_eq!(v.pending(), Some((&first, T + RECOVERY_DELAY_SECS)));
     }
     assert_eq!(
-        v.apply(device(f.next(), &f.b), sample(T + 30), f.p.crypto()),
+        v.apply(device(f.add(), &f.b), sample(T + 30), f.p.crypto()),
         Ok(RosterChange::RecoveryCancelled)
     );
     assert_eq!(
         v.apply(first, sample(T + 31), f.p.crypto()),
         Err(CoreError::RosterFork)
     );
-    assert_eq!(v.effective(sample(T + RECOVERY_DELAY_SECS)), &f.next());
+    assert_eq!(v.effective(sample(T + RECOVERY_DELAY_SECS)), &f.add());
 }
 
 #[test]
@@ -623,21 +644,25 @@ fn adding_fresh_peer_cannot_hide_removal_of_last_mature_peer() {
     assert!(!v.in_cool_off(f.b.id, sample(now)));
     let mut n = successor(&f, &one);
     n.devices.retain(|d| d.device != f.b.id);
+    let pending_removal = device(n, &f.a);
+    let removal_hash = pending_removal.hash(f.p.crypto()).unwrap();
     assert_eq!(
-        v.apply(device(n, &f.a), sample(now), f.p.crypto()),
+        v.apply(pending_removal, sample(now), f.p.crypto()),
         Ok(RosterChange::PendingRecovery {
             effective_at: now + RECOVERY_DELAY_SECS
         })
     );
     assert!(v.contains_key(f.b.public_key(), sample(now)));
-    assert_eq!(
-        v.apply(
-            device(successor(&f, &one), &f.b),
-            sample(now + 1),
-            f.p.crypto()
-        ),
-        Ok(RosterChange::RecoveryCancelled)
-    );
+    v.deny_pending(
+        removal_hash,
+        f.b.signer(),
+        sample(now + 1),
+        f.p.crypto(),
+        &mut gotthard_core::VecSink::default(),
+    )
+    .unwrap();
+    assert!(v.pending().is_none());
+    assert!(v.contains_key(f.b.public_key(), sample(now + RECOVERY_DELAY_SECS)));
 }
 
 #[test]
@@ -882,15 +907,21 @@ mod two_clock {
     fn q24_delayed_change_still_allows_veto_after_wall_jump() {
         let f = Setup::new();
         let mut v = f.view();
-        v.apply(f.sensitive(), clocks(T, 0, 1), f.p.crypto())
-            .unwrap();
+        let sens = f.sensitive();
+        let hash = sens.hash(f.p.crypto()).unwrap();
+        v.apply(sens, clocks(T, 0, 1), f.p.crypto()).unwrap();
         let jumped = clocks(T + 72 * H, H, 1);
         assert_eq!(v.effective(jumped).version, 0);
         let mut unopposed = v.clone();
-        assert_eq!(
-            v.apply(device(f.next(), &f.b), jumped, f.p.crypto()),
-            Ok(RosterChange::RecoveryCancelled)
-        );
+        v.deny_pending(
+            hash,
+            f.b.signer(),
+            jumped,
+            f.p.crypto(),
+            &mut gotthard_core::VecSink::default(),
+        )
+        .unwrap();
+        assert_eq!(v.effective(clocks(T + 72 * H, 72 * H, 1)).version, 0);
         assert_eq!(
             unopposed.effective(clocks(T + 72 * H, 72 * H, 1)).version,
             1

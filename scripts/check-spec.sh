@@ -28,7 +28,7 @@ labels=(
   "gotthard/v1/item-chunk-key"
   "gotthard/v1/account-archive"
   "gotthard/v1/roster"
-  "gotthard/v1/expiry-veto"
+  "gotthard/v1/pending-veto"
   "gotthard/v1/pairing-code"
   "gotthard/v1/recovery-code"
   "gotthard/v1/recovery-bind"

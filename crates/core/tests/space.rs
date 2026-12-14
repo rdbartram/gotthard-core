@@ -714,7 +714,7 @@ fn shared_space_target_commit_cancels_its_pending_roster_expiry() {
     let delivered = x
         .process_with_events(&a.p, &update.commit, &mut dir, now, &mut events)
         .unwrap();
-    assert!(delivered.iter().any(|event| matches!(event, SpaceEvent::BroadcastExpiryVeto(message) if message.veto.signer_device == a.device.id)));
+    assert!(delivered.iter().any(|event| matches!(event, SpaceEvent::BroadcastPendingVeto(message) if message.veto.signer_device == a.device.id)));
     assert!(events.0.contains(&SecurityEvent::ExpiryCancelled {
         account: b.device.account,
         device: b.device.id

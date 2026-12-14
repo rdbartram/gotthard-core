@@ -96,9 +96,9 @@ pub struct SpaceCommit {
 #[derive(Debug, PartialEq, Eq)]
 pub enum SpaceEvent {
     /// The caller MUST publish this veto immediately and retry it from
-    /// [`crate::roster::RosterView::expiry_vetoes`] until delivered, even with security events
-    /// disabled. A peer that misses it can install the expiry and fork the roster.
-    BroadcastExpiryVeto(Box<crate::roster::ExpiryVetoMessage>),
+    /// [`crate::roster::RosterView::pending_vetoes`] until delivered, even with security events
+    /// disabled. A peer that misses it can install the delayed proposal and fork the roster.
+    BroadcastPendingVeto(Box<crate::roster::PendingVetoMessage>),
     PersonAdded(AccountId),
     PersonRemoved(AccountId),
     RuleChanged,
@@ -982,7 +982,7 @@ impl Space {
                     crypto,
                     sink,
                 )?;
-                return Ok(veto.map(SpaceEvent::BroadcastExpiryVeto));
+                return Ok(veto.map(SpaceEvent::BroadcastPendingVeto));
             }
         }
         Ok(None)

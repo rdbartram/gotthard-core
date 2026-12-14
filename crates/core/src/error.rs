@@ -63,12 +63,14 @@ pub enum CoreError {
     RecoveryKeyMismatch,
     #[error("recovery not yet effective until {at}")]
     RecoveryNotYetEffective { at: u64 },
-    #[error("expiry proposal already vetoed")]
-    ExpiryVetoed,
-    #[error("veto does not name an expiry proposal")]
-    ExpiryVetoInvalid,
-    #[error("no expiry proposal is pending")]
-    NoPendingExpiry,
+    #[error("pending proposal already vetoed")]
+    PendingVetoed,
+    #[error("veto does not name a delayed proposal")]
+    PendingVetoInvalid,
+    #[error("no matching proposal is pending")]
+    NoPendingProposal,
+    #[error("no-op roster successor cannot cancel a pending proposal; use deny_pending")]
+    PendingVetoRequired,
     #[error("recovery cancelled")]
     RecoveryCancelled,
     #[error("MLS error: {0}")]
