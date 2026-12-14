@@ -27,3 +27,5 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [features]
 kat-gen = []
+# Exposes unchecked access for integration tests and fuzz harnesses.
+testkit = []

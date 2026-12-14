@@ -97,7 +97,7 @@ fn commit_resets_freshness() {
     let (a, mut x, b, mut y, mut dir) = pair();
     assert!(check(&mut x, T + 50).is_empty());
     let msg = x.stage_update(&a.p, &a.device).unwrap().commit;
-    x.merge_pending_commit(&a.p).unwrap();
+    x.merge_pending_commit_at(&a.p, sample(T + 50)).unwrap();
     let mut received = sample(T + 100);
     received.wall_secs = T - 10;
     y.process(&b.p, &msg, &mut dir, received).unwrap();
@@ -131,7 +131,7 @@ fn stored_heartbeats_allow_warning_at_ten_and_a_half_days() {
     let first = x.heartbeat(&a.p, sample(T)).unwrap();
     let last = x.heartbeat(&a.p, sample(T + 1)).unwrap();
     x.stage_update(&a.p, &a.device).unwrap();
-    x.merge_pending_commit(&a.p).unwrap();
+    x.merge_pending_commit_at(&a.p, sample(T + 1)).unwrap();
     assert_ne!(x.epoch(), y.epoch());
 
     let boundary = T + D / 2;
@@ -195,7 +195,7 @@ fn surviving_leaf_keeps_its_timestamp_after_a_commit() {
     let first = x.heartbeat(&a.p, sent).unwrap();
     y.process(&b.p, &first, &mut dir, sent).unwrap();
     let commit = x.stage_update(&a.p, &a.device).unwrap().commit;
-    x.merge_pending_commit(&a.p).unwrap();
+    x.merge_pending_commit_at(&a.p, sample(T + 20)).unwrap();
     y.process(&b.p, &commit, &mut dir, sample(T + 20)).unwrap();
     let second = x.heartbeat(&a.p, sent).unwrap();
     y.process(&b.p, &second, &mut dir, sample(T + 30)).unwrap();

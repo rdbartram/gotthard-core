@@ -21,6 +21,7 @@ headings=(
 )
 
 labels=(
+  "gotthard/v1/state"
   "gotthard/v1/history"
   "gotthard/v1/history-wrap"
   "gotthard/v1/item"
@@ -34,6 +35,8 @@ labels=(
   "gotthard/v1/recovery-bind"
   "gotthard/v1/index-segment"
   "gotthard/v1/share-link"
+  "gotthard/v1/index-manifest"
+  "gotthard/v1/item-sig"
 )
 
 fail=0
@@ -62,7 +65,7 @@ if [ ! -f "$overview" ]; then
   fail=1
 else
   for l in "${labels[@]}"; do
-    if ! grep -Fq -- "\`$l\`" "$overview"; then
+    if ! grep -Fq -- "| \`$l\` |" "$overview"; then
       echo "FAIL: $overview does not list label '$l'"
       fail=1
     fi

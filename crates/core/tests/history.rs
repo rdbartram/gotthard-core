@@ -41,7 +41,7 @@ fn directory(clients: &mut [&mut TestClient]) -> Directory {
 
 fn advance_epoch(space: &mut Space, owner: &TestClient) -> WrappedHistoryKey {
     let commit = space.stage_update(&owner.p, &owner.device).unwrap();
-    space.merge_pending_commit(&owner.p).unwrap();
+    space.merge_pending_commit_at(&owner.p, T).unwrap();
     commit.history_wrap.expect("self-update must emit wrap")
 }
 
@@ -232,7 +232,7 @@ fn deny_rule_new_person_cannot_read_pre_join_keys() {
 
     // Later commits still emit wraps for existing members (R2).
     let post = space_a.stage_update(&a.p, &a.device).unwrap();
-    space_a.merge_pending_commit(&a.p).unwrap();
+    space_a.merge_pending_commit_at(&a.p, T).unwrap();
     let w23 = post
         .history_wrap
         .expect("post-join commit under Deny must still emit a wrap");
@@ -373,7 +373,7 @@ fn removed_person_cannot_derive_post_removal_history_key() {
 
     // Alice advances to epoch 3.
     let post = space_a.stage_update(&a.p, &a.device).unwrap();
-    space_a.merge_pending_commit(&a.p).unwrap();
+    space_a.merge_pending_commit_at(&a.p, T).unwrap();
     let w23 = post.history_wrap.expect("post-removal commit emits wrap");
 
     // Bob cannot process post-removal commit or open post-removal wraps with H(1).
@@ -588,7 +588,7 @@ fn zz_losing_stage_wrap_poisons_chain() {
     let lost = sp.stage_update(&a.p, &a.device).unwrap();
     sp.clear_pending_commit(&a.p).unwrap();
     let won = sp.stage_update(&a.p, &a.device).unwrap();
-    sp.merge_pending_commit(&a.p).unwrap();
+    sp.merge_pending_commit_at(&a.p, T).unwrap();
     let h1 = sp.current_history_key().unwrap().clone();
     let w_ok = won.history_wrap.unwrap();
     let w_lost = lost.history_wrap.unwrap();
@@ -656,7 +656,7 @@ fn zz_archive_swap_across_space_and_epoch_opens() {
     let s1 = Space::create(&a.p, &a.device, ALLOW, T).unwrap();
     let mut s2 = Space::create(&a.p, &a.device, ALLOW, T).unwrap();
     let _c = s2.stage_update(&a.p, &a.device).unwrap();
-    s2.merge_pending_commit(&a.p).unwrap();
+    s2.merge_pending_commit_at(&a.p, T).unwrap();
     let gi = s1.export_group_info(&a.p, &a.device).unwrap();
     let e_s1_0 = a
         .account

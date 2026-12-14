@@ -98,7 +98,7 @@ impl Freshness {
         };
         group
             .create_message(p, signer, &beat.encode())
-            .map_err(|_| CoreError::Mls("heartbeat creation failed".into()))
+            .map_err(|_| CoreError::Mls("heartbeat creation failed"))
     }
 
     /// Only call after authenticating the message and admitting its sender.

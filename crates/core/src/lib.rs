@@ -1,5 +1,7 @@
 //! Gotthard core: the open-source crypto core (key model, MLS glue, recovery code).
 
+#![forbid(unsafe_code)]
+
 pub mod account;
 pub mod chunked;
 mod clock;

@@ -241,7 +241,7 @@ pub(crate) fn propose_leaf_update(
     group
         .propose_self_update(p, signer, LeafNodeParameters::default())
         .map(|(msg, _)| msg)
-        .map_err(|_| CoreError::Mls("leaf update proposal failed".into()))
+        .map_err(|_| CoreError::Mls("leaf update proposal failed"))
 }
 
 /// Accept leaf rekeys only while the admitted identity and signature key stay

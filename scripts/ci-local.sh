@@ -16,6 +16,9 @@ step "Format";        cargo fmt --check
 step "Format (fuzz)"; cargo fmt --check --manifest-path fuzz/Cargo.toml
 step "Clippy";        cargo clippy --all-targets -- -D warnings
 
+step "KAT generator compile check"
+cargo check -p gotthard-core --features kat-gen --tests
+
 step "Fuzzing cfg check"
 RUSTFLAGS="--cfg fuzzing" cargo check --target-dir "${CARGO_TARGET_DIR:-target}/fuzz-cfg" -p gotthard-core --all-targets
 RUSTFLAGS="--cfg fuzzing" cargo check --manifest-path fuzz/Cargo.toml --locked --target-dir "${CARGO_TARGET_DIR:-target}/fuzz-cfg-bins" --bins

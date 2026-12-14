@@ -16,7 +16,7 @@ cargo-fuzz = true
 
 [dependencies]
 arbitrary = { version = "=1.5.0", features = ["derive"] }
-gotthard-core = { path = "../crates/core" }
+gotthard-core = { path = "../crates/core", features = ["testkit"] }
 gotthard-testkit = { path = "../crates/testkit" }
 libfuzzer-sys = "=0.4.13"
 openmls_libcrux_crypto = { version = "=0.4.0", features = ["draft-ietf-mls-pq-ciphersuites"] }

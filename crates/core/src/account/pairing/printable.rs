@@ -10,11 +10,11 @@ const BODY_LEN: usize = 1 + 96;
 const RAW_LEN: usize = BODY_LEN + 2;
 
 fn checksum(body: &[u8]) -> Result<[u8; 2], CoreError> {
-    let p = Provider::new().map_err(|_| CoreError::Mls("pairing provider unavailable".into()))?;
+    let p = Provider::new().map_err(|_| CoreError::Mls("pairing provider unavailable"))?;
     let digest = Zeroizing::new(
         p.crypto()
             .hash(HashType::Sha2_256, body)
-            .map_err(|_| CoreError::Mls("pairing checksum failed".into()))?,
+            .map_err(|_| CoreError::Mls("pairing checksum failed"))?,
     );
     let [a, b, ..] = digest.as_slice() else {
         return Err(CoreError::Codec);

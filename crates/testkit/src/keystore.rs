@@ -15,7 +15,7 @@ pub struct InMemoryKeyStore {
 }
 
 fn failed<E>(_: E) -> CoreError {
-    CoreError::Mls("test keystore failure".into())
+    CoreError::Mls("test keystore failure")
 }
 
 impl InMemoryKeyStore {

@@ -70,7 +70,7 @@ pub enum AccountEvent {
 }
 
 fn mls<E>(_: E) -> CoreError {
-    CoreError::Mls("account group operation failed".into())
+    CoreError::Mls("account group operation failed")
 }
 
 fn deny(reason: AdmissionReason) -> CoreError {
@@ -500,6 +500,8 @@ impl Account {
         &self.history
     }
 
+    /// Testkit-only access to install or replace history keys directly.
+    #[cfg(feature = "testkit")]
     pub fn history_mut(&mut self) -> &mut HistoryChain {
         &mut self.history
     }

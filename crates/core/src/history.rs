@@ -44,7 +44,7 @@ impl HistoryKey {
         let exported = Zeroizing::new(
             group
                 .export_secret(crypto, labels::HISTORY, &space.0, HISTORY_KEY_LEN)
-                .map_err(|_| CoreError::Mls("history key export failed".into()))?,
+                .map_err(|_| CoreError::Mls("history key export failed"))?,
         );
         if exported.len() != HISTORY_KEY_LEN {
             return Err(CoreError::HistoryWrapInvalid);
@@ -71,7 +71,7 @@ impl HistoryKey {
         let exported = Zeroizing::new(
             staged
                 .export_secret(crypto, labels::HISTORY, &space.0, HISTORY_KEY_LEN)
-                .map_err(|_| CoreError::Mls("staged history key export failed".into()))?,
+                .map_err(|_| CoreError::Mls("staged history key export failed"))?,
         );
         if exported.len() != HISTORY_KEY_LEN {
             return Err(CoreError::HistoryWrapInvalid);
@@ -250,11 +250,11 @@ pub fn wrap(
             &info,
             GOTTHARD_SUITE.aead_key_length(),
         )
-        .map_err(|_| CoreError::Mls("history wrap hkdf_expand failed".into()))?;
+        .map_err(|_| CoreError::Mls("history wrap hkdf_expand failed"))?;
     let nonce: [u8; 12] = p
         .rand()
         .random_array()
-        .map_err(|_| CoreError::Mls("history wrap nonce generation failed".into()))?;
+        .map_err(|_| CoreError::Mls("history wrap nonce generation failed"))?;
     let ct = p
         .crypto()
         .aead_encrypt(
@@ -264,7 +264,7 @@ pub fn wrap(
             &nonce,
             &aad,
         )
-        .map_err(|_| CoreError::Mls("history wrap encryption failed".into()))?;
+        .map_err(|_| CoreError::Mls("history wrap encryption failed"))?;
 
     Ok(WrappedHistoryKey {
         version_tag: PROTOCOL_VERSION,
@@ -662,11 +662,11 @@ pub(crate) fn seal_archive_with_key(
             &info,
             GOTTHARD_SUITE.aead_key_length(),
         )
-        .map_err(|_| CoreError::Mls("archive hkdf_expand failed".into()))?;
+        .map_err(|_| CoreError::Mls("archive hkdf_expand failed"))?;
     let nonce: [u8; 12] = p
         .rand()
         .random_array()
-        .map_err(|_| CoreError::Mls("archive nonce generation failed".into()))?;
+        .map_err(|_| CoreError::Mls("archive nonce generation failed"))?;
     let ct = p
         .crypto()
         .aead_encrypt(
@@ -676,7 +676,7 @@ pub(crate) fn seal_archive_with_key(
             &nonce,
             &aad,
         )
-        .map_err(|_| CoreError::Mls("archive encryption failed".into()))?;
+        .map_err(|_| CoreError::Mls("archive encryption failed"))?;
 
     Ok(ArchiveEntry {
         version_tag: PROTOCOL_VERSION,

@@ -77,7 +77,7 @@ fn pair() -> (MaliciousServer, TestClient, TestClient, SpaceId) {
 fn update(s: &mut MaliciousServer, a: &mut TestClient, id: SpaceId) -> u64 {
     let space = a.spaces.get_mut(&id).unwrap();
     let commit = space.stage_update(&a.p, &a.device).unwrap();
-    space.merge_pending_commit(&a.p).unwrap();
+    space.merge_pending_commit_at(&a.p, sample(T)).unwrap();
     s.post(id.0, commit.commit)
 }
 fn raw_group(c: &TestClient, id: SpaceId) -> MlsGroup {

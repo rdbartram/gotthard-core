@@ -136,7 +136,7 @@ pub(crate) fn stage_welcome(
         .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
         .use_ratchet_tree_extension(true)
         .build();
-    let failed = |_| CoreError::Mls("Welcome processing failed".into());
+    let failed = |_| CoreError::Mls("Welcome processing failed");
     let processed = ProcessedWelcome::new_from_welcome(p, &config, w).map_err(failed)?;
     // This tree was encrypted. Check it before tree verification and group construction.
     let tree = processed

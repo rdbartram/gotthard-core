@@ -147,11 +147,11 @@ pub(crate) fn derive_item_key(
             &info,
             ITEM_KEY_LEN,
         )
-        .map_err(|_| CoreError::Mls("item hkdf_expand failed".into()))?;
+        .map_err(|_| CoreError::Mls("item hkdf_expand failed"))?;
     let mut raw = [0u8; ITEM_KEY_LEN];
     let slice = secret.as_slice();
     if slice.len() != ITEM_KEY_LEN {
-        return Err(CoreError::Mls("item key length mismatch".into()));
+        return Err(CoreError::Mls("item key length mismatch"));
     }
     raw.copy_from_slice(slice);
     let out = Zeroizing::new(raw);
@@ -175,7 +175,7 @@ pub fn seal_item(
     p: &impl OpenMlsProvider,
 ) -> Result<SealedItem, CoreError> {
     if key.as_bytes().len() != HISTORY_KEY_LEN {
-        return Err(CoreError::Mls("invalid history key length".into()));
+        return Err(CoreError::Mls("invalid history key length"));
     }
     let padded = pad(plaintext)?;
     let header = ItemHeader {
@@ -192,7 +192,7 @@ pub fn seal_item(
     let nonce: [u8; NONCE_LEN] = p
         .rand()
         .random_array()
-        .map_err(|_| CoreError::Mls("item nonce generation failed".into()))?;
+        .map_err(|_| CoreError::Mls("item nonce generation failed"))?;
     let ciphertext = p
         .crypto()
         .aead_encrypt(
@@ -202,7 +202,7 @@ pub fn seal_item(
             &nonce,
             &aad,
         )
-        .map_err(|_| CoreError::Mls("item encryption failed".into()))?;
+        .map_err(|_| CoreError::Mls("item encryption failed"))?;
 
     Ok(SealedItem {
         header,
@@ -211,19 +211,20 @@ pub fn seal_item(
     })
 }
 
-/// Low-level single-shot item opener without a [`TrustedItemRef`].
-///
-/// Prefer [`open_item_with_ref`] as the single-shot entry point: this helper does not check
-/// [`ItemFormat::SingleShot`] or an expected `item_version`, and is kept hidden for low-level
-/// unit tests and fuzz harnesses.
-///
-/// Supply the requested space and item independently of the server response.
-/// Checks the protocol version, suite and requested IDs before key lookup.
-/// Any ID mismatch, key lookup,
-/// AEAD authentication, or padding failure returns [`CoreError::ItemOpenFailed`] without
-/// revealing which check failed.
-#[doc(hidden)]
+/// Testkit-only opener that skips the authenticated revision and format checks.
+/// Use [`open_item_with_ref`] to open a published item.
+#[cfg(feature = "testkit")]
 pub fn open_item(
+    s: &SealedItem,
+    expected_space: SpaceId,
+    expected_item: ItemId,
+    chain: &HistoryChain,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    open_single_shot(s, expected_space, expected_item, chain, crypto)
+}
+
+fn open_single_shot(
     s: &SealedItem,
     expected_space: SpaceId,
     expected_item: ItemId,
@@ -286,7 +287,7 @@ pub fn open_item_version(
     if expected_format != ItemFormat::SingleShot || s.header.item_version != expected_item_version {
         return Err(CoreError::ItemOpenFailed);
     }
-    open_item(s, expected_space, expected_item, chain, crypto)
+    open_single_shot(s, expected_space, expected_item, chain, crypto)
 }
 
 /// Primary entry point to open a single-shot sealed item against an authenticated
@@ -324,7 +325,7 @@ pub fn open_item_with_ref(
     {
         return Err(CoreError::ItemOpenFailed);
     }
-    open_item(s, expected.space, expected.item, chain, crypto)
+    open_single_shot(s, expected.space, expected.item, chain, crypto)
 }
 
 #[cfg(test)]
