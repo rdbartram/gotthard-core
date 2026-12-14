@@ -337,7 +337,14 @@ This construction is provider-only (Q2.3).
 - **Immediate tier.** `hpke_seal` to `recovery_seal_key` as above, with a payload of the account group's GroupInfo (and optionally single-person spaces' GroupInfos) and **no history key**. The F1 check (GroupInfo `group_id` and epoch match the seal) still applies.
 - **History tier:**
   ```
-  inner = hpke_seal(recovery_seal_key, info(kind = history), aad, H_acct ‖ account_epoch)
+  inner = hpke_seal(recovery_seal_key, info(kind = history), aad, tls(RecoveryHistoryPayload))
+
+  struct { opaque device[16]; opaque root[32]; uint64 count; } IndexCommitment;
+  struct {
+      opaque history_key[32];              /* H_acct */
+      uint64 account_epoch;
+      IndexCommitment index_roots<V>;      /* Q2.16 ruling, round 2: one per device in the roster at account_epoch */
+  } RecoveryHistoryPayload;
   K_esc = HKDF-Expand(escrow_share, tls("gotthard/v1/recovery-bind", version, account_id, account_group, account_epoch, "escrow"), Nk)
   outer = AEAD(K_esc, inner, aad = RecoverySealAad(kind = history))
   ```
@@ -370,12 +377,22 @@ where `a` is the account group's current epoch (`account_epoch`), the associated
 
 **Escrowed authored index (draft for Ryan, GOT-42, Q2.16 ruling 2026-12-15).**
 - **What is archived.** With every archive write (Q2.6), and at least once per account epoch in which it authored anything, each device also archives its authored-object index ([07](07-state-store.md) section 6 side store).
-  - Format: `ArchivePayload` variant `struct { opaque device[16]; RemovalManifestPage pages<V>; } AuthoredIndexArchive`, carrying only the hashes appended since its previous index entry.
+  - Format: `ArchivePayload` variant `struct { opaque device[16]; IndexCommitment after; RemovalManifestPage pages<V>; } AuthoredIndexArchive`.
+    - `pages` carries only the hashes appended since the device's previous index entry.
+    - `after` is the device's accumulator root and count over **all** hashes it has authored so far, in append order, using the spec/02 accumulator encoding.
   - It is sealed under `K_arch` with `space_id` set to all zeroes, and signed by **that** device (`AuthorSig`, `kind = archive_entry`).
-- **Pre-loss cut-off.** For a device dropped by a recovery- or tenant-signed version, its escrowed pre-loss index is the union of index entries that it signed itself and that are sealed at an account epoch `a ≤ a_loss`.
-  - `a_loss` is the `account_epoch` bound in the `RecoverySeal` (or tenant seal) used for the recovery: the F1 binding.
-  - Entries sealed after `a_loss` are ignored.
-
+- **Pre-loss cut-off: a commitment, not an epoch label (Q2.16 ruling, round 2, 2026-12-15).** An epoch label does not work. A stolen device keeps `K_arch` and its signing key for every epoch up to the loss, so it could upload entries after the recovery and label them with old epochs.
+  - **What each seal commits to.** Every history-tier seal commits, in `RecoveryHistoryPayload.index_roots`, to one `IndexCommitment` per device in the roster at that `account_epoch`:
+    - for the sealing device itself, its own current root and count;
+    - for every other device, the `after` value from that device's latest valid `AuthoredIndexArchive` entry that the sealer had accepted when it wrote the seal, or `count = 0` if there is none.
+  - **What the recovered device does.** It uses the commitments in the history-tier seal **actually opened** for the recovery. F1 binds that seal to `(account_group, a_loss)`.
+  - For a dropped device `D` with commitment `(root, count)`, it collects `D`'s self-signed `AuthoredIndexArchive` entries, of any epoch label, and concatenates their pages in order. It requires the first `count` hashes to reproduce `root`.
+    - Hashes beyond `count` are not pre-loss and are ignored.
+    - If the entries cannot reproduce `root`, for example because they are missing or reordered, `D`'s pre-loss index is empty, and building a seal gives `RemovalSealNotEscrowed`.
+    - A device absent from `index_roots` has an empty pre-loss index.
+  - **Residual:** two cases remain.
+    - A history-tier seal written by the thief's own device (the F1/GOT-50 residual, closed by the S0b key-transparency anchor).
+    - Index entries the thief uploaded after the theft but before an honest device wrote the seal that was used (the theft window).
 ### Rejoining spaces with a new device
 
 - **Single-person spaces:** the new device opens the archive entry, takes the GroupInfo and joins by **external commit** (the only public handshake message allowed, D-021).
@@ -455,8 +472,8 @@ For `NEW_DEVICE_COOL_OFF_SECS` (24 h) after a device is added to the roster, the
     - The sealing device builds `authored_root` from those hashes alone, in the order they were archived.
     - A request to cover any other hash fails closed with `RemovalSealNotEscrowed`. That is an error, not an event, because it comes from unauthenticated input.
     - Readers then reject the uncovered objects (`AuthorNotCovered`, [01](01-history-keys.md) step 5).
-    - **What this stops:** a stolen device, dropped later by recovery, backdating items after the theft. Those items are not in the escrow before `a_loss`, so they can never be covered.
-    - **Residual:** items such a device archived before `a_loss`, in the window between the theft and the recovery, are still covered. This is the same window as the F1/GOT-50 residual, and it closes with the S0b key-transparency anchor.
+    - **What this stops:** a stolen device, dropped later by recovery, backdating items after the loss. That includes items in index entries uploaded after the recovery and labelled with an old epoch. Such items lie outside the `(root, count)` committed in the opened history-tier seal, so they can never be covered.
+    - **Residual:** see [pre-loss cut-off](#account-archive-entries): a seal written by the thief, or entries uploaded during the theft window. The F1/GOT-50 residual closes with the S0b key-transparency anchor.
     - **Availability cost:** honest items authored after the device's last index archive are lost to readers. Q2.6's cadence bounds how many.
 
 ## Model
