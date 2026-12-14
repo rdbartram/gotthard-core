@@ -25,16 +25,12 @@
    - The logged/notified query is scoped to the tenant path through the event
      DeviceAcceptedViaTenant(a, d): the unscoped query is false on the
      device-signed branch (negative control below).
-   - Cancellation (GOT-40): each account models two independently paired and signed
-     recovery proposals under the same parent h0. A surviving device in the parent
-     roster signs a PendingVeto bound to a proposal's hash under label_pending_veto,
-     leaving the tip unchanged (no DeviceAccepted emitted). The continuing acceptor
-     handles both proposal-then-veto and early-veto delivery orders and can still
-     accept a different recovery proposal P2 after vetoing P1, while genuine ordinary
-     device updates still supersede a pending recovery. Each acceptor carries a fresh
-     instance identifier acc so the mutual-exclusion query proves that a proposal hash
-     with a valid veto at that acceptor never becomes effective there (server
-     withholding of a veto from a different acceptor remains an honest delivery race).
+   - O3: each observer processes a bounded delivery schedule at genesis and one
+     device-signed successor. Independent pairings can issue competing recoveries.
+     The first pending recovery occupies the parent slot. An authenticated veto
+     closes it, including when another recovery is pending. The observer may
+     receive another proposal or a tick there; only a signed device update reopens
+     recovery at its successor. The attacker controls delivery at each observer.
    - Not modelled: Q3.4(a), carrying the hash of the admin-signed change-log
      entry inside the tenant-signed RosterTBS (the model publishes a log hash
      separately and does not bind it into the roster); akd (Q3.4(b)); several
@@ -54,7 +50,7 @@ const zero_hash: bitstring.
 const kind_device: bitstring.
 const kind_recovery: bitstring.
 const tag_veto: bitstring.
-const tag_update: bitstring.
+const stay: bitstring.
 const tick: bitstring.
 
 fun pk(skey): pkey.
@@ -73,9 +69,15 @@ event LoggedToTenant(bitstring, pkey).
 event NotifiedUser(bitstring, pkey).
 event DelayElapsed(bitstring, pkey).
 event Cancelled(bitstring, pkey).
-event Vetoed(bitstring, bitstring, bitstring).
-event Effective(bitstring, bitstring, bitstring).
-event VetoedThenAcceptedOther(bitstring, bitstring, bitstring, bitstring).
+event Vetoed(bitstring, bitstring, bitstring, bitstring).
+event Effective(bitstring, bitstring, bitstring, bitstring).
+event Pending(bitstring, bitstring, bitstring).
+event Occupied(bitstring).
+event Blocked(bitstring).
+event OtherPendingCancelled(bitstring).
+event Advanced(bitstring, bitstring, bitstring).
+event SignedAdvance(bitstring, bitstring).
+event EarlyVeto(bitstring).
 event DeviceAcceptedViaTenant(bitstring, pkey).
 event DeviceAccepted(bitstring, pkey).
 
@@ -94,20 +96,29 @@ query a: bitstring, d: pkey;
   event(DeviceAcceptedViaTenant(a, d)) ==> event(LoggedToTenant(a, d)) && event(NotifiedUser(a, d)).
 (* Goal 4: the admin device signs only a key that D' sent in the pairing. *)
 query a: bitstring, d: pkey; event(SignedByRecovery(a, d)) ==> event(PairingSent(a, d)).
-(* GOT-40: a recovery whose proposal hash has a valid veto never becomes effective
-   at that acceptor (covers both proposal-then-veto and early-veto delivery orders). *)
-query acc: bitstring, a: bitstring, ph: bitstring;
-  event(Effective(acc, a, ph)) && event(Vetoed(acc, a, ph)) ==> false.
-(* GOT-40: an acceptor only marks a proposal hash as vetoed if the parent device signed a veto bound to it. *)
-query acc: bitstring, a: bitstring, ph: bitstring;
-  event(Vetoed(acc, a, ph)) ==> event(SignedVeto(a, ph)).
+(* At one observer, distinct authenticated proposals cannot both occupy the same
+   parent slot. No proposal can mature at a parent closed by a valid veto. *)
+query acc: bitstring, parent: bitstring, p: bitstring, q: bitstring;
+  event(Pending(acc, parent, p)) && event(Pending(acc, parent, q)) ==> p = q.
+query acc: bitstring, a: bitstring, parent: bitstring, p: bitstring, q: bitstring;
+  event(Vetoed(acc, a, parent, p)) && event(Effective(acc, a, parent, q)) ==> false.
+query acc: bitstring, a: bitstring, parent: bitstring, p: bitstring;
+  event(Vetoed(acc, a, parent, p)) ==> event(SignedVeto(a, p)).
+query acc: bitstring, a: bitstring, old: bitstring, tip: bitstring, p: bitstring, q: bitstring;
+  event(Vetoed(acc, a, old, p)) && event(Effective(acc, a, tip, q)) ==> event(Advanced(acc, old, tip)).
+query acc: bitstring, parent: bitstring, successor: bitstring;
+  event(Advanced(acc, parent, successor)) ==> event(SignedAdvance(parent, successor)).
+query acc: bitstring; event(EarlyVeto(acc)). (* sanity *)
+query acc: bitstring, a: bitstring, parent: bitstring, p: bitstring, q: bitstring, tv: time, ts: time;
+  event(Vetoed(acc, a, parent, p))@tv && event(Pending(acc, parent, q))@ts ==> ts < tv.
 query attacker(new p).
 query a: bitstring, d: pkey; event(DeviceAcceptedViaTenant(a, d)). (* sanity *)
 query a: bitstring, d: pkey; event(Cancelled(a, d)). (* sanity *)
-query acc: bitstring, a: bitstring, ph: bitstring; event(Effective(acc, a, ph)). (* sanity *)
-query acc: bitstring, a: bitstring, ph: bitstring; event(Vetoed(acc, a, ph)). (* sanity *)
-(* GOT-40 I3 sanity: a single continuing acceptor can veto P1 and then accept an independent P2. *)
-query acc: bitstring, a: bitstring, ph1: bitstring, ph2: bitstring; event(VetoedThenAcceptedOther(acc, a, ph1, ph2)). (* sanity *)
+query acc: bitstring; event(Occupied(acc)). (* sanity *)
+query acc: bitstring; event(Blocked(acc)). (* sanity *)
+query acc: bitstring; event(OtherPendingCancelled(acc)) && event(Blocked(acc)). (* sanity *)
+query acc: bitstring, a: bitstring, old: bitstring, tip: bitstring, p: bitstring, q: bitstring; (* sanity *)
+  event(Vetoed(acc, a, old, p)) && event(Effective(acc, a, tip, q)).
 (* Negative control: unscoped, the logged/notified query is false (device-signed branch). *)
 query a: bitstring, d: pkey; event(DeviceAccepted(a, d)) ==> event(LoggedToTenant(a, d)) && event(NotifiedUser(a, d)). (* sanity *)
 
@@ -119,13 +130,6 @@ letfun proposal_hash(proposal: bitstring) =
 
 letfun veto_sig(sk: skey, ph: bitstring) =
   sign(sk, (label_pending_veto, PROTOCOL_VERSION, ph, pk(sk))).
-
-let DeviceSigns(a: bitstring, skD1: skey, pkT: pkey, h0: bitstring) =
-  new skNew: skey;
-  let d = pk(skNew) in
-  let tbs = (PROTOCOL_VERSION, a, 1, h0, d, pkT) in
-  event SignedByDevice(a, d);
-  out(c, (tbs, kind_device, pk(skD1), roster_sig(skD1, tbs, kind_device))).
 
 (* A current device in the parent roster signs a PendingVeto bound to the proposal hash. *)
 let DeviceVeto(a: bitstring, skD1: skey, pkT: pkey, h0: bitstring) =
@@ -148,102 +152,91 @@ let NewDevice(a: bitstring, inperson: channel) =
   out(c, (request_id, aead(k_pair, (PROTOCOL_VERSION, a, request_id), d))).
 
 (* The admin device holding the tenant recovery key. *)
-let Admin(a: bitstring, skT: skey, h0: bitstring, inperson: channel) =
+let Admin(a: bitstring, skT: skey, parent: bitstring, v: nat, inperson: channel) =
   new request_id: bitstring;
   new p: bitstring;
   out(inperson, (p, request_id));
   in(c, (=request_id, msg: bitstring));
   let k_pair = hkdf(p, (label_pairing_code, PROTOCOL_VERSION, a, request_id)) in
   let d = aead_open(k_pair, (PROTOCOL_VERSION, a, request_id), msg) in
-  let tbs = (PROTOCOL_VERSION, a, 1, h0, d, pk(skT)) in
+  let tbs = (PROTOCOL_VERSION, a, v, parent, d, pk(skT)) in
   event LoggedToTenant(a, d);
   out(c, hash((tbs, request_id)));            (* the change-log entry, as the server sees it *)
   event SignedByRecovery(a, d);
   out(c, (tbs, kind_recovery, pk(skT), roster_sig(skT, tbs, kind_recovery))).
 
-let Acceptor(a: bitstring, pkD1: pkey, pkT: pkey, h0: bitstring) =
-  new acc: bitstring;
-  in(c, first: bitstring) [precise];
-  let (=tag_veto, v_prop: bitstring, v_ph: bitstring, =pkD1, vsig: bitstring) = first in (
-    (* Early veto arrives before the proposal: verify against parent signer and guard v_ph. *)
-    let (vtbs: bitstring, =kind_recovery, =pkT, rsig: bitstring) = v_prop in
-    let (=PROTOCOL_VERSION, =a, vv: nat, =h0, vd: pkey, vrecs: bitstring) = vtbs in
-    if vv = 1 then
-    if verify(rsig, pkT, (label_roster, vtbs, kind_recovery, pkT)) then
-    if v_ph = proposal_hash(v_prop) then
-    if verify(vsig, pkD1, (label_pending_veto, PROTOCOL_VERSION, v_ph, pkD1)) then
-    event Vetoed(acc, a, v_ph);
-    event Cancelled(a, vd);
-    (* Acceptor stays on parent h0 and continues: a distinct proposal P2 can still become effective. *)
-    in(c, prop2: bitstring) [precise];
-    let (tbs2: bitstring, =kind_recovery, =pkT, sig2: bitstring) = prop2 in
-    let (=PROTOCOL_VERSION, =a, v2: nat, =h0, d2: pkey, recs2: bitstring) = tbs2 in
-    if v2 = 1 then
-    if verify(sig2, pkT, (label_roster, tbs2, kind_recovery, pkT)) then
-    let ph2 = proposal_hash(prop2) in
-    if ph2 <> v_ph then (
-      event NotifiedUser(a, d2);
-      in(c, next2: bitstring) [precise];
-      if next2 = tick then (
-        event DelayElapsed(a, d2);
-        event Effective(acc, a, ph2);
-        event VetoedThenAcceptedOther(acc, a, v_ph, ph2);
-        event DeviceAcceptedViaTenant(a, d2);
-        event DeviceAccepted(a, d2)
-      )
-    )
-  ) else (
-    let (tbs: bitstring, kind: bitstring, signer: pkey, sig: bitstring) = first in
-    let (=PROTOCOL_VERSION, =a, v: nat, =h0, d: pkey, recs: bitstring) = tbs in
-    if v = 1 then
-    if verify(sig, signer, (label_roster, tbs, kind, signer)) then
-    if kind = kind_device && signer = pkD1 then
-      event DeviceAccepted(a, d)
-    else if kind = kind_recovery && signer = pkT then (
-      let ph = proposal_hash(first) in
-      event NotifiedUser(a, d);
-      in(c, next: bitstring) [precise];
-      if next = tick then (
-        event DelayElapsed(a, d);
-        event Effective(acc, a, ph);
-        event DeviceAcceptedViaTenant(a, d);
-        event DeviceAccepted(a, d)
-      ) else (
-        let (=tag_veto, v_prop: bitstring, v_ph: bitstring, =pkD1, vsig: bitstring) = next in (
-          if v_prop = first && v_ph = ph then
-          if verify(vsig, pkD1, (label_pending_veto, PROTOCOL_VERSION, v_ph, pkD1)) then
-          event Vetoed(acc, a, ph);
-          event Cancelled(a, d);
-          (* Tip is unchanged at h0; acceptor keeps running and can accept a distinct proposal P2. *)
-          in(c, prop2: bitstring) [precise];
-          let (tbs2: bitstring, =kind_recovery, =pkT, sig2: bitstring) = prop2 in
-          let (=PROTOCOL_VERSION, =a, v2: nat, =h0, d2: pkey, recs2: bitstring) = tbs2 in
-          if v2 = 1 then
-          if verify(sig2, pkT, (label_roster, tbs2, kind_recovery, pkT)) then
-          let ph2 = proposal_hash(prop2) in
-          if ph2 <> ph then (
-            event NotifiedUser(a, d2);
-            in(c, next2: bitstring) [precise];
-            if next2 = tick then (
-              event DelayElapsed(a, d2);
-              event Effective(acc, a, ph2);
-              event VetoedThenAcceptedOther(acc, a, ph, ph2);
-              event DeviceAcceptedViaTenant(a, d2);
-              event DeviceAccepted(a, d2)
-            )
-          )
-        ) else (
-          (* Genuine ordinary update by a current device still supersedes the pending recovery. *)
-          let (=tag_update, tbs2: bitstring, =kind_device, =pkD1, sig2: bitstring) = next in
-          let (=PROTOCOL_VERSION, =a, v2: nat, =h0, d2: pkey, recs2: bitstring) = tbs2 in
-          if v2 = 1 then
-          if verify(sig2, pkD1, (label_roster, tbs2, kind_device, pkD1)) then
-          event Cancelled(a, d);
-          event DeviceAccepted(a, d2)
-        )
-      )
+(* Return the added device only for an authenticated update of this exact parent. *)
+letfun added(prop: bitstring, a: bitstring, parent: bitstring, v: nat, kind: bitstring, signer: pkey) =
+  let (tbs: bitstring, =kind, =signer, sig: bitstring) = prop in
+  let (=PROTOCOL_VERSION, =a, =v, =parent, d: pkey, recs: bitstring) = tbs in
+  if verify(sig, signer, (label_roster, tbs, kind, signer)) then d.
+
+let Mature(acc: bitstring, a: bitstring, parent: bitstring, ph: bitstring, d: pkey) =
+  event DelayElapsed(a, d);
+  event Effective(acc, a, parent, ph);
+  event DeviceAcceptedViaTenant(a, d);
+  event DeviceAccepted(a, d).
+
+(* A tick reconsiders the stored proposal. A new delivery can also arrive while
+   the observer is blocked. In either case admission uses the effective parent. *)
+let AfterVeto(acc: bitstring, a: bitstring, pkT: pkey, closed: bitstring,
+              parent: bitstring, v: nat, pending: bitstring) =
+  in(c, delivery: bitstring) [precise];
+  let retry = (if delivery = tick then pending else delivery) in
+  let d = added(retry, a, parent, v, kind_recovery, pkT) in
+  if parent = closed then event Blocked(acc)
+  else (
+    let ph = proposal_hash(retry) in
+    event Pending(acc, parent, ph);
+    event NotifiedUser(a, d);
+    in(c, =tick);
+    Mature(acc, a, parent, ph, d)
+  ).
+
+(* The signed proposal in the veto may differ from the observer's pending one.
+   After recording the veto, try recovery with or without an intervening advance. *)
+let HandleVeto(acc: bitstring, a: bitstring, pkD: pkey, pkT: pkey, h0: bitstring,
+               msg: bitstring, pending: bitstring) =
+  let (=tag_veto, prop: bitstring, ph: bitstring, =pkD, vsig: bitstring) = msg in
+  let d = added(prop, a, h0, 1, kind_recovery, pkT) in
+  if ph = proposal_hash(prop) then
+  if verify(vsig, pkD, (label_pending_veto, PROTOCOL_VERSION, ph, pkD)) then
+  event Vetoed(acc, a, h0, ph);
+  event Cancelled(a, d);
+  ( (if pending = stay then event EarlyVeto(acc)
+     else if proposal_hash(pending) <> ph then event OtherPendingCancelled(acc))
+  | in(c, step: bitstring) [precise];
+    if step = stay then AfterVeto(acc, a, pkT, h0, h0, 1, pending)
+    else (
+      let successor = added(step, a, h0, 1, kind_device, pkD) in
+      let tip = proposal_hash(step) in
+      event Advanced(acc, h0, tip);
+      event DeviceAccepted(a, successor);
+      AfterVeto(acc, a, pkT, h0, tip, 2, stay)
     )
   ).
+
+let Acceptor(a: bitstring, pkD: pkey, pkT: pkey, h0: bitstring) =
+  new acc: bitstring;
+  in(c, first: bitstring) [precise];
+  let d = added(first, a, h0, 1, kind_recovery, pkT) in (
+    let ph = proposal_hash(first) in
+    event Pending(acc, h0, ph);
+    event NotifiedUser(a, d);
+    in(c, next: bitstring) [precise];
+    if next = tick then Mature(acc, a, h0, ph, d)
+    else let rival = added(next, a, h0, 1, kind_recovery, pkT) in (
+      if next <> first then
+      event Occupied(acc);
+      in(c, =tick);
+      Mature(acc, a, h0, ph, d)
+    ) else let successor = added(next, a, h0, 1, kind_device, pkD) in (
+      event Cancelled(a, d);
+      event DeviceAccepted(a, successor)
+    ) else HandleVeto(acc, a, pkD, pkT, h0, next, first)
+  ) else let successor = added(first, a, h0, 1, kind_device, pkD) in
+    event DeviceAccepted(a, successor)
+  else HandleVeto(acc, a, pkD, pkT, h0, first, stay).
 
 let Account(skT: skey) =
   new a: bitstring;
@@ -251,9 +244,17 @@ let Account(skT: skey) =
   let tbs0 = (PROTOCOL_VERSION, a, 0, zero_hash, pk(skD1), pk(skT)) in
   let h0 = hash(tbs0) in
   out(c, tbs0);
-  ( DeviceSigns(a, skD1, pk(skT), h0)
-  | ! DeviceVeto(a, skD1, pk(skT), h0)
-  | ! (new inperson: channel; (NewDevice(a, inperson) | Admin(a, skT, h0, inperson)))
+  new skNew: skey;
+  let tbs1 = (PROTOCOL_VERSION, a, 1, h0, pk(skNew), pk(skT)) in
+  let ordinary = (tbs1, kind_device, pk(skD1), roster_sig(skD1, tbs1, kind_device)) in
+  event SignedByDevice(a, pk(skNew));
+  event SignedAdvance(h0, proposal_hash(ordinary));
+  out(c, ordinary);
+  ( ! DeviceVeto(a, skD1, pk(skT), h0)
+  | ! (in(c, epoch: nat);
+       let parent = (if epoch = 1 then h0 else proposal_hash(ordinary)) in
+       if epoch = 1 || epoch = 2 then
+       new inperson: channel; (NewDevice(a, inperson) | Admin(a, skT, parent, epoch, inperson)))
   | ! Acceptor(a, pk(skD1), pk(skT), h0) ).
 
 let Tenant =
