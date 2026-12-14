@@ -45,6 +45,14 @@ impl RosterView {
         for hash in &self.quiet_forks {
             put(&mut out, hash)?;
         }
+        if !self.matured_versions.is_empty() {
+            let count = u16::try_from(self.matured_versions.len()).map_err(|_| CoreError::Codec)?;
+            put(&mut out, &count)?;
+            for &version in &self.matured_versions {
+                let version = u16::try_from(version).map_err(|_| CoreError::Codec)?;
+                put(&mut out, &version)?;
+            }
+        }
         Ok(out)
     }
 
@@ -123,6 +131,22 @@ impl RosterView {
             }
         }
         if !bytes.is_empty() {
+            let n = usize::from(read::<u16>(&mut bytes)?);
+            if n == 0 || n > edges {
+                return Err(CoreError::Codec);
+            }
+            for _ in 0..n {
+                let version = u64::from(read::<u16>(&mut bytes)?);
+                if version == 0
+                    || version > edges as u64
+                    || view.matured_versions.last().is_some_and(|v| *v >= version)
+                {
+                    return Err(CoreError::Codec);
+                }
+                view.matured_versions.insert(version);
+            }
+        }
+        if !bytes.is_empty() {
             return Err(CoreError::Codec);
         }
         Ok(view)
@@ -174,6 +198,12 @@ impl RosterView {
             self.vetoes
                 .denied
                 .insert(message.veto.proposal_hash, message);
+        }
+        // Older snapshots could retain a recovery alongside a veto for a different
+        // recovery under this parent. Apply the cap before exposing its timer.
+        if self.has_recovery_veto() {
+            self.pending
+                .take_if(|p| p.signed.signer_kind == SignerKind::Recovery);
         }
         for _ in 0..count(input, MAX_DEVICES_PER_ACCOUNT)? {
             let id = read(input)?;

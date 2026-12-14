@@ -633,6 +633,7 @@ impl TestClient {
             let mut pending_at: Option<u64> = None;
             let mut first_err: Option<CoreError> = None;
             let mut saw_vetoed = false;
+            let mut saw_rate_limit = false;
             for raw in &rosters {
                 let next: SignedRoster = match decode_exact(raw) {
                     Ok(r) => r,
@@ -680,6 +681,16 @@ impl TestClient {
                         | RosterChange::AppliedDespiteVeto
                         | RosterChange::RecoveryCancelled,
                     ) => {}
+                    Err(CoreError::RecoveryRateLimited) => {
+                        saw_rate_limit = true;
+                        if self
+                            .sync_reports
+                            .remember(next.hash(self.p.crypto())?, Report::RecoveryRateLimited)
+                        {
+                            forward_events(cand_sink.0, sink);
+                            self.sync_reports.defer(Report::RecoveryRateLimited, 1);
+                        }
+                    }
                     Err(CoreError::PendingVetoed) => {
                         saw_vetoed = true;
                     }
@@ -702,6 +713,11 @@ impl TestClient {
                 return Err(CoreError::RecoveryNotYetEffective { at });
             } else if let Some(err) = first_err {
                 return Err(err);
+            } else if saw_rate_limit {
+                return Err(self
+                    .sync_reports
+                    .deliver()
+                    .unwrap_or(CoreError::RecoveryRateLimited));
             } else if saw_vetoed {
                 return Err(CoreError::PendingVetoed);
             } else {
@@ -787,23 +803,27 @@ impl TestClient {
                     Err(
                         err @ (CoreError::RosterFork
                         | CoreError::PendingVetoed
+                        | CoreError::RecoveryRateLimited
                         | CoreError::PendingVetoRequired),
                     ) => {
                         let kind = match err {
                             CoreError::RosterFork => {
                                 *self.account.roster() = view;
-                                forward_events(step_sink.0, sink);
                                 Report::Fork
                             }
+                            CoreError::RecoveryRateLimited => Report::RecoveryRateLimited,
                             CoreError::PendingVetoed => Report::Vetoed,
                             _ => Report::VetoRequired,
                         };
-                        scan.observe(
+                        let fresh = scan.observe(
                             &mut self.sync_reports,
                             next.hash(self.p.crypto())?,
                             kind,
                             self.p.crypto(),
                         )?;
+                        if kind == Report::Fork || (fresh && kind == Report::RecoveryRateLimited) {
+                            forward_events(step_sink.0, sink);
+                        }
                     }
                     Err(
                         CoreError::Codec

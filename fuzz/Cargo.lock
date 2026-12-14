@@ -678,6 +678,7 @@ dependencies = [
  "openmls",
  "openmls_basic_credential",
  "openmls_libcrux_crypto",
+ "openmls_memory_storage",
  "openmls_traits",
  "thiserror",
  "tls_codec",

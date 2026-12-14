@@ -1,10 +1,10 @@
 use gotthard_core::{
-    account::Account,
+    account::{Account, AccountEvent, AccountReceiveStorage},
     history::{unwrap_chain, ArchiveEntry, WrappedHistoryKey},
     space::Space,
-    AccountId, CoreError,
+    AccountId, CoreError, TimeSample,
 };
-use openmls_traits::crypto::OpenMlsCrypto;
+use openmls_traits::{crypto::OpenMlsCrypto, OpenMlsProvider};
 
 pub fn restore_archived_space_key(
     account: &mut Account,
@@ -31,4 +31,21 @@ pub fn restore_archived_space_key(
     )?;
     space.history_mut().insert(key);
     Ok(())
+}
+
+// Compile both public receive entry points without assuming a concrete storage backend.
+pub fn receive_account_message<P: OpenMlsProvider>(
+    account: &mut Account,
+    provider: &P,
+    ciphertext: &[u8],
+    now: TimeSample,
+    sink: Option<&mut dyn gotthard_core::SecurityEventSink>,
+) -> Result<Vec<AccountEvent>, CoreError>
+where
+    P::StorageProvider: AccountReceiveStorage<P>,
+{
+    match sink {
+        Some(sink) => account.process_with_events(provider, ciphertext, now, sink),
+        None => account.process(provider, ciphertext, now),
+    }
 }

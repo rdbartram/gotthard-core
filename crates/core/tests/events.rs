@@ -587,3 +587,48 @@ fn from_history_with_events_reports_every_device_only_on_success() {
     .is_err());
     assert!(none.0.is_empty());
 }
+
+#[test]
+fn recovery_retry_requires_an_advanced_parent_after_veto() {
+    let f = Setup::new();
+    let mut view = f.view();
+    let crypto = f.p.crypto();
+    let first = f.recovery();
+    let hash = first.hash(crypto).unwrap();
+    let mut sink = VecSink::default();
+    view.apply(first, sample(T), crypto).unwrap();
+    view.deny_pending(hash, f.a.signer(), sample(T + 1), crypto, &mut sink)
+        .unwrap();
+    let mut different = f.add();
+    different.devices.last_mut().unwrap().added_at += 1;
+    let retry = different.sign(f.r.signer(), SignerKind::Recovery).unwrap();
+    let now = sample(T + 2 * RECOVERY_DELAY_SECS);
+    sink.0.clear();
+    assert_eq!(
+        view.apply_with_events(retry, now, crypto, &mut sink),
+        Err(CoreError::RecoveryRateLimited)
+    );
+    assert!(view.pending().is_none());
+    assert_eq!(
+        sink.0,
+        [SecurityEvent::RecoveryRateLimited {
+            account: f.account,
+            parent: 0
+        }]
+    );
+
+    view.apply(device(f.add(), &f.a), now, crypto).unwrap();
+    let parent = view.history().last().unwrap();
+    let mut next = parent.roster.clone();
+    next.version += 1;
+    next.prev = parent.hash(crypto).unwrap();
+    next.devices.retain(|d| d.device != f.b.id);
+    assert!(matches!(
+        view.apply(
+            next.sign(f.r.signer(), SignerKind::Recovery).unwrap(),
+            now,
+            crypto
+        ),
+        Ok(RosterChange::PendingRecovery { .. })
+    ));
+}

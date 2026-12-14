@@ -333,15 +333,34 @@ fn commit_cannot_admit_an_unlisted_device() {
     let epoch = b.account.epoch();
     let c = a.add_own_device(&mut s, sample(T + 2));
     let (_, msg) = s.fetch(a.account.id().0, 1).pop().unwrap();
+    let before = b.account.snapshot(Vec::new()).unwrap();
+    let storage = b.p.storage().values.read().unwrap().clone();
+    let mut events = gotthard_core::VecSink::default();
     assert!(matches!(
-        b.account.process(&b.p, &msg, sample(T + 2)),
+        b.account
+            .process_with_events(&b.p, &msg, sample(T + 2), &mut events),
         Err(CoreError::AdmissionDenied(AdmissionReason::KeyNotInRoster))
     ));
+    assert!(events.0.is_empty());
+    assert!(before.sections == b.account.snapshot(Vec::new()).unwrap().sections);
+    assert!(storage == *b.p.storage().values.read().unwrap());
     assert_eq!(b.account.epoch(), epoch);
     assert!(!b
         .account
         .roster()
         .contains_key(c.device.public_key(), sample(T + 2)));
+
+    // Delivery may legitimately precede the signed roster by one message.
+    let next = history(&mut s, a.device.account).pop().unwrap();
+    b.account
+        .roster()
+        .apply(next, sample(T + 3), b.p.crypto())
+        .unwrap();
+    assert_eq!(
+        b.account.process(&b.p, &msg, sample(T + 3)).unwrap(),
+        vec![AccountEvent::DeviceAdded(c.device.id)]
+    );
+    assert_eq!(b.account.epoch(), a.account.epoch());
 }
 
 #[test]
@@ -794,4 +813,39 @@ fn joining_client_uses_delivery_cursor_independent_of_epoch() {
     assert!(b.sync(&mut server, sample(T + 1)).unwrap().is_empty());
     let _c = a.add_own_device(&mut server, sample(T + 2));
     assert_eq!(b.sync(&mut server, sample(T + 2)).unwrap(), ["DeviceAdded"]);
+}
+
+#[test]
+fn honest_self_update_across_expiry_maturity() {
+    use gotthard_core::{roster::RECOVERY_DELAY_SECS, VecSink, DEVICE_EXPIRY_SECS};
+    let mut server = HonestServer::default();
+    let (mut a, _) = TestClient::first_device(&mut server, sample(T));
+    let mut b = a.add_own_device(&mut server, sample(T + 1));
+    let c = a.add_own_device(&mut server, sample(T + 2));
+    b.sync(&mut server, sample(T + 2)).unwrap();
+    let start = T + 2 + DEVICE_EXPIRY_SECS;
+    let expiry = a
+        .account
+        .propose_expiry(&a.p, c.device.id, sample(start), &mut VecSink::default())
+        .unwrap();
+    b.account
+        .roster()
+        .apply(expiry, sample(start + 30), b.p.crypto())
+        .unwrap();
+
+    let now = sample(start + RECOVERY_DELAY_SECS);
+    assert!(!a.account.roster().contains_key(c.device.public_key(), now));
+    assert!(b.account.roster().contains_key(c.device.public_key(), now));
+    let snapshot = a.account.snapshot(Vec::new()).unwrap();
+    let mut keys = gotthard_testkit::InMemoryKeyStore::new().unwrap();
+    let mut store = gotthard_core::store::StateStore::new(&mut keys, a.device.id);
+    let bytes = store.seal(None, &snapshot, &a.p).unwrap();
+    let restored = store
+        .open(&bytes, a.p.crypto(), &mut VecSink::default())
+        .unwrap();
+    a.account = Account::from_restored(&a.p, &a.device, a.account.id(), restored).unwrap();
+    let update = b.account.self_update(&b.p, now).unwrap();
+    a.account.process(&a.p, &update.commit, now).unwrap();
+    assert_eq!(a.account.epoch(), b.account.epoch());
+    assert!(!a.account.roster().contains_key(c.device.public_key(), now));
 }
