@@ -49,6 +49,8 @@ jobs:
           persist-credentials: false
       - name: Install pinned toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
+      - name: KAT generator compile check
+        run: cargo check -p gotthard-core --features kat-gen --tests
       - name: Workspace tests (PROPTEST_CASES=1024)
         env:
           PROPTEST_CASES: "1024"

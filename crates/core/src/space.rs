@@ -352,8 +352,7 @@ impl Space {
     pub fn history(&self) -> &HistoryChain {
         &self.history
     }
-    /// Testkit-only access to install or replace history keys directly.
-    #[cfg(feature = "testkit")]
+    /// Install recovered space history keys for reading items from older epochs.
     pub fn history_mut(&mut self) -> &mut HistoryChain {
         &mut self.history
     }

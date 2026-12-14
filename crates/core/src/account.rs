@@ -500,8 +500,7 @@ impl Account {
         &self.history
     }
 
-    /// Testkit-only access to install or replace history keys directly.
-    #[cfg(feature = "testkit")]
+    /// Install recovered account history keys before opening archives from older epochs.
     pub fn history_mut(&mut self) -> &mut HistoryChain {
         &mut self.history
     }
