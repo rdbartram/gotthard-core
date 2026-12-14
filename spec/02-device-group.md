@@ -377,19 +377,34 @@ where `a` is the account group's current epoch (`account_epoch`), the associated
 
 **Escrowed authored index (draft for Ryan, GOT-42, Q2.16 ruling 2026-12-15).**
 - **What is archived.** With every archive write (Q2.6), and at least once per account epoch in which it authored anything, each device also archives its authored-object index ([07](07-state-store.md) section 6 side store).
-  - Format: `ArchivePayload` variant `struct { opaque device[16]; IndexCommitment after; RemovalManifestPage pages<V>; } AuthoredIndexArchive`.
-    - `pages` carries only the hashes appended since the device's previous index entry.
-    - `after` is the device's accumulator root and count over **all** hashes it has authored so far, in append order, using the spec/02 accumulator encoding.
+  - Format:
+    ```
+    struct { uint64 count; opaque peaks<V>; } IndexState;          /* peaks as in the accumulator encoding above; root = bag(peaks) */
+    struct { opaque device[16]; IndexState before; RemovalManifestPage pages<V>; IndexState after; } AuthoredIndexArchive;
+    ```
+    It is an `ArchivePayload` variant.
+    - `pages` carries the hashes appended since the device's previous index entry. They are non-empty, `first_index` runs consecutively from `before.count`, and the total equals `after.count − before.count`.
+    - `before` and `after` are the device's accumulator states over **all** hashes it has authored, in append order.
+  - **Validity.** An entry is *valid* when appending its hashes to `before.peaks` gives exactly `after.peaks`, and its `peaks` lengths equal the number of 1-bits in `count`, at most 64. A malformed entry gives `Codec`. A well-formed entry that does not append correctly is ignored.
   - It is sealed under `K_arch` with `space_id` set to all zeroes, and signed by **that** device (`AuthorSig`, `kind = archive_entry`).
 - **Pre-loss cut-off: a commitment, not an epoch label (Q2.16 ruling, round 2, 2026-12-15).** An epoch label does not work. A stolen device keeps `K_arch` and its signing key for every epoch up to the loss, so it could upload entries after the recovery and label them with old epochs.
   - **What each seal commits to.** Every history-tier seal commits, in `RecoveryHistoryPayload.index_roots`, to one `IndexCommitment` per device in the roster at that `account_epoch`:
     - for the sealing device itself, its own current root and count;
     - for every other device, the `after` value from that device's latest valid `AuthoredIndexArchive` entry that the sealer had accepted when it wrote the seal, or `count = 0` if there is none.
   - **What the recovered device does.** It uses the commitments in the history-tier seal **actually opened** for the recovery. F1 binds that seal to `(account_group, a_loss)`.
-  - For a dropped device `D` with commitment `(root, count)`, it collects `D`'s self-signed `AuthoredIndexArchive` entries, of any epoch label, and concatenates their pages in order. It requires the first `count` hashes to reproduce `root`.
-    - Hashes beyond `count` are not pre-loss and are ignored.
-    - If the entries cannot reproduce `root`, for example because they are missing or reordered, `D`'s pre-loss index is empty, and building a seal gives `RemovalSealNotEscrowed`.
-    - A device absent from `index_roots` has an empty pre-loss index.
+  - **Rebuilding `D`'s pre-loss index (deterministic).** For a dropped device `D` with commitment `(root, count)`, the recovered device collects `D`'s self-signed, valid `AuthoredIndexArchive` entries, ignoring epoch labels. It then walks the cumulative chain **backwards** from the committed state:
+    1. Set `state = (count, root)`.
+    2. While `state.count > 0`, select the valid entries whose `after` has `after.count = state.count` and `bag(after.peaks) = state.root`.
+    3. If there are several, take the one with the lowest `ObjectHash`. Under collision resistance they carry the same `before` and pages.
+    4. Prepend its hashes, then set `state = (before.count, bag(before.peaks))`.
+    5. If at some step no entry matches, `D`'s pre-loss index is empty, and building a seal gives `RemovalSealNotEscrowed`.
+    - **Why an injected entry cannot wipe the honest index.** An entry that does not lie on the chain ending at the committed state is ignored. That covers conflicting forks, entries labelled with old epochs, and entries extending beyond `count`. So injected entries never remove or reorder the honest chain.
+    - **Cost.** The walk takes at most `count` steps, because each entry adds at least one hash.
+    - A device absent from `index_roots`, or with `count = 0`, has an empty pre-loss index.
+  - **Decoding `index_roots`.**
+    - At most `MAX_DEVICES_PER_ACCOUNT` (32) entries.
+    - Strictly ascending by `device`, so unique.
+    - Otherwise the payload fails to decode with `Codec`, and the seal is not used.
   - **Residual:** two cases remain.
     - A history-tier seal written by the thief's own device (the F1/GOT-50 residual, closed by the S0b key-transparency anchor).
     - Index entries the thief uploaded after the theft but before an honest device wrote the seal that was used (the theft window).
