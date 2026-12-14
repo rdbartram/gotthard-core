@@ -651,6 +651,10 @@ impl RosterView {
         &self.current
     }
 
+    pub(crate) fn previous(&self) -> Option<&SignedRoster> {
+        self.history.last()
+    }
+
     fn observe_devices(&mut self, start: Observation) {
         let mut previous = std::mem::take(&mut self.starts);
         for d in &self.current.roster.devices {

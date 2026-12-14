@@ -1297,8 +1297,16 @@ impl TestClient {
             .iter()
             .map(|r| decode_exact(r))
             .collect::<Result<Vec<SignedRoster>, _>>()?;
-        let (mut account_grp, commits) =
-            complete_recovery(&p, &device, &mut view, &updates, &acct_gi, complete)?;
+        let (mut account_grp, commits) = complete_recovery(
+            &p,
+            &device,
+            &mut view,
+            &updates,
+            &acct_gi,
+            h_acct_prev.space,
+            h_acct_prev.epoch,
+            complete,
+        )?;
 
         let mut cursor = 0;
         for commit in commits {
@@ -1353,10 +1361,12 @@ impl TestClient {
             if is_single_account_group_info(&space_gi, account)? {
                 let mut dir = BTreeMap::new();
                 dir.insert(account, client.account.roster().clone());
-                let (mut space, ext_commit) = Space::rejoin_external(
+                let (mut space, ext_commit) = Space::rejoin_external_for_recovery(
                     &client.p,
                     &client.device,
                     &space_gi,
+                    latest_key.space,
+                    latest_key.epoch,
                     &mut dir,
                     complete,
                 )?;

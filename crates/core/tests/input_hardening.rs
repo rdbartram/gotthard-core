@@ -2,10 +2,13 @@
 use gotthard_core::{
     decode_exact,
     device::Device,
-    recovery::{complete_recovery, is_single_account_group_info, observe_recovery, start_recovery},
+    recovery::{
+        complete_recovery, is_single_account_group_info, observe_recovery, open_recovery_seal,
+        seal_account_for_recovery, start_recovery,
+    },
     roster::{
         ChangeReason, DeviceRoster, RecoverySigner, RecoverySignerKind, RosterEntry, RosterView,
-        SignedRoster, SignerKind, RECOVERY_DELAY_SECS,
+        SignedRoster, SignerKind, NEW_DEVICE_COOL_OFF_SECS, RECOVERY_DELAY_SECS,
     },
     space::{Space, SpaceRule},
     AccountId, AdmissionReason, CoreError, DeviceId, SpaceId, TimeSample, VecSink, GOTTHARD_SUITE,
@@ -27,6 +30,7 @@ use openmls::{
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::{
     signatures::Signer,
+    storage::{traits as storage_traits, StorageProvider, CURRENT_VERSION},
     types::{
         AeadType, CryptoError, ExporterSecret, HashType, HpkeConfig, HpkeKeyPair, KemOutput,
         SignatureScheme as TraitSigScheme,
@@ -34,7 +38,7 @@ use openmls_traits::{
 };
 use std::{
     collections::BTreeMap,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 const T: u64 = 100_000;
@@ -517,7 +521,17 @@ fn agy01_short_external_pub_in_group_info_rejected_without_panic() {
     )
     .unwrap();
     assert_eq!(
-        complete_recovery(&p_new, &d_new, &mut rec_view, &[], &short_acct_gi, complete).err(),
+        complete_recovery(
+            &p_new,
+            &d_new,
+            &mut rec_view,
+            &[],
+            &short_acct_gi,
+            alice.account.id(),
+            alice.account.epoch(),
+            complete
+        )
+        .err(),
         Some(CoreError::Codec)
     );
 }
@@ -867,13 +881,25 @@ fn agy04_rejoin_external_rejects_unauthenticated_leaf_and_existing_group_id() {
 
     // (a) Forged account GroupInfo signed by attacker_dev (not in Alice's roster history).
     assert_eq!(
-        complete_recovery(&p_new, &d_new, &mut rec_view, &[], &forged_new_gi, complete).err(),
+        complete_recovery(
+            &p_new,
+            &d_new,
+            &mut rec_view,
+            &[],
+            &forged_new_gi,
+            forged_new_space.id(),
+            forged_new_space.epoch(),
+            complete
+        )
+        .err(),
         Some(CoreError::AdmissionDenied(AdmissionReason::KeyNotInRoster))
     );
 
     // (b) Legitimate account GroupInfo succeeds once on p_new, then refuses a second
     //     call on the same provider because the GroupId already exists in storage!
     let legit_acct_gi = alice.account.export_group_info(&alice.p).unwrap();
+    let legit_acct_id = alice.account.id();
+    let legit_acct_epoch = alice.account.epoch();
     let mut rec_view_ok = observe_recovery(
         &chain,
         signed_next.clone(),
@@ -888,6 +914,8 @@ fn agy04_rejoin_external_rejects_unauthenticated_leaf_and_existing_group_id() {
         &mut rec_view_ok,
         &[],
         &legit_acct_gi,
+        legit_acct_id,
+        legit_acct_epoch,
         complete,
     )
     .unwrap();
@@ -906,6 +934,8 @@ fn agy04_rejoin_external_rejects_unauthenticated_leaf_and_existing_group_id() {
             &mut rec_view_dup,
             &[],
             &legit_acct_gi,
+            legit_acct_id,
+            legit_acct_epoch,
             complete
         )
         .err(),
@@ -1138,5 +1168,1179 @@ fn agy12_small_order_ed25519_keys_rejected() {
     assert_eq!(
         is_single_account_group_info(&weak_gi, real_dev.account),
         Err(CoreError::Codec)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1 (m1): GroupInfo signer leaf policy (normal vs scoped recovery)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn m1_group_info_signer_leaf_policy_normal_and_recovery() {
+    let mut server = HonestServer::default();
+    let (d1, code1) = TestClient::first_device(&mut server, sample(T));
+    let account = d1.device.account;
+
+    // Create 4 standalone personal spaces (not archived on server) signed by d1 (roster v0),
+    // plus d1's account GroupInfo (signed by d1, roster v0).
+    let s_normal = Space::create(&d1.p, &d1.device, allow(), sample(T)).unwrap();
+    let gi_d1_normal = s_normal.export_group_info(&d1.p, &d1.device).unwrap();
+
+    let s_rec = Space::create(&d1.p, &d1.device, allow(), sample(T)).unwrap();
+    let gi_d1_rec = s_rec.export_group_info(&d1.p, &d1.device).unwrap();
+
+    let s_after_update = Space::create(&d1.p, &d1.device, allow(), sample(T)).unwrap();
+    let gi_d1_after_update = s_after_update.export_group_info(&d1.p, &d1.device).unwrap();
+
+    // Recovery #1: v0 ([d1]) -> v1 ([d2]), installed by SignerKind::Recovery.
+    let t1_start = clocks(1_000_000, 100, 10);
+    let t1_done = clocks(
+        t1_start.wall_secs + RECOVERY_DELAY_SECS,
+        t1_start.mono_secs + RECOVERY_DELAY_SECS,
+        10,
+    );
+    let (mut d2, _code2) =
+        TestClient::recover(&mut server, &code1, account, t1_start, t1_done).unwrap();
+
+    // (a) Normal rejoin: signer removed by recovery -> rejected with KeyNotInRoster.
+    let mut dir_v1 = BTreeMap::from([(account, d2.account.roster().clone())]);
+    assert_eq!(
+        Space::rejoin_external(&d2.p, &d2.device, &gi_d1_normal, &mut dir_v1, t1_done).err(),
+        Some(CoreError::AdmissionDenied(AdmissionReason::KeyNotInRoster))
+    );
+
+    // (b) Recovery-rejoin: signer (d1) in immediate predecessor roster (v0) AND current
+    //     roster (v1) installed by SignerKind::Recovery -> accepted.
+    let (mut rejoined_s_rec, _ext_commit) = Space::rejoin_external_for_recovery(
+        &d2.p,
+        &d2.device,
+        &gi_d1_rec,
+        s_rec.id(),
+        s_rec.epoch(),
+        &mut dir_v1,
+        t1_done,
+    )
+    .expect("recovery-rejoin with predecessor signer under Recovery roster must succeed");
+    assert_eq!(rejoined_s_rec.id(), s_rec.id());
+
+    // Export a 2-leaf GroupInfo from rejoined_s_rec BEFORE removing d1:
+    // leaf 0 = d1 (removed by recovery, only in history), leaf 1 = d2 (current roster, SIGNER).
+    let gi_d2_signer_d1_history = rejoined_s_rec.export_group_info(&d2.p, &d2.device).unwrap();
+
+    // Remove d1 from rejoined_s_rec so leaf 0 becomes blank and leaf 1 (d2) is the sole signer.
+    let mut d2_view_v1 = d2.account.roster().clone();
+    rejoined_s_rec
+        .sync_person(&d2.p, &d2.device, &mut d2_view_v1, vec![], t1_done)
+        .unwrap();
+    let gi_blank_leaf0_d2_signer = rejoined_s_rec.export_group_info(&d2.p, &d2.device).unwrap();
+
+    // Advance one more roster version via ordinary pairing: v1 ([d2]) -> v2 ([d2, d3], Device).
+    let t2 = clocks(
+        t1_done.wall_secs + NEW_DEVICE_COOL_OFF_SECS + 10,
+        t1_done.mono_secs + NEW_DEVICE_COOL_OFF_SECS + 10,
+        10,
+    );
+    let d3 = d2.add_own_device(&mut server, t2);
+    let d3_p_blank = clone_provider(&d3.p);
+    let mut dir_v2 = BTreeMap::from([(account, d2.account.roster().clone())]);
+
+    // Normal rejoin accepts a GroupInfo whose SIGNER (d2, leaf 1) is in the current roster (v2)
+    // while a non-signer leaf (d1, leaf 0) matches only trusted roster history (v0).
+    let (d3_joined, _) =
+        Space::rejoin_external(&d3.p, &d3.device, &gi_d2_signer_d1_history, &mut dir_v2, t2)
+            .expect(
+                "normal rejoin must accept current-roster signer with history-only non-signer leaf",
+            );
+    assert_eq!(d3_joined.id(), s_rec.id());
+
+    // Normal rejoin also preserves signer LeafNodeIndex across blank leaf slots (blank leaf 0, signer leaf 1).
+    let (d3_joined_blank, _) = Space::rejoin_external(
+        &d3_p_blank,
+        &d3.device,
+        &gi_blank_leaf0_d2_signer,
+        &mut dir_v2,
+        t2,
+    )
+    .expect("normal rejoin must preserve signer leaf index across blank slots");
+    assert_eq!(d3_joined_blank.id(), s_rec.id());
+
+    // (c) Recovery-rejoin after one more roster update (v2 installed by Device) -> rejected.
+    assert_eq!(
+        Space::rejoin_external_for_recovery(
+            &d2.p,
+            &d2.device,
+            &gi_d1_after_update,
+            s_after_update.id(),
+            s_after_update.epoch(),
+            &mut dir_v2,
+            t2
+        )
+        .err(),
+        Some(CoreError::AdmissionDenied(AdmissionReason::KeyNotInRoster))
+    );
+
+    // Also verify that even a signer in the IMMEDIATE predecessor (v2) is rejected by
+    // rejoin_external_for_recovery when the current roster (v3) was NOT installed by Recovery:
+    // d3 exports a GroupInfo at v2, then d2 revokes d3 -> v3 ([d2], SignerKind::Device).
+    let s_d3 = Space::create(&d3.p, &d3.device, allow(), t2).unwrap();
+    let gi_d3_v2 = s_d3.export_group_info(&d3.p, &d3.device).unwrap();
+    let t3 = clocks(
+        t2.wall_secs + NEW_DEVICE_COOL_OFF_SECS + 10,
+        t2.mono_secs + NEW_DEVICE_COOL_OFF_SECS + 10,
+        10,
+    );
+    let mut view_v3 = d2.account.roster().clone();
+    let mut next_v3 = view_v3.effective(t3).clone();
+    next_v3.version += 1;
+    next_v3.prev = view_v3
+        .history()
+        .last()
+        .unwrap()
+        .hash(d2.p.crypto())
+        .unwrap();
+    next_v3.devices.retain(|entry| entry.device == d2.device.id);
+    let signed_v3 = next_v3
+        .sign(d2.device.signer(), SignerKind::Device)
+        .unwrap();
+    let _ = view_v3.apply(signed_v3, t3, d2.p.crypto()).unwrap();
+    let t3_done = clocks(
+        t3.wall_secs + RECOVERY_DELAY_SECS,
+        t3.mono_secs + RECOVERY_DELAY_SECS,
+        10,
+    );
+    assert_eq!(view_v3.effective(t3_done).devices.len(), 1);
+    assert_eq!(view_v3.effective(t3_done).devices[0].device, d2.device.id);
+    let mut dir_v3 = BTreeMap::from([(account, view_v3)]);
+    assert_eq!(
+        Space::rejoin_external_for_recovery(
+            &d2.p,
+            &d2.device,
+            &gi_d3_v2,
+            s_d3.id(),
+            s_d3.epoch(),
+            &mut dir_v3,
+            t3_done
+        )
+        .err(),
+        Some(CoreError::AdmissionDenied(AdmissionReason::KeyNotInRoster))
+    );
+
+    // (d) Recovery-rejoin with signer TWO versions back while current roster IS Recovery:
+    //     Use a fresh second recovery from v1 ([d2]) -> v2 ([d4], Recovery) so d1 is in v0
+    //     (two versions back), d2 is in v1 (immediate predecessor), and d4 is in v2 (current).
+    let mut server2 = HonestServer::default();
+    let (e1, e_code1) = TestClient::first_device(&mut server2, sample(T));
+    let e_acct = e1.device.account;
+    let e_space_v0 = Space::create(&e1.p, &e1.device, allow(), sample(T)).unwrap();
+    let e_gi_v0 = e_space_v0.export_group_info(&e1.p, &e1.device).unwrap();
+    let e_acct_id = e1.account.id();
+    let e_acct_epoch = e1.account.epoch();
+    let e_acct_gi_v0 = e1.account.export_group_info(&e1.p).unwrap();
+    drop(e1);
+
+    let r1_start = clocks(2_000_000, 200, 11);
+    let r1_done = clocks(
+        r1_start.wall_secs + RECOVERY_DELAY_SECS,
+        r1_start.mono_secs + RECOVERY_DELAY_SECS,
+        11,
+    );
+    let (mut e2, e_code2) =
+        TestClient::recover(&mut server2, &e_code1, e_acct, r1_start, r1_done).unwrap();
+    let e_chain_v1: Vec<SignedRoster> = e2.account.roster().history().cloned().collect();
+    drop(e2);
+
+    // Recovery #2: v1 ([e2]) -> v2 ([e3], SignerKind::Recovery).
+    let r2_start = clocks(r1_done.wall_secs + 1_000, r1_done.mono_secs + 1_000, 11);
+    let r2_done = clocks(
+        r2_start.wall_secs + RECOVERY_DELAY_SECS,
+        r2_start.mono_secs + RECOVERY_DELAY_SECS,
+        11,
+    );
+    let (mut e3, _e_code3) =
+        TestClient::recover(&mut server2, &e_code2, e_acct, r2_start, r2_done).unwrap();
+    let mut e_dir_v2 = BTreeMap::from([(e_acct, e3.account.roster().clone())]);
+
+    // Space::rejoin_external_for_recovery rejects e1 (v0, two versions back).
+    assert_eq!(
+        Space::rejoin_external_for_recovery(
+            &e3.p,
+            &e3.device,
+            &e_gi_v0,
+            e_space_v0.id(),
+            e_space_v0.epoch(),
+            &mut e_dir_v2,
+            r2_done
+        )
+        .err(),
+        Some(CoreError::AdmissionDenied(AdmissionReason::KeyNotInRoster))
+    );
+
+    // complete_recovery ALSO rejects e_acct_gi_v0 signed by e1 (v0, two versions back).
+    let p_fresh = Provider::default();
+    let d_fresh = Device::generate(&p_fresh, e_acct).unwrap();
+    let (rec2_roster, _) =
+        start_recovery(&p_fresh, &e_code2, &e_chain_v1, &d_fresh, r2_start).unwrap();
+    let mut rec2_view = observe_recovery(
+        &e_chain_v1,
+        rec2_roster,
+        r2_start,
+        p_fresh.crypto(),
+        &mut VecSink::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        complete_recovery(
+            &p_fresh,
+            &d_fresh,
+            &mut rec2_view,
+            &[],
+            &e_acct_gi_v0,
+            e_acct_id,
+            e_acct_epoch,
+            r2_done
+        )
+        .err(),
+        Some(CoreError::AdmissionDenied(AdmissionReason::KeyNotInRoster))
+    );
+}
+
+#[test]
+fn m1_recovery_group_info_binding_rejects_substitutions() {
+    let mut server = HonestServer::default();
+    let (mut alice, code) = TestClient::first_device(&mut server, sample(T));
+    let account = alice.device.account;
+
+    // Account group at epoch 0 and epoch 1.
+    let acct_id = alice.account.id();
+    let acct_key_ep0 = alice.account.current_history_key().unwrap().clone();
+    let acct_gi_ep0 = alice.account.export_group_info(&alice.p).unwrap();
+    alice.account.self_update(&alice.p, sample(T + 1)).unwrap();
+    let acct_gi_ep1 = alice.account.export_group_info(&alice.p).unwrap();
+    assert_eq!(alice.account.epoch(), 1);
+
+    // Two distinct personal spaces: space1 at epoch 0 and epoch 1, plus space2 at epoch 0.
+    let mut space1 = Space::create(&alice.p, &alice.device, allow(), sample(T)).unwrap();
+    let space1_id = space1.id();
+    let space1_key_ep0 = space1.current_history_key().unwrap().clone();
+    let space1_gi_ep0 = space1.export_group_info(&alice.p, &alice.device).unwrap();
+    let mut alice_dir = BTreeMap::from([(account, alice.account.roster().clone())]);
+    space1
+        .self_update(&alice.p, &alice.device, &mut alice_dir, sample(T + 1))
+        .unwrap();
+    let space1_gi_ep1 = space1.export_group_info(&alice.p, &alice.device).unwrap();
+    assert_eq!(space1.epoch(), 1);
+
+    let space2 = Space::create(&alice.p, &alice.device, allow(), sample(T)).unwrap();
+    let space2_id = space2.id();
+    let space2_gi_ep0 = space2.export_group_info(&alice.p, &alice.device).unwrap();
+
+    // 1. open_recovery_seal rejects GroupInfo with wrong group_id or wrong epoch.
+    let seal_pk = code.seal_keypair(account, alice.p.crypto()).unwrap().public;
+    let seal_wrong_group = seal_account_for_recovery(
+        alice.p.crypto(),
+        account,
+        &seal_pk,
+        &acct_key_ep0,
+        &space2_gi_ep0,
+    )
+    .unwrap();
+    assert_eq!(
+        open_recovery_seal(&code, &seal_wrong_group, account, alice.p.crypto()).err(),
+        Some(CoreError::RecoveryKeyMismatch)
+    );
+    let seal_wrong_epoch = seal_account_for_recovery(
+        alice.p.crypto(),
+        account,
+        &seal_pk,
+        &acct_key_ep0,
+        &acct_gi_ep1,
+    )
+    .unwrap();
+    assert_eq!(
+        open_recovery_seal(&code, &seal_wrong_epoch, account, alice.p.crypto()).err(),
+        Some(CoreError::RecoveryKeyMismatch)
+    );
+
+    // 2. open_archive / open_archive_with_key rejects GroupInfo with wrong space_id or wrong epoch.
+    let acct_ep = alice.account.epoch();
+    let arch_wrong_group = alice
+        .account
+        .seal_archive(&alice.p, &space1_key_ep0, &space2_gi_ep0)
+        .unwrap();
+    assert_eq!(
+        alice
+            .account
+            .open_archive(
+                &arch_wrong_group,
+                account,
+                acct_ep,
+                space1_id,
+                0,
+                alice.p.crypto()
+            )
+            .err(),
+        Some(CoreError::HistoryWrapInvalid)
+    );
+    let arch_wrong_epoch = alice
+        .account
+        .seal_archive(&alice.p, &space1_key_ep0, &space1_gi_ep1)
+        .unwrap();
+    assert_eq!(
+        alice
+            .account
+            .open_archive(
+                &arch_wrong_epoch,
+                account,
+                acct_ep,
+                space1_id,
+                0,
+                alice.p.crypto()
+            )
+            .err(),
+        Some(CoreError::HistoryWrapInvalid)
+    );
+
+    // 3. complete_recovery rejects GroupInfo whose group_id or epoch disagrees with expected.
+    let start = clocks(3_000_000, 300, 12);
+    let complete = clocks(
+        start.wall_secs + RECOVERY_DELAY_SECS,
+        start.mono_secs + RECOVERY_DELAY_SECS,
+        12,
+    );
+    let chain: Vec<SignedRoster> = alice.account.roster().history().cloned().collect();
+    let p_new = Provider::default();
+    let d_new = Device::generate(&p_new, account).unwrap();
+    let (proposal, _) = start_recovery(&p_new, &code, &chain, &d_new, start).unwrap();
+    let mut rec_view = observe_recovery(
+        &chain,
+        proposal.clone(),
+        start,
+        p_new.crypto(),
+        &mut VecSink::default(),
+    )
+    .unwrap();
+    // Wrong expected group_id:
+    assert_eq!(
+        complete_recovery(
+            &p_new,
+            &d_new,
+            &mut rec_view,
+            &[],
+            &acct_gi_ep0,
+            space2_id,
+            0,
+            complete
+        )
+        .err(),
+        Some(CoreError::AdmissionDenied(
+            AdmissionReason::ExternalJoinNotAllowed
+        ))
+    );
+    // Wrong expected epoch:
+    assert_eq!(
+        complete_recovery(
+            &p_new,
+            &d_new,
+            &mut rec_view,
+            &[],
+            &acct_gi_ep0,
+            acct_id,
+            1,
+            complete
+        )
+        .err(),
+        Some(CoreError::AdmissionDenied(
+            AdmissionReason::ExternalJoinNotAllowed
+        ))
+    );
+
+    // 4. Space::rejoin_external_for_recovery rejects GroupInfo whose space_id or epoch disagrees.
+    let mut rec_dir = BTreeMap::from([(account, rec_view)]);
+    // Wrong expected space_id:
+    assert_eq!(
+        Space::rejoin_external_for_recovery(
+            &p_new,
+            &d_new,
+            &space1_gi_ep0,
+            space2_id,
+            0,
+            &mut rec_dir,
+            complete
+        )
+        .err(),
+        Some(CoreError::AdmissionDenied(
+            AdmissionReason::ExternalJoinNotAllowed
+        ))
+    );
+    // Wrong expected epoch:
+    assert_eq!(
+        Space::rejoin_external_for_recovery(
+            &p_new,
+            &d_new,
+            &space1_gi_ep0,
+            space1_id,
+            1,
+            &mut rec_dir,
+            complete
+        )
+        .err(),
+        Some(CoreError::AdmissionDenied(
+            AdmissionReason::ExternalJoinNotAllowed
+        ))
+    );
+    // Sanity check: matching (space1_id, 0) succeeds.
+    let (rejoined, _) = Space::rejoin_external_for_recovery(
+        &p_new,
+        &d_new,
+        &space1_gi_ep0,
+        space1_id,
+        0,
+        &mut rec_dir,
+        complete,
+    )
+    .expect("matching (space_id, epoch) on recovery-rejoin must succeed");
+    assert_eq!(rejoined.id(), space1_id);
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1 (m2): KeyPackageGuard restore failure must surface an error
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct FailingStorageError;
+
+impl std::fmt::Display for FailingStorageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("injected key package storage failure")
+    }
+}
+
+impl std::error::Error for FailingStorageError {}
+
+struct FailingKeyPackageStorage<'a> {
+    inner: &'a <Provider as OpenMlsProvider>::StorageProvider,
+    fail_write_kp: AtomicBool,
+}
+
+impl StorageProvider<CURRENT_VERSION> for FailingKeyPackageStorage<'_> {
+    type Error = FailingStorageError;
+
+    fn write_mls_join_config<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        MlsGroupJoinConfig: storage_traits::MlsGroupJoinConfig<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+        config: &MlsGroupJoinConfig,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .write_mls_join_config(group_id, config)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn append_own_leaf_node<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        LeafNode: storage_traits::LeafNode<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+        leaf_node: &LeafNode,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .append_own_leaf_node(group_id, leaf_node)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn queue_proposal<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        ProposalRef: storage_traits::ProposalRef<CURRENT_VERSION>,
+        QueuedProposal: storage_traits::QueuedProposal<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+        proposal_ref: &ProposalRef,
+        proposal: &QueuedProposal,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .queue_proposal(group_id, proposal_ref, proposal)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn write_tree<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        TreeSync: storage_traits::TreeSync<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+        tree: &TreeSync,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .write_tree(group_id, tree)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn write_interim_transcript_hash<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        InterimTranscriptHash: storage_traits::InterimTranscriptHash<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+        interim_transcript_hash: &InterimTranscriptHash,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .write_interim_transcript_hash(group_id, interim_transcript_hash)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn write_context<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        GroupContext: storage_traits::GroupContext<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+        group_context: &GroupContext,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .write_context(group_id, group_context)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn write_confirmation_tag<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        ConfirmationTag: storage_traits::ConfirmationTag<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+        confirmation_tag: &ConfirmationTag,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .write_confirmation_tag(group_id, confirmation_tag)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn write_group_state<
+        GroupState: storage_traits::GroupState<CURRENT_VERSION>,
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+        group_state: &GroupState,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .write_group_state(group_id, group_state)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn write_message_secrets<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        MessageSecrets: storage_traits::MessageSecrets<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+        message_secrets: &MessageSecrets,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .write_message_secrets(group_id, message_secrets)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn write_resumption_psk_store<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        ResumptionPskStore: storage_traits::ResumptionPskStore<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+        resumption_psk_store: &ResumptionPskStore,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .write_resumption_psk_store(group_id, resumption_psk_store)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn write_own_leaf_index<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        LeafNodeIndex: storage_traits::LeafNodeIndex<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+        own_leaf_index: &LeafNodeIndex,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .write_own_leaf_index(group_id, own_leaf_index)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn write_group_epoch_secrets<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        GroupEpochSecrets: storage_traits::GroupEpochSecrets<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+        group_epoch_secrets: &GroupEpochSecrets,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .write_group_epoch_secrets(group_id, group_epoch_secrets)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn write_signature_key_pair<
+        SignaturePublicKey: storage_traits::SignaturePublicKey<CURRENT_VERSION>,
+        SignatureKeyPair: storage_traits::SignatureKeyPair<CURRENT_VERSION>,
+    >(
+        &self,
+        public_key: &SignaturePublicKey,
+        signature_key_pair: &SignatureKeyPair,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .write_signature_key_pair(public_key, signature_key_pair)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn write_encryption_key_pair<
+        EncryptionKey: storage_traits::EncryptionKey<CURRENT_VERSION>,
+        HpkeKeyPair: storage_traits::HpkeKeyPair<CURRENT_VERSION>,
+    >(
+        &self,
+        public_key: &EncryptionKey,
+        key_pair: &HpkeKeyPair,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .write_encryption_key_pair(public_key, key_pair)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn write_encryption_epoch_key_pairs<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        EpochKey: storage_traits::EpochKey<CURRENT_VERSION>,
+        HpkeKeyPair: storage_traits::HpkeKeyPair<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+        epoch: &EpochKey,
+        leaf_index: u32,
+        key_pairs: &[HpkeKeyPair],
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .write_encryption_epoch_key_pairs(group_id, epoch, leaf_index, key_pairs)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn write_key_package<
+        HashReference: storage_traits::HashReference<CURRENT_VERSION>,
+        KeyPackage: storage_traits::KeyPackage<CURRENT_VERSION>,
+    >(
+        &self,
+        hash_ref: &HashReference,
+        key_package: &KeyPackage,
+    ) -> Result<(), Self::Error> {
+        if self.fail_write_kp.load(Ordering::SeqCst) {
+            return Err(FailingStorageError);
+        }
+        self.inner
+            .write_key_package(hash_ref, key_package)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn write_psk<
+        PskId: storage_traits::PskId<CURRENT_VERSION>,
+        PskBundle: storage_traits::PskBundle<CURRENT_VERSION>,
+    >(
+        &self,
+        psk_id: &PskId,
+        psk: &PskBundle,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .write_psk(psk_id, psk)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn mls_group_join_config<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        MlsGroupJoinConfig: storage_traits::MlsGroupJoinConfig<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Option<MlsGroupJoinConfig>, Self::Error> {
+        self.inner
+            .mls_group_join_config(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn own_leaf_nodes<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        LeafNode: storage_traits::LeafNode<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Vec<LeafNode>, Self::Error> {
+        self.inner
+            .own_leaf_nodes(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn queued_proposal_refs<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        ProposalRef: storage_traits::ProposalRef<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Vec<ProposalRef>, Self::Error> {
+        self.inner
+            .queued_proposal_refs(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn queued_proposals<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        ProposalRef: storage_traits::ProposalRef<CURRENT_VERSION>,
+        QueuedProposal: storage_traits::QueuedProposal<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Vec<(ProposalRef, QueuedProposal)>, Self::Error> {
+        self.inner
+            .queued_proposals(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn tree<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        TreeSync: storage_traits::TreeSync<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Option<TreeSync>, Self::Error> {
+        self.inner.tree(group_id).map_err(|_| FailingStorageError)
+    }
+
+    fn group_context<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        GroupContext: storage_traits::GroupContext<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Option<GroupContext>, Self::Error> {
+        self.inner
+            .group_context(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn interim_transcript_hash<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        InterimTranscriptHash: storage_traits::InterimTranscriptHash<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Option<InterimTranscriptHash>, Self::Error> {
+        self.inner
+            .interim_transcript_hash(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn confirmation_tag<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        ConfirmationTag: storage_traits::ConfirmationTag<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Option<ConfirmationTag>, Self::Error> {
+        self.inner
+            .confirmation_tag(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn group_state<
+        GroupState: storage_traits::GroupState<CURRENT_VERSION>,
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Option<GroupState>, Self::Error> {
+        self.inner
+            .group_state(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn message_secrets<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        MessageSecrets: storage_traits::MessageSecrets<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Option<MessageSecrets>, Self::Error> {
+        self.inner
+            .message_secrets(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn resumption_psk_store<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        ResumptionPskStore: storage_traits::ResumptionPskStore<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Option<ResumptionPskStore>, Self::Error> {
+        self.inner
+            .resumption_psk_store(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn own_leaf_index<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        LeafNodeIndex: storage_traits::LeafNodeIndex<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Option<LeafNodeIndex>, Self::Error> {
+        self.inner
+            .own_leaf_index(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn group_epoch_secrets<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        GroupEpochSecrets: storage_traits::GroupEpochSecrets<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Option<GroupEpochSecrets>, Self::Error> {
+        self.inner
+            .group_epoch_secrets(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn signature_key_pair<
+        SignaturePublicKey: storage_traits::SignaturePublicKey<CURRENT_VERSION>,
+        SignatureKeyPair: storage_traits::SignatureKeyPair<CURRENT_VERSION>,
+    >(
+        &self,
+        public_key: &SignaturePublicKey,
+    ) -> Result<Option<SignatureKeyPair>, Self::Error> {
+        self.inner
+            .signature_key_pair(public_key)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn encryption_key_pair<
+        HpkeKeyPair: storage_traits::HpkeKeyPair<CURRENT_VERSION>,
+        EncryptionKey: storage_traits::EncryptionKey<CURRENT_VERSION>,
+    >(
+        &self,
+        public_key: &EncryptionKey,
+    ) -> Result<Option<HpkeKeyPair>, Self::Error> {
+        self.inner
+            .encryption_key_pair(public_key)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn encryption_epoch_key_pairs<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        EpochKey: storage_traits::EpochKey<CURRENT_VERSION>,
+        HpkeKeyPair: storage_traits::HpkeKeyPair<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+        epoch: &EpochKey,
+        leaf_index: u32,
+    ) -> Result<Vec<HpkeKeyPair>, Self::Error> {
+        self.inner
+            .encryption_epoch_key_pairs(group_id, epoch, leaf_index)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn key_package<
+        KeyPackageRef: storage_traits::HashReference<CURRENT_VERSION>,
+        KeyPackage: storage_traits::KeyPackage<CURRENT_VERSION>,
+    >(
+        &self,
+        hash_ref: &KeyPackageRef,
+    ) -> Result<Option<KeyPackage>, Self::Error> {
+        self.inner
+            .key_package(hash_ref)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn psk<
+        PskBundle: storage_traits::PskBundle<CURRENT_VERSION>,
+        PskId: storage_traits::PskId<CURRENT_VERSION>,
+    >(
+        &self,
+        psk_id: &PskId,
+    ) -> Result<Option<PskBundle>, Self::Error> {
+        self.inner.psk(psk_id).map_err(|_| FailingStorageError)
+    }
+
+    fn remove_proposal<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        ProposalRef: storage_traits::ProposalRef<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+        proposal_ref: &ProposalRef,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .remove_proposal(group_id, proposal_ref)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn delete_own_leaf_nodes<GroupId: storage_traits::GroupId<CURRENT_VERSION>>(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .delete_own_leaf_nodes(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn delete_group_config<GroupId: storage_traits::GroupId<CURRENT_VERSION>>(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .delete_group_config(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn delete_tree<GroupId: storage_traits::GroupId<CURRENT_VERSION>>(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .delete_tree(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn delete_confirmation_tag<GroupId: storage_traits::GroupId<CURRENT_VERSION>>(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .delete_confirmation_tag(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn delete_group_state<GroupId: storage_traits::GroupId<CURRENT_VERSION>>(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .delete_group_state(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn delete_context<GroupId: storage_traits::GroupId<CURRENT_VERSION>>(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .delete_context(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn delete_interim_transcript_hash<GroupId: storage_traits::GroupId<CURRENT_VERSION>>(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .delete_interim_transcript_hash(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn delete_message_secrets<GroupId: storage_traits::GroupId<CURRENT_VERSION>>(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .delete_message_secrets(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn delete_all_resumption_psk_secrets<GroupId: storage_traits::GroupId<CURRENT_VERSION>>(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .delete_all_resumption_psk_secrets(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn delete_own_leaf_index<GroupId: storage_traits::GroupId<CURRENT_VERSION>>(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .delete_own_leaf_index(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn delete_group_epoch_secrets<GroupId: storage_traits::GroupId<CURRENT_VERSION>>(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .delete_group_epoch_secrets(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn clear_proposal_queue<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        ProposalRef: storage_traits::ProposalRef<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .clear_proposal_queue::<GroupId, ProposalRef>(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn delete_signature_key_pair<
+        SignaturePublicKey: storage_traits::SignaturePublicKey<CURRENT_VERSION>,
+    >(
+        &self,
+        public_key: &SignaturePublicKey,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .delete_signature_key_pair(public_key)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn delete_encryption_key_pair<EncryptionKey: storage_traits::EncryptionKey<CURRENT_VERSION>>(
+        &self,
+        public_key: &EncryptionKey,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .delete_encryption_key_pair(public_key)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn delete_encryption_epoch_key_pairs<
+        GroupId: storage_traits::GroupId<CURRENT_VERSION>,
+        EpochKey: storage_traits::EpochKey<CURRENT_VERSION>,
+    >(
+        &self,
+        group_id: &GroupId,
+        epoch: &EpochKey,
+        leaf_index: u32,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .delete_encryption_epoch_key_pairs(group_id, epoch, leaf_index)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn delete_key_package<KeyPackageRef: storage_traits::HashReference<CURRENT_VERSION>>(
+        &self,
+        hash_ref: &KeyPackageRef,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .delete_key_package(hash_ref)
+            .map_err(|_| FailingStorageError)
+    }
+
+    fn delete_psk<PskKey: storage_traits::PskId<CURRENT_VERSION>>(
+        &self,
+        psk_id: &PskKey,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .delete_psk(psk_id)
+            .map_err(|_| FailingStorageError)
+    }
+}
+
+struct FailingRestoreProvider<'a> {
+    inner: &'a Provider,
+    storage: FailingKeyPackageStorage<'a>,
+}
+
+impl<'a> FailingRestoreProvider<'a> {
+    fn new(inner: &'a Provider, fail_write_kp: bool) -> Self {
+        Self {
+            inner,
+            storage: FailingKeyPackageStorage {
+                inner: inner.storage(),
+                fail_write_kp: AtomicBool::new(fail_write_kp),
+            },
+        }
+    }
+}
+
+impl<'a> OpenMlsProvider for FailingRestoreProvider<'a> {
+    type CryptoProvider = <Provider as OpenMlsProvider>::CryptoProvider;
+    type RandProvider = <Provider as OpenMlsProvider>::RandProvider;
+    type StorageProvider = FailingKeyPackageStorage<'a>;
+
+    fn storage(&self) -> &Self::StorageProvider {
+        &self.storage
+    }
+
+    fn crypto(&self) -> &Self::CryptoProvider {
+        self.inner.crypto()
+    }
+
+    fn rand(&self) -> &Self::RandProvider {
+        self.inner.rand()
+    }
+}
+
+#[test]
+fn m2_key_package_restore_failure_propagates_error() {
+    let mut server = HonestServer::default();
+    let (mut alice, _) = TestClient::first_device(&mut server, sample(T));
+    let (charlie, _) = TestClient::first_device(&mut server, sample(T));
+
+    // Path 1: stage_welcome fails (garbage Welcome) and write_key_package fails during restore.
+    let kp1: KeyPackage = alice.device.key_package(&alice.p).unwrap();
+    let kp1_ref = kp1.hash_ref(alice.p.crypto()).unwrap();
+    let mut garbage_welcome = vec![0x00, 0x01, 0x00, 0x03];
+    garbage_welcome.extend_from_slice(&u16::from(GOTTHARD_SUITE).to_be_bytes());
+    let fake_egs = EncryptedGroupSecrets::new(
+        kp1_ref,
+        HpkeCiphertext {
+            kem_output: vec![0x01].into(),
+            ciphertext: vec![0x02].into(),
+        },
+    );
+    garbage_welcome.extend_from_slice(&vec![fake_egs].tls_serialize_detached().unwrap());
+    garbage_welcome.extend_from_slice(&VLBytes::from(vec![0x03]).tls_serialize_detached().unwrap());
+
+    let mut dir = BTreeMap::from([(alice.device.account, alice.account.roster().clone())]);
+    let failing_p = FailingRestoreProvider::new(&alice.p, true);
+    assert_eq!(
+        Space::join(
+            &failing_p,
+            &alice.device,
+            &garbage_welcome,
+            &mut dir,
+            sample(T)
+        )
+        .err(),
+        Some(CoreError::Mls("key package restore failed"))
+    );
+
+    // Path 2: stage_welcome succeeds, then Space::join admission fails (UnknownAccount for
+    // Charlie) and write_key_package fails during explicit kp_guard.restore().
+    let kp2: KeyPackage = alice.device.key_package(&alice.p).unwrap();
+    let mut charlie_space = Space::create(&charlie.p, &charlie.device, allow(), sample(T)).unwrap();
+    let mut alice_view_for_charlie = alice.account.roster().clone();
+    let charlie_commit = charlie_space
+        .add_person(
+            &charlie.p,
+            &charlie.device,
+            &mut alice_view_for_charlie,
+            vec![kp2],
+            sample(T),
+        )
+        .unwrap();
+    let denied_welcome = charlie_commit.welcome.expect("Welcome from Charlie");
+    assert_eq!(
+        Space::join(
+            &failing_p,
+            &alice.device,
+            &denied_welcome,
+            &mut dir,
+            sample(T)
+        )
+        .err(),
+        Some(CoreError::Mls("key package restore failed"))
     );
 }

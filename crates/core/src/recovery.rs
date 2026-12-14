@@ -178,6 +178,12 @@ pub fn open_recovery_seal(
     if payload.account_group != seal.account_group
         || payload.account_epoch != seal.account_epoch
         || limits::wire(payload.group_info.len()).is_err()
+        || crate::wire::check_optional_group_info_binding(
+            &payload.group_info,
+            seal.account_group,
+            seal.account_epoch,
+        )
+        .is_err()
     {
         payload.history_key.zeroize();
         return Err(CoreError::RecoveryKeyMismatch);
@@ -301,12 +307,15 @@ pub fn observe_recovery(
 /// Callers should immediately seal the recovered state through [`crate::store::StateStore`]
 /// (spec/07) right after completion so the recovered `RosterView` and cool-off timers are
 /// durably protected against rollback.
+#[allow(clippy::too_many_arguments)]
 pub fn complete_recovery(
     p: &impl OpenMlsProvider,
     new_device: &Device,
     view: &mut RosterView,
     updates: &[SignedRoster],
     account_group_info: &[u8],
+    expected_group: SpaceId,
+    expected_epoch: u64,
     now: TimeSample,
 ) -> Result<(Account, Vec<Vec<u8>>), CoreError> {
     complete_recovery_with_events(
@@ -315,6 +324,8 @@ pub fn complete_recovery(
         view,
         updates,
         account_group_info,
+        expected_group,
+        expected_epoch,
         now,
         &mut NoopSink,
     )
@@ -335,12 +346,15 @@ pub fn complete_recovery(
 /// Callers should immediately capture [`Account::snapshot`] and persist it through
 /// [`crate::store::StateStore`] (spec/07) right after completion so the recovered `RosterView`,
 /// two-clock state, and new-device cool-off baseline survive restarts without cold replay.
+#[allow(clippy::too_many_arguments)]
 pub fn complete_recovery_with_events(
     p: &impl OpenMlsProvider,
     new_device: &Device,
     view: &mut RosterView,
     updates: &[SignedRoster],
     account_group_info: &[u8],
+    expected_group: SpaceId,
+    expected_epoch: u64,
     now: TimeSample,
     sink: &mut dyn SecurityEventSink,
 ) -> Result<(Account, Vec<Vec<u8>>), CoreError> {
@@ -380,6 +394,12 @@ pub fn complete_recovery_with_events(
     }
 
     let gi = crate::wire::decode_group_info(account_group_info, crate::MAX_DEVICES_PER_ACCOUNT)?;
+    let gi_id = SpaceId::from_group_id(gi.group_id())?;
+    if gi_id != expected_group || gi.epoch().as_u64() != expected_epoch {
+        return Err(CoreError::AdmissionDenied(
+            AdmissionReason::ExternalJoinNotAllowed,
+        ));
+    }
     if MlsGroup::load(p.storage(), gi.group_id())
         .map_err(mls)?
         .is_some()
@@ -388,16 +408,19 @@ pub fn complete_recovery_with_events(
             AdmissionReason::ExternalJoinNotAllowed,
         ));
     }
-    // Authenticate every leaf (including the GroupInfo signer leaf that OpenMLS
-    // verifies against the ratchet tree) against this account's roster history.
+    // Authenticate the GroupInfo signer leaf against the current effective
+    // roster (or, only when the current roster was installed by Recovery, its
+    // immediate predecessor), and non-signer leaves against roster history.
+    let signer_idx = crate::wire::group_info_signer(&gi)?;
     let tree = gi
         .extensions()
         .ratchet_tree()
         .ok_or(CoreError::Codec)?
         .ratchet_tree();
     let mut seen = std::collections::BTreeSet::new();
-    for leaf in tree.leaves() {
-        let (owner, device_id) = identity_of(leaf.credential())?;
+    let mut saw_signer = false;
+    for leaf in crate::wire::ratchet_tree_leaves(tree)? {
+        let (owner, device_id) = identity_of(leaf.credential)?;
         if owner != effective.account {
             return Err(CoreError::AdmissionDenied(AdmissionReason::UnknownAccount));
         }
@@ -406,15 +429,27 @@ pub fn complete_recovery_with_events(
                 AdmissionReason::IncompleteDeviceSet,
             ));
         }
-        crate::policy::check_archived_leaf(
-            view,
-            effective.account,
-            device_id,
-            leaf.signature_key().as_slice(),
-            now,
-        )?;
+        if leaf.index == signer_idx {
+            crate::policy::check_group_info_signer(
+                view,
+                effective.account,
+                device_id,
+                leaf.signature_key,
+                now,
+                true,
+            )?;
+            saw_signer = true;
+        } else {
+            crate::policy::check_archived_leaf(
+                view,
+                effective.account,
+                device_id,
+                leaf.signature_key,
+                now,
+            )?;
+        }
     }
-    if seen.is_empty() {
+    if !saw_signer || seen.is_empty() {
         return Err(CoreError::Codec);
     }
 

@@ -730,7 +730,15 @@ pub(crate) fn open_archive_with_key(
     );
     let mut payload: ArchivePayload =
         decode_exact(&pt).map_err(|_| CoreError::HistoryWrapInvalid)?;
-    if payload.space_id != entry.space || payload.epoch != entry.space_epoch {
+    if payload.space_id != entry.space
+        || payload.epoch != entry.space_epoch
+        || crate::wire::check_optional_group_info_binding(
+            &payload.group_info,
+            entry.space,
+            entry.space_epoch,
+        )
+        .is_err()
+    {
         payload.history_key.zeroize();
         return Err(CoreError::HistoryWrapInvalid);
     }

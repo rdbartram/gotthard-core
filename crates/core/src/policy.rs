@@ -72,10 +72,53 @@ pub(crate) fn check_member(
     Ok((account, id))
 }
 
-/// Authenticate a leaf from an archived `GroupInfo` against `view`'s effective
-/// roster chain (accepting both currently effective devices and devices from an
-/// earlier effective epoch prior to recovery, while rejecting unmatured pending
-/// devices and unauthenticated keys).
+/// Authenticate the `GroupInfo` signer leaf against `view`.
+///
+/// - Normal path (`allow_recovery_predecessor == false`): the signer MUST be in
+///   the current effective roster.
+/// - Recovery path (`allow_recovery_predecessor == true`): the signer MUST be in
+///   the current effective roster, OR — ONLY when the current effective roster
+///   was installed by [`crate::roster::SignerKind::Recovery`] — in the immediate
+///   predecessor roster (`version - 1`).
+pub(crate) fn check_group_info_signer(
+    view: &mut RosterView,
+    account: AccountId,
+    id: DeviceId,
+    key: &[u8],
+    now: TimeSample,
+    allow_recovery_predecessor: bool,
+) -> Result<(), CoreError> {
+    check_ed25519_key(key)?;
+    let _ = view.effective(now);
+    let tip = view.tip();
+    if tip.roster.account != account {
+        return Err(AdmissionDenied(UnknownAccount));
+    }
+    if listed(&tip.roster, id, key) {
+        return Ok(());
+    }
+    if allow_recovery_predecessor
+        && tip.signer_kind == crate::roster::SignerKind::Recovery
+        && view.previous().is_some_and(|prev| {
+            prev.roster.version.checked_add(1) == Some(tip.roster.version)
+                && listed(&prev.roster, id, key)
+        })
+    {
+        return Ok(());
+    }
+    if view
+        .pending()
+        .is_some_and(|(s, _)| listed(&s.roster, id, key))
+    {
+        return Err(AdmissionDenied(PendingDevice));
+    }
+    Err(AdmissionDenied(KeyNotInRoster))
+}
+
+/// Authenticate a non-signer leaf from an archived `GroupInfo` against `view`'s
+/// effective roster chain (accepting both currently effective devices and devices
+/// from an earlier effective epoch prior to recovery, while rejecting unmatured
+/// pending devices and unauthenticated keys).
 pub(crate) fn check_archived_leaf(
     view: &mut RosterView,
     account: AccountId,

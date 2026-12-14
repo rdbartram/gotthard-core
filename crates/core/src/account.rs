@@ -906,20 +906,31 @@ impl Account {
 
         let (staged, kp_guard) =
             crate::wire::stage_welcome(p, welcome, crate::MAX_DEVICES_PER_ACCOUNT)?;
-        let id =
-            SpaceId::from_group_id(staged.group_context().group_id()).map_err(|_| mismatch())?;
-        if id.0 != binding.group_id {
-            return Err(mismatch());
-        }
-        check_members(staged.members(), effective)?;
-        if !staged
-            .members()
-            .any(|m| m.index == staged.own_leaf_index() && m.signature_key == device.public_key())
-        {
-            return Err(CoreError::NotInRoster);
-        }
-        let group = staged.into_group(p).map_err(mls)?;
-        kp_guard.consume();
+        let result = (|| {
+            let id = SpaceId::from_group_id(staged.group_context().group_id())
+                .map_err(|_| mismatch())?;
+            if id.0 != binding.group_id {
+                return Err(mismatch());
+            }
+            check_members(staged.members(), effective)?;
+            if !staged.members().any(|m| {
+                m.index == staged.own_leaf_index() && m.signature_key == device.public_key()
+            }) {
+                return Err(CoreError::NotInRoster);
+            }
+            let group = staged.into_group(p).map_err(mls)?;
+            Ok((id, group))
+        })();
+        let (id, group) = match result {
+            Ok(ok) => {
+                kp_guard.consume();
+                ok
+            }
+            Err(err) => {
+                kp_guard.restore()?;
+                return Err(err);
+            }
+        };
         let h = HistoryKey::current(&group, id, p.crypto())?;
         let mut history = HistoryChain::new();
         history.insert(h);
