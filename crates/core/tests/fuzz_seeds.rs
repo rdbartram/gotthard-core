@@ -218,7 +218,7 @@ fn generate_fuzz_seeds() {
     std::fs::write(sections_dir.join("valid_snapshot.bin"), &sections_bytes).unwrap();
 
     // author_sig
-    let author_sig = sign_object(
+    let (author_sig, _) = sign_object(
         SignedKind::Item,
         b"gotthard-author-seed-aad",
         [0x77u8; 32],

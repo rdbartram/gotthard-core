@@ -1,12 +1,19 @@
 //! Authorship signatures for items, chunked objects, history wraps, and archive entries
 //! (spec/01 "Authorship signatures (Q1.7 resolved)", GOT-42 T1).
 //!
-//! Signatures use Ed25519 under [`crate::labels::ITEM_SIG`] (`"gotthard/v1/item-sig"`) with a
-//! domain-separating [`SignedKind`]. Recovery and tenant signer keys are never valid authors.
+//! Signatures use [`GOTTHARD_SUITE`]'s signature scheme (currently Ed25519) under
+//! [`crate::labels::ITEM_SIG`] (`"gotthard/v1/item-sig"`) with a domain-separating
+//! [`SignedKind`]. Recovery and tenant signer keys are never valid authors.
+//!
+//! [`verify_object`] fails closed for removed authors: an unsealed removed author returns
+//! [`CoreError::AuthorRemovedUnsealed`] and a sealed removed author whose coverage has not
+//! been proven returns [`CoreError::AuthorNotCovered`]. Callers that explicitly hold
+//! post-recovery objects awaiting a removal seal (O1) or perform removal-seal coverage
+//! verification (T6) must opt in via [`verify_object_or_hold`].
 
 use crate::{
     account::check_ed25519_key, labels, limits, wire::bounded_length, AccountId, CoreError,
-    DeviceId, GOTTHARD_SUITE, PROTOCOL_VERSION,
+    DeviceId, TimeSample, GOTTHARD_SUITE, PROTOCOL_VERSION,
 };
 use openmls_traits::{crypto::OpenMlsCrypto, signatures::Signer, types::SignatureScheme};
 use std::io::Read;
@@ -14,7 +21,23 @@ use tls_codec::{
     Deserialize, Error as TlsError, Serialize, TlsDeserialize, TlsSerialize, TlsSize, VLByteSlice,
 };
 
-const ED25519_SIG_LEN: usize = 64;
+fn suite_signature_scheme() -> SignatureScheme {
+    GOTTHARD_SUITE.signature_algorithm()
+}
+
+fn signature_len(scheme: SignatureScheme) -> Result<usize, CoreError> {
+    match scheme {
+        SignatureScheme::ED25519 => Ok(64),
+        _ => Err(CoreError::UnsupportedSuite),
+    }
+}
+
+fn check_author_key(scheme: SignatureScheme, pk: &[u8]) -> Result<(), CoreError> {
+    match scheme {
+        SignatureScheme::ED25519 => check_ed25519_key(pk).map_err(|_| CoreError::AuthorKeyInvalid),
+        _ => Err(CoreError::UnsupportedSuite),
+    }
+}
 
 /// Object category bound into [`AuthorSigInput`] under [`crate::labels::ITEM_SIG`].
 #[repr(u8)]
@@ -49,20 +72,22 @@ pub struct AuthorSig {
 
 impl Deserialize for AuthorSig {
     fn tls_deserialize<R: Read>(r: &mut R) -> Result<Self, TlsError> {
+        let expected_len =
+            signature_len(suite_signature_scheme()).map_err(|_| TlsError::InvalidInput)?;
         let account = AccountId::tls_deserialize(r)?;
         let device = DeviceId::tls_deserialize(r)?;
         let roster_version = u64::tls_deserialize(r)?;
-        let sig_len = bounded_length(r, ED25519_SIG_LEN)?;
-        if sig_len != ED25519_SIG_LEN {
+        let sig_len = bounded_length(r, expected_len)?;
+        if sig_len != expected_len {
             return Err(TlsError::InvalidInput);
         }
-        let mut sig = [0u8; ED25519_SIG_LEN];
+        let mut sig = vec![0u8; expected_len];
         r.read_exact(&mut sig)?;
         Ok(Self {
             account,
             device,
             roster_version,
-            sig: sig.to_vec(),
+            sig,
         })
     }
 }
@@ -90,14 +115,22 @@ pub enum AuthorStatus {
     Unknown,
 }
 
-/// Resolves `(account, device, roster_version)` against authenticated roster state.
+/// Resolves `(account, device, roster_version)` against authenticated roster state at `now`.
 ///
-/// Implementations MUST NEVER return recovery or tenant signer keys as valid authors.
+/// Implementations MUST advance any pending delayed roster changes that have matured by `now`
+/// (matching [`crate::roster::RosterView::effective`]) and MUST NEVER return recovery or tenant
+/// signer keys as valid authors.
 pub trait AuthorDirectory {
-    fn status(&self, account: AccountId, device: DeviceId, roster_version: u64) -> AuthorStatus;
+    fn status(
+        &mut self,
+        account: AccountId,
+        device: DeviceId,
+        roster_version: u64,
+        now: TimeSample,
+    ) -> AuthorStatus;
 }
 
-/// Authenticated author metadata returned by [`verify_object`].
+/// Authenticated author metadata produced after signature verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedAuthor {
     pub account: AccountId,
@@ -105,10 +138,28 @@ pub struct VerifiedAuthor {
     pub roster_version: u64,
     /// `ObjectHash = Hash(AuthorSigInput)` used in removal seals (GOT-42 T6).
     pub object_hash: [u8; 32],
-    /// `true` when the author device is no longer in the account's current effective roster.
-    pub is_removed: bool,
-    /// Removal seal metadata when `is_removed` is `true` and a seal has been installed (T6).
-    pub removed_seal: Option<RemovalSealRef>,
+}
+
+/// Explicit verification outcome returned by [`verify_object_or_hold`].
+///
+/// Callers MUST NOT decrypt or accept objects in the [`Held`](Self::Held) or
+/// [`NeedsCoverage`](Self::NeedsCoverage) states without satisfying the removal-seal rules
+/// (`spec/01` / GOT-42 T6).
+#[must_use]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthorVerification {
+    /// Author is currently listed in the effective roster and the signature verified.
+    Accepted(VerifiedAuthor),
+    /// Author was removed with no removal seal (e.g., recovery- or tenant-signed removal
+    /// awaiting a post-release device seal under O1). Signature verified; caller must hold
+    /// the object until a seal covers `object_hash`.
+    Held(VerifiedAuthor),
+    /// Author was removed with a removal seal installed. Signature verified; caller must
+    /// verify an inclusion proof of `author.object_hash` against `seal` before accepting (T6).
+    NeedsCoverage {
+        author: VerifiedAuthor,
+        seal: RemovalSealRef,
+    },
 }
 
 #[derive(TlsSerialize, TlsSize)]
@@ -124,7 +175,7 @@ struct AuthorSigInput<'a> {
 }
 
 /// Encode the canonical TLS `AuthorSigInput` signed by [`sign_object`] and verified by
-/// [`verify_object`].
+/// [`verify_object`] / [`verify_object_or_hold`].
 pub fn encode_author_sig_input(
     kind: SignedKind,
     object_aad: &[u8],
@@ -183,6 +234,10 @@ fn hash_32(data: &[u8], crypto: &impl OpenMlsCrypto) -> Result<[u8; 32], CoreErr
 }
 
 /// Sign an authored object under [`crate::labels::ITEM_SIG`].
+///
+/// Returns the detached [`AuthorSig`] together with `ObjectHash = Hash(AuthorSigInput)` so
+/// callers can record the authored object in their local index without re-encoding or re-hashing
+/// `AuthorSigInput`.
 pub fn sign_object(
     kind: SignedKind,
     object_aad: &[u8],
@@ -190,37 +245,51 @@ pub fn sign_object(
     signer: &impl Signer,
     author: AuthorRef,
     crypto: &impl OpenMlsCrypto,
-) -> Result<AuthorSig, CoreError> {
+) -> Result<(AuthorSig, [u8; 32]), CoreError> {
+    let scheme = suite_signature_scheme();
+    if signer.signature_scheme() != scheme {
+        return Err(CoreError::UnsupportedSuite);
+    }
+    let expected_len = signature_len(scheme)?;
     let input = encode_author_sig_input(kind, object_aad, ct_hash, author)?;
-    // Exercise provider hashing up front so callers never produce an unhashable input.
-    let _ = hash_32(&input, crypto)?;
+    let obj_hash = hash_32(&input, crypto)?;
     let sig = signer
         .sign(&input)
         .map_err(|_| CoreError::Mls("author signing failed"))?;
-    if sig.len() != ED25519_SIG_LEN {
+    if sig.len() != expected_len {
         return Err(CoreError::Codec);
     }
-    Ok(AuthorSig {
-        account: author.account,
-        device: author.device,
-        roster_version: author.roster_version,
-        sig,
-    })
+    Ok((
+        AuthorSig {
+            account: author.account,
+            device: author.device,
+            roster_version: author.roster_version,
+            sig,
+        },
+        obj_hash,
+    ))
 }
 
-/// Verify an authored object's [`AuthorSig`] before AEAD decryption.
+/// Verify an authored object's [`AuthorSig`] before AEAD decryption, returning an explicit
+/// [`AuthorVerification`] outcome for callers that support holding unsealed post-recovery
+/// objects (O1) or checking removal-seal coverage (T6).
 ///
-/// Lookup errors return [`CoreError::AuthorUnknown`]; invalid signatures return
-/// [`CoreError::AuthorSignatureInvalid`]; malformed signature lengths return [`CoreError::Codec`].
-pub fn verify_object(
+/// Verification order (`spec/01`): signature length → directory lookup (advancing roster
+/// maturity at `now`, returning [`CoreError::AuthorUnknown`] if unknown) → public-key validation
+/// ([`CoreError::AuthorKeyInvalid`]) → signature verification
+/// ([`CoreError::AuthorSignatureInvalid`]) → listed / held / needs-coverage classification.
+pub fn verify_object_or_hold(
     kind: SignedKind,
     object_aad: &[u8],
     ct_hash: [u8; 32],
     sig: &AuthorSig,
-    dir: &impl AuthorDirectory,
+    dir: &mut impl AuthorDirectory,
+    now: TimeSample,
     crypto: &impl OpenMlsCrypto,
-) -> Result<VerifiedAuthor, CoreError> {
-    if sig.sig.len() != ED25519_SIG_LEN {
+) -> Result<AuthorVerification, CoreError> {
+    let scheme = suite_signature_scheme();
+    let expected_len = signature_len(scheme)?;
+    if sig.sig.len() != expected_len {
         return Err(CoreError::Codec);
     }
     let author = AuthorRef {
@@ -229,23 +298,55 @@ pub fn verify_object(
         roster_version: sig.roster_version,
     };
     let input = encode_author_sig_input(kind, object_aad, ct_hash, author)?;
-    let (pk, is_removed, removed_seal) =
-        match dir.status(sig.account, sig.device, sig.roster_version) {
-            AuthorStatus::Listed(pk) => (pk, false, None),
-            AuthorStatus::Removed { pk, seal } => (pk, true, seal),
-            AuthorStatus::Unknown => return Err(CoreError::AuthorUnknown),
-        };
-    check_ed25519_key(&pk)?;
+    let status = dir.status(sig.account, sig.device, sig.roster_version, now);
+    let pk = match &status {
+        AuthorStatus::Listed(pk) | AuthorStatus::Removed { pk, .. } => pk.as_slice(),
+        AuthorStatus::Unknown => return Err(CoreError::AuthorUnknown),
+    };
+    check_author_key(scheme, pk)?;
     crypto
-        .verify_signature(SignatureScheme::ED25519, &input, &pk, &sig.sig)
+        .verify_signature(scheme, &input, pk, &sig.sig)
         .map_err(|_| CoreError::AuthorSignatureInvalid)?;
     let obj_hash = hash_32(&input, crypto)?;
-    Ok(VerifiedAuthor {
+    let verified = VerifiedAuthor {
         account: sig.account,
         device: sig.device,
         roster_version: sig.roster_version,
         object_hash: obj_hash,
-        is_removed,
-        removed_seal,
-    })
+    };
+    match status {
+        AuthorStatus::Listed(_) => Ok(AuthorVerification::Accepted(verified)),
+        AuthorStatus::Removed { seal: None, .. } => Ok(AuthorVerification::Held(verified)),
+        AuthorStatus::Removed {
+            seal: Some(seal), ..
+        } => Ok(AuthorVerification::NeedsCoverage {
+            author: verified,
+            seal,
+        }),
+        AuthorStatus::Unknown => Err(CoreError::AuthorUnknown),
+    }
+}
+
+/// Verify an authored object's [`AuthorSig`] before AEAD decryption, failing closed for any
+/// removed author.
+///
+/// Only currently listed authors return `Ok(VerifiedAuthor)`. Removed authors with no removal
+/// seal return [`CoreError::AuthorRemovedUnsealed`]; removed authors with a seal whose coverage
+/// has not been proven return [`CoreError::AuthorNotCovered`]. Callers that need to hold
+/// unsealed post-recovery objects (O1) or check a removal-seal proof (T6) should use
+/// [`verify_object_or_hold`].
+pub fn verify_object(
+    kind: SignedKind,
+    object_aad: &[u8],
+    ct_hash: [u8; 32],
+    sig: &AuthorSig,
+    dir: &mut impl AuthorDirectory,
+    now: TimeSample,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<VerifiedAuthor, CoreError> {
+    match verify_object_or_hold(kind, object_aad, ct_hash, sig, dir, now, crypto)? {
+        AuthorVerification::Accepted(verified) => Ok(verified),
+        AuthorVerification::Held(_) => Err(CoreError::AuthorRemovedUnsealed),
+        AuthorVerification::NeedsCoverage { .. } => Err(CoreError::AuthorNotCovered),
+    }
 }

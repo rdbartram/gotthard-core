@@ -4,7 +4,8 @@ use gotthard_core::{
     account::Account,
     authorship::{
         ciphertext_hash, encode_author_sig_input, object_hash, sign_object, verify_object,
-        AuthorDirectory, AuthorRef, AuthorSig, AuthorStatus, RemovalSealRef, SignedKind,
+        verify_object_or_hold, AuthorDirectory, AuthorRef, AuthorSig, AuthorStatus,
+        AuthorVerification, RemovalSealRef, SignedKind,
     },
     decode_exact,
     device::Device,
@@ -14,7 +15,7 @@ use gotthard_core::{
         DeviceRoster, RecoverySigner, RecoverySignerKind, RosterEntry, RosterView, SignerKind,
         RECOVERY_DELAY_SECS,
     },
-    AccountId, CoreError, DeviceId, VecSink, PROTOCOL_VERSION,
+    AccountId, CoreError, DeviceId, TimeSample, VecSink, GOTTHARD_SUITE, PROTOCOL_VERSION,
 };
 use gotthard_testkit::{sample, HonestServer, TestClient};
 use openmls_basic_credential::SignatureKeyPair;
@@ -46,31 +47,44 @@ fn round_trip_all_signed_kinds() {
     let ct_hash = ciphertext_hash(&nonce, ct, crypto).unwrap();
     let aad = b"example-object-aad";
 
-    let view = alice.account.roster().clone();
-    let dir: BTreeMap<AccountId, RosterView> =
+    let mut view = alice.account.roster().clone();
+    let mut dir: BTreeMap<AccountId, RosterView> =
         BTreeMap::from([(alice.device.account, view.clone())]);
 
     for kind in ALL_KINDS {
-        let sig = sign_object(kind, aad, ct_hash, alice.device.signer(), author, crypto).unwrap();
+        let (sig, signed_hash) =
+            sign_object(kind, aad, ct_hash, alice.device.signer(), author, crypto).unwrap();
         assert_eq!(sig.account, author.account);
         assert_eq!(sig.device, author.device);
         assert_eq!(sig.roster_version, author.roster_version);
         assert_eq!(sig.sig.len(), 64);
 
         let expected_hash = object_hash(kind, aad, ct_hash, author, crypto).unwrap();
+        assert_eq!(signed_hash, expected_hash);
 
         // Direct RosterView lookup and BTreeMap lookup both succeed.
         for verified in [
-            verify_object(kind, aad, ct_hash, &sig, &view, crypto).unwrap(),
-            verify_object(kind, aad, ct_hash, &sig, &dir, crypto).unwrap(),
+            verify_object(kind, aad, ct_hash, &sig, &mut view, sample(1_100), crypto).unwrap(),
+            verify_object(kind, aad, ct_hash, &sig, &mut dir, sample(1_100), crypto).unwrap(),
         ] {
             assert_eq!(verified.account, author.account);
             assert_eq!(verified.device, author.device);
             assert_eq!(verified.roster_version, 0);
             assert_eq!(verified.object_hash, expected_hash);
-            assert!(!verified.is_removed);
-            assert_eq!(verified.removed_seal, None);
         }
+
+        let outcome =
+            verify_object_or_hold(kind, aad, ct_hash, &sig, &mut view, sample(1_100), crypto)
+                .unwrap();
+        assert_eq!(
+            outcome,
+            AuthorVerification::Accepted(gotthard_core::authorship::VerifiedAuthor {
+                account: author.account,
+                device: author.device,
+                roster_version: 0,
+                object_hash: expected_hash,
+            })
+        );
     }
 }
 
@@ -87,7 +101,7 @@ fn recovery_or_tenant_key_rejected_as_author() {
     let rec_signer = rec_code.bind(&rec_pk, crypto).unwrap();
 
     // Tenant recovery signer.
-    let tenant_signer = SignatureKeyPair::new(SignatureScheme::ED25519).unwrap();
+    let tenant_signer = SignatureKeyPair::new(GOTTHARD_SUITE.signature_algorithm()).unwrap();
     let tenant_pk = tenant_signer.public().to_vec();
     let (tenant_code, _) = generate_recovery_key(&p).unwrap();
     let tenant_seal_pk = tenant_code.seal_keypair(account_id, crypto).unwrap().public;
@@ -108,7 +122,7 @@ fn recovery_or_tenant_key_rejected_as_author() {
         sample(1_000),
     )
     .unwrap();
-    let view = account.roster().clone();
+    let mut view = account.roster().clone();
 
     let author = AuthorRef {
         account: account_id,
@@ -119,14 +133,23 @@ fn recovery_or_tenant_key_rejected_as_author() {
     let ct_hash = [0x11u8; 32];
 
     // 1. Recovery key signing under a listed device's AuthorRef fails signature verification.
-    let rec_sig = sign_object(SignedKind::Item, aad, ct_hash, &rec_signer, author, crypto).unwrap();
+    let (rec_sig, _) =
+        sign_object(SignedKind::Item, aad, ct_hash, &rec_signer, author, crypto).unwrap();
     assert_eq!(
-        verify_object(SignedKind::Item, aad, ct_hash, &rec_sig, &view, crypto),
+        verify_object(
+            SignedKind::Item,
+            aad,
+            ct_hash,
+            &rec_sig,
+            &mut view,
+            sample(1_000),
+            crypto
+        ),
         Err(CoreError::AuthorSignatureInvalid)
     );
 
     // 2. Tenant recovery key signing under a listed device's AuthorRef fails signature verification.
-    let tenant_sig = sign_object(
+    let (tenant_sig, _) = sign_object(
         SignedKind::Item,
         aad,
         ct_hash,
@@ -136,7 +159,15 @@ fn recovery_or_tenant_key_rejected_as_author() {
     )
     .unwrap();
     assert_eq!(
-        verify_object(SignedKind::Item, aad, ct_hash, &tenant_sig, &view, crypto),
+        verify_object(
+            SignedKind::Item,
+            aad,
+            ct_hash,
+            &tenant_sig,
+            &mut view,
+            sample(1_000),
+            crypto
+        ),
         Err(CoreError::AuthorSignatureInvalid)
     );
 
@@ -175,7 +206,7 @@ fn recovery_or_tenant_key_rejected_as_author() {
         Some(CoreError::Codec)
     );
     assert_eq!(
-        view.status(account_id, rogue_device, 0),
+        view.status(account_id, rogue_device, 0, sample(1_000)),
         AuthorStatus::Unknown
     );
 }
@@ -185,14 +216,14 @@ fn unknown_device_rejected() {
     let mut server = HonestServer::default();
     let (mut alice, code) = TestClient::first_device(&mut server, sample(1_000));
     let crypto = alice.p.crypto();
-    let view = alice.account.roster().clone();
+    let mut view = alice.account.roster().clone();
 
     let aad = b"aad";
     let ct_hash = [0x22u8; 32];
 
     // 1. Unknown device under Alice's account.
     let unknown_dev = Device::generate(&alice.p, alice.device.account).unwrap();
-    let sig_unknown_dev = sign_object(
+    let (sig_unknown_dev, _) = sign_object(
         SignedKind::HistoryWrap,
         aad,
         ct_hash,
@@ -211,7 +242,8 @@ fn unknown_device_rejected() {
             aad,
             ct_hash,
             &sig_unknown_dev,
-            &view,
+            &mut view,
+            sample(1_000),
             crypto
         ),
         Err(CoreError::AuthorUnknown)
@@ -220,7 +252,7 @@ fn unknown_device_rejected() {
     // 2. Unknown account.
     let other_account = AccountId::random(alice.p.rand()).unwrap();
     let other_dev = Device::generate(&alice.p, other_account).unwrap();
-    let sig_other_acct = sign_object(
+    let (sig_other_acct, _) = sign_object(
         SignedKind::HistoryWrap,
         aad,
         ct_hash,
@@ -239,13 +271,14 @@ fn unknown_device_rejected() {
             aad,
             ct_hash,
             &sig_other_acct,
-            &view,
+            &mut view,
+            sample(1_000),
             crypto
         ),
         Err(CoreError::AuthorUnknown)
     );
 
-    // 3. Roster version ahead of effective tip (including a pending recovery proposal).
+    // 3. Roster version ahead of effective tip (including an unmatured recovery proposal).
     let chain: Vec<_> = view.history().cloned().collect();
     let p_new = Provider::new().unwrap();
     let new_dev = Device::generate(&p_new, alice.device.account).unwrap();
@@ -258,7 +291,7 @@ fn unknown_device_rejected() {
         &mut VecSink::default(),
     )
     .unwrap();
-    let sig_pending = sign_object(
+    let (sig_pending, _) = sign_object(
         SignedKind::ArchiveEntry,
         aad,
         ct_hash,
@@ -277,41 +310,15 @@ fn unknown_device_rejected() {
             aad,
             ct_hash,
             &sig_pending,
-            &pending_view,
+            &mut pending_view,
+            sample(2_000),
             p_new.crypto()
         ),
         Err(CoreError::AuthorUnknown)
     );
 
-    // 4. Once recovery matures to v1, old device at v0 resolves as Removed (still verifiable
-    //    against its v0 key, carrying is_removed = true), while claiming v1 is AuthorUnknown.
-    pending_view.effective(sample(2_000 + RECOVERY_DELAY_SECS));
-    let sig_old_at_v0 = sign_object(
-        SignedKind::Item,
-        aad,
-        ct_hash,
-        alice.device.signer(),
-        AuthorRef {
-            account: alice.device.account,
-            device: alice.device.id,
-            roster_version: 0,
-        },
-        p_new.crypto(),
-    )
-    .unwrap();
-    let verified_removed = verify_object(
-        SignedKind::Item,
-        aad,
-        ct_hash,
-        &sig_old_at_v0,
-        &pending_view,
-        p_new.crypto(),
-    )
-    .unwrap();
-    assert!(verified_removed.is_removed);
-    assert_eq!(verified_removed.removed_seal, None);
-
-    let sig_old_at_v1 = sign_object(
+    // 4. Old device claiming v1 after recovery matures is AuthorUnknown.
+    let (sig_old_at_v1, _) = sign_object(
         SignedKind::Item,
         aad,
         ct_hash,
@@ -330,19 +337,177 @@ fn unknown_device_rejected() {
             aad,
             ct_hash,
             &sig_old_at_v1,
-            &pending_view,
+            &mut pending_view,
+            sample(2_000 + RECOVERY_DELAY_SECS),
+            p_new.crypto()
+        ),
+        Err(CoreError::AuthorUnknown)
+    );
+}
+
+#[test]
+fn removed_author_fails_closed_and_hold_requires_opt_in() {
+    let mut server = HonestServer::default();
+    let (mut alice, code) = TestClient::first_device(&mut server, sample(1_000));
+    let chain: Vec<_> = alice.account.roster().history().cloned().collect();
+
+    let p_new = Provider::new().unwrap();
+    let new_dev = Device::generate(&p_new, alice.device.account).unwrap();
+    let (proposal, _) = start_recovery(&p_new, &code, &chain, &new_dev, sample(2_000)).unwrap();
+    let mut pending_view = observe_recovery(
+        &chain,
+        proposal,
+        sample(2_000),
+        p_new.crypto(),
+        &mut VecSink::default(),
+    )
+    .unwrap();
+
+    let aad = b"removed-author-aad";
+    let ct_hash = [0x44u8; 32];
+    let old_author = AuthorRef {
+        account: alice.device.account,
+        device: alice.device.id,
+        roster_version: 0,
+    };
+    let (sig_old_v0, old_obj_hash) = sign_object(
+        SignedKind::Item,
+        aad,
+        ct_hash,
+        alice.device.signer(),
+        old_author,
+        p_new.crypto(),
+    )
+    .unwrap();
+    let (sig_new_v1, new_obj_hash) = sign_object(
+        SignedKind::Item,
+        aad,
+        ct_hash,
+        new_dev.signer(),
+        AuthorRef {
+            account: alice.device.account,
+            device: new_dev.id,
+            roster_version: 1,
+        },
+        p_new.crypto(),
+    )
+    .unwrap();
+
+    // Before maturation, Alice's v0 device is still Listed and new_dev at v1 is Unknown.
+    let just_before = sample(2_000 + RECOVERY_DELAY_SECS - 1);
+    let verified_before = verify_object(
+        SignedKind::Item,
+        aad,
+        ct_hash,
+        &sig_old_v0,
+        &mut pending_view,
+        just_before,
+        p_new.crypto(),
+    )
+    .unwrap();
+    assert_eq!(verified_before.object_hash, old_obj_hash);
+    assert_eq!(
+        verify_object(
+            SignedKind::Item,
+            aad,
+            ct_hash,
+            &sig_new_v1,
+            &mut pending_view,
+            just_before,
             p_new.crypto()
         ),
         Err(CoreError::AuthorUnknown)
     );
 
-    // 5. Custom AuthorDirectory returning Removed with a placeholder RemovalSealRef propagates it.
+    // At maturation (WITHOUT manually calling pending_view.effective first — m1),
+    // the directory advances maturity: old v0 device is now Removed with no seal, so
+    // default verify_object FAILS CLOSED with AuthorRemovedUnsealed (I1).
+    let at_maturity = sample(2_000 + RECOVERY_DELAY_SECS);
+    assert_eq!(
+        verify_object(
+            SignedKind::Item,
+            aad,
+            ct_hash,
+            &sig_old_v0,
+            &mut pending_view,
+            at_maturity,
+            p_new.crypto()
+        ),
+        Err(CoreError::AuthorRemovedUnsealed)
+    );
+
+    // Explicit opt-in via verify_object_or_hold yields Held for O1 callers.
+    let held = verify_object_or_hold(
+        SignedKind::Item,
+        aad,
+        ct_hash,
+        &sig_old_v0,
+        &mut pending_view,
+        at_maturity,
+        p_new.crypto(),
+    )
+    .unwrap();
+    assert_eq!(
+        held,
+        AuthorVerification::Held(gotthard_core::authorship::VerifiedAuthor {
+            account: alice.device.account,
+            device: alice.device.id,
+            roster_version: 0,
+            object_hash: old_obj_hash,
+        })
+    );
+
+    // An invalid signature claiming a removed unsealed device still fails signature verification
+    // rather than returning Held or AuthorRemovedUnsealed.
+    let mut forged_old = sig_old_v0.clone();
+    forged_old.sig[0] ^= 0xFF;
+    assert_eq!(
+        verify_object(
+            SignedKind::Item,
+            aad,
+            ct_hash,
+            &forged_old,
+            &mut pending_view,
+            at_maturity,
+            p_new.crypto()
+        ),
+        Err(CoreError::AuthorSignatureInvalid)
+    );
+    assert_eq!(
+        verify_object_or_hold(
+            SignedKind::Item,
+            aad,
+            ct_hash,
+            &forged_old,
+            &mut pending_view,
+            at_maturity,
+            p_new.crypto()
+        ),
+        Err(CoreError::AuthorSignatureInvalid)
+    );
+
+    // The newly matured v1 device is now Listed and accepted by verify_object.
+    let verified_new = verify_object(
+        SignedKind::Item,
+        aad,
+        ct_hash,
+        &sig_new_v1,
+        &mut pending_view,
+        at_maturity,
+        p_new.crypto(),
+    )
+    .unwrap();
+    assert_eq!(verified_new.device, new_dev.id);
+    assert_eq!(verified_new.object_hash, new_obj_hash);
+
+    // A removed author with a removal seal installed also fails closed on verify_object
+    // (AuthorNotCovered until T6 checks a proof), while verify_object_or_hold returns NeedsCoverage.
     struct SealedDir {
         pk: Vec<u8>,
         seal: RemovalSealRef,
     }
     impl AuthorDirectory for SealedDir {
-        fn status(&self, _: AccountId, _: DeviceId, _: u64) -> AuthorStatus {
+        fn status(&mut self, _: AccountId, _: DeviceId, _: u64, _: TimeSample) -> AuthorStatus {
             AuthorStatus::Removed {
                 pk: self.pk.clone(),
                 seal: Some(self.seal.clone()),
@@ -353,21 +518,148 @@ fn unknown_device_rejected() {
         authored_root: [0xAB; 32],
         authored_count: 7,
     };
-    let sealed_dir = SealedDir {
+    let mut sealed_dir = SealedDir {
         pk: alice.device.public_key().to_vec(),
         seal: seal_ref.clone(),
     };
-    let verified_with_seal = verify_object(
+    assert_eq!(
+        verify_object(
+            SignedKind::Item,
+            aad,
+            ct_hash,
+            &sig_old_v0,
+            &mut sealed_dir,
+            at_maturity,
+            p_new.crypto()
+        ),
+        Err(CoreError::AuthorNotCovered)
+    );
+    let needs_coverage = verify_object_or_hold(
         SignedKind::Item,
         aad,
         ct_hash,
-        &sig_old_at_v0,
-        &sealed_dir,
+        &sig_old_v0,
+        &mut sealed_dir,
+        at_maturity,
         p_new.crypto(),
     )
     .unwrap();
-    assert!(verified_with_seal.is_removed);
-    assert_eq!(verified_with_seal.removed_seal, Some(seal_ref));
+    assert_eq!(
+        needs_coverage,
+        AuthorVerification::NeedsCoverage {
+            author: gotthard_core::authorship::VerifiedAuthor {
+                account: alice.device.account,
+                device: alice.device.id,
+                roster_version: 0,
+                object_hash: old_obj_hash,
+            },
+            seal: seal_ref,
+        }
+    );
+    assert_eq!(
+        verify_object_or_hold(
+            SignedKind::Item,
+            aad,
+            ct_hash,
+            &forged_old,
+            &mut sealed_dir,
+            at_maturity,
+            p_new.crypto()
+        ),
+        Err(CoreError::AuthorSignatureInvalid)
+    );
+}
+
+#[test]
+fn bad_author_key_returns_typed_error() {
+    let mut server = HonestServer::default();
+    let (alice, _code) = TestClient::first_device(&mut server, sample(1_000));
+    let crypto = alice.p.crypto();
+    let author = AuthorRef {
+        account: alice.device.account,
+        device: alice.device.id,
+        roster_version: 0,
+    };
+    let (sig, _) = sign_object(
+        SignedKind::Item,
+        b"bad-key-aad",
+        [0x66u8; 32],
+        alice.device.signer(),
+        author,
+        crypto,
+    )
+    .unwrap();
+
+    struct BadKeyDir(Vec<u8>);
+    impl AuthorDirectory for BadKeyDir {
+        fn status(&mut self, _: AccountId, _: DeviceId, _: u64, _: TimeSample) -> AuthorStatus {
+            AuthorStatus::Listed(self.0.clone())
+        }
+    }
+
+    let mut non_canonical = [0xffu8; 32];
+    non_canonical[0] = 0xed;
+    non_canonical[31] = 0x7f;
+
+    let mut identity_point = [0u8; 32];
+    identity_point[0] = 1;
+
+    for bad_pk in [
+        vec![0xAA; 16],          // wrong length
+        vec![0x00; 32],          // small-order Ed25519 torsion point (y = 0)
+        identity_point.to_vec(), // small-order Ed25519 identity point (y = 1)
+        non_canonical.to_vec(),  // non-canonical y >= 2^255 - 19
+    ] {
+        let mut dir = BadKeyDir(bad_pk);
+        assert_eq!(
+            verify_object(
+                SignedKind::Item,
+                b"bad-key-aad",
+                [0x66u8; 32],
+                &sig,
+                &mut dir,
+                sample(1_000),
+                crypto
+            ),
+            Err(CoreError::AuthorKeyInvalid)
+        );
+        assert_eq!(
+            verify_object_or_hold(
+                SignedKind::Item,
+                b"bad-key-aad",
+                [0x66u8; 32],
+                &sig,
+                &mut dir,
+                sample(1_000),
+                crypto
+            ),
+            Err(CoreError::AuthorKeyInvalid)
+        );
+    }
+}
+
+#[test]
+fn non_suite_signer_rejected() {
+    let p = Provider::new().unwrap();
+    let account = AccountId::random(p.rand()).unwrap();
+    let device = DeviceId::random(p.rand()).unwrap();
+    let wrong_scheme_signer = SignatureKeyPair::new(SignatureScheme::ECDSA_SECP256R1_SHA256)
+        .expect("provider supports P-256 for negative suite test");
+    assert_eq!(
+        sign_object(
+            SignedKind::Item,
+            b"aad",
+            [0x12u8; 32],
+            &wrong_scheme_signer,
+            AuthorRef {
+                account,
+                device,
+                roster_version: 0,
+            },
+            p.crypto(),
+        ),
+        Err(CoreError::UnsupportedSuite)
+    );
 }
 
 #[test]
@@ -375,7 +667,7 @@ fn wrong_kind_or_aad_or_ct_hash_fails() {
     let mut server = HonestServer::default();
     let (mut alice, _code) = TestClient::first_device(&mut server, sample(1_000));
     let crypto = alice.p.crypto();
-    let view = alice.account.roster().clone();
+    let mut view = alice.account.roster().clone();
 
     let author = AuthorRef {
         account: alice.device.account,
@@ -384,7 +676,7 @@ fn wrong_kind_or_aad_or_ct_hash_fails() {
     };
     let aad = b"original-aad";
     let ct_hash = [0x33u8; 32];
-    let sig = sign_object(
+    let (sig, _) = sign_object(
         SignedKind::Item,
         aad,
         ct_hash,
@@ -401,7 +693,15 @@ fn wrong_kind_or_aad_or_ct_hash_fails() {
         SignedKind::ArchiveEntry,
     ] {
         assert_eq!(
-            verify_object(other_kind, aad, ct_hash, &sig, &view, crypto),
+            verify_object(
+                other_kind,
+                aad,
+                ct_hash,
+                &sig,
+                &mut view,
+                sample(1_000),
+                crypto
+            ),
             Err(CoreError::AuthorSignatureInvalid)
         );
     }
@@ -413,7 +713,8 @@ fn wrong_kind_or_aad_or_ct_hash_fails() {
             b"mutated-aad",
             ct_hash,
             &sig,
-            &view,
+            &mut view,
+            sample(1_000),
             crypto
         ),
         Err(CoreError::AuthorSignatureInvalid)
@@ -423,7 +724,15 @@ fn wrong_kind_or_aad_or_ct_hash_fails() {
     let mut bad_hash = ct_hash;
     bad_hash[0] ^= 0x01;
     assert_eq!(
-        verify_object(SignedKind::Item, aad, bad_hash, &sig, &view, crypto),
+        verify_object(
+            SignedKind::Item,
+            aad,
+            bad_hash,
+            &sig,
+            &mut view,
+            sample(1_000),
+            crypto
+        ),
         Err(CoreError::AuthorSignatureInvalid)
     );
 
@@ -431,7 +740,15 @@ fn wrong_kind_or_aad_or_ct_hash_fails() {
     let mut bad_sig = sig.clone();
     bad_sig.sig[0] ^= 0x80;
     assert_eq!(
-        verify_object(SignedKind::Item, aad, ct_hash, &bad_sig, &view, crypto),
+        verify_object(
+            SignedKind::Item,
+            aad,
+            ct_hash,
+            &bad_sig,
+            &mut view,
+            sample(1_000),
+            crypto
+        ),
         Err(CoreError::AuthorSignatureInvalid)
     );
 
@@ -439,7 +756,15 @@ fn wrong_kind_or_aad_or_ct_hash_fails() {
     let mut short_sig = sig;
     short_sig.sig.pop();
     assert_eq!(
-        verify_object(SignedKind::Item, aad, ct_hash, &short_sig, &view, crypto),
+        verify_object(
+            SignedKind::Item,
+            aad,
+            ct_hash,
+            &short_sig,
+            &mut view,
+            sample(1_000),
+            crypto
+        ),
         Err(CoreError::Codec)
     );
 }
@@ -455,7 +780,7 @@ fn author_sig_encode_decode_exact_and_bounds() {
         device: alice.device.id,
         roster_version: 42,
     };
-    let sig = sign_object(
+    let (sig, _) = sign_object(
         SignedKind::ChunkedObject,
         b"commitment-bytes",
         [0x55u8; 32],
@@ -525,13 +850,15 @@ fn author_sig_kat_vectors() {
     for kind in ALL_KINDS {
         let aad = format!("kat-aad-{kind:?}");
         let input = encode_author_sig_input(kind, aad.as_bytes(), ct_hash, author).unwrap();
-        let sig = sign_object(kind, aad.as_bytes(), ct_hash, dev.signer(), author, crypto).unwrap();
+        let (sig, signed_hash) =
+            sign_object(kind, aad.as_bytes(), ct_hash, dev.signer(), author, crypto).unwrap();
         let digest = object_hash(kind, aad.as_bytes(), ct_hash, author, crypto).unwrap();
         assert!(!input.is_empty());
         assert_eq!(sig.sig.len(), 64);
+        assert_eq!(signed_hash, digest);
         assert_eq!(
             crypto
-                .hash(gotthard_core::GOTTHARD_SUITE.hash_algorithm(), &input)
+                .hash(GOTTHARD_SUITE.hash_algorithm(), &input)
                 .unwrap()
                 .as_slice(),
             digest.as_slice()
