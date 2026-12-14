@@ -82,6 +82,19 @@ The construction briefs list four components: the exporter, HKDF-Expand, AEAD an
   - signatures: Ed25519.
 - **No negotiation, no fallback.** Any other suite is rejected. Agility comes only from a new protocol version plus a migration (MLS ReInit), never from runtime negotiation.
 - **`PROTOCOL_VERSION: u16 = 1`.** It is bound into every signature, every AEAD associated data and every wrap. Any other value is rejected. A client never accepts a version lower than the one it already uses; the server cannot lower it.
+
+#### GOT-42 protocol version
+
+**Draft for Ryan (GOT-42).** Every GOT-42 wire and snapshot change exists **only at `PROTOCOL_VERSION = 2`**. Version 2 ships with the openmls 0.10 switch (GOT-41 D1 and GOT-49) as one bump. Version 2 is the version-1 format plus exactly these changes:
+
+1. `AuthorSig` on items, chunked objects, history wraps and archive entries ([01](01-history-keys.md#authorship-signatures-q17-resolved), [06](06-chunked-sealing.md#authorship-commitment-got-42));
+2. `RosterTBS.removals`, `RosterTBS.recovery_mode` (only `escrowed(1)` is valid) and the `RemovalManifest` ([02](02-device-group.md#removal-seals-got-42-g5));
+3. `RecoverySigner.tenant_policy` ([02](02-device-group.md#tenant-signed-rosters-got-42-g4));
+4. `kind` in `RecoverySeal`, `RecoverySealInfo` and `RecoverySealAad`, and the escrowed history tier ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3));
+5. `AdminApproval` under `gotthard/v1/admin-approval` ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4));
+6. mandatory snapshot sections 6 and 7 ([07](07-state-store.md#authored-object-index-got-42)).
+
+**Migration.** Version-1 encodings, signatures and KATs stay frozen, and a version-2 client rejects them (`UnsupportedVersion`); there is no dual-version reader. No persistent version-1 data exists, because the openmls 0.10 code-point change already forces a flag day (design-got41 C1). Groups, rosters and snapshots are therefore created afresh at version 2, and a version-1 snapshot is refused rather than upgraded.
 - **Opaque identifiers (D-021).** Group IDs, and so `space_id`, are 32 random bytes. Handshake messages go out as `PrivateMessage`; only external commits are public. Space ratchet trees and space GroupInfo never reach the server in plaintext.
 
 ### Constants
@@ -94,7 +107,6 @@ The construction briefs list four components: the exporter, HKDF-Expand, AEAD an
 | `NEW_DEVICE_COOL_OFF_SECS` | `86_400` (24 h) | For this long after a device is added, the person's other devices are notified and bulk export *from* the new device needs a passkey step-up (design §5.3; a client and service limit, not a cryptographic guarantee) |
 | `SELF_UPDATE_SECS` | `604_800` (7 days) | Schedule a fresh MLS leaf in each account group and space using both local clocks. |
 | `DEVICE_EXPIRY_SECS` | `7_776_000` (90 days) | Local silence threshold for proposing device expiry. The 72-hour delay starts when each recipient sees the signed proposal. |
-| `MAX_REMOVAL_MANIFEST_ENTRIES` | proposal `1_048_576` (2^20) | **Draft for Ryan (GOT-42).** Most object hashes one removal manifest may list per removed device ([02](02-device-group.md#removal-seals-got-42-g5)); also bounds the authored-object index ([07](07-state-store.md#authored-object-index-got-42)) |
 
 The pre-G0 v1 roster change reason is authenticated. Legacy revocations retain their encoding. An expiry inserts TLS byte `0x03` immediately before the signer kind in both the signed input and wire message. Other leading tags outside the two legacy signer kinds are rejected. A server can create apparent silence by withholding traffic. Binding the reason gives each recipient a deny window before removal. See [Key refresh and expiry](02-device-group.md#key-refresh-and-expiry).
 
@@ -175,12 +187,13 @@ Every implemented label is a constant in `crates/core/src/labels.rs`. This regis
 | `gotthard/v1/share-link` | Share-link wrap keys |
 | `gotthard/v1/index-manifest` | Manifest signatures (search index) |
 | `gotthard/v1/item-sig` | Author signatures on items |
+| `gotthard/v1/admin-approval` | **Draft for Ryan (GOT-42).** Business admin approvals of a tenant recovery ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
 
 G0 (2026-12-12, see spec/README.md, G0 decisions 4) adopted two labels, `gotthard/v1/index-manifest` (manifest signatures, 04 Q4.2) and `gotthard/v1/item-sig` (author signatures on items, 01 Q1.7), bringing the G0 registry to 12 labels. The local state store adds `gotthard/v1/state`. D-024 adds the two chunked-sealing labels (`gotthard/v1/item-chunk` for the chunk root and `gotthard/v1/item-chunk-key` for the per-object chunk key) under `PROTOCOL_VERSION = 1` (see [06](06-chunked-sealing.md) Q6.3: stays v1 pre-G0; registry frozen at G0; any later change bumps the version).
 
 A signature label for wraps, if one is needed, is still open and is decided in Task 10. The recovery seal of 02 Q2.1(A) reuses `recovery-bind`.
 
-**Draft for Ryan (GOT-42).** `gotthard/v1/item-sig` signs every authored object: items, chunked-object commitments, history wraps and account archive entries. The kind is a `SignedKind` field inside the signed bytes ([01](01-history-keys.md#authorship-signatures-q17-resolved)), so the registry stays at the G0 set (GOT-42 G1). The R1 escrow key uses `gotthard/v1/recovery-bind` with an `"escrow"` context ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)). Business admin approvals use the `roster` label with a new signer-kind value, not a new label.
+**Draft for Ryan (GOT-42).** `gotthard/v1/item-sig` signs every authored object: items, chunked-object commitments, history wraps and account archive entries. The kind is a `SignedKind` field inside the signed bytes ([01](01-history-keys.md#authorship-signatures-q17-resolved)), so the registry stays at the G0 set (GOT-42 G1). The R1 escrow key uses `gotthard/v1/recovery-bind` with an `"escrow"` context ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)). Business admin approvals have their own label, `gotthard/v1/admin-approval` (the one new label, at version 2), so they never share the roster signing domain.
 
 ## 7. Common rules for every construction
 
@@ -203,7 +216,7 @@ A signature label for wraps, if one is needed, is still open and is decided in T
 | `DeviceChangeCancelled { account }` | A device-signed `PendingVeto` or ordinary update drops the active pending sensitive device change (Q2.4). |
 | `EscrowReleased { account, account_epoch }` | **Draft for Ryan (GOT-42).** The device opened an R1 history tier with a released escrow share, after its own view showed the recovery roster as effective (spec/02). |
 | `TenantRecoveryApplied { account, admin_approvals }` | **Draft for Ryan (GOT-42).** A tenant-signed roster was applied at once under a `TenantRecoveryPolicy` with immediate account access (spec/03). |
-| `RemovalSealMissing { account, device }` | **Draft for Ryan (GOT-42).** Local and advisory: objects from a removed device are held because its removal seal is not yet published (spec/02 Q2.16). |
+| `RemovalSealMissing { account, device }` | **Draft for Ryan (GOT-42).** Local and advisory: objects from a removed device are held until its removal seal is published after the history release (spec/02 Q2.16, decided). |
 | `ForkDetected { account, version }` | An **authenticated** conflicting roster is rejected as a fork: a competing version `n` signed by a signer that version `n-1` authorises, or a version `n+1` signed by a signer that version `n` authorises but that does not chain to it. |
 | `DeviceAdded { account, device }` | A device enters the effective roster, including when a pending roster matures. |
 | `DeviceKeyChanged { account, device }` | A known device ID enters the effective roster with a different signature key. It is treated as a new device, with a fresh cool-off. |

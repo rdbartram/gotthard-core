@@ -23,7 +23,7 @@ Section = uint16 section_id || body<V>
 
 Use protocol version 1 and the numeric ID of GOTTHARD_SUITE. Generate a fresh 16-byte DEK and a fresh 12-byte nonce for every seal using the provider RNG. Wrap the DEK through the platform. Encrypt the TLS snapshot with the provider's AES-128-GCM. The AAD is exactly the 28 encoded header bytes. The ciphertext includes the authentication tag. The state label scopes the wrapping operation. It adds no bytes to the AAD.
 
-All seven sections are mandatory and must appear in this order (sections 6 and 7: **Draft for Ryan (GOT-42).**). Reject a snapshot with a missing section.
+All seven sections are mandatory and must appear in this order (sections 6 and 7 are **Draft for Ryan (GOT-42).**, version 2 only: [GOT-42 protocol version](00-overview.md#got-42-protocol-version); a version-1 snapshot is refused). Reject a snapshot with a missing section.
 
 | ID | Contents |
 |---|---|
@@ -81,8 +81,11 @@ Use `Account::snapshot_with_spaces` and `from_restored_with_spaces` for a device
 
 **Draft for Ryan (GOT-42).** For each device of each member account, the `ObjectHash`es of objects this device has accepted, so that it can build a removal seal ([02](02-device-group.md#removal-seals-got-42-g5)).
 
-- **Encoding.** A uint16 count of authors, each `(account[32], device[16])` in ascending order, then a uint32 count and the 32-byte hashes in ascending order.
-- **Bound.** At most `MAX_REMOVAL_MANIFEST_ENTRIES` per author. On overflow, keep the newest and emit an advisory event. That is a decision for Ryan (GOT-42 O3): the alternative is to refuse new objects from that author.
+- **Encoding in section 6.** A uint32 count of authors. For each author, in ascending order: `(account[32], device[16])`, a `uint64 count`, and the accumulator peaks (at most 64 × 32 bytes; [02](02-device-group.md#removal-seals-got-42-g5)). The section stays small however many objects exist.
+- **The values themselves** are kept in an append-only sealed **side store** that the platform supplies, in acceptance order and deduplicated. It is sealed like the snapshot, but stored outside it and so not subject to `MAX_SNAPSHOT_BYTES`.
+  - On open, the core recomputes each author's peaks from the side store and requires them to equal section 6. A mismatch is treated as rollback, like `StateRollbackRefused`.
+  - Building a removal seal reads the side store and checks it against the peaks.
+- **No cap** (GOT-42 O3, decided 2026-12-14). Entries are never dropped or truncated, so a removal seal always covers every object this device accepted from that author.
 - The roster view (section 2) also carries each `RemovalSeal` and the tenant `TenantRecoveryPolicy`.
 
 ### Escrow (GOT-42)

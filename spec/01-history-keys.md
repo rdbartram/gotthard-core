@@ -172,8 +172,13 @@ struct { opaque account[32]; opaque device[16]; uint64 roster_version; opaque si
 ```
 
 - `sig = Sign(device_sk, AuthorSigInput)`. The object hash `ObjectHash = Hash(AuthorSigInput)` names the object in removal seals ([02](02-device-group.md#removal-seals-got-42-g5)).
-- **Verify before decrypt.** Readers check the signature, then the AEAD. This is the core's job, on every opener (`open_item*`, chunked open, `unwrap_chain`, archive open), never the app's.
-- **Valid author.** `device` with that signature key is listed in `account`'s authenticated roster at `roster_version`, and `account` is a current or past member of the space. If that device is no longer in the account's effective roster, the object is accepted only with a membership proof against the device's removal seal. Otherwise reject it (`AuthorNotCovered`), or hold it while the seal is missing (02 Q2.16).
+- **Verify before decrypt, in this order.** This is the core's job, on every opener (`open_item*`, chunked open, `unwrap_chain`, archive open), never the app's.
+  1. Parse the object and its `AuthorSig` exactly (`Codec`).
+  2. Look up `(account, device, signature key)` in the author account's authenticated roster chain at `roster_version`. A version must not be ahead of the reader's effective tip, and at most `MAX_HISTORY_WALK` (4,096) versions back. An unknown account, device or version gives `AuthorUnknown`.
+  3. Check that `account` is a member of the space. "Member" means the account had a leaf in the space at the object's epoch: from the reader's own epoch record, or, for epochs reached only through history, from the space's authenticated membership record that readers keep for each account (`first_epoch`, `last_epoch` from Add and Remove commits). Otherwise `AuthorUnknown`.
+  4. Verify the signature (`AuthorSignatureInvalid`).
+  5. If the device is no longer in the account's effective roster, check coverage by its removal seal (`AuthorNotCovered`, or hold the object, 02 Q2.16).
+  6. Only then run the AEAD.
 - **Never authors:** recovery signers and tenant signers.
 - Wraps carry an `AuthorSig` (`kind = history_wrap`) by the committer, or by the repairing member (Q1.2). Under Q1.2, a wrap with an invalid signature counts as one that does not open. Two validly signed wraps for the same edge that yield different values are a fork.
 - Failures are errors (`AuthorSignatureInvalid`, `AuthorUnknown`, `AuthorNotCovered`), not events, because they come from unauthenticated input (overview §8).

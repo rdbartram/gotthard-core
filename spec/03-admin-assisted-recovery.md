@@ -56,11 +56,23 @@ A person who has lost their devices and their recovery code can still get back i
 - **History.** The tenant seal has the R1 tiers ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)). The server releases the tenant history share:
   - immediately, if the policy is `two_admins_immediate` and it holds two `AdminApproval`s from **distinct admin accounts** in the tenant's current admin set;
   - otherwise after `RECOVERY_DELAY_SECS` with no device-signed cancel and no veto.
-- **Approval format:**
+- **Approval format** (version 2 only, [GOT-42 protocol version](00-overview.md#got-42-protocol-version)):
   ```
-  struct { opaque account_id[32]; opaque roster_hash[32]; opaque admin_account[32]; opaque admin_device[16]; opaque sig<V>; } AdminApproval;
+  struct {
+      opaque label<V> = "gotthard/v1/admin-approval";
+      uint16 version = PROTOCOL_VERSION;
+      opaque account_id[32];     /* the account being recovered */
+      opaque roster_hash[32];    /* RosterHash of the tenant-signed n+1 */
+      uint64 admin_set_version;  /* the tenant-signed admin set it is checked against */
+      opaque admin_account[32];
+      opaque admin_device[16];
+  } AdminApprovalTBS;
+  struct { AdminApprovalTBS tbs; opaque signature<V>; } AdminApproval;
   ```
-  `sig = Sign(admin_device_sk, "gotthard/v1/roster" ‖ account_id ‖ roster_hash ‖ admin_account ‖ admin_device ‖ signer_kind = admin_approval(3))`.
+  - `signature = Sign(admin_device_sk, tls(AdminApprovalTBS))`.
+  - The key must be the device signature key listed for `admin_account` in the tenant-signed admin set at `admin_set_version`. That set must be the current one, or the release is refused.
+  - The tenant recovery key is never an approver.
+  - An approval is not a roster signature under any label, and no roster `SignerKind` value is added. An `AdminApproval` can therefore never verify as a roster.
 - **The admin set.** A tenant-signed list of admin accounts and device keys, held in the tenant admins' MLS group (Q3.5). Its transport and its key-transparency entry belong to S0b.
 
 ## Security goals (malicious server)

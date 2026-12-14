@@ -94,8 +94,9 @@ ChunkObjectCommitment = tls(ChunkDescriptor) ‖ merkle_root(leaf_0 … leaf_{to
 ```
 
 - The `AuthorSig` ([01](01-history-keys.md#authorship-signatures-q17-resolved), `kind = chunked_object`) has `object_aad = ChunkObjectCommitment` and `ct_hash` = the Merkle root.
-- The Merkle tree is binary with domain-separated leaf and node hashing; its exact encoding is fixed in the KAT.
-- **Random access** fetches the record plus one Merkle path of at most 16 × 32 bytes, and checks the path and the signature before the AEAD.
+- The tree is the accumulator of [02 Removal seals](02-device-group.md#removal-seals-got-42-g5): the same domain separation, peaks, bagging and `AccumulatorProof`. It is applied to `x_i = Hash(nonce_i ‖ ct_i)` in chunk-index order, with `count = total_chunks`. The KAT only confirms it.
+- Version 2 only ([GOT-42 protocol version](00-overview.md#got-42-protocol-version)).
+- **Random access** fetches the record plus one `AccumulatorProof` (at most 16 path hashes plus 16 peaks for 65,536 chunks), and checks the path and the signature before the AEAD.
 - **A complete read** recomputes the root from every record.
 - The leaf list (up to 65,536 × 32 bytes) is a side object, paged at `MAX_WIRE_MESSAGE_BYTES`.
 - The root binds order and count to the author. The descriptor already authenticates `total_chunks`.

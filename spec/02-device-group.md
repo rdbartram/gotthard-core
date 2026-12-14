@@ -60,7 +60,8 @@ struct {
     RecoverySigner recovery_signers<V>;
     opaque recovery_seal_key<V>;  /* recovery HPKE public key, Q2.1(A) */
     optional<opaque<V>> tenant_seal_key; /* present iff tenant recovery is enabled */
-    RemovalSeal removals<V>;      /* GOT-42 G5: one per device dropped from version n-1 */
+    uint8 recovery_mode;          /* GOT-42 O2, version 2 only: escrowed(1) is the only valid value (R1); others give Codec */
+    RemovalSeal removals<V>;      /* GOT-42 G5, version 2 only: one per device dropped from version n-1 */
 } RosterTBS;
 
 enum { device(1), recovery(2), (255) } SignerKind;
@@ -87,12 +88,26 @@ struct {
 struct {
     opaque device[16];
     opaque signature_key<V>;
-    optional<opaque authored_root[32]>;  /* absent only in recovery-signed versions, Q2.16 */
+    optional<opaque authored_root[32]>;  /* absent only in recovery- or tenant-signed versions, Q2.16 */
     uint64 authored_count;
 } RemovalSeal;
 ```
 
-- **Coverage of the root.** `authored_root` is the Merkle root over the ascending `ObjectHash` values ([01](01-history-keys.md#authorship-signatures-q17-resolved)) of every object signed by that device that the signing device had accepted, across the account group and all spaces. At most `MAX_REMOVAL_MANIFEST_ENTRIES`.
+- **Accumulator encoding.** This is fixed here; the KAT only confirms it. The same construction serves the chunk commitment ([06](06-chunked-sealing.md#authorship-commitment-got-42)). Values `x_0 … x_{n−1}` are 32-byte hashes, in **append order**.
+  - `leaf(x) = Hash(0x00 ‖ x)` and `node(l, r) = Hash(0x01 ‖ l ‖ r)`, where `Hash` is the provider's SHA-256.
+  - **Peaks.** Write `n` in binary. Each 1-bit, from the highest, is one perfect binary subtree over the next `2^k` values, in order. Its peak is that subtree's root, built from `leaf` and `node`. A tree of one value is `leaf(x)`.
+  - **Root.** Bag the peaks from the right: `acc = rightmost peak`, then `acc = node(peak, acc)` for each peak further left. An empty accumulator has the root `Hash(0x02)`.
+  - **Proof.** `struct { uint64 index; uint64 count; opaque path<V>; opaque peaks<V>; } AccumulatorProof;`
+    - `path` holds the sibling hashes inside the value's own peak, bottom-up: exactly `k` of them, at most 63.
+    - `peaks` holds every other peak, left to right: at most 63.
+    - The verifier rebuilds the value's peak, inserts it at its position among `peaks`, and bags.
+    - Reject if `index ≥ count`, if `count` differs from the committed count, or if either list has the wrong length.
+  - Appending needs only the current peaks: at most 64 hashes. A device therefore keeps a constant-size commitment however many values exist.
+- **Manifest pages.** `struct { opaque account[32]; opaque device[16]; uint64 first_index; opaque hashes<V>; } RemovalManifestPage;`
+  - Each page holds consecutive values in append order, 32 bytes each, with no duplicates.
+  - Each page encodes to at most `MAX_WIRE_MESSAGE_BYTES`.
+  - A reader rebuilds the root from all pages, or checks a single value with an `AccumulatorProof`.
+- **Coverage of the root.** `authored_root` is the accumulator root over the `ObjectHash` values ([01](01-history-keys.md#authorship-signatures-q17-resolved)) of every object signed by that device that the signing device had accepted, across the account group and all spaces, in acceptance order. Each value appears once. `authored_count` is the number of values. **There is no cap** (GOT-42 O3, decided). No entry is ever dropped.
 - **The list itself** is a `RemovalManifest` side object, paged at `MAX_WIRE_MESSAGE_BYTES` and stored by the server. The signed root authenticates it.
 - **Acceptance.**
   - `removals` must name exactly the devices of `n` that are missing from `n+1`, with their keys, in ascending device order. Otherwise reject with `Codec`.
@@ -135,7 +150,7 @@ On `RosterFork`, alert the user. Never store the competing proposal, demote the 
 
 #### Tenant-signed rosters (GOT-42, G4)
 
-**Draft for Ryan (GOT-42).** The `tenant_recovery` signer entry carries the tenant's policy ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)):
+**Draft for Ryan (GOT-42).** Version 2 only ([GOT-42 protocol version](00-overview.md#got-42-protocol-version)). The `tenant_recovery` signer entry carries the tenant's policy ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)):
 
 ```
 enum { immediate(1), delayed(2), (255) } TenantAccountAccess;
@@ -144,11 +159,18 @@ struct { TenantAccountAccess account_access; TenantHistoryRelease history; } Ten
 /* RecoverySigner gains: optional<TenantRecoveryPolicy> tenant_policy; present iff kind = tenant_recovery */
 ```
 
-| Pending before delivery | Valid signer and proposal for n+1 | Result |
+A tenant-signed roster with `account_access = immediate` **is a recovery under its effective parent** for every F2 rule above:
+
+| State under the effective parent | Tenant-signed `n+1`, `immediate` | Result |
 |---|---|---|
-| None | Tenant recovery signer, `account_access = immediate` | Append immediately, emit `TenantRecoveryApplied` and notify the user. A later ordinary update by a remaining device can undo it; a veto cannot, because nothing is pending. |
-| None | Tenant recovery signer, `account_access = delayed` | As a recovery signer today: `PendingRecovery`. |
-| Any | User recovery signer | Unchanged (72 h). |
+| No recovery pending, no recovery veto | Valid | Install at once, emit `TenantRecoveryApplied` and notify the user. It counts as the parent's one recovery: any later different recovery under this parent gives `RecoveryRateLimited`. |
+| A user recovery pending | Valid | It supersedes the pending recovery, which is discarded and reported as cancelled. Install it at once. |
+| A verified device veto of any recovery under this parent | Valid | **Blocked:** `RecoveryRateLimited`, as for any other recovery. This is the protection against a rogue admin, and a device must advance the parent first. |
+| Any | `account_access = delayed` | As a recovery signer today: `PendingRecovery`. |
+
+- After installation, a device-signed ordinary update can still replace it.
+- History release still needs two admins or 72 h ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)).
+- **F1 applies unchanged.** The recovery-rejoin v−1 signer allowance and the GroupInfo `(group_id, epoch)` binding apply to tenant-installed rosters exactly as they do to recovery-installed ones. Residual: one admin together with a stolen v−1 device can steer the recovered device into a group that device built, until GOT-50 (KT anchor) lands. This is the same residual as a code holder with a stolen v−1 device, now reachable without the 72-hour wait.
 
 A device update that changes `tenant_policy` is **sensitive** (Q2.4), so a stolen device cannot quietly switch a delayed tenant to immediate.
 
@@ -310,7 +332,7 @@ This construction is provider-only (Q2.3).
 
 #### R1: immediate and history tiers (GOT-42, G2/G3)
 
-**Draft for Ryan (GOT-42).** Devices write two seals per account epoch, and add `uint8 kind` (`immediate(1)`, `history(2)`) to `RecoverySeal`, `RecoverySealInfo` and `RecoverySealAad`.
+**Draft for Ryan (GOT-42).** Version 2 only ([GOT-42 protocol version](00-overview.md#got-42-protocol-version)). Devices write two seals per account epoch, and add `uint8 kind` (`immediate(1)`, `history(2)`) to `RecoverySeal`, `RecoverySealInfo` and `RecoverySealAad`.
 
 - **Immediate tier.** `hpke_seal` to `recovery_seal_key` as above, with a payload of the account group's GroupInfo (and optionally single-person spaces' GroupInfos) and **no history key**. The F1 check (GroupInfo `group_id` and epoch match the seal) still applies.
 - **History tier:**
@@ -320,7 +342,7 @@ This construction is provider-only (Q2.3).
   outer = AEAD(K_esc, inner, aad = RecoverySealAad(kind = history))
   ```
   `escrow_share` is 32 fresh bytes from the provider RNG for each seal. The sealing device uploads it to the server, bound to `(account_id, account_epoch)`.
-- **Release (service policy).** The server releases a share only when a recovery-signed `n+1` for the account has been pending for at least `RECOVERY_DELAY_SECS` by the server's clock, with no device-signed cancel and no `PendingVeto`. It checks every signature against the public roster chain. Business tenants have an extra path ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)).
+- **Release (service policy).** The server releases a share only when a recovery-signed `n+1` for the account has been pending for at least `RECOVERY_DELAY_SECS` by the server's clock, with no device-signed cancel and no verified device veto of **any** recovery under that parent, including a sibling proposal, exactly the F2 client rule. It checks every signature against the public roster chain. Business tenants have an extra path ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)).
 - **Client gate.** A device uses a released share only once its own view shows the recovery roster as effective, on both clocks, and then emits `EscrowReleased`. An early release by a server therefore helps only a thief colluding with that server.
 - **Tenant seal.** The same two tiers apply under `tenant_seal_key`.
 
@@ -412,8 +434,11 @@ For `NEW_DEVICE_COOL_OFF_SECS` (24 h) after a device is added to the roster, the
 - **Q2.14 Limiting key release to a new device.** Design §5.3 limits bulk *export from* a new device. The detection research (preventive limits) also proposes no bulk key *release to* a new device for 24 h unless an existing device approves it. That condition always holds for ordinary additions, since an existing device approves every further device, so it would only bite for recovered devices. **Recommendation:** for recovered devices (recovery-signed rosters), no history wraps or archive seals are released to the device by other devices until `NEW_DEVICE_COOL_OFF_SECS` after the roster becomes effective. G0 decides; it is not part of the construction.
 - **Q2.12 Ordinary device addition.** The two-direction construction above uses the in-person secret from [03](03-admin-assisted-recovery.md) Q3.1. Direction 1 authenticates the KeyPackage. Direction 2 authenticates the signed roster tip, MLS group ID and Welcome hash.
 
-- **Q2.15 Reserve `recovery_mode` (GOT-42 O2).** Only R1 is built. Should `RosterTBS` reserve `uint8 recovery_mode` now, with only `escrowed(1)` valid, so that offering R0 or R2 later needs no new protocol version? **Recommendation:** reserve it.
-- **Q2.16 Removal seals after total-loss recovery (GOT-42 O1).** A recovered device has not seen what the old devices wrote, so a recovery-signed version drops them with `authored_root` absent. **Recommendation:**
+- **Q2.15 `recovery_mode` (GOT-42 O2). Decided 2026-12-14:** reserved now in `RosterTBS` as `uint8`. `escrowed(1)` (R1) is the only valid value, and any other value gives `Codec`. Offering R0 or R2 later needs no new protocol version, only a rule change. Changing the field is a sensitive change (Q2.4).
+- **Q2.16 Removal seals after total-loss recovery (GOT-42 O1). Decided 2026-12-14: hold, do not reject.** A recovered device or a tenant admin has not seen what the old devices wrote. A recovery- or tenant-signed version therefore drops those devices with `authored_root` absent.
+  - Until a later device-signed version adds their roots, readers **hold** objects from those devices and emit `RemovalSealMissing`. They neither accept nor reject them.
+  - That later version is published after the recovered device's history release (R1 or the tenant path) and is a sensitive change.
+  - Held objects are then accepted if covered and rejected if not.
   - The first device-signed version after the history release adds the roots, as a sensitive change.
   - Until then, readers hold, not accept, those devices' objects and emit `RemovalSealMissing`.
   - The alternative is to reject them outright, which loses honest pre-loss content.
