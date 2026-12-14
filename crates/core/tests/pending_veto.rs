@@ -1716,6 +1716,11 @@ fn sync_broadcasts_auto_expiry_veto_and_keeps_retry_state() {
         );
         assert_eq!(b.account.roster().pending_vetoes().count(), 1);
         assert_eq!(server.list_blobs(b"pending-veto/").len(), 1);
+        // With the queue entry gone, that same local veto has no second report due.
+        assert!(b
+            .sync(&mut HonestServer::default(), sample(t_exp + 2))
+            .unwrap()
+            .is_empty());
     }
 }
 
@@ -2032,6 +2037,10 @@ fn s2_historical_veto_and_overflow_veto_do_not_block_later_work() {
             c.sync(&mut server, sample(t + 2)),
             Err(CoreError::RosterFork)
         );
+        assert!(c
+            .last_sync_error_events
+            .iter()
+            .any(|e| e == "DeviceRemoved"));
         assert!(!c
             .account
             .roster()
@@ -2046,6 +2055,7 @@ fn s2_historical_veto_and_overflow_veto_do_not_block_later_work() {
             .roster()
             .contains_key(f.device.public_key(), sample(t + 3)));
         assert!(c.sync(&mut server, sample(t + 4)).unwrap().is_empty());
+        assert!(c.last_sync_error_events.is_empty());
     }
 
     // Part B: a persistent overflow veto on a full parent guard set preserves LimitExceeded for
@@ -2277,4 +2287,217 @@ fn r1_account_process_surfaces_applied_despite_veto_without_testkit() {
         .roster()
         .contains_key(b.device.public_key(), sample(t + 1)));
     assert!(c_account.members_match_roster(sample(t + 1)));
+}
+
+struct DisabledEvents;
+impl gotthard_core::SecurityEventSink for DisabledEvents {
+    fn wants_events(&self) -> bool {
+        false
+    }
+    fn emit(&mut self, _: SecurityEvent) {}
+}
+
+fn publish_test_veto(
+    server: &mut HonestServer,
+    proposal: &gotthard_core::roster::SignedRoster,
+    signer: &TestClient,
+) {
+    let hash = proposal.hash(signer.p.crypto()).unwrap();
+    let msg = PendingVetoMessage {
+        proposal: proposal.clone(),
+        veto: PendingVeto::sign(hash, &signer.device).unwrap(),
+    };
+    server.put_blob(
+        format!("pending-veto/{}/test", acct_hex(signer.device.account)).into_bytes(),
+        msg.tls_serialize_detached().unwrap(),
+    );
+}
+
+#[test]
+fn sync_retries_first_conflict_after_queue_error() {
+    let (mut server, mut a, b, mut c, _) = three_devices();
+    let now = sample(T + NEW_DEVICE_COOL_OFF_SECS + 100);
+    let removed = publish_ordinary_removal(&mut server, &mut a, &b, now.wall_secs);
+    c.sync(&mut server, now).unwrap();
+    publish_test_veto(&mut server, &removed, &b);
+    // The roster for the next queued operation is unavailable.
+    server.post(a.account.id().0, Vec::new());
+    assert_eq!(
+        c.sync_with_events(&mut server, now, &mut DisabledEvents),
+        Err(CoreError::RosterChainMissing)
+    );
+    assert_eq!(
+        c.sync_with_events(&mut server, now, &mut DisabledEvents),
+        Err(CoreError::RosterFork)
+    );
+    assert_eq!(
+        c.sync_with_events(&mut server, now, &mut DisabledEvents),
+        Err(CoreError::RosterChainMissing)
+    );
+}
+
+#[test]
+fn sync_keeps_merged_conflict_when_later_message_fails() {
+    let (mut server, mut a, b, mut c, _) = three_devices();
+    let now = sample(T + NEW_DEVICE_COOL_OFF_SECS + 100);
+    let removed = publish_ordinary_removal(&mut server, &mut a, &b, now.wall_secs);
+    publish_test_veto(&mut server, &removed, &b);
+
+    // A signed successor is available for the second message, but its MLS frame is incomplete.
+    let mut next = removed.roster.clone();
+    next.version += 1;
+    next.prev = removed.hash(a.p.crypto()).unwrap();
+    next.devices.push(RosterEntry {
+        device: b.device.id,
+        signature_key: b.device.public_key().to_vec(),
+        added_at: now.wall_secs,
+    });
+    let next = next.sign(a.device.signer(), SignerKind::Device).unwrap();
+    server.publish_roster(a.device.account, next.tls_serialize_detached().unwrap());
+    server.post(a.account.id().0, Vec::new());
+
+    let failure = c
+        .sync_with_events(&mut server, now, &mut DisabledEvents)
+        .unwrap_err();
+    assert_eq!(failure, CoreError::Codec);
+    assert!(c
+        .last_sync_error_events
+        .iter()
+        .any(|e| e == "AppliedDespiteVeto"));
+    assert_eq!(c.account.roster().effective(now), &removed.roster);
+    assert_eq!(
+        c.sync_with_events(&mut server, now, &mut DisabledEvents),
+        Err(CoreError::RosterFork)
+    );
+    assert_eq!(
+        c.sync_with_events(&mut server, now, &mut DisabledEvents),
+        Err(failure)
+    );
+}
+
+#[test]
+fn sync_heartbeat_before_remove_preserves_conflict() {
+    for remove_in_same_sync in [false, true] {
+        let (mut server, mut a, b, mut c, _) = three_devices();
+        let now = sample(T + NEW_DEVICE_COOL_OFF_SECS + 100);
+        let epoch = c.account.epoch();
+        let parent = a.account.roster().history().last().unwrap().clone();
+        let mut child = parent.roster.clone();
+        child.version += 1;
+        child.prev = parent.hash(a.p.crypto()).unwrap();
+        child.devices.retain(|d| d.device != b.device.id);
+        let removal = child.sign(a.device.signer(), SignerKind::Device).unwrap();
+        publish_test_veto(&mut server, &removal, &b);
+        server.publish_roster(a.device.account, removal.tls_serialize_detached().unwrap());
+        server.post(a.account.id().0, a.account.heartbeat(&a.p, now).unwrap());
+        if !remove_in_same_sync {
+            assert_eq!(
+                c.sync_with_events(&mut server, now, &mut DisabledEvents),
+                Err(CoreError::RosterFork)
+            );
+            assert_eq!(c.account.epoch(), epoch);
+        }
+        post_mls_remove_only(&mut server, &mut a, &b);
+        let events = c
+            .sync_with_events(&mut server, now, &mut DisabledEvents)
+            .unwrap();
+        assert!(events.iter().any(|e| e == "DeviceRemoved"));
+        assert!(events.iter().any(|e| e == "AppliedDespiteVeto"));
+        assert_eq!(c.account.epoch(), epoch + 1);
+        assert!(c.account.members_match_roster(now));
+        assert!(c
+            .sync_with_events(&mut server, now, &mut DisabledEvents)
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[test]
+fn sync_delivers_each_standalone_outcome_even_after_parent_advances() {
+    let (mut server, mut a, b, mut c, _) = three_devices();
+    let now = sample(T + NEW_DEVICE_COOL_OFF_SECS + 100);
+    let parent = a.account.roster().history().last().unwrap().clone();
+    let mut next = parent.roster.clone();
+    next.version += 1;
+    next.prev = parent.hash(a.p.crypto()).unwrap();
+    let noop = next
+        .clone()
+        .sign(a.device.signer(), SignerKind::Device)
+        .unwrap();
+    let proposal = |tag| {
+        let mut child = next.clone();
+        child.recovery_seal_key[0] ^= tag;
+        child.sign(b.device.signer(), SignerKind::Device).unwrap()
+    };
+    let denied = proposal(1);
+    publish_test_veto(&mut server, &denied, &a);
+    for r in [denied, proposal(2), proposal(3), noop] {
+        server.publish_roster(a.device.account, r.tls_serialize_detached().unwrap());
+    }
+    assert_eq!(
+        c.sync_with_events(&mut server, now, &mut DisabledEvents),
+        Err(CoreError::PendingVetoed)
+    );
+    let added = a.add_own_device(&mut server, now);
+    assert_eq!(
+        c.sync_with_events(&mut server, now, &mut DisabledEvents),
+        Err(CoreError::RosterFork)
+    );
+    assert!(c
+        .account
+        .roster()
+        .contains_key(added.device.public_key(), now));
+    assert_eq!(
+        c.sync_with_events(&mut server, now, &mut DisabledEvents),
+        Err(CoreError::PendingVetoRequired)
+    );
+    assert!(c
+        .sync_with_events(&mut server, now, &mut DisabledEvents)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn sync_delivers_outstanding_forks_beyond_replay_cache_capacity() {
+    let (mut server, mut a, b, mut c, _) = three_devices();
+    let now = sample(T + NEW_DEVICE_COOL_OFF_SECS + 100);
+    let parent = a.account.roster().history().last().unwrap().clone();
+    let mut next = parent.roster.clone();
+    next.version += 1;
+    next.prev = parent.hash(a.p.crypto()).unwrap();
+    next.recovery_seal_key[0] ^= 1;
+    let forks = gotthard_core::MAX_FORK_EVENTS_RETAINED + 1;
+    for i in 0..=forks {
+        next.devices[0].added_at = i as u64;
+        let child = next
+            .clone()
+            .sign(b.device.signer(), SignerKind::Device)
+            .unwrap();
+        server.publish_roster(a.device.account, child.tls_serialize_detached().unwrap());
+    }
+    // The first child is pending. Every subsequent child conflicts with it.
+    assert_eq!(
+        c.sync_with_events(&mut server, now, &mut DisabledEvents),
+        Err(CoreError::RosterFork)
+    );
+    // Re-reading the same over-cap log must not multiply outstanding deliveries.
+    assert_eq!(
+        c.sync_with_events(&mut server, now, &mut DisabledEvents),
+        Err(CoreError::RosterFork)
+    );
+    let added = a.add_own_device(&mut server, now);
+    for _ in 2..forks {
+        assert_eq!(
+            c.sync_with_events(&mut server, now, &mut DisabledEvents),
+            Err(CoreError::RosterFork)
+        );
+        assert!(c
+            .account
+            .roster()
+            .contains_key(added.device.public_key(), now));
+    }
+    assert!(c
+        .sync_with_events(&mut server, now, &mut DisabledEvents)
+        .unwrap()
+        .is_empty());
 }

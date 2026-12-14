@@ -1,4 +1,7 @@
 //! Honest fixtures for pairing and processing account-group delivery.
+mod reports;
+
+use self::reports::{Report, ReportScan, SyncReports};
 use crate::DeliveryServer;
 use gotthard_core::{
     account::{seal_key_package, Account, AccountEvent, PairingOffer},
@@ -26,19 +29,64 @@ use openmls::prelude::{
 };
 use openmls_libcrux_crypto::Provider;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub struct TestClient {
     pub spaces: BTreeMap<SpaceId, Space>,
     archived_space_keys: BTreeMap<SpaceId, Vec<HistoryKey>>,
-    reported_veto_conflicts: BTreeSet<[u8; 32]>,
-    reported_standalone_vetoed: BTreeSet<[u8; 32]>,
+    sync_reports: SyncReports,
+    /// Completed work from the most recent sync that returned an error. Cleared on success.
+    pub last_sync_error_events: Vec<String>,
     pub last_security_events: Vec<gotthard_core::SecurityEvent>,
     now: TimeSample,
     pub p: Provider,
     pub device: Device,
     pub account: Account,
     cursor: u64,
+}
+
+#[derive(Default)]
+struct SyncEvents {
+    events: Vec<String>,
+    awaiting_remove: Option<u64>,
+    applied_despite_veto: u64,
+    pending_veto: u64,
+}
+
+impl SyncEvents {
+    fn record_veto(&mut self) {
+        self.pending_veto += 1;
+        self.events.push("PendingVeto".into());
+    }
+
+    fn account_changes(&mut self, changes: Vec<AccountEvent>) {
+        for event in changes {
+            match event {
+                AccountEvent::DeviceAdded(_) => self.events.push("DeviceAdded".into()),
+                AccountEvent::DeviceRemoved(_) => self.events.push("DeviceRemoved".into()),
+                AccountEvent::AppliedDespiteVeto(version) => {
+                    if self.awaiting_remove == Some(version) {
+                        self.awaiting_remove = None;
+                    }
+                    self.applied_despite_veto += 1;
+                    self.events.push("AppliedDespiteVeto".into());
+                }
+                AccountEvent::BroadcastPendingVeto(_) => self.record_veto(),
+                AccountEvent::Other => {}
+            }
+        }
+    }
+}
+
+fn forward_events(
+    events: Vec<gotthard_core::SecurityEvent>,
+    sink: &mut dyn gotthard_core::SecurityEventSink,
+) {
+    if sink.wants_events() {
+        for event in events {
+            sink.emit(event);
+        }
+    }
 }
 
 fn provider() -> Result<Provider, CoreError> {
@@ -221,8 +269,8 @@ impl TestClient {
             cursor: 0,
             spaces: BTreeMap::new(),
             archived_space_keys: BTreeMap::new(),
-            reported_veto_conflicts: BTreeSet::new(),
-            reported_standalone_vetoed: BTreeSet::new(),
+            sync_reports: SyncReports::default(),
+            last_sync_error_events: Vec::new(),
             last_security_events: Vec::new(),
             now,
         };
@@ -317,8 +365,8 @@ impl TestClient {
             cursor,
             spaces: BTreeMap::new(),
             archived_space_keys: BTreeMap::new(),
-            reported_veto_conflicts: BTreeSet::new(),
-            reported_standalone_vetoed: BTreeSet::new(),
+            sync_reports: SyncReports::default(),
+            last_sync_error_events: Vec::new(),
             last_security_events: Vec::new(),
             now,
             account,
@@ -355,8 +403,8 @@ impl TestClient {
             self.p.crypto(),
             sink,
         )?;
-        self.reported_standalone_vetoed.insert(proposal_hash);
         broadcast_veto(s, &message)?;
+        self.sync_reports.remember(proposal_hash, Report::Vetoed);
         Ok(message)
     }
 
@@ -399,12 +447,21 @@ impl TestClient {
         now: TimeSample,
         sink: &mut dyn gotthard_core::SecurityEventSink,
     ) -> Result<(), CoreError> {
+        let retry = self.sync_reports.pending();
         let mut deferred = None;
-        self.poll_veto_blobs(s, now, sink, &mut deferred)?;
-        if let Some(err) = deferred {
-            return Err(err);
+        let work = self.poll_veto_blobs(s, now, sink, &mut deferred);
+        self.finish_sync(work.and_then(|()| deferred.map_or(Ok(()), Err)), retry)
+    }
+
+    fn finish_sync(&mut self, work: Result<(), CoreError>, retry: bool) -> Result<(), CoreError> {
+        // Preserve a queue failure on first encounter. On retry, attempt work again but give
+        // an outstanding report its return slot even if the queue still fails.
+        if retry || work.is_ok() {
+            if let Some(err) = self.sync_reports.deliver() {
+                return Err(err);
+            }
         }
-        Ok(())
+        work
     }
 
     fn poll_veto_blobs(
@@ -416,6 +473,7 @@ impl TestClient {
     ) -> Result<(), CoreError> {
         self.retry_pending_vetoes(s)?;
         let prefix = format!("pending-veto/{}/", hex(&self.device.account.0));
+        let mut scan = ReportScan::new(self.sync_reports.last_veto_scan, &self.sync_reports);
         for key in s.list_blobs_for(prefix.as_bytes(), self.device.id) {
             let Some(wire) = s.get_blob_for(&key, self.device.id) else {
                 eprintln!("testkit: skipping missing pending-veto blob");
@@ -438,18 +496,19 @@ impl TestClient {
                     eprintln!("testkit: skipping invalid pending-veto blob: {err}");
                 }
                 Err(CoreError::RosterFork) => {
-                    if self
-                        .reported_veto_conflicts
-                        .insert(message.veto.proposal_hash)
-                    {
-                        deferred_err.get_or_insert(CoreError::RosterFork);
-                    }
+                    scan.observe(
+                        &mut self.sync_reports,
+                        message.veto.proposal_hash,
+                        Report::Fork,
+                        self.p.crypto(),
+                    )?;
                 }
                 Err(err) => {
                     deferred_err.get_or_insert(err);
                 }
             }
         }
+        self.sync_reports.last_veto_scan = scan.prefix();
         Ok(())
     }
 
@@ -465,20 +524,51 @@ impl TestClient {
         res
     }
 
-    /// Like [`Self::sync`], forwarding all security events to `sink`.
+    /// Like [`Self::sync`], forwarding security events to `sink`. When several reports
+    /// coincide, successive calls deliver them one at a time while continuing queued work.
+    /// On error, [`Self::last_sync_error_events`] contains the completed work from this call.
     pub fn sync_with_events(
         &mut self,
         s: &mut dyn DeliveryServer,
         now: TimeSample,
         sink: &mut dyn gotthard_core::SecurityEventSink,
     ) -> Result<Vec<String>, CoreError> {
+        let retry = self.sync_reports.pending();
+        let mut batch = SyncEvents::default();
+        let work = self.sync_work(s, now, sink, &mut batch);
+        if batch.awaiting_remove.is_some() {
+            self.sync_reports.defer(Report::Fork, 1);
+        }
+        match self.finish_sync(work, retry) {
+            Ok(()) => {
+                self.last_sync_error_events.clear();
+                Ok(batch.events)
+            }
+            Err(err) => {
+                // The completed work survives a queue or deferred error. Its conflict strings
+                // did not reach the return value, so also owe the corresponding typed reports.
+                self.sync_reports
+                    .defer(Report::Fork, batch.applied_despite_veto);
+                self.sync_reports.defer(Report::Vetoed, batch.pending_veto);
+                self.last_sync_error_events = batch.events;
+                Err(err)
+            }
+        }
+    }
+
+    fn sync_work(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+        sink: &mut dyn gotthard_core::SecurityEventSink,
+        batch: &mut SyncEvents,
+    ) -> Result<(), CoreError> {
         self.now = now;
         let mut deferred_err: Option<CoreError> = None;
         // Poll the veto channel up front without blocking queued work on a retained historical
         // conflict or persistent overflow veto (S2).
         self.poll_veto_blobs(s, now, sink, &mut deferred_err)?;
         let rosters = s.rosters_for(self.device.account, self.device.id);
-        let mut events = Vec::new();
         for (seq, msg) in s.fetch(self.account.id().0, self.cursor) {
             // Re-poll vetoes for the current parent before each queued commit so multi-commit
             // catch-up applies deferred vetoes as soon as their parent is installed (S1).
@@ -491,20 +581,10 @@ impl TestClient {
             // its MLS Remove commit, process the commit directly against the promoted roster (S4).
             if !self.account.members_match_roster(now) {
                 let changes = self.receive_account_message_with_events(s, &msg, now, sink)?;
+                batch.account_changes(changes);
                 self.cursor = seq;
                 if self.account.current_history_key().is_some() {
                     self.publish_account_recovery_state(s)?;
-                }
-                for event in changes {
-                    match event {
-                        AccountEvent::DeviceAdded(_) => events.push("DeviceAdded".into()),
-                        AccountEvent::DeviceRemoved(_) => events.push("DeviceRemoved".into()),
-                        AccountEvent::AppliedDespiteVeto(_) => {
-                            events.push("AppliedDespiteVeto".into());
-                        }
-                        AccountEvent::BroadcastPendingVeto(_) => events.push("PendingVeto".into()),
-                        AccountEvent::Other => {}
-                    }
                 }
                 continue;
             }
@@ -558,18 +638,16 @@ impl TestClient {
                     }
                     Ok(RosterChange::AppliedDespiteVeto) if next.roster.prev == parent_hash => {
                         if chosen.is_none() {
-                            let conflict_hash = next.hash(self.p.crypto()).ok();
+                            let conflict_hash = Some(next.hash(self.p.crypto())?);
                             chosen = Some((view, conflict_hash, cand_sink.0));
                         }
                     }
                     Ok(RosterChange::BroadcastPendingVeto(message)) => {
                         broadcast_veto(s, &message)?;
-                        self.reported_standalone_vetoed
-                            .insert(message.veto.proposal_hash);
-                        for e in cand_sink.0 {
-                            sink.emit(e);
-                        }
-                        events.push("PendingVeto".into());
+                        self.sync_reports
+                            .remember(message.veto.proposal_hash, Report::Vetoed);
+                        forward_events(cand_sink.0, sink);
+                        batch.record_veto();
                         auto_veto = Some(view);
                     }
                     Ok(RosterChange::PendingRecovery { effective_at }) => {
@@ -596,7 +674,10 @@ impl TestClient {
                 selected
             } else if let Some(view) = auto_veto {
                 *self.account.roster() = view;
-                return Err(CoreError::PendingVetoed);
+                // The return slot reports one of this batch's automatic vetoes directly.
+                batch.pending_veto -= 1;
+                self.sync_reports.defer(Report::Vetoed, 1);
+                return Ok(());
             } else if let Some(at) = pending_at {
                 return Err(CoreError::RecoveryNotYetEffective { at });
             } else if let Some(err) = first_err {
@@ -614,26 +695,21 @@ impl TestClient {
                     return Err(e);
                 }
             };
-            for e in chosen_events {
-                sink.emit(e);
-            }
+            forward_events(chosen_events, sink);
             if let Some(hash) = conflict_hash {
-                self.reported_veto_conflicts.insert(hash);
+                // An authenticated application or proposal can succeed before the matching
+                // Remove. Only the merge event below discharges this provisional report.
+                if self.sync_reports.remember(hash, Report::Fork) {
+                    if batch.awaiting_remove.is_some() {
+                        self.sync_reports.defer(Report::Fork, 1);
+                    }
+                    batch.awaiting_remove = Some(next_version);
+                }
             }
+            batch.account_changes(changes);
             self.cursor = seq;
             if self.account.current_history_key().is_some() {
                 self.publish_account_recovery_state(s)?;
-            }
-            for event in changes {
-                match event {
-                    AccountEvent::DeviceAdded(_) => events.push("DeviceAdded".into()),
-                    AccountEvent::DeviceRemoved(_) => events.push("DeviceRemoved".into()),
-                    AccountEvent::AppliedDespiteVeto(_) => {
-                        events.push("AppliedDespiteVeto".into());
-                    }
-                    AccountEvent::BroadcastPendingVeto(_) => events.push("PendingVeto".into()),
-                    AccountEvent::Other => {}
-                }
             }
         }
         // Poll vetoes again now that any newly installed commits have advanced the parent tip.
@@ -654,6 +730,7 @@ impl TestClient {
                 .last()
                 .ok_or(CoreError::RosterChainMissing)?
                 .hash(self.p.crypto())?;
+            let mut scan = ReportScan::new(self.sync_reports.last_roster_scan, &self.sync_reports);
             for raw in &rosters {
                 let Ok(next) = decode_exact::<SignedRoster>(raw) else {
                     continue;
@@ -671,20 +748,16 @@ impl TestClient {
                     Ok(RosterChange::BroadcastPendingVeto(message)) => {
                         *self.account.roster() = view;
                         broadcast_veto(s, &message)?;
-                        self.reported_standalone_vetoed
-                            .insert(message.veto.proposal_hash);
-                        for e in step_sink.0 {
-                            sink.emit(e);
-                        }
-                        events.push("PendingVeto".into());
+                        self.sync_reports
+                            .remember(message.veto.proposal_hash, Report::Vetoed);
+                        forward_events(step_sink.0, sink);
+                        batch.record_veto();
                     }
                     Ok(RosterChange::PendingRecovery { .. }) => {
                         if !had_pending {
                             *self.account.roster() = view;
-                            for e in step_sink.0 {
-                                sink.emit(e);
-                            }
-                            events.push("PendingRecovery".into());
+                            forward_events(step_sink.0, sink);
+                            batch.events.push("PendingRecovery".into());
                         }
                     }
                     Ok(
@@ -694,27 +767,26 @@ impl TestClient {
                     ) => {
                         // Ordinary successor waits for its matching MLS account commit.
                     }
-                    Err(CoreError::RosterFork) => {
-                        *self.account.roster() = view;
-                        for e in step_sink.0 {
-                            sink.emit(e);
-                        }
-                        if let Ok(hash) = next.hash(self.p.crypto()) {
-                            if self.reported_veto_conflicts.insert(hash) {
-                                deferred_err.get_or_insert(CoreError::RosterFork);
+                    Err(
+                        err @ (CoreError::RosterFork
+                        | CoreError::PendingVetoed
+                        | CoreError::PendingVetoRequired),
+                    ) => {
+                        let kind = match err {
+                            CoreError::RosterFork => {
+                                *self.account.roster() = view;
+                                forward_events(step_sink.0, sink);
+                                Report::Fork
                             }
-                        } else {
-                            deferred_err.get_or_insert(CoreError::RosterFork);
-                        }
-                    }
-                    Err(CoreError::PendingVetoed) => {
-                        if let Ok(hash) = next.hash(self.p.crypto()) {
-                            if self.reported_standalone_vetoed.insert(hash) {
-                                deferred_err.get_or_insert(CoreError::PendingVetoed);
-                            }
-                        } else {
-                            deferred_err.get_or_insert(CoreError::PendingVetoed);
-                        }
+                            CoreError::PendingVetoed => Report::Vetoed,
+                            _ => Report::VetoRequired,
+                        };
+                        scan.observe(
+                            &mut self.sync_reports,
+                            next.hash(self.p.crypto())?,
+                            kind,
+                            self.p.crypto(),
+                        )?;
                     }
                     Err(
                         CoreError::Codec
@@ -723,8 +795,7 @@ impl TestClient {
                         | CoreError::RosterChainMissing
                         | CoreError::RosterUnauthorisedSigner
                         | CoreError::RosterBadSignature
-                        | CoreError::RosterRollback { .. }
-                        | CoreError::PendingVetoRequired,
+                        | CoreError::RosterRollback { .. },
                     ) => {
                         // Skip malformed, unauthenticated, or stale entries.
                     }
@@ -733,6 +804,7 @@ impl TestClient {
                     }
                 }
             }
+            self.sync_reports.last_roster_scan = scan.prefix();
         }
         for welcome in s.take_welcomes(self.device.id) {
             let own_roster = self.account.roster().clone();
@@ -766,7 +838,7 @@ impl TestClient {
                     self.write_archive(s, space)?;
                 }
                 for event in changes {
-                    events.push(
+                    batch.events.push(
                         match event {
                             SpaceEvent::PersonAdded(_) => "PersonAdded",
                             SpaceEvent::PersonRemoved(_) => "PersonRemoved",
@@ -787,7 +859,7 @@ impl TestClient {
         if let Some(err) = deferred_err {
             return Err(err);
         }
-        Ok(events)
+        Ok(())
     }
 
     fn publish_account_recovery_state(&self, s: &mut dyn DeliveryServer) -> Result<(), CoreError> {
@@ -1252,8 +1324,8 @@ impl TestClient {
             cursor,
             spaces: BTreeMap::new(),
             archived_space_keys: BTreeMap::new(),
-            reported_veto_conflicts: BTreeSet::new(),
-            reported_standalone_vetoed: BTreeSet::new(),
+            sync_reports: SyncReports::default(),
+            last_sync_error_events: Vec::new(),
             last_security_events: Vec::new(),
             now: complete,
         };
