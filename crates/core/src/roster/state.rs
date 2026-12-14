@@ -46,9 +46,11 @@ impl RosterView {
             put(&mut out, hash)?;
         }
         if !self.matured_versions.is_empty() {
-            put(&mut out, &(self.matured_versions.len() as u16))?;
+            let count = u16::try_from(self.matured_versions.len()).map_err(|_| CoreError::Codec)?;
+            put(&mut out, &count)?;
             for &version in &self.matured_versions {
-                put(&mut out, &(version as u16))?;
+                let version = u16::try_from(version).map_err(|_| CoreError::Codec)?;
+                put(&mut out, &version)?;
             }
         }
         Ok(out)
