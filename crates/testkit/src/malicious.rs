@@ -7,7 +7,8 @@ use gotthard_core::{
     history::WrappedHistoryKey,
     item::{ContentType, SealedItem},
     roster::{
-        escrow_release_allowed, PendingVetoMessage, ReleaseDecision, ServerTime, SignedRoster,
+        escrow_release_allowed, tenant_escrow_release_allowed, AdminApproval, EscrowApprovals,
+        PendingVetoMessage, ReleaseDecision, ServerTime, SignedRoster, SignedTenantAdminSet,
         SignerKind,
     },
     AccountId, DeviceId, ItemId, SpaceId,
@@ -28,6 +29,39 @@ pub enum Attack {
     /// releasing once the server delay has elapsed (models the R1 operator-collusion limit).
     WithholdVetoFromEscrow {
         account: AccountId,
+    },
+    /// Retain pre-rotation escrow shares even after `escrow_delete_before` and replay the share
+    /// stored for `replay_epoch` when `escrow_release` is called for `account`.
+    RetainAndReplayEscrowShare {
+        account: AccountId,
+        replay_epoch: u64,
+    },
+    /// Release the latest tenant escrow share of `account` immediately, ignoring policy, delay,
+    /// approvals, vetoes and cancels.
+    EarlyTenantEscrowRelease {
+        account: AccountId,
+    },
+    /// Ignore `PendingVeto` (`deny_tenant_history` / `deny_pending`) blobs when evaluating
+    /// `tenant_escrow_release_allowed` for `account` (models the tenant-escrow operator-collusion
+    /// limit).
+    WithholdDenyFromTenantEscrow {
+        account: AccountId,
+    },
+    /// Substitute `set` in place of the honestly stored `SignedTenantAdminSet` during tenant
+    /// escrow decisions (models forged, tampered, or stale/replayed admin lists).
+    SubstituteTenantAdminSet {
+        set: SignedTenantAdminSet,
+    },
+    /// Append a forged, outsider, or replayed `AdminApproval` to the approvals evaluated by
+    /// tenant escrow decisions without modifying the honest store.
+    InjectAdminApproval {
+        approval: AdminApproval,
+    },
+    /// Serve `with` instead of the honestly stored blob for `key` on `get_blob` (models swapped
+    /// recovery / tenant seals while preserving honest storage).
+    SwapBlob {
+        key: Vec<u8>,
+        with: Vec<u8>,
     },
     Replay {
         group: [u8; 32],
@@ -99,6 +133,7 @@ pub struct MaliciousServer {
     inner: HonestServer,
     attacks: Vec<Attack>,
     item_revisions: BTreeMap<(SpaceId, ItemId, u32), Vec<u8>>,
+    retained_escrow: BTreeMap<(AccountId, u64), Vec<u8>>,
     pending_since: BTreeMap<[u8; 32], ServerTime>,
     server_now: ServerTime,
 }
@@ -116,6 +151,111 @@ impl MaliciousServer {
     /// Inspect a stored escrow share directly (for tests modelling retained pre-rotation shares).
     pub fn stored_escrow_share(&self, account: AccountId, account_epoch: u64) -> Option<Vec<u8>> {
         self.inner.stored_escrow_share(account, account_epoch)
+    }
+
+    /// Store the tenant seal's escrow share for `account_epoch` (first write wins in the honest
+    /// store).
+    pub fn tenant_escrow_upload(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>) {
+        self.inner
+            .tenant_escrow_upload(account, account_epoch, share)
+    }
+
+    /// Inspect a stored tenant escrow share directly.
+    pub fn stored_tenant_escrow_share(
+        &self,
+        account: AccountId,
+        account_epoch: u64,
+    ) -> Option<Vec<u8>> {
+        self.inner
+            .stored_tenant_escrow_share(account, account_epoch)
+    }
+
+    /// Set the tenant's signed admin set in the honest store.
+    pub fn set_tenant_admin_set(&mut self, set: SignedTenantAdminSet) {
+        self.inner.set_tenant_admin_set(set)
+    }
+
+    /// Record an admin approval in the honest store.
+    pub fn put_admin_approval(&mut self, approval: AdminApproval) {
+        self.inner.put_admin_approval(approval)
+    }
+
+    /// Evaluate the tenant-seal release policy, applying any active malicious-server faults
+    /// (`WithholdDenyFromTenantEscrow`, `SubstituteTenantAdminSet`, `InjectAdminApproval`).
+    pub fn tenant_escrow_decision(
+        &self,
+        account: AccountId,
+        recovery_hash: [u8; 32],
+    ) -> ReleaseDecision {
+        let withhold_deny = self.attacks.iter().any(
+            |a| matches!(a, Attack::WithholdDenyFromTenantEscrow { account: x } if *x == account),
+        );
+        let substituted_set = self.attacks.iter().rev().find_map(|a| match a {
+            Attack::SubstituteTenantAdminSet { set } => Some(set),
+            _ => None,
+        });
+        let injected: Vec<AdminApproval> = self
+            .attacks
+            .iter()
+            .filter_map(|a| match a {
+                Attack::InjectAdminApproval { approval } => Some(approval.clone()),
+                _ => None,
+            })
+            .collect();
+        if !withhold_deny && substituted_set.is_none() && injected.is_empty() {
+            return self.inner.tenant_escrow_decision(account, recovery_hash);
+        }
+        let Some(&since) = self.pending_since.get(&recovery_hash) else {
+            return ReleaseDecision::Unverified;
+        };
+        let p = openmls_libcrux_crypto::Provider::default();
+        let chain: Vec<SignedRoster> = self
+            .inner
+            .rosters_snapshot(account)
+            .into_iter()
+            .filter_map(|r| decode_exact(&r).ok())
+            .collect();
+        let vetoes: Vec<PendingVetoMessage> = if withhold_deny {
+            Vec::new()
+        } else {
+            self.inner.vetoes_snapshot(account)
+        };
+        let mut all_approvals = self.inner.admin_approvals().to_vec();
+        all_approvals.extend(injected);
+        let admin_set = substituted_set.or_else(|| self.inner.tenant_admin_set());
+        let approvals = admin_set.map(|set| EscrowApprovals {
+            admin_set: set,
+            approvals: &all_approvals,
+        });
+        tenant_escrow_release_allowed(
+            account,
+            &chain,
+            &vetoes,
+            recovery_hash,
+            since,
+            self.server_now,
+            approvals,
+            openmls::prelude::OpenMlsProvider::crypto(&p),
+        )
+    }
+
+    /// Release the latest tenant escrow share for `recovery_hash`, applying any active faults.
+    pub fn tenant_escrow_release(
+        &mut self,
+        account: AccountId,
+        recovery_hash: [u8; 32],
+    ) -> Option<(u64, Vec<u8>)> {
+        let early = self
+            .attacks
+            .iter()
+            .any(|a| matches!(a, Attack::EarlyTenantEscrowRelease { account: x } if *x == account));
+        if early {
+            return self.inner.latest_tenant_escrow_share(account);
+        }
+        if self.tenant_escrow_decision(account, recovery_hash) != ReleaseDecision::Release {
+            return None;
+        }
+        self.inner.latest_tenant_escrow_share(account)
     }
 
     fn roster_delivery(&mut self, id: AccountId, recipient: Option<DeviceId>) -> Vec<Vec<u8>> {
@@ -275,6 +415,12 @@ impl DeliveryServer for MaliciousServer {
     }
 
     fn get_blob(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        if let Some(with) = self.attacks.iter().rev().find_map(|a| match a {
+            Attack::SwapBlob { key: k, with } if k.as_slice() == key => Some(with.clone()),
+            _ => None,
+        }) {
+            return Some(with);
+        }
         let mut blob = self.inner.get_blob(key)?;
         // ArchiveEntry and WrappedHistoryKey have identical wire layouts.
         // Select the storage namespace before decoding either type.
@@ -458,6 +604,9 @@ impl DeliveryServer for MaliciousServer {
     }
 
     fn escrow_upload(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>) {
+        self.retained_escrow
+            .entry((account, account_epoch))
+            .or_insert_with(|| share.clone());
         self.inner.escrow_upload(account, account_epoch, share)
     }
 
@@ -472,6 +621,15 @@ impl DeliveryServer for MaliciousServer {
         account_epoch: u64,
         recovery_hash: [u8; 32],
     ) -> Option<Vec<u8>> {
+        if let Some(replay_epoch) = self.attacks.iter().rev().find_map(|a| match *a {
+            Attack::RetainAndReplayEscrowShare {
+                account: x,
+                replay_epoch,
+            } if x == account => Some(replay_epoch),
+            _ => None,
+        }) {
+            return self.retained_escrow.get(&(account, replay_epoch)).cloned();
+        }
         let early = self
             .attacks
             .iter()
@@ -848,5 +1006,45 @@ mod tests {
         // Clearing attacks restores honest veto enforcement.
         s.clear_attacks();
         assert_eq!(s.escrow_release(account, epoch, hash), None);
+    }
+
+    #[test]
+    fn retain_and_replay_escrow_share_serves_deleted_epoch_and_clears() {
+        let mut s = MaliciousServer::default();
+        let account = AccountId([0x44; 32]);
+        let old_share = vec![0x11; 32];
+        let new_share = vec![0x22; 32];
+        s.escrow_upload(account, 0, old_share.clone());
+        s.escrow_upload(account, 1, new_share.clone());
+        s.escrow_delete_before(account, 1);
+        assert_eq!(s.stored_escrow_share(account, 0), None);
+        assert_eq!(s.stored_escrow_share(account, 1), Some(new_share));
+
+        s.attack(Attack::RetainAndReplayEscrowShare {
+            account,
+            replay_epoch: 0,
+        });
+        assert_eq!(s.escrow_release(account, 1, [0; 32]), Some(old_share));
+        s.clear_attacks();
+        assert_eq!(s.escrow_release(account, 1, [0; 32]), None);
+    }
+
+    #[test]
+    fn swap_blob_preserves_honest_storage_and_clears() {
+        let mut s = MaliciousServer::default();
+        s.put_blob(b"tenant-recovery-seal/a".to_vec(), b"real".to_vec());
+        s.attack(Attack::SwapBlob {
+            key: b"tenant-recovery-seal/a".to_vec(),
+            with: b"swapped".to_vec(),
+        });
+        assert_eq!(
+            s.get_blob(b"tenant-recovery-seal/a"),
+            Some(b"swapped".to_vec())
+        );
+        s.clear_attacks();
+        assert_eq!(
+            s.get_blob(b"tenant-recovery-seal/a"),
+            Some(b"real".to_vec())
+        );
     }
 }

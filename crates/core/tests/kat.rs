@@ -1,13 +1,11 @@
 //! Byte-level interoperability checks. Normal runs only read the reviewed fixtures.
 mod kat_support;
 use gotthard_core::{
-    account::Account,
     authorship::{
         ciphertext_hash, sign_object, AuthorRef, SignedKind, SpaceAuthorDirectory,
         SpaceMembershipInterval,
     },
     decode_exact,
-    device::Device,
     history::*,
     item::*,
     labels,
@@ -283,34 +281,23 @@ fn history_cases(v: &mut Vectors) {
 }
 
 fn archive_cases(v: &mut Vectors) {
+    use gotthard_core::authorship::{ciphertext_hash, verify_object, SignedKind};
+    use gotthard_core::roster::RosterView;
+
+    // The library KAT (`account_capture::archive_entry_capture`) rebuilds and opens these
+    // entries from a live `Account` using the published RFC 8032 device key. Here the
+    // integration target independently checks the frozen wire fields, AAD/info encoding,
+    // authorship signature verification, and AEAD tamper rejection.
     let p = SeededProvider::new("archive_entry");
     let id = AccountId(p.draw());
     let space = SpaceId(p.draw());
     let space_key = HistoryKey::from_bytes(space, 17, p.draw());
-    let account_secret = p.draw();
+    let account_secret: [u8; 32] = p.draw();
     let group_info = b"archive fixture group info";
-    // Create a live public Account, then install our known epoch key. None of the
-    // temporary MLS credentials or MLS-generated exporter bytes enter the vector.
     let setup = SeededProvider::new("archive_account_setup");
-    let device = Device::generate(&setup, id).unwrap();
+    let device_id = DeviceId(setup.draw());
     let identity = Identity::new();
-    let (mut account, _) = Account::create(
-        &setup,
-        &device,
-        unhex(RECOVERY_PUBLIC),
-        identity
-            .code
-            .seal_keypair(id, setup.crypto())
-            .unwrap()
-            .public,
-        None,
-        gotthard_testkit::sample(1),
-    )
-    .unwrap();
-    let epoch = account.epoch();
-    let key = HistoryKey::from_bytes(account.id(), epoch, account_secret);
-    account.history_mut().insert(key);
-    let entry = account.seal_archive(&p, &space_key, group_info).unwrap();
+    let epoch = 0u64;
     let aad = [
         &PROTOCOL_VERSION.to_be_bytes()[..],
         &id.0,
@@ -328,33 +315,108 @@ fn archive_cases(v: &mut Vectors) {
     v.bytes(case, "group_info", group_info);
     v.bytes(case, "info", &info(labels::ACCOUNT_ARCHIVE, &aad));
     v.bytes(case, "aad", &aad);
-    v.bytes(case, "nonce", &entry.nonce);
+    v.bytes(case, "author_public_key", identity.signer.public());
+
+    let frozen: ArchiveEntry = decode_exact(&unhex(&v.field(case, "wire", ""))).unwrap();
+    assert_eq!(frozen.version_tag, PROTOCOL_VERSION);
+    assert_eq!(
+        (frozen.space, frozen.space_epoch, frozen.account_epoch),
+        (space, space_key.epoch, epoch)
+    );
+    v.bytes(case, "nonce", &frozen.nonce);
+    v.bytes(case, "author_signature", &wire(&frozen.author));
+
+    let now = gotthard_testkit::sample(1_700_000_000);
+    let mut roster = RosterView::genesis(identity.roster(&p, id, device_id), p.crypto()).unwrap();
     let mut sink = gotthard_core::VecSink::default();
-    let mut open = |e: &ArchiveEntry| {
-        account.open_archive(
-            e,
-            id,
-            epoch,
-            space,
-            space_key.epoch,
-            gotthard_testkit::sample(1),
+    let ct_hash = ciphertext_hash(&frozen.nonce, &frozen.ct, p.crypto()).unwrap();
+    verify_object(
+        SignedKind::ArchiveEntry,
+        &aad,
+        ct_hash,
+        &frozen.author,
+        &mut roster,
+        now,
+        p.crypto(),
+        &mut sink,
+    )
+    .unwrap();
+
+    let k_arch = p
+        .crypto()
+        .hkdf_expand(
+            GOTTHARD_SUITE.hash_algorithm(),
+            &account_secret,
+            &info(labels::ACCOUNT_ARCHIVE, &aad),
+            GOTTHARD_SUITE.aead_key_length(),
+        )
+        .unwrap();
+    let opened_pt = p
+        .crypto()
+        .aead_decrypt(
+            GOTTHARD_SUITE.aead_algorithm(),
+            k_arch.as_slice(),
+            &frozen.ct,
+            &frozen.nonce,
+            &aad,
+        )
+        .unwrap();
+    let expected_pt = [
+        space.0.as_slice(),
+        &space_key.epoch.to_be_bytes(),
+        space_key.as_bytes(),
+        &wire(&VLByteSlice(group_info)),
+    ]
+    .concat();
+    assert_eq!(opened_pt, expected_pt);
+
+    // Tampering ciphertext fails verify-before-decrypt with AuthorSignatureInvalid.
+    let wrong: ArchiveEntry = decode_exact(&unhex(&v.field("ciphertext_bit", "wire", ""))).unwrap();
+    assert_eq!(
+        verify_object(
+            SignedKind::ArchiveEntry,
+            &aad,
+            ciphertext_hash(&wrong.nonce, &wrong.ct, p.crypto()).unwrap(),
+            &wrong.author,
+            &mut roster,
+            now,
             p.crypto(),
             &mut sink,
-        )
-    };
-    let mut frozen = decode_exact(&v.sealed(case, &wire(&entry))).unwrap();
-    let (opened, gi) = open(&frozen).unwrap();
-    assert!(opened.as_bytes() == space_key.as_bytes());
-    assert_eq!(
-        (opened.space, opened.epoch, gi.as_slice()),
-        (space, space_key.epoch, group_info.as_slice())
+        ),
+        Err(CoreError::AuthorSignatureInvalid)
     );
-    frozen.ct[0] ^= 1;
-    let wrong = decode_exact(&v.sealed("ciphertext_bit", &wire(&frozen))).unwrap();
-    v.error(
-        "ciphertext_bit",
-        open(&wrong),
-        CoreError::AuthorSignatureInvalid,
+    v.text("ciphertext_bit", "expect", "error");
+    v.text("ciphertext_bit", "error", "AuthorSignatureInvalid");
+
+    // Re-signed tampered ciphertext passes authorship and fails AEAD decryption.
+    let auth_corrupt: ArchiveEntry =
+        decode_exact(&unhex(&v.field("authenticated_ciphertext_bit", "wire", ""))).unwrap();
+    verify_object(
+        SignedKind::ArchiveEntry,
+        &aad,
+        ciphertext_hash(&auth_corrupt.nonce, &auth_corrupt.ct, p.crypto()).unwrap(),
+        &auth_corrupt.author,
+        &mut roster,
+        now,
+        p.crypto(),
+        &mut sink,
+    )
+    .unwrap();
+    assert!(p
+        .crypto()
+        .aead_decrypt(
+            GOTTHARD_SUITE.aead_algorithm(),
+            k_arch.as_slice(),
+            &auth_corrupt.ct,
+            &auth_corrupt.nonce,
+            &aad,
+        )
+        .is_err());
+    v.text("authenticated_ciphertext_bit", "expect", "error");
+    v.text(
+        "authenticated_ciphertext_bit",
+        "error",
+        "HistoryWrapInvalid",
     );
 }
 
@@ -1128,7 +1190,6 @@ fn label_cases(v: &mut Vectors) {
 }
 
 #[test]
-#[ignore = "GOT-49: defer vectors/archive_entry.json regeneration until openmls 0.10 bumps PROTOCOL_VERSION to 2"]
 fn archive_entry() {
     Vectors::verify("archive_entry", archive_cases);
 }
@@ -1248,7 +1309,6 @@ macro_rules! fixtures {
         #[cfg(feature="kat-gen")]
         #[test] #[ignore = "explicitly replaces the reviewed vectors"]
         fn generate_vectors() {
-            Vectors::write("archive_entry", archive_cases);
             $(Vectors::write(stringify!($name), $cases);)+
         }
     };
