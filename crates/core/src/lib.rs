@@ -55,6 +55,9 @@ pub const PROTOCOL_VERSION: u16 = 2;
 #[cfg(test)]
 extern crate self as gotthard_core;
 #[cfg(test)]
+#[path = "../tests/support/counting_crypto.rs"]
+mod counting_crypto;
+#[cfg(test)]
 #[allow(dead_code)]
 #[path = "../tests/kat_support/mod.rs"]
 mod kat_support;

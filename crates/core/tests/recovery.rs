@@ -888,7 +888,8 @@ fn recovery_walks_history_across_deny_break_using_archive() {
             &mut gotthard_core::authorship::SpaceAuthorDirectory {
                 rosters: &mut bob_view_of_alice,
                 membership: &bob.space_membership(space),
-            },
+            }
+            .unmigrated_fixture(),
             t_done,
             bob.p.crypto(),
             &mut VecSink::default()

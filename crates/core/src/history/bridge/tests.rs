@@ -9,9 +9,7 @@ use crate::{AccountId, DeviceId, TimeSample, VecSink};
 use openmls::prelude::{BasicCredential, LeafNodeIndex, Member};
 use openmls_traits::OpenMlsProvider;
 
-#[path = "../../../tests/support/counting_crypto.rs"]
-mod counting_crypto;
-use counting_crypto::CountingCrypto;
+use crate::counting_crypto::CountingCrypto;
 
 const OLD: SpaceId = SpaceId([1; 32]);
 const NEW: SpaceId = SpaceId([2; 32]);
