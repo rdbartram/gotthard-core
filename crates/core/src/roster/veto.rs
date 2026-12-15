@@ -160,6 +160,43 @@ impl RosterView {
         Ok(())
     }
 
+    /// True while a device that became effective through a recovery, user or tenant, is
+    /// still in its cool-off in this view (spec/02, Account-group migration). An ordinarily
+    /// paired device gives false: only its own client enforces that cool-off, because
+    /// receivers' clocks differ. Call on a view already advanced to the current time.
+    ///
+    /// A view rebuilt from a settled chain restarts every cool-off, so it can answer true
+    /// for an old recovery for up to 24 hours.
+    pub(crate) fn in_post_recovery_cool_off(&self, device: DeviceId, key: &[u8]) -> bool {
+        // The roster that introduced the device's current, uninterrupted listing.
+        let mut introduced_by = None;
+        let mut listed = false;
+        for signed in self.history() {
+            let now_listed = crate::policy::listed(&signed.roster, device, key);
+            if now_listed && !listed {
+                introduced_by = Some(signed.signer_kind);
+            }
+            listed = now_listed;
+        }
+        let cooling = || {
+            let start = self.starts.get(&device).filter(|(k, _)| k == key);
+            match (&self.clock, start) {
+                (Some(clock), Some((_, start))) => {
+                    !clock.current().matured(*start, NEW_DEVICE_COOL_OFF_SECS)
+                }
+                // Never observed: no time has provably passed.
+                _ => true,
+            }
+        };
+        listed && introduced_by == Some(SignerKind::Recovery) && cooling()
+    }
+
+    /// True iff any roster in the authenticated chain, past or current, lists this pair.
+    pub(crate) fn was_listed(&self, device: DeviceId, key: &[u8]) -> bool {
+        self.history()
+            .any(|signed| crate::policy::listed(&signed.roster, device, key))
+    }
+
     fn record_veto(&mut self, message: &PendingVetoMessage) -> Result<bool, CoreError> {
         let cancels_pending = self.pending.as_ref().is_some_and(|p| {
             p.signed == message.proposal

@@ -1,6 +1,7 @@
 //! Account-group ReInit preconditions on both sides (GOT-41 C3 T9a).
 use super::*;
-use crate::events::NoopSink;
+use crate::account::reinit::{AccountReinit, RevokedLeaf};
+use crate::events::{NoopSink, SecurityEvent, SecurityEventSink, VecSink};
 use crate::recovery::start_recovery;
 use crate::roster::{
     RecoveryMode, RecoverySigner, RecoverySignerKind, RosterChange, RosterEntry, SignedRoster,
@@ -35,13 +36,98 @@ impl Side {
             &mut NoopSink,
         )
     }
+    /// Confirm or receive where no leaf is revoked.
     fn confirm(&mut self, now: TimeSample) -> Result<Pending, CoreError> {
         self.account
             .confirm_reinit(&self.actor.p, now, &mut NoopSink)
+            .map(settled)
     }
     fn receive(&mut self, wire: &[u8], now: TimeSample) -> Result<Pending, CoreError> {
         self.account
             .receive_reinit(&self.actor.p, wire, now, &mut NoopSink)
+            .map(settled)
+    }
+    /// The revoked leaves reported on confirm, or on receive when given a commit.
+    fn suspend_with_revoked(&mut self, wire: Option<&[u8]>, now: TimeSample) -> Vec<RevokedLeaf> {
+        let result = match wire {
+            None => self
+                .account
+                .confirm_reinit(&self.actor.p, now, &mut NoopSink),
+            Some(wire) => self
+                .account
+                .receive_reinit(&self.actor.p, wire, now, &mut NoopSink),
+        };
+        let AccountReinit::RemoveFirst { pending, revoked } = result.unwrap() else {
+            panic!("no revoked leaf reported")
+        };
+        assert!(!self.stored().is_active());
+        assert_eq!(pending.predecessor, *self.stored().group_id());
+        revoked
+    }
+    /// Stage as a client that skips its own checks.
+    fn stage_unchecked(&mut self, target: u8) -> Vec<u8> {
+        let mut group = self.stored();
+        let extensions = group.extensions().clone();
+        stage(
+            &self.actor.p,
+            &ALLOW,
+            MigrationHistory::account(),
+            &mut group,
+            &self.actor.device,
+            GroupId::from_slice(&[target; 32]),
+            SUITE,
+            extensions,
+            |_, _, _| Ok(()),
+        )
+        .unwrap()
+    }
+    fn leaf(&self) -> RevokedLeaf {
+        RevokedLeaf {
+            device: self.actor.device.id,
+            signature_key: self.actor.device.public_key().to_vec(),
+        }
+    }
+    fn revoke(&mut self, target: &Side, now: TimeSample) -> SignedRoster {
+        self.account
+            .propose_revoke(
+                target.actor.device.id,
+                now,
+                self.actor.p.crypto(),
+                &mut NoopSink,
+            )
+            .unwrap()
+            .0
+    }
+    /// Commit membership changes directly, then reload the account around the group.
+    fn commit_members(
+        &mut self,
+        add: Vec<KeyPackage>,
+        remove: Option<crate::DeviceId>,
+        now: TimeSample,
+    ) -> (Vec<u8>, Option<Vec<u8>>) {
+        let mut group = self.stored();
+        let signer = self.actor.device.signer();
+        let (commit, welcome) = if let Some(id) = remove {
+            let index = group
+                .members()
+                .find(|m| crate::device::identity_of(&m.credential).unwrap().1 == id)
+                .unwrap()
+                .index;
+            let (commit, _, _) = group
+                .remove_members(&self.actor.p, signer, &[index])
+                .unwrap();
+            (commit, None)
+        } else {
+            let (commit, welcome, _) = group.add_members(&self.actor.p, signer, &add).unwrap();
+            (commit, Some(encode(&welcome).unwrap()))
+        };
+        group.merge_pending_commit(&self.actor.p).unwrap();
+        self.reload(group, now);
+        (encode(&commit).unwrap(), welcome)
+    }
+    fn reload(&mut self, group: MlsGroup, now: TimeSample) {
+        let view = self.account.roster().clone();
+        self.account = rebuilt(group, view, &self.actor, now);
     }
     fn stored(&self) -> MlsGroup {
         loaded(&self.actor.p, &[self.account.id()])
@@ -76,6 +162,23 @@ fn sorted_storage(p: &Provider) -> Vec<u8> {
         .collect()
 }
 
+fn settled(result: AccountReinit) -> Pending {
+    match result {
+        AccountReinit::Settled(pending) => pending,
+        AccountReinit::RemoveFirst { revoked, .. } => panic!("revoked leaves: {revoked:?}"),
+    }
+}
+
+fn rebuilt(
+    group: MlsGroup,
+    view: crate::roster::RosterView,
+    actor: &Actor,
+    now: TimeSample,
+) -> Account {
+    let id = SpaceId::from_group_id(group.group_id()).unwrap();
+    Account::from_recovered(group, id, view, &actor.device, Default::default(), now)
+}
+
 struct Fixture {
     a: Side,
     b: Side,
@@ -85,6 +188,10 @@ struct Fixture {
 
 /// Two devices of one account with a delayed tenant signer, both past cool-off at SETTLED.
 fn fixture() -> Fixture {
+    fixture_with(TenantAccountAccess::Delayed)
+}
+
+fn fixture_with(account_access: TenantAccountAccess) -> Fixture {
     let id = AccountId([72; 32]);
     let (a, b, t) = (Actor::new(id), Actor::new(id), Actor::new(id));
     let (code, pk) = crate::generate_recovery_key(&a.p).unwrap();
@@ -96,7 +203,7 @@ fn fixture() -> Fixture {
         tenant_policy: Some(TenantRecoveryPolicy {
             admin_set_version: 0,
             admin_set_hash: [0; 32],
-            account_access: TenantAccountAccess::Delayed,
+            account_access,
             history: TenantHistoryRelease::AfterDelay,
         }),
     };
@@ -154,6 +261,55 @@ enum Block {
 const BLOCKS: [Block; 3] = [Block::Recovery, Block::Tenant, Block::Veto];
 
 impl Fixture {
+    /// Pair a third device through A. B follows both the roster and the commit.
+    fn pair(&mut self, now: TimeSample) -> Side {
+        let c = Actor::new(self.a.actor.device.account);
+        let offer = self.a.account.start_pairing(&self.a.actor.p).unwrap();
+        let kp = seal_key_package(&c.p, &offer, &c.device.key_package(&c.p).unwrap()).unwrap();
+        let approval = self
+            .a
+            .account
+            .approve_device(&self.a.actor.p, &offer, &kp, now)
+            .unwrap();
+        self.b.apply(&approval.roster, now);
+        self.b
+            .account
+            .process(&self.b.actor.p, &approval.commit, now)
+            .unwrap();
+        let chain: Vec<_> = self.a.account.roster().history().cloned().collect();
+        let account = Account::join(
+            &c.p,
+            &c.device,
+            &offer,
+            &approval.welcome,
+            &chain,
+            &approval.confirmation,
+            now,
+        )
+        .unwrap();
+        Side { actor: c, account }
+    }
+
+    /// A tenant-signed roster that drops one device, on hold as the tenant must leave it.
+    fn tenant_removal(&mut self, target: crate::DeviceId) -> SignedRoster {
+        self.tenant_roster(|r| {
+            let index = r.devices.iter().position(|d| d.device == target).unwrap();
+            r.removals = vec![crate::roster::RemovalSeal::unsealed(
+                &r.devices.remove(index),
+            )];
+        })
+    }
+
+    fn tenant_roster(
+        &mut self,
+        edit: impl FnOnce(&mut crate::roster::DeviceRoster),
+    ) -> SignedRoster {
+        let mut next = successor(&self.a.tip(), &self.a.actor.p);
+        edit(&mut next);
+        next.sign(self.tenant.signer(), SignerKind::Recovery)
+            .unwrap()
+    }
+
     fn side(&mut self, first: bool) -> &mut Side {
         if first {
             &mut self.a
@@ -229,17 +385,18 @@ fn account_reinit_blocked_on_both_sides() {
 
         // The state arrives after staging and before the committer merges.
         let mut f = fixture();
-        let epoch = f.a.account.epoch();
         let wire = f.a.stage(1, now).unwrap();
         f.block(true, kind, now);
+        let before = f.a.state();
         refused(f.a.confirm(now));
+        assert_eq!(f.a.state(), before, "{kind:?}");
         assert!(f.a.stored().is_active() && f.a.stored().pending_commit().is_some());
-        assert_eq!(f.a.account.epoch(), epoch);
 
         f.block(false, kind, now);
+        let before = f.b.state();
         refused(f.b.receive(&wire, now));
+        assert_eq!(f.b.state(), before, "{kind:?}");
         assert!(f.b.stored().is_active());
-        assert_eq!(f.b.account.epoch(), epoch);
     }
 }
 
@@ -422,4 +579,328 @@ fn revoked_device_neither_commits_nor_enters_the_successor() {
     assert_eq!(f.a.receive(&wire, now).err(), Some(denied.clone()));
     assert_eq!(f.a.stage(9, now).err(), Some(denied));
     assert!(f.a.stored().is_active() && f.a.stored().pending_commit().is_none());
+}
+
+const NOT_LISTED: CoreError = CoreError::AdmissionDenied(crate::AdmissionReason::KeyNotInRoster);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Removal {
+    Delayed,
+    Recovery,
+    Expiry,
+    TenantImmediate,
+}
+
+/// B leaves A's effective roster while its leaf stays in the group. Returns the time.
+fn removed_without_commit(kind: Removal) -> (Fixture, TimeSample) {
+    let mut f = fixture_with(if kind == Removal::TenantImmediate {
+        TenantAccountAccess::Immediate
+    } else {
+        TenantAccountAccess::Delayed
+    });
+    let target = f.b.actor.device.id;
+    let start = match kind {
+        Removal::Expiry => crate::DEVICE_EXPIRY_SECS,
+        _ => SETTLED,
+    };
+    match kind {
+        Removal::Delayed => {
+            f.a.revoke(&f.b, at(start));
+        }
+        Removal::Expiry => {
+            f.a.account
+                .propose_expiry(&f.a.actor.p, target, at(start), &mut NoopSink)
+                .unwrap();
+        }
+        Removal::Recovery | Removal::TenantImmediate => {
+            let next = f.tenant_removal(target);
+            f.a.apply(&next, at(start));
+        }
+    }
+    let delay = match kind {
+        Removal::TenantImmediate => 0,
+        _ => {
+            assert!(f.a.account.roster().pending().is_some(), "{kind:?}");
+            RECOVERY_DELAY_SECS
+        }
+    };
+    let now = at(start + delay);
+    f.a.account.roster().effective(now);
+    assert!(f.a.account.roster().pending().is_none());
+    assert!(f.a.tip().roster.devices.iter().all(|d| d.device != target));
+    assert_eq!(f.a.stored().members().count(), 2);
+    (f, now)
+}
+
+const REMOVALS: [Removal; 4] = [
+    Removal::Delayed,
+    Removal::Recovery,
+    Removal::Expiry,
+    Removal::TenantImmediate,
+];
+
+#[test]
+fn device_removed_after_delay_must_leave_before_staging() {
+    for kind in REMOVALS {
+        let (mut f, now) = removed_without_commit(kind);
+        let before = f.a.state();
+        assert_eq!(f.a.stage(1, now).err(), Some(NOT_LISTED), "{kind:?}");
+        assert_eq!(f.a.state(), before, "{kind:?}");
+        f.a.commit_members(vec![], Some(f.b.actor.device.id), now);
+        f.a.stage(1, now).unwrap();
+        f.a.confirm(now).unwrap();
+    }
+}
+
+#[test]
+fn committer_removed_after_delay_is_refused() {
+    for kind in REMOVALS {
+        let (mut f, now) = removed_without_commit(kind);
+        // B has not seen its removal, so its own view lets it commit.
+        let wire = f.b.stage(1, now).unwrap();
+        let before = f.a.state();
+        assert_eq!(f.a.receive(&wire, now).err(), Some(NOT_LISTED), "{kind:?}");
+        assert_eq!(f.a.state(), before, "{kind:?}");
+    }
+}
+
+#[test]
+fn revocation_between_stage_and_merge_does_not_strand_a_device() {
+    let now = at(2 * SETTLED);
+    // The ReInit reaches C first, then C revokes B and A learns of it before confirming.
+    let mut f = fixture();
+    let mut c = f.pair(at(SETTLED));
+    let wire = f.a.stage(1, now).unwrap();
+    c.receive(&wire, now).unwrap();
+    let next = c.revoke(&f.b, now);
+    assert_eq!(f.a.apply(&next, now), RosterChange::Applied);
+    assert_eq!(f.a.suspend_with_revoked(None, now), [f.b.leaf()]);
+
+    // The revocation reaches C before the ReInit.
+    let mut f = fixture();
+    let mut c = f.pair(at(SETTLED));
+    let wire = f.a.stage(1, now).unwrap();
+    c.revoke(&f.b, now);
+    assert_eq!(c.suspend_with_revoked(Some(&wire), now), [f.b.leaf()]);
+    // The committer has not heard of it yet, so it reports nothing.
+    f.a.confirm(now).unwrap();
+}
+
+#[test]
+fn committer_revoked_after_staging_is_refused() {
+    let now = at(2 * SETTLED);
+    let mut f = fixture();
+    let mut c = f.pair(at(SETTLED));
+    let wire = f.a.stage(1, now).unwrap();
+    let next = c.revoke(&f.a, now);
+    let before = c.state();
+    assert_eq!(c.receive(&wire, now).err(), Some(NOT_LISTED));
+    assert_eq!(c.state(), before);
+    f.a.apply(&next, now);
+    let before = f.a.state();
+    assert_eq!(f.a.confirm(now).err(), Some(NOT_LISTED));
+    assert_eq!(f.a.state(), before);
+}
+
+#[test]
+fn leaf_never_listed_is_refused_until_its_roster_arrives() {
+    let now = at(2 * SETTLED);
+    let mut f = fixture();
+    let old = f.b.account.roster().clone();
+    f.pair(at(SETTLED));
+    let next = f.a.tip();
+    let wire = f.a.stage(1, now).unwrap();
+    *f.b.account.roster() = old;
+    let before = f.b.state();
+    assert_eq!(f.b.receive(&wire, now).err(), Some(NOT_LISTED));
+    assert_eq!(f.b.state(), before);
+    f.b.apply(&next, now);
+    f.b.receive(&wire, now).unwrap();
+}
+
+#[test]
+fn pending_expiry_or_sensitive_change_does_not_block() {
+    for expiry in [false, true] {
+        let now = at(if expiry {
+            crate::DEVICE_EXPIRY_SECS
+        } else {
+            SETTLED
+        });
+        let pending = |f: &mut Fixture| {
+            if expiry {
+                f.a.account
+                    .propose_expiry(&f.a.actor.p, f.b.actor.device.id, now, &mut NoopSink)
+                    .unwrap();
+            } else {
+                f.a.revoke(&f.b, now);
+            }
+            assert!(f.a.account.roster().pending().is_some());
+        };
+        let mut f = fixture();
+        pending(&mut f);
+        f.a.stage(1, now).unwrap();
+        f.a.confirm(now).unwrap();
+        let mut f = fixture();
+        pending(&mut f);
+        let wire = f.b.stage(1, now).unwrap();
+        f.a.receive(&wire, now).unwrap();
+    }
+}
+
+#[test]
+fn receiver_refuses_a_committer_in_post_recovery_cool_off() {
+    for access in [TenantAccountAccess::Delayed, TenantAccountAccess::Immediate] {
+        let mut f = fixture_with(access);
+        let c = Actor::new(f.a.actor.device.account);
+        let next = f.tenant_roster(|r| {
+            r.devices.push(RosterEntry {
+                device: c.device.id,
+                signature_key: c.device.public_key().to_vec(),
+                added_at: NOW.wall_secs,
+            })
+        });
+        f.a.apply(&next, at(SETTLED));
+        f.b.apply(&next, at(SETTLED));
+        let done = if access == TenantAccountAccess::Delayed {
+            SETTLED + RECOVERY_DELAY_SECS
+        } else {
+            SETTLED
+        };
+        f.a.account.roster().effective(at(done));
+        let (commit, welcome) =
+            f.a.commit_members(vec![c.device.key_package(&c.p).unwrap()], None, at(done));
+        f.b.account
+            .process(&f.b.actor.p, &commit, at(done))
+            .unwrap();
+        let welcome = wire::decode_welcome(&welcome.unwrap(), 4).unwrap();
+        let group = StagedWelcome::new_from_welcome(
+            &c.p,
+            &MlsGroupJoinConfig::builder()
+                .use_ratchet_tree_extension(true)
+                .wire_format_policy(f.a.stored().configuration().wire_format_policy())
+                .build(),
+            welcome,
+            None,
+        )
+        .unwrap()
+        .into_group(&c.p)
+        .unwrap();
+        let account = rebuilt(group, f.a.account.roster().clone(), &c, at(done));
+        let mut c = Side { actor: c, account };
+        refused(c.stage(1, at(done)));
+        let wire = c.stage_unchecked(1);
+
+        // B is long past its own cool-off.
+        assert!(!f
+            .b
+            .account
+            .roster()
+            .in_cool_off(f.b.actor.device.id, at(done)));
+        let ready = done + NEW_DEVICE_COOL_OFF_SECS;
+        for (wall, mono) in [
+            (done, done),
+            (ready - 1, ready - 1),
+            (ready, done),
+            (done, ready),
+        ] {
+            let now = TimeSample {
+                wall_secs: at(wall).wall_secs,
+                mono_secs: at(mono).mono_secs,
+                ..NOW
+            };
+            // Each sample gets a fresh view: a clock that ran ahead is not set back.
+            let live = f.b.account.roster().clone();
+            let before = f.b.state();
+            refused(f.b.receive(&wire, now));
+            assert_eq!(f.b.state(), before, "{access:?}");
+            *f.b.account.roster() = live;
+        }
+        f.b.receive(&wire, at(ready)).unwrap();
+    }
+
+    // Only the sender enforces an ordinarily paired device's cool-off.
+    let mut f = fixture();
+    let mut c = f.pair(at(SETTLED));
+    refused(c.stage(1, at(SETTLED)));
+    let wire = c.stage_unchecked(1);
+    f.b.receive(&wire, at(SETTLED)).unwrap();
+}
+
+#[test]
+fn local_work_keeps_a_staged_reinit() {
+    let now = at(SETTLED);
+    let mut f = fixture();
+    f.a.stage(1, now).unwrap();
+    f.block(true, Block::Veto, now);
+    refused(f.a.confirm(now));
+
+    let c = Actor::new(f.a.actor.device.account);
+    let offer = f.a.account.start_pairing(&f.a.actor.p).unwrap();
+    let kp = seal_key_package(&c.p, &offer, &c.device.key_package(&c.p).unwrap()).unwrap();
+    let before = f.a.state();
+    let busy = Some(CoreError::Mls("account group operation failed"));
+    let approval = f.a.account.approve_device(&f.a.actor.p, &offer, &kp, now);
+    assert_eq!(approval.err(), busy);
+    assert_eq!(f.a.account.self_update(&f.a.actor.p, now).err(), busy);
+    assert_eq!(f.a.state(), before);
+
+    // Once the parent really advances, the kept commit can still be confirmed.
+    let next = with_new_device(successor(&f.a.tip(), &f.a.actor.p))
+        .sign(f.a.actor.device.signer(), SignerKind::Device)
+        .unwrap();
+    f.a.apply(&next, now);
+    f.a.confirm(now).unwrap();
+}
+
+#[test]
+fn view_and_events_follow_the_result() {
+    let done = at(SETTLED + RECOVERY_DELAY_SECS);
+    for refuse in [false, true] {
+        for step in ["stage", "confirm", "receive"] {
+            let mut f = fixture();
+            let wire = match step {
+                "confirm" => Some(f.a.stage(1, at(SETTLED)).unwrap()),
+                "receive" => Some(f.b.stage(1, at(SETTLED)).unwrap()),
+                _ => None,
+            };
+            // The recovery matures inside the call. Dropping the committer refuses it.
+            let dropped = if step == "confirm" {
+                f.a.actor.device.id
+            } else {
+                f.b.actor.device.id
+            };
+            let next = if refuse {
+                f.tenant_removal(dropped)
+            } else {
+                f.tenant_roster(|r| *r = with_new_device(r.clone()))
+            };
+            f.a.apply(&next, at(SETTLED));
+            let before = f.a.state();
+            let mut sink = VecSink::default();
+            let (p, account) = (&f.a.actor.p, &mut f.a.account);
+            let events: &mut dyn SecurityEventSink = &mut sink;
+            let result = match step {
+                "stage" => account
+                    .stage_reinit(p, &f.a.actor.device, SpaceId([1; 32]), SUITE, done, events)
+                    .map(drop),
+                "confirm" => account.confirm_reinit(p, done, events).map(drop),
+                _ => account
+                    .receive_reinit(p, wire.as_ref().unwrap(), done, events)
+                    .map(drop),
+            };
+            let completed =
+                |e: &SecurityEvent| matches!(e, SecurityEvent::RecoveryCompleted { .. });
+            if refuse {
+                assert_eq!(result, Err(NOT_LISTED), "{step}");
+                assert!(sink.0.is_empty(), "{step}: {:?}", sink.0);
+                assert_eq!(f.a.state(), before, "{step}");
+                assert!(f.a.account.roster().pending().is_some());
+            } else {
+                assert_eq!(result, Ok(()), "{step}");
+                assert_eq!(sink.0.iter().filter(|e| completed(e)).count(), 1, "{step}");
+                assert!(f.a.account.roster().pending().is_none());
+                assert_eq!(f.a.tip(), next, "{step}");
+            }
+        }
+    }
 }

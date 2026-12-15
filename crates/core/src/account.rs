@@ -32,7 +32,7 @@ use std::{
 mod index;
 pub use index::{IndexArchiveCursor, RecoveryManifests, ReleasedIndex};
 mod pairing;
-mod reinit;
+pub(crate) mod reinit;
 pub use pairing::{seal_key_package, PairingOffer};
 use pairing::{welcome_hash, Confirmation};
 
@@ -1399,6 +1399,11 @@ impl Account {
         now: TimeSample,
     ) -> Result<DeviceApproval, CoreError> {
         limits::wire(sealed_kp.len())?;
+        // A commit staged earlier, such as a ReInit awaiting confirmation, is not ours to
+        // replace or clear.
+        if self.group.pending_commit().is_some() {
+            return Err(mls(()));
+        }
         let requests = self.pending_requests.get_mut().map_err(mls)?;
         if offer.account != self.roster.tip().roster.account
             || !requests.contains(&offer.request_id)
