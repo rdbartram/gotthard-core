@@ -3,6 +3,7 @@ mod admin;
 mod decode;
 mod escrow;
 mod state;
+pub use state::HistoricalAuthorKey;
 mod veto;
 use crate::clock::{ElapsedClock, Observation};
 pub use crate::clock::{TimeSample, REBOOT_CREDIT_CAP_SECS};

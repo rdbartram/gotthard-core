@@ -616,3 +616,147 @@ mod seals {
         );
     }
 }
+
+use gotthard_core::history::author_table::{
+    encode_author_page, verify_author_table, AuthorTableEntry,
+};
+use gotthard_core::{AccountId, GOTTHARD_SUITE, MAX_WIRE_MESSAGE_BYTES};
+use openmls_traits::crypto::OpenMlsCrypto;
+
+fn row(id: u8, first_epoch: u64, last_epoch: u64) -> AuthorTableEntry {
+    AuthorTableEntry {
+        account: AccountId([id; 32]),
+        first_epoch,
+        last_epoch,
+    }
+}
+
+fn table_hash(rows: &[AuthorTableEntry], crypto: &impl OpenMlsCrypto) -> [u8; 32] {
+    let mut input = author_table_prefix(rows.len() as u64).unwrap();
+    for r in rows {
+        input.extend(r.account.0);
+        input.extend(r.first_epoch.to_be_bytes());
+        input.extend(r.last_epoch.to_be_bytes());
+    }
+    crypto
+        .hash(GOTTHARD_SUITE.hash_algorithm(), &input)
+        .unwrap()
+        .try_into()
+        .unwrap()
+}
+
+#[test]
+fn author_pages_digest_independent_of_page_breaks() {
+    let p = Provider::new().unwrap();
+    let bytes = fixture(7, None);
+    let mut lineage = Lineage::decode_exact(&bytes).unwrap();
+    let rows = [row(1, 0, 2), row(1, 4, 4), row(2, 1, 9)];
+    let page = |idx, slice: &[AuthorTableEntry]| encode_author_page(idx, slice).unwrap();
+    lineage.fields.author_table_hash = table_hash(&rows, p.crypto());
+    let mut scratch = [0; 250];
+    for pages in [
+        vec![page(0, &rows)],
+        vec![page(0, &rows[..1]), page(1, &rows[1..]), page(3, &[])],
+    ] {
+        let verified = verify_author_table(pages, &lineage, &mut scratch, p.crypto()).unwrap();
+        for (id, epoch, present) in [
+            (1, 0, true),
+            (1, 2, true),
+            (1, 3, false),
+            (1, 4, true),
+            (2, 9, true),
+            (2, 10, false),
+            (0, 1, false),
+        ] {
+            assert_eq!(verified.contains(AccountId([id; 32]), epoch), present);
+        }
+    }
+    lineage.fields.author_table_hash = table_hash(&[], p.crypto());
+    for pages in [Vec::new(), vec![page(0, &[])]] {
+        let empty = verify_author_table(pages, &lineage, &mut scratch, p.crypto()).unwrap();
+        assert!(!empty.contains(AccountId([1; 32]), 0));
+    }
+}
+
+#[test]
+fn author_pages_missing_reordered_overlapping_or_oversize() {
+    let p = Provider::new().unwrap();
+    let bytes = fixture(7, None);
+    let mut lineage = Lineage::decode_exact(&bytes).unwrap();
+    let rows = [row(1, 0, 1), row(2, 2, 3)];
+    let page = |idx, slice: &[AuthorTableEntry]| encode_author_page(idx, slice).unwrap();
+    let mut scratch = [0; 256];
+    lineage.fields.author_table_hash = table_hash(&rows, p.crypto());
+    let a = page(0, &rows[..1]);
+    let b = page(1, &rows[1..]);
+    let mut trailing = page(0, &rows);
+    trailing.push(0);
+    let mut nonminimal = a.clone();
+    nonminimal.splice(8..9, [0x40, 48]);
+    for (case, invalid, expected) in [
+        (
+            "missing final page",
+            vec![a.clone()],
+            CoreError::AuthorUnknown,
+        ),
+        (
+            "reordered pages",
+            vec![b.clone(), a.clone()],
+            CoreError::Codec,
+        ),
+        (
+            "index gap",
+            vec![a.clone(), page(2, &rows[1..])],
+            CoreError::Codec,
+        ),
+        (
+            "empty middle page",
+            vec![a.clone(), page(1, &[]), b],
+            CoreError::Codec,
+        ),
+        ("trailing byte", vec![trailing], CoreError::Codec),
+        ("nonminimal length", vec![nonminimal], CoreError::Codec),
+        (
+            "truncated row",
+            vec![a[..a.len() - 1].to_vec()],
+            CoreError::Codec,
+        ),
+        (
+            "oversized page",
+            vec![vec![0; MAX_WIRE_MESSAGE_BYTES + 1]],
+            CoreError::LimitExceeded { what: "wire bytes" },
+        ),
+    ] {
+        assert_eq!(
+            verify_author_table(invalid, &lineage, &mut scratch, p.crypto()).err(),
+            Some(expected),
+            "{case}"
+        );
+    }
+    assert_eq!(
+        verify_author_table([page(0, &rows)], &lineage, &mut scratch[..80], p.crypto()).err(),
+        Some(CoreError::LimitExceeded {
+            what: "author table spool"
+        })
+    );
+    for bad in [
+        [row(1, 0, 1), row(1, 1, 2)],
+        [row(2, 0, 2), row(1, 0, 1)],
+        [row(1, 0, 1), row(1, 0, 1)],
+        [row(1, 2, 1), row(2, 0, 1)],
+        [row(1, 0, 1), row(2, 0, 10)],
+    ] {
+        // Even a migrator's matching digest cannot legitimize malformed ranges.
+        lineage.fields.author_table_hash = table_hash(&bad, p.crypto());
+        assert_eq!(
+            verify_author_table(
+                [page(0, &bad[..1]), page(1, &bad[1..])],
+                &lineage,
+                &mut scratch,
+                p.crypto()
+            )
+            .err(),
+            Some(CoreError::Codec)
+        );
+    }
+}

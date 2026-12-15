@@ -1509,8 +1509,48 @@ fn generate_history_bridge_domains() {
     Vectors::write("author_sig", author_cases);
 }
 
+#[cfg(feature = "kat-gen")]
+#[test]
+#[ignore = "explicitly replaces the reviewed history bridge vectors"]
+fn generate_history_bridge() {
+    Vectors::write("history_bridge", history_bridge_cases);
+}
+
 fn history_bridge_cases(v: &mut Vectors) {
+    use author_table::{
+        author_table_digest, author_table_spool_size, encode_author_page, AuthorTableEntry,
+    };
     let p = SeededProvider::new("history_bridge");
+    let entries = [
+        AuthorTableEntry {
+            account: AccountId([1; 32]),
+            first_epoch: 0,
+            last_epoch: 3,
+        },
+        AuthorTableEntry {
+            account: AccountId([1; 32]),
+            first_epoch: 5,
+            last_epoch: 5,
+        },
+        AuthorTableEntry {
+            account: AccountId([2; 32]),
+            first_epoch: 2,
+            last_epoch: 7,
+        },
+    ];
+    let pages = [
+        encode_author_page(0, &entries[..1]).unwrap(),
+        encode_author_page(1, &entries[1..]).unwrap(),
+    ];
+    let mut spool = vec![0; author_table_spool_size(entries.len()).unwrap()];
+    let digest = author_table_digest(&pages, 7, &mut spool, p.crypto()).unwrap();
+    v.bytes("author_table", "page_0", &pages[0]);
+    v.bytes("author_table", "page_1", &pages[1]);
+    v.bytes("author_table", "hash", &digest);
+    let empty = encode_author_page(0, &[]).unwrap();
+    let digest = author_table_digest([&empty], 7, &mut spool, p.crypto()).unwrap();
+    v.bytes("empty_author_table", "page_0", &empty);
+    v.bytes("empty_author_table", "hash", &digest);
     for (case, ordinary, held) in [
         (
             "sorted",

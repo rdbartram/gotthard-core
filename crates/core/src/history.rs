@@ -1,5 +1,6 @@
 //! Epoch history keys, backward wrap chains, and account archive entries (spec 01 and 02).
 
+pub mod author_table;
 pub mod bridge;
 pub mod lineage_index;
 pub use crate::authored_index::AuthoredIndexArchive;
