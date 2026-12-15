@@ -232,6 +232,7 @@ fn recovery_or_tenant_key_rejected_as_author() {
         recovery_seal_key: rec_seal_pk,
         tenant_seal_key: Some(tenant_seal_pk),
         recovery_mode: Default::default(),
+        removals: Vec::new(),
     }
     .sign(&tenant_signer, SignerKind::Device)
     .unwrap();
@@ -634,6 +635,34 @@ fn removed_author_fails_closed_and_hold_requires_opt_in() {
             p_new.crypto(),
             &mut sink,
         ),
+        Err(CoreError::AuthorSignatureInvalid)
+    );
+    let manifest = gotthard_core::frontier::build(&[old_obj_hash], p_new.crypto()).unwrap();
+    let proof = gotthard_core::frontier::prove(&manifest, 0, p_new.crypto()).unwrap();
+    sealed_dir.seal = RemovalSealRef {
+        authored_root: manifest.root(),
+        authored_count: 1,
+    };
+    let proofs = BTreeMap::from([(old_obj_hash, proof)]);
+    let mut dir = sealed_dir.with_proofs(&proofs);
+    let check = |dir: &mut _, signature: &_| {
+        verify_object(
+            SignedKind::Item,
+            aad,
+            ct_hash,
+            signature,
+            dir,
+            at_maturity,
+            p_new.crypto(),
+            &mut VecSink::default(),
+        )
+    };
+    assert_eq!(
+        check(&mut dir, &sig_old_v0).unwrap().object_hash,
+        old_obj_hash
+    );
+    assert_eq!(
+        check(&mut dir, &forged_old),
         Err(CoreError::AuthorSignatureInvalid)
     );
 }

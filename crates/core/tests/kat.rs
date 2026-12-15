@@ -578,7 +578,13 @@ fn roster_cases(v: &mut Vectors) {
     let parent = next.clone().sign(&id.signer, SignerKind::Device).unwrap();
     next.version = 1;
     next.prev = parent.hash(p.crypto()).unwrap();
-    next.devices.pop();
+    let removed = next.devices.pop().unwrap();
+    next.removals = vec![gotthard_core::roster::RemovalSeal::from_index(
+        &removed,
+        &Default::default(),
+        p.crypto(),
+    )
+    .unwrap()];
     let expiry = next
         .sign_with_reason(&id.signer, SignerKind::Device, ChangeReason::Expiry)
         .unwrap();
@@ -594,6 +600,37 @@ fn roster_cases(v: &mut Vectors) {
             .unwrap(),
         RosterChange::PendingRecovery { .. }
     ));
+}
+
+fn removal_manifest_cases(v: &mut Vectors) {
+    use gotthard_core::frontier::{
+        build, prove, verify, verify_pages, AccumulatorProof, RemovalManifestPage,
+    };
+    let p = SeededProvider::new("removal_manifest");
+    let crypto = p.crypto();
+    let account = AccountId([1; 32]);
+    let device = DeviceId([2; 16]);
+    for n in [0u8, 1, 3, 7] {
+        let values: Vec<_> = (0..n).map(|i| [i; 32]).collect();
+        let m = build(&values, crypto).unwrap();
+        v.bytes(&format!("count_{n}"), "root", &m.root());
+        for (page_index, page) in m.pages(account, device).enumerate() {
+            let frozen: RemovalManifestPage =
+                decode_exact(&v.sealed(&format!("page_{n}_{page_index}"), &wire(&page))).unwrap();
+            verify_pages(account, device, m.root(), m.count(), [&frozen], crypto).unwrap();
+        }
+        for (i, value) in values.iter().enumerate() {
+            let proof = prove(&m, i as u64, crypto).unwrap();
+            let case = format!("proof_{n}_{i}");
+            let frozen: AccumulatorProof = decode_exact(&v.sealed(&case, &wire(&proof))).unwrap();
+            verify(value, m.root(), m.count(), &frozen, crypto).unwrap();
+            v.error(
+                &format!("{case}_wrong_value"),
+                verify(&[0xff; 32], m.root(), m.count(), &frozen, crypto),
+                CoreError::AuthorNotCovered,
+            );
+        }
+    }
 }
 
 fn pending_veto_input(label: &str, proposal_hash: &[u8; 32], signer_device: DeviceId) -> Vec<u8> {
@@ -630,6 +667,12 @@ fn pending_veto_cases(v: &mut Vectors) {
     let mut rec_roster = base.clone();
     rec_roster.version = 1;
     rec_roster.prev = parent_hash;
+    rec_roster.removals = rec_roster
+        .devices
+        .iter()
+        .map(gotthard_core::roster::RemovalSeal::unsealed)
+        .collect();
+    rec_roster.removals.sort_by_key(|s| s.device);
     rec_roster.devices = vec![RosterEntry {
         device: recovered_device,
         signature_key: unhex("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"),
@@ -1004,7 +1047,7 @@ fn generate_history_wrap() {
 
 fixtures! {
     item_seal => item_cases, history_wrap => history_cases,
-    roster_sign => roster_cases, pending_veto => pending_veto_cases, labels => label_cases,
+    removal_manifest => removal_manifest_cases, roster_sign => roster_cases, pending_veto => pending_veto_cases, labels => label_cases,
     chunked_item => chunked::cases, heartbeat => heartbeat_frame::cases,
     author_sig => author_cases
 }

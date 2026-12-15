@@ -824,7 +824,7 @@ fn verify_archive_author(
     account_id: AccountId,
     entry: &ArchiveEntry,
     aad: &[u8],
-    roster: &mut crate::roster::RosterView,
+    roster: &mut impl AuthorDirectory,
     now: crate::TimeSample,
     sink: &mut dyn crate::SecurityEventSink,
 ) -> Result<(), CoreError> {
@@ -913,7 +913,7 @@ pub(crate) fn open_archive_from_chain(
     account_group_id: SpaceId,
     history: &HistoryChain,
     entry: &ArchiveEntry,
-    roster: &mut crate::roster::RosterView,
+    roster: &mut impl AuthorDirectory,
     now: crate::TimeSample,
     sink: &mut dyn crate::SecurityEventSink,
 ) -> Result<(HistoryKey, Vec<u8>), CoreError> {
@@ -943,7 +943,7 @@ pub(crate) fn open_archive_with_key(
     account_id: AccountId,
     account_key: &HistoryKey,
     entry: &ArchiveEntry,
-    roster: &mut crate::roster::RosterView,
+    roster: &mut impl AuthorDirectory,
     now: crate::TimeSample,
     sink: &mut dyn crate::SecurityEventSink,
 ) -> Result<(HistoryKey, Vec<u8>), CoreError> {

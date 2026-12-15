@@ -103,7 +103,7 @@ impl Deserialize for AuthorSig {
     }
 }
 
-/// Placeholder reference to a removed device's seal-at-removal root (filled in by GOT-42 T6).
+/// Commitment authenticated by the effective roster transition for this author.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemovalSealRef {
     pub authored_root: [u8; 32],
@@ -142,6 +142,47 @@ pub trait AuthorDirectory {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> AuthorStatus;
+
+    /// Optional side-object evidence. The effective roster supplies the trusted root and count.
+    fn removal_proof(&self, _object: &[u8; 32]) -> Option<&crate::frontier::AccumulatorProof> {
+        None
+    }
+
+    fn with_proofs<'a>(&'a mut self, proofs: &'a RemovalProofs) -> ProofDirectory<'a, Self>
+    where
+        Self: Sized,
+    {
+        ProofDirectory {
+            directory: self,
+            proofs,
+        }
+    }
+}
+
+/// Untrusted membership proofs keyed by the hash of the signed transcript.
+pub type RemovalProofs = std::collections::BTreeMap<[u8; 32], crate::frontier::AccumulatorProof>;
+
+pub struct ProofDirectory<'a, D> {
+    directory: &'a mut D,
+    proofs: &'a RemovalProofs,
+}
+
+impl<D: AuthorDirectory> AuthorDirectory for ProofDirectory<'_, D> {
+    fn status(
+        &mut self,
+        account: AccountId,
+        device: DeviceId,
+        version: u64,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> AuthorStatus {
+        self.directory
+            .status(account, device, version, now, crypto, sink)
+    }
+    fn removal_proof(&self, object: &[u8; 32]) -> Option<&crate::frontier::AccumulatorProof> {
+        self.proofs.get(object)
+    }
 }
 
 /// Inclusive membership interval taken from an authenticated space epoch record
@@ -203,6 +244,10 @@ struct EpochLookup<'a, D> {
     epoch: u64,
 }
 impl<D: AuthorDirectory> AuthorDirectory for EpochLookup<'_, D> {
+    fn removal_proof(&self, object: &[u8; 32]) -> Option<&crate::frontier::AccumulatorProof> {
+        self.rosters.removal_proof(object)
+    }
+
     fn status(
         &mut self,
         account: AccountId,
@@ -434,15 +479,8 @@ pub fn verify_object_or_hold(
     }
 }
 
-/// Verify an authored object's [`AuthorSig`] before AEAD decryption, failing closed for any
-/// removed author.
-///
-/// Only currently listed authors return `Ok(VerifiedAuthor)`. Removed authors with no removal
-/// seal return [`CoreError::AuthorRemovedUnsealed`]; removed authors with a seal whose coverage
-/// has not been proven return [`CoreError::AuthorNotCovered`]. Any roster transition that
-/// matures at `now` during directory lookup is emitted to `sink`. Callers that need to hold
-/// unsealed post-recovery objects (O1) or check a removal-seal proof (T6) should use
-/// [`verify_object_or_hold`].
+/// Verify the signature and any required removal proof before opening the object.
+/// An authenticated, unsealed removal returns the retryable O1 hold.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_object(
     kind: SignedKind,
@@ -457,6 +495,18 @@ pub fn verify_object(
     match verify_object_or_hold(kind, object_aad, ct_hash, sig, dir, now, crypto, sink)? {
         AuthorVerification::Accepted(verified) => Ok(verified),
         AuthorVerification::Held(_) => Err(CoreError::AuthorRemovedUnsealed),
-        AuthorVerification::NeedsCoverage { .. } => Err(CoreError::AuthorNotCovered),
+        AuthorVerification::NeedsCoverage { author, seal } => {
+            let proof = dir
+                .removal_proof(&author.object_hash)
+                .ok_or(CoreError::AuthorNotCovered)?;
+            crate::frontier::verify(
+                &author.object_hash,
+                seal.authored_root,
+                seal.authored_count,
+                proof,
+                crypto,
+            )?;
+            Ok(author)
+        }
     }
 }

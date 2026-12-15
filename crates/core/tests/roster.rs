@@ -46,6 +46,7 @@ impl Setup {
             recovery_seal_key: vec![1; 1216],
             tenant_seal_key: None,
             recovery_mode: Default::default(),
+            removals: Vec::new(),
         }
         .sign(a.signer(), SignerKind::Device)
         .unwrap();
@@ -378,6 +379,8 @@ fn device_seal_rotation_and_removing_all_peers_are_delayed() {
     let mut seal = f.next();
     seal.recovery_seal_key[0] ^= 1;
     let mut remove = f.add();
+    remove.removals =
+        removal_fixture::empty_index_drops(&remove, |e| e.device == f.b.id, f.p.crypto());
     remove.devices.retain(|d| d.device != f.b.id);
     for n in [seal, remove] {
         assert_eq!(
@@ -589,6 +592,7 @@ fn successor(f: &Setup, parent: &SignedRoster) -> DeviceRoster {
     DeviceRoster {
         version: parent.roster.version + 1,
         prev: parent.hash(f.p.crypto()).unwrap(),
+        removals: Vec::new(),
         ..parent.roster.clone()
     }
 }
@@ -598,6 +602,12 @@ fn double_recovery_cannot_block_device_cancel() {
     let f = Setup::new();
     let mut v = f.view();
     let mut n = f.next();
+    n.removals = n
+        .devices
+        .iter()
+        .map(gotthard_core::roster::RemovalSeal::unsealed)
+        .collect();
+    n.removals.sort_by_key(|s| s.device);
     n.devices = vec![entry(&f.c)];
     let r1 = n.clone().sign(f.r.signer(), SignerKind::Recovery).unwrap();
     n.devices[0].added_at += 1;
@@ -659,6 +669,7 @@ fn removed_device_cannot_revert_removal() {
     // C is now mature so removing B is an ordinary update under R4.
     let now = T + NEW_DEVICE_COOL_OFF_SECS;
     let mut n = successor(&f, &one);
+    n.removals = removal_fixture::empty_index_drops(&n, |e| e.device == f.b.id, f.p.crypto());
     n.devices.retain(|d| d.device != f.b.id);
     let two = device(n, &f.a);
     assert_eq!(
@@ -697,6 +708,7 @@ fn adding_fresh_peer_cannot_hide_removal_of_last_mature_peer() {
     assert!(v.in_cool_off(f.c.id, sample(now)));
     assert!(!v.in_cool_off(f.b.id, sample(now)));
     let mut n = successor(&f, &one);
+    n.removals = removal_fixture::empty_index_drops(&n, |e| e.device == f.b.id, f.p.crypto());
     n.devices.retain(|d| d.device != f.b.id);
     let pending_removal = device(n, &f.a);
     let removal_hash = pending_removal.hash(f.p.crypto()).unwrap();
@@ -799,6 +811,8 @@ fn cold_chain_cannot_establish_peer_maturity_for_removal() {
     let f = Setup::new();
     let one = device(f.add(), &f.a);
     let mut removal = successor(&f, &one);
+    removal.removals =
+        removal_fixture::empty_index_drops(&removal, |e| e.device == f.b.id, f.p.crypto());
     removal.devices.retain(|d| d.device != f.b.id);
     let two = device(removal, &f.a);
     let now = T + NEW_DEVICE_COOL_OFF_SECS;
@@ -993,6 +1007,8 @@ mod two_clock {
         let jumped = clocks(T + 24 * H, H, 1);
         assert!(v.in_cool_off(f.c.id, jumped));
         let mut remove = successor(&f, &add);
+        remove.removals =
+            removal_fixture::empty_index_drops(&remove, |e| e.device == f.b.id, f.p.crypto());
         remove.devices.retain(|e| e.device != f.b.id);
         assert!(matches!(
             v.apply(device(remove, &f.a), jumped, f.p.crypto()),
@@ -1033,6 +1049,7 @@ fn peer_receiving_signed_expiry_waits_for_both_clocks() {
     v.apply(one.clone(), sample(T), f.p.crypto()).unwrap();
     let now = T + NEW_DEVICE_COOL_OFF_SECS;
     let mut next = successor(&f, &one);
+    next.removals = removal_fixture::empty_index_drops(&next, |e| e.device == f.b.id, f.p.crypto());
     next.devices.retain(|d| d.device != f.b.id);
     let signed = next
         .sign_with_reason(f.a.signer(), SignerKind::Device, ChangeReason::Expiry)
@@ -1053,6 +1070,7 @@ fn peer_receiving_signed_expiry_waits_for_both_clocks() {
 fn tampered_reason_fails_signature_check() {
     let f = Setup::new();
     let mut n = f.next();
+    n.removals = removal_fixture::empty_index_drops(&n, |e| e.device == f.b.id, f.p.crypto());
     n.devices.retain(|d| d.device != f.b.id);
     let mut signed = n
         .sign_with_reason(f.a.signer(), SignerKind::Device, ChangeReason::Expiry)
@@ -1089,3 +1107,79 @@ fn recovery_signer_not_expired_via_this_path() {
         .unwrap();
     assert!(f.view().apply(next, sample(T), f.p.crypto()).is_err());
 }
+
+#[test]
+fn removal_seal_names_wrong_device_rejected() {
+    let f = Setup::new();
+    let mut n = f.next();
+    n.devices.retain(|d| d.device != f.b.id);
+    let missing = device(n.clone(), &f.a);
+    assert_eq!(
+        f.view().apply(missing, sample(T), f.p.crypto()),
+        Err(CoreError::Codec)
+    );
+    n.removals.push(RemovalSeal {
+        device: f.a.id,
+        signature_key: f.a.public_key().to_vec(),
+        authored_root: Some([3; 32]),
+        authored_count: 1,
+    });
+    assert_eq!(
+        f.view().apply(device(n, &f.a), sample(T), f.p.crypto()),
+        Err(CoreError::Codec)
+    );
+}
+
+#[test]
+fn late_seal_backfill_after_recovery_is_sensitive_and_accepted() {
+    use gotthard_core::authorship::{AuthorDirectory, AuthorStatus};
+    let f = Setup::new();
+    let mut n = f.next();
+    n.devices.retain(|d| d.device != f.b.id);
+    let mut seal = RemovalSeal {
+        device: f.b.id,
+        signature_key: f.b.public_key().to_vec(),
+        authored_root: None,
+        authored_count: 0,
+    };
+    n.removals = vec![seal.clone()];
+    let recovery = n.sign(f.r.signer(), SignerKind::Recovery).unwrap();
+    let c = f.p.crypto();
+    let mut view = f.view();
+    assert!(matches!(
+        view.apply(recovery.clone(), sample(T), c),
+        Ok(RosterChange::PendingRecovery { .. })
+    ));
+    let later = T + RECOVERY_DELAY_SECS;
+    let mut next = view.effective(sample(later)).clone();
+    assert_eq!(next.version, 1);
+    next.version += 1;
+    next.prev = recovery.hash(c).unwrap();
+    seal.authored_root = Some([7; 32]);
+    seal.authored_count = 1;
+    next.removals = vec![seal];
+    assert!(matches!(
+        view.apply(device(next, &f.a), sample(later), c),
+        Ok(RosterChange::PendingRecovery { .. })
+    ));
+    let mut status = |t| {
+        view.status(
+            f.a.account,
+            f.b.id,
+            0,
+            sample(t),
+            c,
+            &mut gotthard_core::VecSink::default(),
+        )
+    };
+    assert!(matches!(
+        status(later),
+        AuthorStatus::Removed { seal: None, .. }
+    ));
+    assert!(
+        matches!(status(later+RECOVERY_DELAY_SECS),AuthorStatus::Removed{seal:Some(s),..} if s.authored_root==[7;32])
+    );
+}
+
+#[path = "support/removals.rs"]
+mod removal_fixture;

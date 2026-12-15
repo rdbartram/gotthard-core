@@ -50,6 +50,7 @@ impl Setup {
             recovery_seal_key: vec![1; 1216],
             tenant_seal_key: None,
             recovery_mode: Default::default(),
+            removals: Vec::new(),
         }
         .sign(a.signer(), SignerKind::Device)
         .unwrap();
@@ -330,7 +331,14 @@ fn matured_recovery_then_new_recovery_reports_both() {
     let at = T + RECOVERY_DELAY_SECS;
     let mut n = r1.roster.clone();
     n.version = 2;
+    n.removals.clear();
     n.prev = r1.hash(f.p.crypto()).unwrap();
+    n.removals = n
+        .devices
+        .iter()
+        .filter(|e| e.device == f.a.id)
+        .map(gotthard_core::roster::RemovalSeal::unsealed)
+        .collect();
     n.devices.retain(|d| d.device != f.a.id);
     let r2 = n.sign(f.r.signer(), SignerKind::Recovery).unwrap();
     let mut sink = VecSink::default();
@@ -374,6 +382,7 @@ fn key_change_under_known_device_id_emits_key_changed_and_cool_off() {
     let d = Device::generate(&f.p, f.account).unwrap();
     let mut n = parent.roster.clone();
     n.version = 2;
+    n.removals.clear();
     n.prev = parent.hash(f.p.crypto()).unwrap();
     n.devices[2].signature_key = d.public_key().to_vec();
     let mut sink = VecSink::default();
@@ -445,6 +454,7 @@ fn child_at_deadline(f: &Setup, r1: SignedRoster) -> Vec<SecurityEvent> {
     let at = T + RECOVERY_DELAY_SECS;
     let mut n = r1.roster.clone();
     n.version = 2;
+    n.removals.clear();
     n.prev = r1.hash(f.p.crypto()).unwrap();
     n.devices[0].added_at = T + 5;
     let mut sink = VecSink::default();
@@ -473,6 +483,12 @@ fn recovery_completed_when_child_applies_in_the_same_call() {
 fn remove_only_recovery_completed_when_child_applies_in_the_same_call() {
     let f = Setup::new();
     let mut n = f.next();
+    n.removals = n
+        .devices
+        .iter()
+        .filter(|e| e.device == f.b.id)
+        .map(gotthard_core::roster::RemovalSeal::unsealed)
+        .collect();
     n.devices.retain(|d| d.device != f.b.id);
     let r1 = n.sign(f.r.signer(), SignerKind::Recovery).unwrap();
     assert_eq!(
@@ -623,6 +639,12 @@ fn recovery_retry_requires_an_advanced_parent_after_veto() {
     let mut next = parent.roster.clone();
     next.version += 1;
     next.prev = parent.hash(crypto).unwrap();
+    next.removals = next
+        .devices
+        .iter()
+        .filter(|e| e.device == f.b.id)
+        .map(gotthard_core::roster::RemovalSeal::unsealed)
+        .collect();
     next.devices.retain(|d| d.device != f.b.id);
     assert!(matches!(
         view.apply(

@@ -1958,6 +1958,7 @@ mod tests {
                 &a.device,
                 stale[0],
                 a.account.roster(),
+                &Default::default(),
                 later,
                 &mut VecSink::default(),
             )

@@ -1343,8 +1343,8 @@ fn roster_recovery_mode_other_than_escrowed_is_codec() {
     let raw = server.rosters(alice.device.account)[0].clone();
     let signed: SignedRoster = decode_exact(&raw).unwrap();
     let tbs = signed.roster.tls_serialize_detached().unwrap();
-    // recovery_mode is the last byte of RosterTBS.
-    let pos = tbs.len() - 1;
+    // The genesis TBS ends with recovery_mode and a zero-length removals vector.
+    let pos = tbs.len() - 2;
     assert_eq!(raw[pos], 1);
     for bad in [0u8, 2, 0xff] {
         let mut tampered = raw.clone();

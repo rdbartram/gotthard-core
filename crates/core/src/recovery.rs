@@ -639,6 +639,14 @@ pub fn start_recovery(
         .version
         .checked_add(1)
         .ok_or(CoreError::RosterChainMissing)?;
+    let mut removals: Vec<_> = tip
+        .roster
+        .devices
+        .iter()
+        .filter(|d| d.device != new_device.id)
+        .map(crate::roster::RemovalSeal::unsealed)
+        .collect();
+    removals.sort_by_key(|s| s.device);
     let next = DeviceRoster {
         version_tag: PROTOCOL_VERSION,
         account,
@@ -653,6 +661,7 @@ pub fn start_recovery(
         recovery_seal_key: new_seal_pk,
         tenant_seal_key: tip.roster.tenant_seal_key.clone(),
         recovery_mode: Default::default(),
+        removals,
     };
     let signed = next.sign(&recovery_signer, SignerKind::Recovery)?;
     Ok((signed, new_code))

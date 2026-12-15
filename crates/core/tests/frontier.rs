@@ -57,3 +57,87 @@ fn manifest_tampered_root_mismatch() {
         decode_exact(&pages[0].tls_serialize_detached().unwrap()).unwrap();
     assert_eq!(page, pages[0]);
 }
+
+#[test]
+fn proof_shape_and_tls_bounds() {
+    let p = Provider::default();
+    let c = p.crypto();
+    let values: Vec<_> = (0..7).map(|i| [i; 32]).collect();
+    let manifest = build(&values, c).unwrap();
+    let proof = prove(&manifest, 1, c).unwrap();
+    let reject = |edit: fn(&mut AccumulatorProof)| {
+        let mut invalid = proof.clone();
+        edit(&mut invalid);
+        assert_eq!(
+            verify(&values[1], manifest.root(), 7, &invalid, c),
+            Err(CoreError::AuthorNotCovered)
+        );
+    };
+    reject(|p| p.index = 7);
+    reject(|p| {
+        p.path.pop();
+    });
+    reject(|p| p.path.push([0; 32]));
+    reject(|p| p.peaks.clear());
+    reject(|p| p.peaks.swap(0, 1));
+    reject(|p| p.path.swap(0, 1));
+    reject(|p| p.path[0][0] ^= 1);
+    reject(|p| p.peaks[0][0] ^= 1);
+    let wire = proof.tls_serialize_detached().unwrap();
+    for data in [
+        &wire[..wire.len() - 1],
+        &[wire.as_slice(), &[0]].concat(),
+        &[&wire[..16], &[1, 0]].concat(),
+        &[&wire[..16], &[0x48, 0]].concat(),
+    ] {
+        assert!(decode_exact::<AccumulatorProof>(data).is_err());
+    }
+    assert!(prove(&build(&[], c).unwrap(), 0, c).is_err());
+}
+
+#[test]
+fn removal_manifest_page_paging_and_bounds() {
+    use gotthard_core::MAX_WIRE_MESSAGE_BYTES;
+    let p = Provider::default();
+    let c = p.crypto();
+    let values: Vec<_> = (0..(MAX_WIRE_MESSAGE_BYTES / 32) as u64)
+        .map(|i| {
+            let mut v = [0; 32];
+            v[..8].copy_from_slice(&i.to_be_bytes());
+            v
+        })
+        .collect();
+    let m = build(&values, c).unwrap();
+    let a = AccountId([1; 32]);
+    let d = DeviceId([2; 16]);
+    let pages: Vec<_> = m.pages(a, d).collect();
+    assert_eq!(pages.len(), 2);
+    for page in &pages {
+        let wire = page.tls_serialize_detached().unwrap();
+        assert!(wire.len() <= MAX_WIRE_MESSAGE_BYTES);
+        assert_eq!(decode_exact::<RemovalManifestPage>(&wire).unwrap(), *page);
+    }
+    verify_pages(a, d, m.root(), m.count(), &pages, c).unwrap();
+    let mut bad = pages.clone();
+    bad[1].first_index -= 1;
+    assert!(verify_pages(a, d, m.root(), m.count(), &bad, c).is_err());
+    bad[1].first_index += 2;
+    assert!(verify_pages(a, d, m.root(), m.count(), &bad, c).is_err());
+    bad[1] = pages[1].clone();
+    bad[1].hashes[0] = pages[0].hashes[0];
+    assert!(verify_pages(a, d, m.root(), m.count(), &bad, c).is_err());
+    assert!(verify_pages(AccountId([0; 32]), d, m.root(), m.count(), &pages, c).is_err());
+    assert!(verify_pages(a, DeviceId([0; 16]), m.root(), m.count(), &pages, c).is_err());
+    let first = &mut bad[0];
+    first.hashes.push([4; 32]);
+    assert!(matches!(
+        decode_exact::<RemovalManifestPage>(&first.tls_serialize_detached().unwrap()),
+        Err(CoreError::LimitExceeded { .. })
+    ));
+    let mut wire = pages[1].tls_serialize_detached().unwrap()[..56].to_vec();
+    wire.extend([1, 0]);
+    assert_eq!(
+        decode_exact::<RemovalManifestPage>(&wire),
+        Err(CoreError::Codec)
+    );
+}
