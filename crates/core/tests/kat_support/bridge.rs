@@ -97,7 +97,11 @@ pub(super) fn cases(v: &mut Vectors) {
         ("lineage", flip(32 + 44), "HistoryWrapInvalid"),
         ("ciphertext_length", flip(aad.len() + 12), "Codec"),
         ("unknown_author", flip(author_start), "AuthorUnknown"),
-        ("old_permission", good.clone(), "MigrationNotPermitted"),
+        (
+            "old_permission",
+            good.clone(),
+            "PermissionDenied(MissingCapability)",
+        ),
         ("old_membership", good.clone(), "AuthorUnknown"),
         ("new_membership", good.clone(), "AuthorUnknown"),
         ("signature", flip(good.len() - 1), "AuthorSignatureInvalid"),
