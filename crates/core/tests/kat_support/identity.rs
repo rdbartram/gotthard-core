@@ -54,6 +54,7 @@ impl Identity {
                 kind: RecoverySignerKind::UserRecovery,
                 signature_key: unhex(RECOVERY_PUBLIC),
                 threshold: 1,
+                tenant_policy: None,
             }],
             recovery_seal_key: self.code.seal_keypair(account, p.crypto()).unwrap().public,
             tenant_seal_key: None,
@@ -65,7 +66,7 @@ impl Identity {
 }
 
 // Construct the printable input from the public RFC seed independently of the core formatter.
-fn reference_printable(key: &[u8; 32], crypto: &impl OpenMlsCrypto) -> Zeroizing<String> {
+pub fn reference_printable(key: &[u8; 32], crypto: &impl OpenMlsCrypto) -> Zeroizing<String> {
     let raw = Zeroizing::new([&[1u8][..], key].concat());
     let input = Zeroizing::new([labels::RECOVERY_CODE.as_bytes(), &raw].concat());
     let hash = crypto

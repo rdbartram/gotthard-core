@@ -1,5 +1,5 @@
-//! Roster vectors use TLS byte lengths. Every valid element has a fixed
-//! encoded width in this suite, so the count is known before allocating.
+//! Roster vectors use TLS byte lengths. Devices have a fixed encoded width in this suite, so
+//! the count is known before allocating; recovery signers have two widths (tenant policy).
 use super::*;
 use crate::wire::bounded_length;
 use std::io::Read;
@@ -52,8 +52,31 @@ impl Deserialize for RecoverySigner {
             kind: RecoverySignerKind::tls_deserialize(r)?,
             signature_key: fixed::<32>(r)?,
             threshold: u8::tls_deserialize(r)?,
+            tenant_policy: match u8::tls_deserialize(r)? {
+                0 => None,
+                1 => Some(TenantRecoveryPolicy::tls_deserialize(r)?),
+                _ => return Err(Error::InvalidInput),
+            },
         })
     }
+}
+
+/// Recovery signers have two encoded widths: without a tenant policy and with one.
+const SIGNER_MIN: usize = 1 + 1 + 32 + 1 + 1;
+const SIGNER_MAX: usize = SIGNER_MIN + 2;
+
+fn signers(input: &mut impl Read) -> Result<Vec<RecoverySigner>, Error> {
+    let max = crate::MAX_RECOVERY_SIGNERS;
+    let bytes = bounded_length(input, SIGNER_MAX * max)?;
+    let mut body = input.take(bytes as u64);
+    let mut values = Vec::with_capacity(bytes / SIGNER_MIN);
+    while body.limit() != 0 {
+        if values.len() == max {
+            return Err(Error::InvalidInput);
+        }
+        values.push(RecoverySigner::tls_deserialize(&mut body)?);
+    }
+    Ok(values)
 }
 
 impl Deserialize for DeviceRoster {
@@ -64,7 +87,7 @@ impl Deserialize for DeviceRoster {
             version: u64::tls_deserialize(r)?,
             prev: <[u8; 32]>::tls_deserialize(r)?,
             devices: entries(r, 16 + 1 + 32 + 8, crate::MAX_DEVICES_PER_ACCOUNT)?,
-            recovery_signers: entries(r, 1 + 1 + 32 + 1, crate::MAX_RECOVERY_SIGNERS)?,
+            recovery_signers: signers(r)?,
             recovery_seal_key: fixed::<SEAL_LEN>(r)?,
             tenant_seal_key: match u8::tls_deserialize(r)? {
                 0 => None,

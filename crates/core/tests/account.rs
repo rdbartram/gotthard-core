@@ -396,6 +396,10 @@ fn create_binds_generated_user_and_tenant_material() {
         kind: RecoverySignerKind::TenantRecovery,
         signature_key: tenant_pk,
         threshold: 1,
+        tenant_policy: Some(gotthard_core::roster::TenantRecoveryPolicy {
+            account_access: gotthard_core::roster::TenantAccountAccess::Delayed,
+            history: gotthard_core::roster::TenantHistoryRelease::AfterDelay,
+        }),
     };
     let (_, first) = Account::create(
         &p,

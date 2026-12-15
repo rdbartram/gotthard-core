@@ -140,8 +140,8 @@ impl EscrowState {
 /// the recovery roster named by `request` as effective, on both clocks.
 ///
 /// - While that roster is still pending here: [`CoreError::RecoveryNotYetEffective`].
-/// - If the view has never seen it as a recovery-signed roster of this account:
-///   [`CoreError::RecoveryKeyMismatch`].
+/// - If the view has never seen it as a recovery-signed roster of this account, or it was
+///   installed at once as a tenant-immediate recovery: [`CoreError::RecoveryKeyMismatch`].
 ///
 /// A restored device runs this again before using a stored share.
 pub fn check_escrow_usable(
@@ -161,6 +161,11 @@ pub fn check_escrow_usable(
             && roster.signer_kind == SignerKind::Recovery
             && roster.hash(crypto)? == request.roster_hash
         {
+            // A tenant-immediate recovery (GOT-42 G4) took effect with no delay here, so it is
+            // not evidence that 72 h passed. Its history release is the tenant rule (T11).
+            if view.installed_immediately(roster) {
+                return Err(CoreError::RecoveryKeyMismatch);
+            }
             return Ok(());
         }
     }

@@ -42,6 +42,7 @@ impl Setup {
                 kind: RecoverySignerKind::UserRecovery,
                 signature_key: r.public_key().to_vec(),
                 threshold: 1,
+                tenant_policy: None,
             }],
             recovery_seal_key: vec![1; 1216],
             tenant_seal_key: None,
@@ -60,6 +61,10 @@ impl Setup {
             kind: RecoverySignerKind::TenantRecovery,
             signature_key: tenant.public_key().to_vec(),
             threshold: 1,
+            tenant_policy: Some(gotthard_core::roster::TenantRecoveryPolicy {
+                account_access: gotthard_core::roster::TenantAccountAccess::Delayed,
+                history: gotthard_core::roster::TenantHistoryRelease::AfterDelay,
+            }),
         });
         genesis.tenant_seal_key = Some(vec![2; 1216]);
         f.g = device(genesis, &f.a);
@@ -320,6 +325,7 @@ fn invalid_signer_sets_fail_at_genesis_and_update() {
         kind: RecoverySignerKind::UserRecovery,
         signature_key: f.c.public_key().to_vec(),
         threshold: 1,
+        tenant_policy: None,
     });
     let mut threshold = f.g.roster.recovery_signers.clone();
     threshold[0].threshold = 2;
@@ -348,6 +354,10 @@ fn tenant_recovery_requires_seal_and_observes_delay() {
         kind: RecoverySignerKind::TenantRecovery,
         signature_key: f.c.public_key().to_vec(),
         threshold: 1,
+        tenant_policy: Some(gotthard_core::roster::TenantRecoveryPolicy {
+            account_access: gotthard_core::roster::TenantAccountAccess::Delayed,
+            history: gotthard_core::roster::TenantHistoryRelease::AfterDelay,
+        }),
     });
     assert!(RosterView::genesis(device(g.clone(), &f.a), f.p.crypto()).is_err());
     g.tenant_seal_key = Some(vec![3; 1216]);

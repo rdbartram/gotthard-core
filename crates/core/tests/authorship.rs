@@ -146,6 +146,10 @@ fn recovery_or_tenant_key_rejected_as_author() {
                 kind: RecoverySignerKind::TenantRecovery,
                 signature_key: tenant_pk.clone(),
                 threshold: 1,
+                tenant_policy: Some(gotthard_core::roster::TenantRecoveryPolicy {
+                    account_access: gotthard_core::roster::TenantAccountAccess::Delayed,
+                    history: gotthard_core::roster::TenantHistoryRelease::AfterDelay,
+                }),
             },
             tenant_seal_pk.clone(),
         )),
@@ -222,11 +226,16 @@ fn recovery_or_tenant_key_rejected_as_author() {
                 kind: RecoverySignerKind::UserRecovery,
                 signature_key: rec_pk,
                 threshold: 1,
+                tenant_policy: None,
             },
             RecoverySigner {
                 kind: RecoverySignerKind::TenantRecovery,
                 signature_key: tenant_pk,
                 threshold: 1,
+                tenant_policy: Some(gotthard_core::roster::TenantRecoveryPolicy {
+                    account_access: gotthard_core::roster::TenantAccountAccess::Delayed,
+                    history: gotthard_core::roster::TenantHistoryRelease::AfterDelay,
+                }),
             },
         ],
         recovery_seal_key: rec_seal_pk,
