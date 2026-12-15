@@ -39,7 +39,7 @@
      the observer reads it from its trusted checkpoint, never from the proposal.
      Under immediate access a valid tenant-signed proposal is effective at once,
      with the user notified. A fourth scenario flag drops the observer's policy
-     check (the T10 mutation); the sanity query below must then fail.
+     check (the T10 mutation); the negative control below must then fail.
    - Not modelled: Q3.4(a), carrying the hash of the admin-signed change-log
      entry inside the tenant-signed RosterTBS (the model publishes a log hash
      separately and does not bind it into the roster); akd (Q3.4(b)); several
@@ -114,7 +114,7 @@ query a: bitstring, d: pkey;
    roster at once under a delayed policy, so goal 2 (same-d form) has a
    counterexample. The d2 form is not used here: the account's own ordinary
    update always provides some SignedByDevice(a, d2). *)
-query a: bitstring, d: pkey; (* sanity *)
+query a: bitstring, d: pkey; (* control: T10 *)
   event(Scenario(a, false, false, true)) && event(DeviceAccepted(a, d)) ==> event(SignedByDevice(a, d)) || (event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))) || (event(SignedByRecovery(a, d)) && event(TenantPolicy(a, pol_immediate))).
 (* The immediate path is reachable in the baseline. *)
 query a: bitstring, d: pkey; (* sanity *)

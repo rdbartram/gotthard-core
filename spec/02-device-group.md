@@ -169,7 +169,7 @@ A tenant-signed roster with `account_access = immediate` **is a recovery under i
 | A verified device veto of any recovery under this parent | Valid | **Blocked:** `RecoveryRateLimited`, as for any other recovery. This is the protection against a rogue admin, and a device must advance the parent first. |
 | Any | `account_access = delayed` | As a recovery signer today: `PendingRecovery`. |
 
-- The policy is read from the effective parent's `tenant_recovery` entry, never from the proposal. A tenant-signed roster that changes `recovery_signers`, the policy or either seal key is a delayed recovery whatever the policy, so the immediate path cannot also carry a sensitive change.
+- The policy is read from the effective parent's `tenant_recovery` entry, never from the proposal. A tenant-signed roster that changes `recovery_signers`, the policy or either seal key is a delayed recovery whatever the policy, so the immediate path cannot also carry a sensitive change. This check compares `recovery_signers` as an **ordered** list, unlike the set comparison of the sensitivity rule: a tenant-signed roster that only reorders them also falls back to the delayed path.
 - It supersedes any pending proposal under the parent (a sensitive device change or an expiry as well as a user recovery), each reported as cancelled.
 - After installation, a device-signed ordinary update can still replace it. A device-signed sibling `n+1` is a fork and cannot undo it.
 - Retained MLS leaves of the devices it removed are tolerated as after a matured recovery.

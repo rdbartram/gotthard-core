@@ -269,6 +269,14 @@ fn tenant_roster_changing_signers_or_seals_stays_delayed() {
         f.view().apply(next, sample(T + 1), f.p.crypto()),
         Ok(RosterChange::PendingRecovery { .. })
     ));
+    // Reordering the signers alone also falls back to the delayed path (ordered comparison).
+    let mut n = f.replacement(&f.g);
+    n.recovery_signers.reverse();
+    let next = n.sign(f.tenant.signer(), SignerKind::Recovery).unwrap();
+    assert!(matches!(
+        f.view().apply(next, sample(T + 1), f.p.crypto()),
+        Ok(RosterChange::PendingRecovery { .. })
+    ));
 }
 
 #[test]
