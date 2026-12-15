@@ -48,6 +48,33 @@ A person who has lost their devices and their recovery code can still get back i
 5. **Pending for 72 h.** Every device of the person, and every other member deciding whether to add `D'` to a shared space, applies [02](02-device-group.md)'s rules: the update is pending until `RECOVERY_DELAY_SECS` after that device first saw it, the person's devices notify the person at once, and any current device can deny it with a signed `PendingVeto` (leaving the tip unchanged) or supersede it with an ordinary device-signed `n+1`.
 6. **Finish.** Once the roster is effective, `D'` rejoins spaces as in [02](02-device-group.md). The person then prints a new recovery code (a device-signed roster update replacing the `user_recovery` signer).
 
+### Business recovery policy (GOT-42, G4)
+
+**Draft for Ryan (GOT-42).** The tenant sets a `TenantRecoveryPolicy` ([02](02-device-group.md#tenant-signed-rosters-got-42-g4)), which each person's devices copy into the `tenant_recovery` signer entry at enrolment. Changing it is a sensitive change.
+
+- **Account access.** With `immediate`, the tenant-signed roster `n+1` applies at once, with notice to the person's devices and a Change log entry (step 1). With `delayed`, it waits 72 h as before.
+- **History.** The tenant seal has the R1 tiers ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)). The server releases the tenant history share:
+  - immediately, if the policy is `two_admins_immediate` and it holds two `AdminApproval`s from **distinct admin accounts** in the tenant's current admin set;
+  - otherwise after `RECOVERY_DELAY_SECS` with no device-signed cancel and no veto.
+- **Approval format** (version 2 only, [GOT-42 protocol version](00-overview.md#got-42-protocol-version)):
+  ```
+  struct {
+      opaque label<V> = "gotthard/v1/admin-approval";
+      uint16 version = PROTOCOL_VERSION;
+      opaque account_id[32];     /* the account being recovered */
+      opaque roster_hash[32];    /* RosterHash of the tenant-signed n+1 */
+      uint64 admin_set_version;  /* the tenant-signed admin set it is checked against */
+      opaque admin_account[32];
+      opaque admin_device[16];
+  } AdminApprovalTBS;
+  struct { AdminApprovalTBS tbs; opaque signature<V>; } AdminApproval;
+  ```
+  - `signature = Sign(admin_device_sk, tls(AdminApprovalTBS))`.
+  - The key must be the device signature key listed for `admin_account` in the tenant-signed admin set at `admin_set_version`. That set must be the current one, or the release is refused.
+  - The tenant recovery key is never an approver.
+  - An approval is not a roster signature under any label, and no roster `SignerKind` value is added. An `AdminApproval` can therefore never verify as a roster.
+- **The admin set.** A tenant-signed list of admin accounts and device keys, held in the tenant admins' MLS group (Q3.5). Its transport and its key-transparency entry belong to S0b.
+
 ## Security goals (malicious server)
 
 1. **Only the tenant key or a device starts this.** A device accepts a tenant-signed roster only if the tenant recovery key is a recovery signer of the previous version. Only two kinds of update can put it there: a device-signed update, or a recovery-signed update after the full delay without a cancel ([02](02-device-group.md) acceptance rules). Whether recovery-signed updates may change `recovery_signers` at all is [02](02-device-group.md) Q2.4.
@@ -62,9 +89,9 @@ A person who has lost their devices and their recovery code can still get back i
 
 ## Non-goals
 
-- **A malicious admin.** The admin can take over any account whose roster lists the tenant key. The controls are the delay, the notice to the person's devices, the cancel and the log, not prevention. If the person has no device left, nobody cancels.
+- **A malicious admin.** **Draft for Ryan (GOT-42).** Under `account_access = immediate`, one admin takes over an account **at once**. The controls are the notice, the Change log, and the history wait: one admin gets history only after 72 h, and the person's remaining devices can veto. Two colluding admins under `two_admins_immediate` get history at once. Under `delayed`, the 72-hour cancel applies as before. If the person has no device left, nobody cancels.
 - **Notice against a withholding server.** As in [02](02-device-group.md) Q2.2, notice to every device needs key transparency (next S0 plan).
-- **Restoring data, as written.** The tenant key only signs, so admin-assisted recovery inherits [02](02-device-group.md) Q2.1: it restores the account and shared spaces (other members re-add `D'`) but not single-person spaces or the archive, unless G0 adds a seal (Q3.2).
+- **Restoring data without the escrow release.** **Draft for Ryan (GOT-42).** The tenant seal (G0 decision 2) restores data only through the R1 history tier, so a server that refuses release denies it. This is an availability limit.
 - **The implementation.** S0 specifies and models it; building it is out of scope for S0.
 
 ## Open questions

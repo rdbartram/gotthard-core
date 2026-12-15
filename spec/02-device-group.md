@@ -60,6 +60,8 @@ struct {
     RecoverySigner recovery_signers<V>;
     opaque recovery_seal_key<V>;  /* recovery HPKE public key, Q2.1(A) */
     optional<opaque<V>> tenant_seal_key; /* present iff tenant recovery is enabled */
+    uint8 recovery_mode;          /* GOT-42 O2, version 2 only: escrowed(1) is the only valid value (R1); others give Codec */
+    RemovalSeal removals<V>;      /* GOT-42 G5, version 2 only: one per device dropped from version n-1 */
 } RosterTBS;
 
 enum { device(1), recovery(2), (255) } SignerKind;
@@ -77,6 +79,42 @@ struct {
 - `RosterHash(n) = Hash("gotthard/v1/roster" ‖ SignedRoster(n))`, over the whole signed roster. Both the signature input and the chain hash use the length-prefixed roster label and protocol version from overview §5.
 - `recovery_signers` holds exactly one `user_recovery` signer (the printed recovery code). It may also hold one `tenant_recovery` signer ([03](03-admin-assisted-recovery.md)). The format is the same in both stubs; each threshold is 1 (Q2.9). The optional tenant key uses a one-byte presence flag (0 absent, 1 present) and is for business tenants only.
 - Device keys are the devices' MLS signature keys, so the roster and the MLS credentials name the same keys.
+
+#### Removal seals (GOT-42, G5)
+
+**Draft for Ryan (GOT-42).** A roster version that drops devices commits to everything they wrote.
+
+```
+struct {
+    opaque device[16];
+    opaque signature_key<V>;
+    optional<opaque authored_root[32]>;  /* absent only in recovery- or tenant-signed versions, Q2.16 */
+    uint64 authored_count;
+} RemovalSeal;
+```
+
+- **Accumulator encoding.** This is fixed here; the KAT only confirms it. The same construction serves the chunk commitment ([06](06-chunked-sealing.md#authorship-commitment-got-42)). Values `x_0 … x_{n−1}` are 32-byte hashes, in **append order**.
+  - `leaf(x) = Hash(0x00 ‖ x)` and `node(l, r) = Hash(0x01 ‖ l ‖ r)`, where `Hash` is the provider's SHA-256.
+  - **Peaks.** Write `n` in binary. Each 1-bit, from the highest, is one perfect binary subtree over the next `2^k` values, in order. Its peak is that subtree's root, built from `leaf` and `node`. A tree of one value is `leaf(x)`.
+  - **Root.** Bag the peaks from the right: `acc = rightmost peak`, then `acc = node(peak, acc)` for each peak further left. An empty accumulator has the root `Hash(0x02)`.
+  - **Proof.** `struct { uint64 index; uint64 count; opaque path<V>; opaque peaks<V>; } AccumulatorProof;`
+    - `path` holds the sibling hashes inside the value's own peak, bottom-up: exactly `k` of them, at most 63.
+    - `peaks` holds every other peak, left to right: at most 63.
+    - The verifier rebuilds the value's peak, inserts it at its position among `peaks`, and bags.
+    - Reject if `index ≥ count`, if `count` differs from the committed count, or if either list has the wrong length.
+  - Appending needs only the current peaks: at most 64 hashes. A device therefore keeps a constant-size commitment however many values exist.
+- **Manifest pages.** `struct { opaque account[32]; opaque device[16]; uint64 first_index; opaque hashes<V>; } RemovalManifestPage;`
+  - Each page holds consecutive values in append order, 32 bytes each, with no duplicates.
+  - Each page encodes to at most `MAX_WIRE_MESSAGE_BYTES`.
+  - A reader rebuilds the root from all pages, or checks a single value with an `AccumulatorProof`.
+- **Coverage of the root.** `authored_root` is the accumulator root over the `ObjectHash` values ([01](01-history-keys.md#authorship-signatures-q17-resolved)) of every object signed by that device that the signing device had accepted, across the account group and all spaces, in acceptance order. Each value appears once. `authored_count` is the number of values. **There is no cap** (GOT-42 O3, decided). No entry is ever dropped.
+- **The list itself** is a `RemovalManifest` side object, paged at `MAX_WIRE_MESSAGE_BYTES` and stored by the server. The signed root authenticates it.
+- **Acceptance.**
+  - `removals` must name exactly the devices of `n` that are missing from `n+1`, with their keys, in ascending device order. Otherwise reject with `Codec`.
+  - An entry for a device that is still listed is invalid.
+  - Adding a root in a later version for a device dropped without one (Q2.16) is a sensitive change.
+- **Readers.** An object by a removed device is accepted only with a membership proof against its root. Objects the sealing device never saw, such as ones withheld by the server, are lost. That is attributable and is an availability limit, not a forgery.
+- **One building block for both uses.** The Merkle manifest and proof are independent of the roster, so the space-permissions frontier (P5) uses the same building block.
 
 ### Accepting roster version n+1
 
@@ -109,6 +147,32 @@ A device update is **sensitive** if it changes recovery signers, changes either 
 On `RosterFork`, alert the user. Never store the competing proposal, demote the tip, or accept a successor through a rejected branch. To deny a pending delayed change without advancing the tip (and without risking a concurrent-Deny fork when multiple surviving devices deny at once), broadcast a signed `PendingVeto` as specified below. To make a sensitive change while another proposal is pending, first deny or supersede the pending proposal, then sign a new successor.
 
 `from_chain` replays only consecutive effective versions starting at genesis. Missing genesis gives `RosterChainMissing`. A signed history cannot establish elapsed local time. A step requiring a fresh delay gives `RecoveryNotYetEffective` instead of accepting a pending entry or a successor through it. The persistence task must save and restore the authenticated effective tip, pending proposal and local first-seen times for proposals and device memberships. Cold replay treats every device as newly observed at `now`. No peer has completed cool-off, so a history containing a peer removal fails safe with `RecoveryNotYetEffective`. To restore a real account, use persisted local `first_seen` state instead of `from_chain`.
+
+#### Tenant-signed rosters (GOT-42, G4)
+
+**Draft for Ryan (GOT-42).** Version 2 only ([GOT-42 protocol version](00-overview.md#got-42-protocol-version)). The `tenant_recovery` signer entry carries the tenant's policy ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)):
+
+```
+enum { immediate(1), delayed(2), (255) } TenantAccountAccess;
+enum { after_delay(1), two_admins_immediate(2), (255) } TenantHistoryRelease;
+struct { TenantAccountAccess account_access; TenantHistoryRelease history; } TenantRecoveryPolicy;
+/* RecoverySigner gains: optional<TenantRecoveryPolicy> tenant_policy; present iff kind = tenant_recovery */
+```
+
+A tenant-signed roster with `account_access = immediate` **is a recovery under its effective parent** for every F2 rule above:
+
+| State under the effective parent | Tenant-signed `n+1`, `immediate` | Result |
+|---|---|---|
+| No recovery pending, no recovery veto | Valid | Install at once, emit `TenantRecoveryApplied` and notify the user. It counts as the parent's one recovery: any later different recovery under this parent gives `RecoveryRateLimited`. |
+| A user recovery pending | Valid | It supersedes the pending recovery, which is discarded and reported as cancelled. Install it at once. |
+| A verified device veto of any recovery under this parent | Valid | **Blocked:** `RecoveryRateLimited`, as for any other recovery. This is the protection against a rogue admin, and a device must advance the parent first. |
+| Any | `account_access = delayed` | As a recovery signer today: `PendingRecovery`. |
+
+- After installation, a device-signed ordinary update can still replace it.
+- History release still needs two admins or 72 h ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)).
+- **F1 applies unchanged.** The recovery-rejoin v−1 signer allowance and the GroupInfo `(group_id, epoch)` binding apply to tenant-installed rosters exactly as they do to recovery-installed ones. Residual: one admin together with a stolen v−1 device can steer the recovered device into a group that device built, until GOT-50 (KT anchor) lands. This is the same residual as a code holder with a stolen v−1 device, now reachable without the 72-hour wait.
+
+A device update that changes `tenant_policy` is **sensitive** (Q2.4), so a stolen device cannot quietly switch a delayed tenant to immediate.
 
 #### Two clocks
 
@@ -266,10 +330,33 @@ This construction is provider-only (Q2.3).
    3. binds the code by signing `"gotthard/v1/recovery-bind"` with the provider's `sign(ED25519, data, sk)` and verifying the signature with `verify_signature(ED25519, ...)` against the roster's `user_recovery` public key; only after verification succeeds does it construct the `SignatureKeyPair`;
    4. signs roster `n+1`, which lists the new device and typically drops the lost ones, and derives `(seal_sk, seal_pk)` via `seal_keypair` to open the account archive.
 
+#### R1: immediate and history tiers (GOT-42, G2/G3)
+
+**Draft for Ryan (GOT-42).** Version 2 only ([GOT-42 protocol version](00-overview.md#got-42-protocol-version)). Devices write two seals per account epoch, and add `uint8 kind` (`immediate(1)`, `history(2)`) to `RecoverySeal`, `RecoverySealInfo` and `RecoverySealAad`.
+
+- **Immediate tier.** `hpke_seal` to `recovery_seal_key` as above, with a payload of the account group's GroupInfo (and optionally single-person spaces' GroupInfos) and **no history key**. The F1 check (GroupInfo `group_id` and epoch match the seal) still applies.
+- **History tier:**
+  ```
+  inner = hpke_seal(recovery_seal_key, info(kind = history), aad, tls(RecoveryHistoryPayload))
+
+  struct { opaque device[16]; opaque root[32]; uint64 count; } IndexCommitment;
+  struct {
+      opaque history_key[32];              /* H_acct */
+      uint64 account_epoch;
+      IndexCommitment index_roots<V>;      /* Q2.16 ruling, round 2: one per device in the roster at account_epoch */
+  } RecoveryHistoryPayload;
+  K_esc = HKDF-Expand(escrow_share, tls("gotthard/v1/recovery-bind", version, account_id, account_group, account_epoch, "escrow"), Nk)
+  outer = AEAD(K_esc, inner, aad = RecoverySealAad(kind = history))
+  ```
+  `escrow_share` is 32 fresh bytes from the provider RNG for each seal. The sealing device uploads it to the server, bound to `(account_id, account_epoch)`.
+- **Release (service policy).** The server releases a share only when a recovery-signed `n+1` for the account has been pending for at least `RECOVERY_DELAY_SECS` by the server's clock, with no device-signed cancel and no verified device veto of **any** recovery under that parent, including a sibling proposal, exactly the F2 client rule. It checks every signature against the public roster chain. Business tenants have an extra path ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)).
+- **Client gate.** A device uses a released share only once its own view shows the recovery roster as effective, on both clocks, and then emits `EscrowReleased`. An early release by a server therefore helps only a thief colluding with that server.
+- **Tenant seal.** The same two tiers apply under `tenant_seal_key`.
+
 #### Limits of the recovery delay and code rotation
 
-- **What the 72-hour delay does not cover.** Under Q2.1(A), the holder of the printed recovery code can open the `RecoverySeal` immediately, obtain `H_acct`, and decrypt every archived space history key with **no delay and no announcement** to surviving devices. The 72-hour delay protects roster membership, admission into the account group and shared spaces, and keys for epochs after recovery. It does not protect archived history: the code holder can read it and, until item signatures exist ([01](01-history-keys.md) Q1.7), forge items and create records at archived epochs that members accept as valid ([06](06-chunked-sealing.md#non-goals), Non-goals: a key holder can create valid records). Treat the printed recovery code as sensitive as a master password.
-- **Rotating the code does not revoke older seals.** Rotating the recovery code (during recovery or via a sensitive device update) replaces the roster's `user_recovery` signing key and `recovery_seal_key` for future seals only. Any earlier `RecoverySeal` kept by the server or an attacker still opens with the old code and exposes all history reachable from that seal's epoch back. This is inherent to sealing data to an offline key. When a user rotates a recovery code because it may have been exposed, the client must inform them that rotation stops future takeover and future seals, but does not revoke access to history covered by earlier seals.
+- **What the 72-hour delay covers under R1.** **Draft for Ryan (GOT-42).** The code alone opens the immediate tier: the GroupInfo, which gives forward epochs once the roster is effective. Archived history needs the escrow share. A thief who is not the operator waits 72 hours, announced and vetoable. **A thief colluding with the operator reads at once.** With no device left to veto, the thief reads everything after 72 hours. Forgery at archived epochs is closed by author signatures ([01](01-history-keys.md#authorship-signatures-q17-resolved)). Treat the printed code as sensitive as a master password.
+- **Rotating the code revokes older seals only with an honest server.** **Draft for Ryan (GOT-42).** Rotation replaces the `user_recovery` signing key and `recovery_seal_key` for future seals, and asks the server to delete escrow shares of older history tiers. An honest server makes old seals useless; a server or attacker that kept the shares, plus the old code, still opens history covered by them. The client must say so when the user rotates because of exposure.
 
 ### Account archive entries
 
@@ -286,6 +373,41 @@ entry  = AEAD(K_arch, ArchivePayload)
 
 where `a` is the account group's current epoch (`account_epoch`), the associated data is `struct { uint16 version; opaque account_id[32]; uint64 account_epoch; opaque space_id[32]; uint64 space_epoch; }`, the stored object is `struct { uint16 version_tag; opaque space[32]; uint64 space_epoch; uint64 account_epoch; opaque nonce[12]; opaque ct<V>; }`, and `ArchivePayload` is `struct { opaque space_id[32]; uint64 epoch; opaque history_key[32]; opaque group_info<V>; }`. Callers pass the expected `(account_id, account_epoch, space_id, space_epoch)` when opening an entry and reject any mismatch. How often entries are written is Q2.6.
 
+**Draft for Ryan (GOT-42).** Archive entries carry an `AuthorSig` (`kind = archive_entry`) by a device of the **same** account. A reader rejects entries that are not signed, or that are signed by another account. This closes forgery by `H_acct` holders: a code holder or a removed own device.
+
+**Escrowed authored index (draft for Ryan, GOT-42, Q2.16 ruling 2026-12-15).**
+- **What is archived.** With every archive write (Q2.6), and at least once per account epoch in which it authored anything, each device also archives its authored-object index ([07](07-state-store.md) section 6 side store).
+  - Format:
+    ```
+    struct { uint64 count; opaque peaks<V>; } IndexState;          /* peaks as in the accumulator encoding above; root = bag(peaks) */
+    struct { opaque device[16]; IndexState before; RemovalManifestPage pages<V>; IndexState after; } AuthoredIndexArchive;
+    ```
+    It is an `ArchivePayload` variant.
+    - `pages` carries the hashes appended since the device's previous index entry. They are non-empty, `first_index` runs consecutively from `before.count`, and the total equals `after.count − before.count`.
+    - `before` and `after` are the device's accumulator states over **all** hashes it has authored, in append order.
+  - **Validity.** An entry is *valid* when appending its hashes to `before.peaks` gives exactly `after.peaks`, and its `peaks` lengths equal the number of 1-bits in `count`, at most 64. A malformed entry gives `Codec`. A well-formed entry that does not append correctly is ignored.
+  - It is sealed under `K_arch` with `space_id` set to all zeroes, and signed by **that** device (`AuthorSig`, `kind = archive_entry`).
+- **Pre-loss cut-off: a commitment, not an epoch label (Q2.16 ruling, round 2, 2026-12-15).** An epoch label does not work. A stolen device keeps `K_arch` and its signing key for every epoch up to the loss, so it could upload entries after the recovery and label them with old epochs.
+  - **What each seal commits to.** Every history-tier seal commits, in `RecoveryHistoryPayload.index_roots`, to one `IndexCommitment` per device in the roster at that `account_epoch`:
+    - for the sealing device itself, its own current root and count;
+    - for every other device, the `after` value from that device's latest valid `AuthoredIndexArchive` entry that the sealer had accepted when it wrote the seal, or `count = 0` if there is none.
+  - **What the recovered device does.** It uses the commitments in the history-tier seal **actually opened** for the recovery. F1 binds that seal to `(account_group, a_loss)`.
+  - **Rebuilding `D`'s pre-loss index (deterministic).** For a dropped device `D` with commitment `(root, count)`, the recovered device collects `D`'s self-signed, valid `AuthoredIndexArchive` entries, ignoring epoch labels. It then walks the cumulative chain **backwards** from the committed state:
+    1. Set `state = (count, root)`.
+    2. While `state.count > 0`, select the valid entries whose `after` has `after.count = state.count` and `bag(after.peaks) = state.root`.
+    3. If there are several, take the one with the lowest `ObjectHash`. Under collision resistance they carry the same `before` and pages.
+    4. Prepend its hashes, then set `state = (before.count, bag(before.peaks))`.
+    5. If at some step no entry matches, `D`'s pre-loss index is empty, and building a seal gives `RemovalSealNotEscrowed`.
+    - **Why an injected entry cannot wipe the honest index.** An entry that does not lie on the chain ending at the committed state is ignored. That covers conflicting forks, entries labelled with old epochs, and entries extending beyond `count`. So injected entries never remove or reorder the honest chain.
+    - **Cost.** The walk takes at most `count` steps, because each entry adds at least one hash.
+    - A device absent from `index_roots`, or with `count = 0`, has an empty pre-loss index.
+  - **Decoding `index_roots`.**
+    - At most `MAX_DEVICES_PER_ACCOUNT` (32) entries.
+    - Strictly ascending by `device`, so unique.
+    - Otherwise the payload fails to decode with `Codec`, and the seal is not used.
+  - **Residual:** two cases remain.
+    - A history-tier seal written by the thief's own device (the F1/GOT-50 residual, closed by the S0b key-transparency anchor).
+    - Index entries the thief uploaded after the theft but before an honest device wrote the seal that was used (the theft window).
 ### Rejoining spaces with a new device
 
 - **Single-person spaces:** the new device opens the archive entry, takes the GroupInfo and joins by **external commit** (the only public handshake message allowed, D-021).
@@ -310,7 +432,7 @@ For `NEW_DEVICE_COOL_OFF_SECS` (24 h) after a device is added to the roster, the
 2. **No rollback or skipped versions.** Versions extend a hash chain; the server cannot make a device accept an older roster or a version that skips one.
 3. **Recovery is cancellable from any remaining device** that sees the pending update in time.
 4. **The recovery code works only for its own account.** A code acts only for an account whose signed roster lists its public key, and the roster signature covers `account_id`.
-5. **Archive confidentiality.** The server learns no archived `H(e)` or GroupInfo. Devices removed from the account learn no archive entry sealed after their removal (by [01](01-history-keys.md) goal 2 applied to the account group).
+5. **Archive confidentiality.** The server learns no archived `H(e)` or GroupInfo. Devices removed from the account learn no archive entry sealed after their removal (by [01](01-history-keys.md) goal 2 applied to the account group). **Draft for Ryan (GOT-42).** Under R1, the recovery-code holder alone learns no archived `H(e)` until a recovery roster has been pending for `RECOVERY_DELAY_SECS` with no veto and the server releases the escrow share. Together with the server, it learns them at once.
 6. **Dropped devices learn nothing new.** A device dropped from the roster learns nothing written in the account group or in any space after the commit that removes it there ([01](01-history-keys.md) goal 2). The window between the roster becoming effective and the Remove commit is a stated limit, and it is as short as the first member device online can make it.
 
 ## Non-goals
@@ -351,6 +473,23 @@ For `NEW_DEVICE_COOL_OFF_SECS` (24 h) after a device is added to the roster, the
 - **Q2.13 Who removes a dropped device when the person has no device in a space.** In a shared space where the person's only device was the dropped one, someone else must commit the Remove, and the server can delay telling them. **Recommendation:** any member device that sees the effective roster removes the leaf at once (as above), and each device checks its spaces' leaves against the owners' rosters on every roster change it sees. If the person's only device in a space was dropped, a recovered device rejoins later as in "Rejoining spaces" above. With akd, roster changes reach every member reliably; until then, this is a limit against a withholding server.
 - **Q2.14 Limiting key release to a new device.** Design §5.3 limits bulk *export from* a new device. The detection research (preventive limits) also proposes no bulk key *release to* a new device for 24 h unless an existing device approves it. That condition always holds for ordinary additions, since an existing device approves every further device, so it would only bite for recovered devices. **Recommendation:** for recovered devices (recovery-signed rosters), no history wraps or archive seals are released to the device by other devices until `NEW_DEVICE_COOL_OFF_SECS` after the roster becomes effective. G0 decides; it is not part of the construction.
 - **Q2.12 Ordinary device addition.** The two-direction construction above uses the in-person secret from [03](03-admin-assisted-recovery.md) Q3.1. Direction 1 authenticates the KeyPackage. Direction 2 authenticates the signed roster tip, MLS group ID and Welcome hash.
+
+- **Q2.15 `recovery_mode` (GOT-42 O2). Decided 2026-12-14:** reserved now in `RosterTBS` as `uint8`. `escrowed(1)` (R1) is the only valid value, and any other value gives `Codec`. Offering R0 or R2 later needs no new protocol version, only a rule change. Changing the field is a sensitive change (Q2.4).
+- **Q2.16 Removal seals after total-loss recovery (GOT-42 O1). Decided 2026-12-14: hold, do not reject.** A recovered device or a tenant admin has not seen what the old devices wrote. A recovery- or tenant-signed version therefore drops those devices with `authored_root` absent.
+  - Until a later device-signed version adds their roots, readers **hold** objects from those devices and emit `RemovalSealMissing`. They neither accept nor reject them.
+  - That later version is published after the recovered device's history release (R1 or the tenant path) and is a sensitive change.
+  - Held objects are then accepted if covered and rejected if not.
+  - The first device-signed version after the history release adds the roots, as a sensitive change.
+  - Until then, readers hold, not accept, those devices' objects and emit `RemovalSealMissing`.
+  - The alternative is to reject them outright, which loses honest pre-loss content.
+  - **Ruling 2026-12-15 (history-bridge review; draft for Ryan): only escrowed items can be covered.**
+    - A post-release removal seal for a device dropped by recovery or a tenant may cover **only** the `ObjectHash`es in that device's escrowed pre-loss authored index (see [Escrowed authored index](#account-archive-entries)). Never anything the server or any other source presents.
+    - The sealing device builds `authored_root` from those hashes alone, in the order they were archived.
+    - A request to cover any other hash fails closed with `RemovalSealNotEscrowed`. That is an error, not an event, because it comes from unauthenticated input.
+    - Readers then reject the uncovered objects (`AuthorNotCovered`, [01](01-history-keys.md) step 5).
+    - **What this stops:** a stolen device, dropped later by recovery, backdating items after the loss. That includes items in index entries uploaded after the recovery and labelled with an old epoch. Such items lie outside the `(root, count)` committed in the opened history-tier seal, so they can never be covered.
+    - **Residual:** see [pre-loss cut-off](#account-archive-entries): a seal written by the thief, or entries uploaded during the theft window. The F1/GOT-50 residual closes with the S0b key-transparency anchor.
+    - **Availability cost:** honest items authored after the device's last index archive are lost to readers. Q2.6's cadence bounds how many.
 
 ## Model
 

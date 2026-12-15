@@ -84,6 +84,24 @@ For random access, require `0 ≤ i < total_chunks`, fetch record `i` and recons
 
 For a complete read, pin the same descriptor throughout. Consume and verify indices zero through `total_chunks − 1` exactly once, in order, and require the exact end of the object. Early EOF, a trailing record or byte, a missing response, or any failed check prevents completion. In indexed storage, unrelated data outside the named object has no bearing on the read. A streaming consumer can use individually authenticated chunks provisionally and must wait for successful completion before committing a whole-object result.
 
+### Authorship commitment (GOT-42)
+
+**Draft for Ryan (GOT-42).** A chunked object is signed once, over a commitment, so random access never needs every record.
+
+```
+leaf_i = Hash(nonce_i ‖ ct_i)                 /* per chunk, in index order */
+ChunkObjectCommitment = tls(ChunkDescriptor) ‖ merkle_root(leaf_0 … leaf_{total_chunks−1})
+```
+
+- The `AuthorSig` ([01](01-history-keys.md#authorship-signatures-q17-resolved), `kind = chunked_object`) has `object_aad = ChunkObjectCommitment` and `ct_hash` = the Merkle root.
+- The tree is the accumulator of [02 Removal seals](02-device-group.md#removal-seals-got-42-g5): the same domain separation, peaks, bagging and `AccumulatorProof`. It is applied to `x_i = Hash(nonce_i ‖ ct_i)` in chunk-index order, with `count = total_chunks`. The KAT only confirms it.
+- Version 2 only ([GOT-42 protocol version](00-overview.md#got-42-protocol-version)).
+- **Random access** fetches the record plus one `AccumulatorProof` (at most 16 path hashes plus 16 peaks for 65,536 chunks), and checks the path and the signature before the AEAD.
+- **A complete read** recomputes the root from every record.
+- The leaf list (up to 65,536 × 32 bytes) is a side object, paged at `MAX_WIRE_MESSAGE_BYTES`.
+- The root binds order and count to the author. The descriptor already authenticates `total_chunks`.
+- `DESCRIPTOR_WIRE_LEN` is unchanged, because the signature travels with the commitment, not the descriptor.
+
 ## Security goals (malicious server)
 
 - The server learns no chunk plaintext or item or chunk key from stored records.

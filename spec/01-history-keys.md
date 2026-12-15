@@ -150,6 +150,39 @@ struct {
 - **Single-shot size cap:** single-shot `seal_item` accepts plaintext of at most `983_039` bytes. This leaves one delimiter byte in the 960 KiB bucket and room for the header, nonce, length and tag under the 1 MiB wire limit. Larger inputs return `LimitExceeded { what: "item" }` and require chunked sealing (A10).
 - **Authenticated padding (A4):** before encryption, pad the plaintext with ISO/IEC 7816-4 padding: append `0x80` followed by `0x00` bytes up to the smallest bucket that fits `plaintext.len() + 1`. The buckets are **256 B, 1 KiB, 4 KiB, 16 KiB, 64 KiB**, and above 64 KiB the **next multiple of 64 KiB**. Padding sits inside the AEAD ciphertext (so it is authenticated and `ItemHeader` carries no length). `open_item` checks that the decrypted buffer has a valid bucket length, strips trailing `0x00` bytes and the mandatory `0x80` delimiter, verifies the stripped length maps canonically to that bucket (and fits the single-shot cap), and rejects any bad padding with `ItemOpenFailed` without revealing whether key lookup, AEAD verification, or padding failed. (Index segments in [04](04-index-segment.md) are specified separately; item padding lives here.)
 
+### Authorship signatures (Q1.7 resolved)
+
+**Draft for Ryan (GOT-42).** Every authored object carries a signature by its author device's roster and MLS signature key (Ed25519) under `gotthard/v1/item-sig` (G0 decision 4, GOT-42 G1).
+
+```
+enum { item(1), chunked_object(2), history_wrap(3), archive_entry(4), (255) } SignedKind;
+
+struct {
+    opaque label<V> = "gotthard/v1/item-sig";
+    uint16 version = PROTOCOL_VERSION;
+    SignedKind kind;
+    opaque account[32];
+    opaque device[16];
+    uint64 roster_version;   /* a roster version of `account` that lists the key */
+    opaque object_aad<V>;    /* the object's exact AAD (item header, ChunkObjectCommitment, wrap AAD, archive AAD) */
+    opaque ct_hash[32];      /* Hash(nonce ‖ ciphertext); for chunked objects the Merkle root, see 06 */
+} AuthorSigInput;
+
+struct { opaque account[32]; opaque device[16]; uint64 roster_version; opaque sig<V>; } AuthorSig;
+```
+
+- `sig = Sign(device_sk, AuthorSigInput)`. The object hash `ObjectHash = Hash(AuthorSigInput)` names the object in removal seals ([02](02-device-group.md#removal-seals-got-42-g5)).
+- **Verify before decrypt, in this order.** This is the core's job, on every opener (`open_item*`, chunked open, `unwrap_chain`, archive open), never the app's.
+  1. Parse the object and its `AuthorSig` exactly (`Codec`).
+  2. Look up `(account, device, signature key)` in the author account's authenticated roster chain at `roster_version`. A version must not be ahead of the reader's effective tip, and at most `MAX_HISTORY_WALK` (4,096) versions back. An unknown account, device or version gives `AuthorUnknown`.
+  3. Check that `account` is a member of the space. "Member" means the account had a leaf in the space at the object's epoch: from the reader's own epoch record, or, for epochs reached only through history, from the space's authenticated membership record that readers keep for each account (`first_epoch`, `last_epoch` from Add and Remove commits). Otherwise `AuthorUnknown`.
+  4. Verify the signature (`AuthorSignatureInvalid`).
+  5. If the device is no longer in the account's effective roster, check coverage by its removal seal (`AuthorNotCovered`, or hold the object, 02 Q2.16).
+  6. Only then run the AEAD.
+- **Never authors:** recovery signers and tenant signers.
+- Wraps carry an `AuthorSig` (`kind = history_wrap`) by the committer, or by the repairing member (Q1.2). Under Q1.2, a wrap with an invalid signature counts as one that does not open. Two validly signed wraps for the same edge that yield different values are a fork.
+- Failures are errors (`AuthorSignatureInvalid`, `AuthorUnknown`, `AuthorNotCovered`; when building a seal, `RemovalSealNotEscrowed`, 02 Q2.16), not events, because they come from unauthenticated input (overview §8).
+
 ## Security goals (malicious server)
 
 Against a server that drops, replays, reorders, forges and substitutes everything it stores:
@@ -157,7 +190,7 @@ Against a server that drops, replays, reorders, forges and substitutes everythin
 1. **No history key for the server.** The server learns no `H(e)`, `K_wrap` or `K_item`.
 2. **Removed members learn nothing new.** A person removed in the commit that creates epoch `r` learns no `H(e)` for any `e ≥ r`. The wraps `W(e→e+1)` for `e+1 ≥ r` are sealed under keys the removed person cannot derive.
 3. **`Deny` keeps history from joiners.** A person who joins at epoch `j` in a `Deny` space learns no `H(e)` for any `e < j`, from honest members' wraps or from the server.
-4. **No substituted history keys, against the server alone.** A device accepts `H(e)` from a wrap only if it opens under `K_wrap(e→e+1)` with the expected associated data. A wrap forged, replayed or misplaced by the server is rejected. This goal does **not** hold against a device that was a member at epoch `e+1`, even one removed later. Such a device can derive `K_wrap(e→e+1)`, so it can seal an arbitrary value as `W(e→e+1)` (Non-goals, Q1.7).
+4. **No substituted history keys or forged objects.** **Draft for Ryan (GOT-42).** A device accepts `H(e)` from a wrap, an item, a chunked object or an archive entry only if it carries a valid author signature ([Authorship signatures](#authorship-signatures-q17-resolved)) and opens with the expected associated data. This holds against any party without the author's device key, including the server, a recovery-code holder and a share-link holder. A genuine device of a member account can still sign backdated objects into epochs whose keys it holds, until its removal seal covers it; after removal, only objects in its seal are accepted.
 5. **No cross-use.** History keys, wrap keys and item keys of different spaces, epochs or purposes are separated by `space_id`, the epochs and distinct labels.
 
 ## Non-goals
@@ -167,8 +200,7 @@ Against a server that drops, replays, reorders, forges and substitutes everythin
 - **Availability.** The server can withhold or delete wraps. That shows as missing history, never as wrong history.
 - **Hiding metadata.** The server sees how many epochs a space has, when wraps are uploaded, and their sizes.
 - **Fine-grained access to history** (per item or per date). The rule is per space.
-- **Past members forging past content.** A device that was a member at epoch `e` (including one removed since) holds `H(e)`. With the server's help, it can forge wraps into `e` and items under any `K_item` of `e`, and members cannot tell them from genuine ones. Only authorship signatures would close this (Q1.7).
-- **Archive entry authorship.** Account archive entries ([02](02-device-group.md)) are authenticated only by the account epoch key `H_acct(a)`. Any device that ever held `H_acct(a)` (including a device removed later) can forge archive entries for account epoch `a` with an arbitrary history key or GroupInfo. Item sealing (Task 11) must not treat AEAD decryption under `H(e)` as authorship, and any GroupInfo read from an account archive must have its MLS signature verified before running an external commit.
+- **Backdating by a genuine device before its removal.** **Draft for Ryan (GOT-42).** A device of a member account that holds `H(e)` can sign new objects claiming epoch `e`. These are attributable to that device. Once the device is removed, objects not covered by its removal seal are rejected ([02](02-device-group.md#removal-seals-got-42-g5)). Objects it signed and that a sealing device had accepted stay valid.
 
 ## Open questions
 
@@ -178,7 +210,7 @@ Against a server that drops, replays, reorders, forges and substitutes everythin
 - **Q1.4 Changing the rule.** If a space switches from `Deny` to `Allow`, may members upload wraps across past breaks, giving earlier joiners history from before their join? **Recommendation:** no. A switch applies from the next epoch only; past breaks stay broken.
 - **Q1.5 Item key info.** Decision for review. Use the 16-byte random `ItemId` and a separate `uint32 item_version`. The writer assigns a fresh version for each revision of an item. The entire header enters both the HKDF info and the AEAD associated data, so a key shared for one version cannot decrypt another version in the same epoch. Detecting rollback to an older authentic revision requires a trusted version reference—supplied from an authenticated source such as the [04](04-index-segment.md) manifest or an MLS announcement, never from an untrusted server listing—checked for exact equality via `open_item_with_ref` (preferred, binding the full `TrustedItemRef` including epoch and content type) or `open_item_version` with the authenticated format and revision.
 - **Q1.6 Suite migration (MLS ReInit).** ReInit creates a new group with a new `space_id` and epoch 0, so the chain stops. **Recommendation:** no cross-group wrap (that would be a new construction). Members carry the old group's last `H(e)` into their account archives ([02](02-device-group.md)) and reach old content through it.
-- **Q1.7 Authorship of wraps and items.** Wraps and items are authenticated only by AEAD under keys that every member of the epoch shares, and that removed members keep for the epochs they were in. So any past member of an epoch can, with the server, forge history keys and items for that epoch. Share links ([05](05-share-links.md) Q5.2) are one more holder of such a key; the problem is the general one stated here. **Recommendation:** the author signs each wrap and item with its MLS signature key. The signature covers the AAD and a hash of the ciphertext, and readers check that the signer was a member at that epoch. This needs a signature label at G0 (for example `gotthard/v1/item-sig`). Until then, the limit stands in the Non-goals.
+- **Q1.7 Authorship of wraps and items. Resolved (GOT-42):** see [Authorship signatures](#authorship-signatures-q17-resolved). It replaces the membership-digest chain with seal-at-removal (GOT-42 G5).
 
 ## Model
 
