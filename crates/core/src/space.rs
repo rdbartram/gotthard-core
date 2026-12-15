@@ -268,12 +268,14 @@ impl Space {
 
     /// Only an owning device may sign an account-roster expiry. The caller
     /// distributes the signed successor; this never stages an MLS Remove.
+    #[allow(clippy::too_many_arguments)]
     pub fn propose_expiry(
         &self,
         p: &impl OpenMlsProvider,
         device: &Device,
         target: LeafNodeIndex,
         owner: &mut RosterView,
+        index: &crate::frontier::FrontierAccumulator,
         now: TimeSample,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<crate::roster::SignedRoster, CoreError> {
@@ -293,7 +295,15 @@ impl Space {
         {
             return Err(CoreError::NotInRoster);
         }
-        owner.propose_expiry(id, device.signer(), (self.id, seen), now, p.crypto(), sink)
+        owner.propose_expiry(
+            id,
+            device.signer(),
+            (self.id, seen),
+            index,
+            now,
+            p.crypto(),
+            sink,
+        )
     }
 
     /// Send an identity-preserving MLS Update for another member to commit.

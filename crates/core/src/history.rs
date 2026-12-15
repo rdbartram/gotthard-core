@@ -295,6 +295,17 @@ pub fn wrap(
     signer: &impl openmls_traits::signatures::Signer,
     author_ref: AuthorRef,
 ) -> Result<WrappedHistoryKey, CoreError> {
+    Ok(wrap_with_hash(older, newer, p, signer, author_ref)?.0)
+}
+
+/// Seal a history edge and return its signed transcript hash for the authored index.
+pub fn wrap_with_hash(
+    older: &HistoryKey,
+    newer: &HistoryKey,
+    p: &impl OpenMlsProvider,
+    signer: &impl openmls_traits::signatures::Signer,
+    author_ref: AuthorRef,
+) -> Result<(WrappedHistoryKey, [u8; 32]), CoreError> {
     if older.space != newer.space
         || older.epoch.checked_add(1) != Some(newer.epoch)
         || older.key.len() != HISTORY_KEY_LEN
@@ -328,7 +339,7 @@ pub fn wrap(
         )
         .map_err(|_| CoreError::Mls("history wrap encryption failed"))?;
 
-    let (author, _) = sign_object(
+    let (author, object_hash) = sign_object(
         SignedKind::HistoryWrap,
         &aad,
         ciphertext_hash(&nonce, &ct, p.crypto())?,
@@ -336,15 +347,18 @@ pub fn wrap(
         author_ref,
         p.crypto(),
     )?;
-    Ok(WrappedHistoryKey {
-        version_tag: PROTOCOL_VERSION,
-        space: newer.space,
-        from_epoch: older.epoch,
-        to_epoch: newer.epoch,
-        nonce,
-        ct,
-        author,
-    })
+    Ok((
+        WrappedHistoryKey {
+            version_tag: PROTOCOL_VERSION,
+            space: newer.space,
+            from_epoch: older.epoch,
+            to_epoch: newer.epoch,
+            nonce,
+            ct,
+            author,
+        },
+        object_hash,
+    ))
 }
 
 /// Trusted roster and space membership evidence, verification time, and event destination
@@ -824,7 +838,7 @@ fn verify_archive_author(
     account_id: AccountId,
     entry: &ArchiveEntry,
     aad: &[u8],
-    roster: &mut crate::roster::RosterView,
+    roster: &mut impl AuthorDirectory,
     now: crate::TimeSample,
     sink: &mut dyn crate::SecurityEventSink,
 ) -> Result<(), CoreError> {
@@ -913,7 +927,7 @@ pub(crate) fn open_archive_from_chain(
     account_group_id: SpaceId,
     history: &HistoryChain,
     entry: &ArchiveEntry,
-    roster: &mut crate::roster::RosterView,
+    roster: &mut impl AuthorDirectory,
     now: crate::TimeSample,
     sink: &mut dyn crate::SecurityEventSink,
 ) -> Result<(HistoryKey, Vec<u8>), CoreError> {
@@ -943,7 +957,7 @@ pub(crate) fn open_archive_with_key(
     account_id: AccountId,
     account_key: &HistoryKey,
     entry: &ArchiveEntry,
-    roster: &mut crate::roster::RosterView,
+    roster: &mut impl AuthorDirectory,
     now: crate::TimeSample,
     sink: &mut dyn crate::SecurityEventSink,
 ) -> Result<(HistoryKey, Vec<u8>), CoreError> {

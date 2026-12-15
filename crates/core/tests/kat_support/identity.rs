@@ -58,6 +58,7 @@ impl Identity {
             recovery_seal_key: self.code.seal_keypair(account, p.crypto()).unwrap().public,
             tenant_seal_key: None,
             recovery_mode: Default::default(),
+            removals: Vec::new(),
         }
         .sign(&self.signer, SignerKind::Device)
         .unwrap()

@@ -328,7 +328,13 @@ fn ordinary_update_still_supersedes_pending() {
     // 3. Expiry superseded by ordinary update from any current device.
     let _exp_prop = a
         .account
-        .propose_expiry(&a.p, b.device.id, sample(t1), &mut VecSink::default())
+        .propose_expiry(
+            &a.p,
+            b.device.id,
+            &Default::default(),
+            sample(t1),
+            &mut VecSink::default(),
+        )
         .unwrap();
     let mut exp_sink = VecSink::default();
     assert_eq!(
@@ -716,6 +722,8 @@ fn non_delayed_proposal_veto_rejected() {
     let mut revoke_b = parent.roster.clone();
     revoke_b.version += 1;
     revoke_b.prev = parent.hash(a.p.crypto()).unwrap();
+    revoke_b.removals =
+        removal_fixture::empty_index_drops(&revoke_b, |e| e.device == b.device.id, a.p.crypto());
     revoke_b.devices.retain(|d| d.device != b.device.id);
     let signed_revoke = revoke_b
         .sign(a.device.signer(), SignerKind::Device)
@@ -892,6 +900,8 @@ fn sensitive_peer_removal_denied_after_cool_off_survives_restore() {
     let mut remove_b = parent.roster.clone();
     remove_b.version += 1;
     remove_b.prev = parent.hash(a.p.crypto()).unwrap();
+    remove_b.removals =
+        removal_fixture::empty_index_drops(&remove_b, |e| e.device == b.device.id, a.p.crypto());
     remove_b.devices.retain(|d| d.device != b.device.id);
     let proposal = remove_b
         .sign(a.device.signer(), SignerKind::Device)
@@ -967,6 +977,8 @@ fn veto_first_across_cool_off_emits_fork_detected_never_silent() {
     let mut remove_b = parent.roster.clone();
     remove_b.version += 1;
     remove_b.prev = parent.hash(a.p.crypto()).unwrap();
+    remove_b.removals =
+        removal_fixture::empty_index_drops(&remove_b, |e| e.device == b.device.id, a.p.crypto());
     remove_b.devices.retain(|d| d.device != b.device.id);
     let proposal = remove_b
         .sign(a.device.signer(), SignerKind::Device)
@@ -1393,6 +1405,11 @@ fn publish_ordinary_removal(
     let mut next = tip.roster.clone();
     next.version += 1;
     next.prev = tip.hash(remover.p.crypto()).unwrap();
+    next.removals = removal_fixture::empty_index_drops(
+        &next,
+        |e| e.device == target.device.id,
+        remover.p.crypto(),
+    );
     next.devices.retain(|d| d.device != target.device.id);
     let signed = next
         .sign(remover.device.signer(), SignerKind::Device)
@@ -1436,6 +1453,8 @@ fn r1_outcomes_through_plain_apply_and_testkit_sync() {
         let mut next = tip.roster.clone();
         next.version += 1;
         next.prev = tip.hash(a.p.crypto()).unwrap();
+        next.removals =
+            removal_fixture::empty_index_drops(&next, |e| e.device == b.device.id, a.p.crypto());
         next.devices.retain(|d| d.device != b.device.id);
         let signed_remove = next.sign(a.device.signer(), SignerKind::Device).unwrap();
         let b_veto = PendingVetoMessage {
@@ -1699,7 +1718,13 @@ fn sync_broadcasts_auto_expiry_veto_and_keeps_retry_state() {
         let account = a.device.account;
         let expiry = a
             .account
-            .propose_expiry(&a.p, b.device.id, sample(t_exp), &mut VecSink::default())
+            .propose_expiry(
+                &a.p,
+                b.device.id,
+                &Default::default(),
+                sample(t_exp),
+                &mut VecSink::default(),
+            )
             .unwrap();
         server.publish_roster(account, expiry.tls_serialize_detached().unwrap());
 
@@ -1727,7 +1752,13 @@ fn sync_broadcasts_auto_expiry_veto_and_keeps_retry_state() {
         let account = a.device.account;
         let expiry = a
             .account
-            .propose_expiry(&a.p, b.device.id, sample(t_exp), &mut VecSink::default())
+            .propose_expiry(
+                &a.p,
+                b.device.id,
+                &Default::default(),
+                sample(t_exp),
+                &mut VecSink::default(),
+            )
             .unwrap();
         if expiry_first {
             server.publish_roster(account, expiry.tls_serialize_detached().unwrap());
@@ -1762,7 +1793,13 @@ fn sync_broadcasts_auto_expiry_veto_and_keeps_retry_state() {
         let account = a.device.account;
         let expiry = a
             .account
-            .propose_expiry(&a.p, b.device.id, sample(t_exp), &mut VecSink::default())
+            .propose_expiry(
+                &a.p,
+                b.device.id,
+                &Default::default(),
+                sample(t_exp),
+                &mut VecSink::default(),
+            )
             .unwrap();
         server.publish_roster(account, expiry.tls_serialize_detached().unwrap());
         server.post(a.account.id().0, vec![0xDE, 0xAD]);
@@ -2241,7 +2278,13 @@ fn early_mls_remove_retries_after_local_maturity() {
     let start = T + DEVICE_EXPIRY_SECS + 100;
     let expiry = a
         .account
-        .propose_expiry(&a.p, b.device.id, sample(start), &mut VecSink::default())
+        .propose_expiry(
+            &a.p,
+            b.device.id,
+            &Default::default(),
+            sample(start),
+            &mut VecSink::default(),
+        )
         .unwrap();
     let sender_ready = start + RECOVERY_DELAY_SECS;
     assert_eq!(
@@ -2292,7 +2335,13 @@ fn s4_sync_staged_expiry_promotes_and_processes_mls_remove() {
     // 1. A proposes expiry of silent device B and publishes it (no MLS Remove yet, spec/02:133).
     let expiry = a
         .account
-        .propose_expiry(&a.p, b.device.id, sample(t_exp), &mut VecSink::default())
+        .propose_expiry(
+            &a.p,
+            b.device.id,
+            &Default::default(),
+            sample(t_exp),
+            &mut VecSink::default(),
+        )
         .unwrap();
     server.publish_roster(account, expiry.tls_serialize_detached().unwrap());
 
@@ -2509,6 +2558,8 @@ fn sync_heartbeat_before_remove_preserves_conflict() {
         let mut child = parent.roster.clone();
         child.version += 1;
         child.prev = parent.hash(a.p.crypto()).unwrap();
+        child.removals =
+            removal_fixture::empty_index_drops(&child, |e| e.device == b.device.id, a.p.crypto());
         child.devices.retain(|d| d.device != b.device.id);
         let removal = child.sign(a.device.signer(), SignerKind::Device).unwrap();
         publish_test_veto(&mut server, &removal, &b);
@@ -2625,3 +2676,6 @@ fn sync_delivers_outstanding_forks_beyond_replay_cache_capacity() {
         .unwrap()
         .is_empty());
 }
+
+#[path = "support/removals.rs"]
+mod removal_fixture;
