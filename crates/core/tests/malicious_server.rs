@@ -3001,7 +3001,7 @@ mod got42_sweep {
     impl TenantFixture {
         fn new(access: TenantAccountAccess, history: TenantHistoryRelease) -> Self {
             let p = Provider::new().unwrap();
-            let account = AccountId::random(p.rand()).unwrap();
+            let account = AccountId([0x10; 32]);
             let make = |acct| Device::generate(&p, acct).unwrap();
             let (a1, a2, fresh, tenant_signer) =
                 (make(account), make(account), make(account), make(account));
@@ -3010,10 +3010,10 @@ mod got42_sweep {
             let (tenant_code, _) = generate_recovery_key(&p).unwrap();
             let tenant_kp = tenant_code.seal_keypair(account, p.crypto()).unwrap();
 
-            let adm1_acct = AccountId::random(p.rand()).unwrap();
-            let adm2_acct = AccountId::random(p.rand()).unwrap();
-            let old_acct = AccountId::random(p.rand()).unwrap();
-            let out_acct = AccountId::random(p.rand()).unwrap();
+            let adm1_acct = AccountId([0xA1; 32]);
+            let adm2_acct = AccountId([0xA2; 32]);
+            let old_acct = AccountId([0xA3; 32]);
+            let out_acct = AccountId([0xA4; 32]);
             let (adm1, adm1b, adm2, adm_old, outsider) = (
                 make(adm1_acct),
                 make(adm1_acct),
@@ -3553,6 +3553,12 @@ mod got42_sweep {
 
             // 0 approvals -> NotYet.
             s.set_server_time(ServerTime(T + 2));
+            assert_eq!(
+                s.tenant_escrow_decision(f.account, t_hash),
+                ReleaseDecision::NotYet {
+                    release_at: ServerTime(T + 1 + RECOVERY_DELAY_SECS)
+                }
+            );
             assert_eq!(s.tenant_escrow_release(f.account, t_hash), None);
 
             // Two devices of the SAME admin account (adm1 + adm1b) -> still only 1 admin -> NotYet.
@@ -3722,6 +3728,7 @@ mod got42_sweep {
                 },
             ];
             let mut sink = VecSink::default();
+            let view_history_before: Vec<_> = view.history().cloned().collect();
             for now in unmatured {
                 assert_eq!(
                     open_released_history_seal_with_keypair(
@@ -3740,6 +3747,118 @@ mod got42_sweep {
                 );
             }
             assert!(sink.0.is_empty());
+            assert_eq!(
+                view.history().cloned().collect::<Vec<_>>(),
+                view_history_before
+            );
+            assert_eq!(view.pending().map(|(p, _)| p.clone()), Some(proposal));
+
+            // Client-side no-state-change check (mm3): a live TestClient holding an early-released
+            // tenant share keeps its roster, escrow state, and history unchanged after refusal.
+            {
+                let mut cs = MaliciousServer::default();
+                let (mut client, _) = TestClient::first_device(&mut cs, sample(T));
+                let acct = client.device.account;
+                let (t_code, _) = generate_recovery_key(&client.p).unwrap();
+                let t_kp = t_code.seal_keypair(acct, client.p.crypto()).unwrap();
+                let t_signer = Device::generate(&client.p, acct).unwrap();
+                let parent0 = client.account.roster().history().last().unwrap().clone();
+                let mut with_tenant = parent0.roster.clone();
+                with_tenant.version += 1;
+                with_tenant.prev = parent0.hash(client.p.crypto()).unwrap();
+                with_tenant.recovery_signers.push(RecoverySigner {
+                    kind: RecoverySignerKind::TenantRecovery,
+                    signature_key: t_signer.public_key().to_vec(),
+                    threshold: 1,
+                    tenant_policy: Some(TenantRecoveryPolicy {
+                        account_access: TenantAccountAccess::Delayed,
+                        history: TenantHistoryRelease::AfterDelay,
+                    }),
+                });
+                with_tenant.tenant_seal_key = Some(t_kp.public.clone());
+                let v1 = with_tenant
+                    .sign(client.device.signer(), SignerKind::Device)
+                    .unwrap();
+                assert!(matches!(
+                    client
+                        .account
+                        .roster()
+                        .apply(v1.clone(), sample(T + 10), client.p.crypto()),
+                    Ok(RosterChange::PendingRecovery { .. })
+                ));
+                let t_matured = T + 10 + RECOVERY_DELAY_SECS;
+                assert_eq!(
+                    client.account.roster().effective(sample(t_matured)).version,
+                    1
+                );
+
+                let c_fresh = Device::generate(&client.p, acct).unwrap();
+                let chain_c: Vec<_> = client.account.roster().history().cloned().collect();
+                let c_prop = start_tenant_recovery(
+                    &client.p,
+                    t_signer.signer(),
+                    &chain_c,
+                    &c_fresh,
+                    sample(t_matured + 10),
+                )
+                .unwrap();
+                assert!(matches!(
+                    client.account.roster().apply(
+                        c_prop.clone(),
+                        sample(t_matured + 10),
+                        client.p.crypto()
+                    ),
+                    Ok(RosterChange::PendingRecovery { .. })
+                ));
+                let c_h = HistoryKey::from_bytes(client.account.id(), 3, [0x79; 32]);
+                let c_seals =
+                    seal_account_for_recovery(&client.p, acct, &t_kp.public, &c_h, b"", &[], &[])
+                        .unwrap();
+                let c_imm = open_immediate_seal_with_keypair(
+                    &t_kp,
+                    &c_seals.immediate,
+                    acct,
+                    client.p.crypto(),
+                )
+                .unwrap();
+                let c_req =
+                    EscrowRequest::for_recovery(acct, &c_imm, &c_prop, client.p.crypto()).unwrap();
+                let c_share: [u8; ESCROW_SHARE_LEN] = *c_seals.escrow.share;
+                client.account.begin_escrow(c_req).unwrap();
+                client.account.store_released_share(3, &c_share).unwrap();
+
+                let client_before = state(&mut client);
+                assert!(client
+                    .account
+                    .history()
+                    .get(client.account.id(), 3)
+                    .is_none());
+                let mut c_sink = VecSink::default();
+                let c_due = t_matured + 10 + RECOVERY_DELAY_SECS;
+                assert_eq!(
+                    open_released_history_seal_with_keypair(
+                        &t_kp,
+                        &c_share,
+                        &c_seals.history,
+                        &c_imm,
+                        &c_req,
+                        client.account.roster(),
+                        sample(t_matured + 11),
+                        client.p.crypto(),
+                        &mut c_sink,
+                    )
+                    .err(),
+                    Some(CoreError::RecoveryNotYetEffective { at: c_due })
+                );
+                assert!(state(&mut client) == client_before);
+                assert!(client
+                    .account
+                    .history()
+                    .get(client.account.id(), 3)
+                    .is_none());
+                assert!(client.account.escrow().is_some());
+                assert!(c_sink.0.is_empty());
+            }
 
             // Once both local clocks mature, opening succeeds and emits EscrowReleased.
             let (opened, _) = open_released_history_seal_with_keypair(
@@ -3820,6 +3939,12 @@ mod got42_sweep {
         // Start with 1 genuine approval from adm1 (current set version 2).
         s.set_server_time(ServerTime(T + 2));
         s.put_admin_approval(f.approve(&f.adm1, t_hash, 2));
+        assert_eq!(
+            s.tenant_escrow_decision(f.account, t_hash),
+            ReleaseDecision::NotYet {
+                release_at: ServerTime(T + 1 + RECOVERY_DELAY_SECS)
+            }
+        );
         assert_eq!(s.tenant_escrow_release(f.account, t_hash), None);
 
         // 2a) Forged admin approvals injected by MaliciousServer are all refused.
@@ -3902,6 +4027,12 @@ mod got42_sweep {
             s.attack(Attack::InjectAdminApproval {
                 approval: extra_approval,
             });
+            assert_eq!(
+                s.tenant_escrow_decision(f.account, t_hash),
+                ReleaseDecision::NotYet {
+                    release_at: ServerTime(T + 1 + RECOVERY_DELAY_SECS)
+                }
+            );
             assert_eq!(s.tenant_escrow_release(f.account, t_hash), None);
         }
 
@@ -3930,6 +4061,7 @@ mod got42_sweep {
         s.attack(Attack::InjectAdminApproval {
             approval: f.approve(&f.adm_old, t_hash, 1),
         });
+        // FLIP when T11b lands: expect ReleaseDecision::NotYet { release_at: ServerTime(T + 1 + RECOVERY_DELAY_SECS) }
         assert_eq!(
             s.tenant_escrow_decision(f.account, t_hash),
             ReleaseDecision::Release
@@ -4008,8 +4140,9 @@ mod got42_sweep {
             &[],
         )
         .unwrap();
-        // Another account sealed under the exact same tenant HPKE keypair (cross-account swap).
-        let other_account = AccountId::random(f.p.rand()).unwrap();
+        // Another account sealed under the exact same tenant HPKE keypair (cross-account swap;
+        // fixed AccountId for full determinism, mm4).
+        let other_account = AccountId([0xE1; 32]);
         let other_tenant_seals = seal_account_for_recovery(
             &f.p,
             other_account,
