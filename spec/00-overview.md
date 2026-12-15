@@ -55,6 +55,8 @@ Other actors that the stubs consider:
 - **Availability is not protected.** The server can always refuse service or delete ciphertext.
 - **The recovery code reads history after 72 hours, or at once with the operator.** Under R1 (GOT-42 G2/G3) the recovery code alone opens only the account's GroupInfo at once. Archived history needs a per-seal escrow share that the server releases only after a recovery-signed roster has been pending for `RECOVERY_DELAY_SECS` with no cancel and no veto ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)). A code thief who is not the operator therefore waits 72 hours, announced and vetoable. **A code thief colluding with the operator reads history at once.** With no device left to veto, the thief gets everything after 72 hours. Business admin recovery has its own release rule ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)).
 
+Under `Allow`, compromise of a successor history key that reaches epoch 1 also exposes reachable pre-migration history. Predecessor keys do not yield successor keys. A migrator can omit old objects, and a server can withhold bridges, author evidence or proofs. Members in separate partitions can discover conflicting successors only after receiving authenticated evidence. See [01](01-history-keys.md#reinit-and-cross-group-history-q16).
+
 ## 3. Components
 
 Only these are used, all through OpenMLS and its crypto provider:
@@ -80,8 +82,8 @@ The construction briefs list four components: the exporter, HKDF-Expand, AEAD an
   - `Nh = 32` (SHA-256 output, and the exporter length for history keys);
   - `Nk = 16`, `Nn = 12` (AES-128-GCM key and nonce);
   - signatures: Ed25519.
-- **No negotiation, no fallback.** Any other suite is rejected. Agility comes only from a new protocol version plus a migration (MLS ReInit), never from runtime negotiation.
-- **`PROTOCOL_VERSION: u16 = 2`.** It is bound into every signature, every AEAD associated data and every wrap. Any other value is rejected. A client never accepts a version lower than the one it already uses; the server cannot lower it.
+- **No negotiation, no fallback.** Any other suite is rejected for live traffic. Agility comes only from a new protocol version plus a migration (MLS ReInit), never from runtime negotiation.
+- **`PROTOCOL_VERSION: u16 = 2`.** It is bound into every signature, every AEAD associated data and every wrap. Any other value is rejected for live traffic. A client never lowers its active version floor; the server cannot lower it.
 
 #### Version 2
 
@@ -93,9 +95,13 @@ Every GOT-42 wire and snapshot change exists **only at `PROTOCOL_VERSION = 2`**.
 4. `kind` in `RecoverySeal`, `RecoverySealInfo` and `RecoverySealAad`, and the escrowed history tier ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3));
 5. `AdminApproval` under `gotthard/v1/admin-approval` ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4));
 6. mandatory snapshot sections 6 and 7 ([07](07-state-store.md#authored-object-index-got-42));
-7. the openmls 0.10 switch: suite code point `0x0010` (§4) and signing through the provider signer.
+7. the openmls 0.10 switch, suite code point `0x0010` (§4) and signing through the provider signer;
+8. the C3 ReInit Lineage extension, history bridge, kind 5, bridge label and mandatory snapshot section 8 ([01](01-history-keys.md#reinit-and-cross-group-history-q16), [07](07-state-store.md#lineage)).
 
 **Migration.** Version-1 encodings, signatures and KATs stay frozen, and a version-2 client rejects them (`UnsupportedVersion`); there is no dual-version reader. No persistent version-1 data exists, because the openmls 0.10 code-point change already forces a flag day (design-got41 C1). Groups, rosters and snapshots are therefore created afresh at version 2, and a version-1 snapshot is refused rather than upgraded.
+
+Historical dispatch requires an explicitly supported predecessor (space ID, suite, protocol version) in authenticated Lineage. Only retired objects for that exact context use their historical algorithms and headers. Object or server input cannot select an algorithm, enable a legacy reader, or change live admission, session or snapshot floors. The present registry adds no older suite.
+
 - **Opaque identifiers (D-021).** Group IDs, and so `space_id`, are 32 random bytes. Handshake messages go out as `PrivateMessage`; only external commits are public. Space ratchet trees and space GroupInfo never reach the server in plaintext.
 
 ### Constants
@@ -122,6 +128,8 @@ Limits are inclusive. Reject excess input with `LimitExceeded` before allocating
 | `MAX_RECOVERY_SIGNERS` | 8 | Encoded signer entries. The stricter signer roles and thresholds in spec/02 still apply. |
 | `MAX_SPACE_ACCOUNTS` | 1,024 | Distinct accounts in a space roster or rule set. |
 | `MAX_GROUP_LEAVES` | 4,096 | MLS leaves in a Welcome, commit or external join, including the joining leaf. |
+| `MAX_BRIDGE_DEPTH` | 8 | Maximum migrations on a history path and nested Lineage records. Excess Lineage gives `Codec`. |
+| `MAX_LINEAGE_BYTES` | 4,096 | Complete encoded Lineage including nested values. Excess gives `Codec`. |
 | `MAX_HISTORY_WALK` | 4,096 | Edges per history open or roster replay or verification call. A genesis plus 4,096 successors fits one batch. Each roster message is bounded separately. An authenticated snapshot can persist at most 4,096 roster successors after genesis. |
 | `MAX_WRAP_CANDIDATES_PER_EDGE` | 16 | Wrap candidates fetched for one epoch transition. |
 | `MAX_WRAP_SLICE_PER_CALL` | 65,536 | Wraps passed to one `unwrap_chain` call (`MAX_HISTORY_WALK × MAX_WRAP_CANDIDATES_PER_EDGE`). Larger wrap sets page via `HistoryWalker`. |
@@ -174,6 +182,7 @@ Every implemented label is a constant in `crates/core/src/labels.rs`. This regis
 |---|---|
 | `gotthard/v1/state` | Platform key-wrapping context for [sealed device state](07-state-store.md) |
 | `gotthard/v1/history` | MLS exporter label for history keys |
+| `gotthard/v1/history-bridge` | Version 2 migration commitment, wrap derivation and author-table digest with separate TLS contexts ([01](01-history-keys.md#encoding-and-opening)). |
 | `gotthard/v1/history-wrap` | Wrapping a history key under the next epoch's |
 | `gotthard/v1/item` | Single-shot item keys |
 | `gotthard/v1/item-chunk` | Chunked item root key (D-024) |
@@ -192,9 +201,9 @@ Every implemented label is a constant in `crates/core/src/labels.rs`. This regis
 
 G0 (2026-12-12, see spec/README.md, G0 decisions 4) adopted two labels, `gotthard/v1/index-manifest` (manifest signatures, 04 Q4.2) and `gotthard/v1/item-sig` (author signatures on items, 01 Q1.7), bringing the G0 registry to 12 labels. The local state store adds `gotthard/v1/state`. D-024 adds the two chunked-sealing labels (`gotthard/v1/item-chunk` for the chunk root and `gotthard/v1/item-chunk-key` for the per-object chunk key) under `PROTOCOL_VERSION = 1` (see [06](06-chunked-sealing.md) Q6.3: stays v1 pre-G0; registry frozen at G0; any later change bumps the version).
 
-A signature label for wraps, if one is needed, is still open and is decided in Task 10. The recovery seal of 02 Q2.1(A) reuses `recovery-bind`.
+The recovery seal of 02 Q2.1(A) reuses `recovery-bind`.
 
-`gotthard/v1/item-sig` signs every authored object: items, chunked-object commitments, history wraps and account archive entries. The kind is a `SignedKind` field inside the signed bytes ([01](01-history-keys.md#authorship-signatures-q17-resolved)), so the registry stays at the G0 set (GOT-42 G1). The R1 escrow key uses `gotthard/v1/recovery-bind` with an `"escrow"` context ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)). Business admin approvals have their own label, `gotthard/v1/admin-approval` (the one new label, at version 2), so they never share the roster signing domain.
+`gotthard/v1/item-sig` signs every authored object: items, chunked-object commitments, history wraps, account archive entries and history bridges. The kind is a `SignedKind` field inside the signed bytes ([01](01-history-keys.md#authorship-signatures-q17-resolved)), so the registry stays at the G0 set (GOT-42 G1). The R1 escrow key uses `gotthard/v1/recovery-bind` with an `"escrow"` context ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)). Business admin approvals have their own label, `gotthard/v1/admin-approval` (version 2), so they never share the roster signing domain.
 
 ## 7. Common rules for every construction
 
@@ -208,6 +217,8 @@ A signature label for wraps, if one is needed, is still open and is decided in T
 
 | Event | Emitted when |
 |---|---|
+| `SuccessorForkDetected` | An authenticated ReInit or successor conflicts with the predecessor binding or verified migration parameters. Refuse adoption. Unauthenticated blobs do not raise a fork event. |
+| `LineageMismatch` | Advisory. The member’s verified local history differs from the migrator’s authenticated claim. |
 | `StateRollbackRefused { device, found, expected }` | An authenticated local snapshot has a counter below the trusted value or more than one ahead. No snapshot is released. |
 | `RecoveryPending { account, effective_at, signer_kind }` | A recovery-signed roster is accepted as pending (spec/02). |
 | `DeviceChangePending { account, effective_at }` | A sensitive device-signed change is pending (Q2.4). |

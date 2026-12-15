@@ -155,7 +155,7 @@ struct {
 Every authored object carries a signature by its author device's roster and MLS signature key (Ed25519) under `gotthard/v1/item-sig` (G0 decision 4, GOT-42 G1).
 
 ```
-enum { item(1), chunked_object(2), history_wrap(3), archive_entry(4), (255) } SignedKind;
+enum { item(1), chunked_object(2), history_wrap(3), archive_entry(4), history_bridge(5), (255) } SignedKind;
 
 struct {
     opaque label<V> = "gotthard/v1/item-sig";
@@ -164,7 +164,7 @@ struct {
     opaque account[32];
     opaque device[16];
     uint64 roster_version;   /* a roster version of `account` that lists the key */
-    opaque object_aad<V>;    /* the object's exact AAD (item header, ChunkObjectCommitment, wrap AAD, archive AAD) */
+    opaque object_aad<V>;    /* the object's exact AAD (item header, ChunkObjectCommitment, wrap AAD, archive AAD or BridgeAAD) */
     opaque ct_hash[32];      /* Hash(nonce ‖ ciphertext); for chunked objects the Merkle root, see 06 */
 } AuthorSigInput;
 
@@ -174,14 +174,82 @@ struct { opaque account[32]; opaque device[16]; uint64 roster_version; opaque si
 - `sig = Sign(device_sk, AuthorSigInput)`. The object hash `ObjectHash = Hash(AuthorSigInput)` names the object in removal seals ([02](02-device-group.md#removal-seals-got-42-g5)).
 - **Verify before decrypt, in this order.** This is the core's job, on every opener (`open_item*`, chunked open, `unwrap_chain`, archive open), never the app's.
   1. Parse the object and its `AuthorSig` exactly (`Codec`).
-  2. Look up `(account, device, signature key)` in the author account's authenticated roster chain at `roster_version`. A version must not be ahead of the reader's effective tip, and at most `MAX_HISTORY_WALK` (4,096) versions back. An unknown account, device or version gives `AuthorUnknown`.
-  3. Check that `account` is a member of the space. "Member" means the account had a leaf in the space at the object's epoch: from the reader's own epoch record, or, for epochs reached only through history, from the space's authenticated membership record that readers keep for each account (`first_epoch`, `last_epoch` from Add and Remove commits). Otherwise `AuthorUnknown`.
+  2. Look up `(account, device, signature key)` in the author account's authenticated roster chain at `roster_version`. A version must not be ahead of the reader's effective tip, and at most `MAX_HISTORY_WALK` (4,096) versions back for a live group. For a retired group use the verified historical roster chain described under Q1.6. An unknown account, device or version gives `AuthorUnknown`.
+  3. Check that `account` is a member of the space. "Member" means the account had a leaf in the space at the object's epoch: from the reader's own epoch record, or, for epochs reached only through history, from the space's authenticated membership record that readers keep for each account (`first_epoch`, `last_epoch` from Add and Remove commits). For a retired group a reader may use the authenticated author table below. Otherwise `AuthorUnknown`.
   4. Verify the signature (`AuthorSignatureInvalid`).
-  5. If the device is no longer in the account's effective roster, check coverage by its removal seal (`AuthorNotCovered`, or hold the object, 02 Q2.16).
+  5. For a retired group apply Q1.6 coverage to every object. For a live group, if the device is no longer in the account's effective roster, check coverage by its removal seal (`AuthorNotCovered`, or hold the object, 02 Q2.16).
   6. Only then run the AEAD.
 - **Never authors:** recovery signers and tenant signers.
 - Wraps carry an `AuthorSig` (`kind = history_wrap`) by the committer, or by the repairing member (Q1.2). Under Q1.2, a wrap with an invalid signature counts as one that does not open. Two validly signed wraps for the same edge that yield different values are a fork.
 - Failures are errors (`AuthorSignatureInvalid`, `AuthorUnknown`, `AuthorNotCovered`; when building a seal, `RemovalSealNotEscrowed`, 02 Q2.16), not events, because they come from unauthenticated input (overview §8).
+
+### ReInit and cross-group history (Q1.6)
+
+Let `e_r` be the last content-bearing epoch of the predecessor. Once a ReInit proposal is pending, senders stop sealing old-group content. The ReInit commit suspends the predecessor at `e_r + 1`. A late arrival outside the sealed set can be unavailable to future joiners. Each migrated group, including a `Deny` space, carries a mandatory, immutable GroupContext extension `0xF0A3` (Lineage).
+
+#### Agreed migration
+
+1. Only the ReInit committer proposes the successor. For a space, check its `space.migrate` capability under the predecessor policy at `e_r`. Authenticate the intended membership under the migration admission rules. For an account group also apply the local recovery guards in [02](02-device-group.md#account-group-migration). Use a fresh 32-byte group ID and an explicitly supported migration pair that meets the local suite and version floors.
+2. Commit a single by-value native MLS ReInit proposal in a private commit. Preserve the old extensions, including byte-identical SpacePolicy where present, with one new Lineage (replace an existing Lineage and nest its exact bytes). Every C3 device advertises `0xF0A3` in its leaf capabilities. Include it in the successor's required capabilities, and enforce the extension whitelist on creation, join, external rejoin and staged commits. Preserve the other required capabilities. Later commits must retain the exact Lineage bytes.
+3. Before merging, each member takes the proposal from **its own staged commit** (the committer uses its pending commit). Compare the first six Lineage fields below with local predecessor state, including the MLS epoch authenticator at `e_r` and the commitment computed from its own history key. Compare the presence and exact bytes of `prev_lineage` with the old extension. Reject an authenticated parameter mismatch with `SuccessorForkDetected` before suspension. The two roots, ordinary count and author-table digest are the migrator's accountable claims. Differences from a member's accepted history can produce an advisory `LineageMismatch` and do not veto migration.
+4. After admission, suspend the predecessor and obtain resumption information using that same proposal. Only the authenticated committer builds the successor, alone at epoch 0. Members resume using the ReInit resumption PSK from the suspended epoch and the **epoch-1 Welcome**. Before adoption verify MLS version, group ID, suite, exact negotiated GroupContext extensions, epoch, membership and continuity of the committer's credential and signing key under the approved migration pair. Reject an external join into the suspended group. An unrelated Welcome or PSK cannot establish succession.
+5. Atomically record one authenticated successor per predecessor with the MLS state ([07](07-state-store.md#lineage)). Replaying the same transition is idempotent. Refuse a conflicting authenticated binding with `SuccessorForkDetected` and retain the first binding. Rejection does not install any new state or reactivate a suspended group. Isolated members may only discover a fork when they later exchange authenticated evidence.
+
+#### Encoding and opening
+
+```
+struct {
+    opaque old_space[32];
+    uint64 old_last_epoch;
+    uint16 old_suite;
+    uint16 old_protocol_version;
+    opaque old_epoch_authenticator[32];
+    opaque old_key_commitment[32];
+    opaque lineage_root[32];
+    uint64 lineage_count;
+    opaque held_root[32];
+    opaque author_table_hash[32];
+    optional<opaque prev_lineage<V>>;
+} Lineage;
+struct { opaque new_space[32]; Lineage lineage; } BridgeAAD;
+struct { BridgeAAD aad; opaque nonce[12]; opaque ct<V>; AuthorSig author; } HistoryBridge;
+```
+
+Use overview §5 TLS encoding. An optional starts with uint8 0 (absent) or 1 (present, immediately followed by the value). A vector length is its byte length in minimal MLS variable-length encoding. Decode the previous extension body exactly, without an extension header. Reject trailing bytes, repeated group IDs, more than eight Lineage records on one path or more than 4,096 encoded bytes in the outer Lineage including all nested bytes. Check bounds before allocation or descent (`Codec`).
+
+In these formulas `D(ctx)` denotes, in order, TLS `opaque<V>` ASCII label `gotthard/v1/history-bridge`, the successor's uint16 Gotthard protocol version (2 for this contract), and the ASCII context as `opaque<V>`. Concatenate the remaining TLS fields in the order shown. The predecessor suite's provider performs the commitment HKDF. The successor suite's provider performs the wrap HKDF, AEAD, bridge author signature and author-table digest. Verify old objects using their authenticated predecessor pair and original signed bytes. A supported migration pair must supply the specified field widths. Unknown suites, versions or algorithms fail closed.
+
+```
+old_key_commitment = HKDF-Expand(H_old(e_r), D("commit") || old_space || uint64(e_r), 32)
+K_bridge = HKDF-Expand(H_new(1), D("wrap") || new_space || old_space || uint64(e_r), Nk)
+ct = AEAD.Seal(K_bridge, nonce, H_old(e_r), TLS(BridgeAAD))
+```
+
+Sample a fresh 12-byte provider nonce. With the registered suite, the 32-byte history key and 16-byte tag yield exactly 48 ciphertext bytes. Sign the existing `AuthorSigInput` with `kind = history_bridge(5)`, successor version, the exact encoded BridgeAAD as `object_aad`, and `Hash(nonce || ct)`. Store the signed object under the successor ID. A space publishes and opens bridges only under `Allow`. After epoch 1 the committer publishes it. A repair signer needs the predecessor's `space.migrate` authority and membership at both predecessor `e_r` and successor epoch 1.
+
+A late joiner obtains the immutable Lineage from the independently authenticated successor GroupContext. It walks the successor's ordinary wraps to `H_new(1)`. Check the history-access gate, expected successor ID, epoch-1 key context and byte equality of the bridge Lineage with the authenticated extension. Resolve the device key from the authenticated roster, establish the signer's authority and membership for this edge, and verify the kind-5 author signature before decrypting. Open the AEAD, recompute the predecessor commitment from the candidate key, and compare it in constant time with `old_key_commitment`. Only on success may the reader retain the key, record the authenticated historical context in section 8, or use the predecessor's ordinary wraps. A valid signature on a substitute key still fails. A missing or invalid bridge may be repaired. Preserve each old chain's join and `Deny` breaks, bound the walk to eight migrations, and never derive a successor key from predecessor material.
+
+#### Coverage after retirement
+
+Freeze one view at `e_r`. Collect the verified ObjectHash of every accepted item, complete chunked object and ordinary history wrap in the old space across reachable epochs back to the migrator's join or the most recent Deny break. Put objects still held under Q2.16 in a separate set of verified, held hashes from that same space and cutoff. Within each set deduplicate and sort the 32-byte hashes in ascending byte order. Append them in that order to the existing [spec/02 accumulator](02-device-group.md#removal-seals-got-42-g5), including its empty root. Commit the ordinary root and count, and the held root. The two sets are disjoint. A missing entry can deny availability to a late joiner.
+
+For every fresh retired-space read, authenticate the original author, signature and epoch membership before opening content. Check inclusion of that exact ObjectHash against the authenticated ordinary root and count, even if the device is still current or was removed later. This replaces the live group's removal-seal check and applies equally through a bridge, account archive or cached key. For a held hash, require inclusion against the fixed held root **and** the author account's post-release, device-signed removal seal for that device, built solely from the pre-loss index escrowed at `a_loss`. Until release, hold the object without plaintext. Check release-time permission for privileged operations. Migrated members continue to resolve previously held objects under Q2.16 locally. On non-retired groups the existing removal rules apply.
+
+The compact spec/02 inclusion verifier takes a trusted count. For the held set, stream the complete paged manifest of unique hashes in strictly ascending order, checking contiguous indices, page bounds and checked uint64 counts. Rebuild the accumulator, including the empty case. Only when its root equals `held_root` may the reader use the observed count with compact proofs. Cache it only against that authenticated Lineage and root. An unavailable manifest leaves the held read unresolved. A count supplied with an untrusted proof cannot establish its own proof shape.
+
+A member may reopen a hash it already accepted locally before retirement using its own authenticated pre-retirement acceptance evidence ([07](07-state-store.md#lineage)). A cached ciphertext, old key, copied receipt or server timestamp grants no exception. A held receipt cannot become an accepted receipt on restart. Merkle coverage alone cannot supply a missing author signature on a legacy format.
+
+#### Historical author evidence
+
+```
+struct { opaque account[32]; uint64 first_epoch; uint64 last_epoch; } AuthorTableEntry;
+struct { uint64 first_index; AuthorTableEntry entries<V>; } AuthorTablePage;
+author_table_hash = Hash(D("authors") || TLS(entries_all<V>))
+```
+
+Each entry is 48 bytes. Use inclusive epoch intervals through `e_r`, ordered by (account bytes, first_epoch), with no duplicates, inverted intervals or overlaps for the same account. Pages start at index zero and continue consecutively, each bounded by `MAX_WIRE_MESSAGE_BYTES`. Hash the complete sequence as one TLS vector with one minimal prefix for its checked total byte length (zero for an empty table), excluding page indices and page boundaries. Reject empty intermediate pages, gaps, truncation, reordering, invalid lengths and digest mismatch before relying on any interval.
+
+The table can establish only historical account membership at the object's epoch. Resolve the device key and signature scheme against the account's authenticated historical roster chain at the signed roster version. Verify the full chain from a trusted anchor using paged key-transparency evidence, without a total `MAX_HISTORY_WALK` lookback cap for retired groups. If retention does not reach the required version, refuse the read. A table row cannot vouch for a device key. A recovery or tenant key cannot sign authored objects.
 
 ## Security goals (malicious server)
 
@@ -194,6 +262,8 @@ Against a server that drops, replays, reorders, forges and substitutes everythin
 5. **No cross-use.** History keys, wrap keys and item keys of different spaces, epochs or purposes are separated by `space_id`, the epochs and distinct labels.
 
 ## Non-goals
+
+Under `Allow`, a successor history key that reaches epoch 1 also reaches the bridged predecessor history. Migration cannot protect those old plaintexts from compromise of that successor key.
 
 - **Forward secrecy for history.** This is deliberate: a device that holds a current `H(e)` can open every earlier epoch back to the last break. A compromised member device therefore exposes the whole readable history of its spaces. MLS still gives post-compromise security for later epochs.
 - **A malicious member under `Deny`.** A member can always upload a wrap across a break, or simply forward content. `Deny` is enforced by honest members' clients, not against them.
@@ -209,7 +279,7 @@ Against a server that drops, replays, reorders, forges and substitutes everythin
 - **Q1.3 Where the rule lives.** The rule must be agreed by all members and changed only through the group. **Recommendation:** a GroupContext extension of the space group, so that every change is a commit that all members see and the server cannot alter. Its encoding joins the overview at G0.
 - **Q1.4 Changing the rule.** If a space switches from `Deny` to `Allow`, may members upload wraps across past breaks, giving earlier joiners history from before their join? **Recommendation:** no. A switch applies from the next epoch only; past breaks stay broken.
 - **Q1.5 Item key info.** Decision for review. Use the 16-byte random `ItemId` and a separate `uint32 item_version`. The writer assigns a fresh version for each revision of an item. The entire header enters both the HKDF info and the AEAD associated data, so a key shared for one version cannot decrypt another version in the same epoch. Detecting rollback to an older authentic revision requires a trusted version reference—supplied from an authenticated source such as the [04](04-index-segment.md) manifest or an MLS announcement, never from an untrusted server listing—checked for exact equality via `open_item_with_ref` (preferred, binding the full `TrustedItemRef` including epoch and content type) or `open_item_version` with the authenticated format and revision.
-- **Q1.6 Suite migration (MLS ReInit).** ReInit creates a new group with a new `space_id` and epoch 0, so the chain stops. **Recommendation:** no cross-group wrap (that would be a new construction). Members carry the old group's last `H(e)` into their account archives ([02](02-device-group.md)) and reach old content through it.
+- **Q1.6 Suite migration.** Resolved by the ReInit and history bridge contract above. Under `Allow`, compromise of a reachable successor history key also exposes covered pre-migration history.
 - **Q1.7 Authorship of wraps and items. Resolved (GOT-42):** see [Authorship signatures](#authorship-signatures-q17-resolved). It replaces the membership-digest chain with seal-at-removal (GOT-42 G5).
 
 ## Model
