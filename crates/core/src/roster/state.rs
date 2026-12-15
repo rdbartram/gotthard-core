@@ -293,7 +293,7 @@ impl crate::authorship::AuthorDirectory for RosterView {
         }) else {
             return AuthorStatus::Listed(entry.signature_key.clone());
         };
-        // A key rotation keeps the device ID listed and has no removal seal.
+        // Older same-ID rotations may lack a seal from the retired key.
         let Some(drop) = transition.roster.removals.iter().find(matches) else {
             return AuthorStatus::Removed {
                 pk: entry.signature_key.clone(),

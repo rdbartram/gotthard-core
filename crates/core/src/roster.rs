@@ -237,7 +237,11 @@ impl DeviceRoster {
         }
         for seal in &self.removals {
             crate::account::check_ed25519_key(&seal.signature_key)?;
-            if self.devices.iter().any(|d| d.device == seal.device) {
+            if self
+                .devices
+                .iter()
+                .any(|d| d.device == seal.device && d.signature_key == seal.signature_key)
+            {
                 return Err(CoreError::Codec);
             }
         }
@@ -407,6 +411,18 @@ impl SignedRoster {
             }
         }
         for seal in &next.removals {
+            if next
+                .devices
+                .iter()
+                .any(|member| member.device == seal.device)
+                && (self.signer_kind != SignerKind::Device
+                    || self.signer_key != seal.signature_key
+                    || !parent.roster.devices.iter().any(|member| {
+                        member.device == seal.device && member.signature_key == seal.signature_key
+                    }))
+            {
+                return Err(CoreError::Codec);
+            }
             if self.signer_kind == SignerKind::Recovery {
                 if seal.authored_root.is_some() || seal.authored_count != 0 {
                     return Err(CoreError::Codec);

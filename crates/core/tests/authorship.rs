@@ -1104,3 +1104,99 @@ fn author_sig_kat_vectors() {
         );
     }
 }
+
+#[test]
+fn old_key_rotation_coverage_requires_the_retiring_signer() {
+    use gotthard_core::frontier::{build, prove};
+    use gotthard_core::roster::RemovalSeal;
+    let mut server = HonestServer::default();
+    let (mut old, _) = TestClient::first_device(&mut server, sample(10));
+    let peer = old.add_own_device(&mut server, sample(11));
+    let replacement = Device::generate(&old.p, old.device.account).unwrap();
+    let base = old.account.roster().clone();
+    let parent = base.history().last().unwrap();
+    let crypto = old.p.crypto();
+    let (signature, hash) = sign_object(
+        SignedKind::Item,
+        b"rotation",
+        [3; 32],
+        old.device.signer(),
+        old.account.author_ref(),
+        crypto,
+    )
+    .unwrap();
+    let manifest = build(&[hash], crypto).unwrap();
+    let proof = prove(&manifest, 0, crypto).unwrap();
+    let mut next = parent.roster.clone();
+    next.version += 1;
+    next.prev = parent.hash(crypto).unwrap();
+    let entry = next
+        .devices
+        .iter_mut()
+        .find(|entry| entry.device == old.device.id)
+        .unwrap();
+    let retired_key =
+        std::mem::replace(&mut entry.signature_key, replacement.public_key().to_vec());
+    for sealed in [false, true] {
+        if sealed {
+            next.removals = vec![RemovalSeal {
+                device: old.device.id,
+                signature_key: retired_key.clone(),
+                authored_count: 1,
+                authored_root: Some(manifest.root()),
+            }];
+            let other = next
+                .clone()
+                .sign(peer.device.signer(), SignerKind::Device)
+                .unwrap();
+            assert_eq!(
+                base.clone().apply(other, sample(200_000), crypto),
+                Err(CoreError::Codec)
+            );
+        }
+        let mut view = base.clone();
+        let update = next
+            .clone()
+            .sign(old.device.signer(), SignerKind::Device)
+            .unwrap();
+        view.apply(update, sample(200_000), crypto).unwrap();
+        let result = gotthard_core::authorship::verify_object_with_proof(
+            SignedKind::Item,
+            b"rotation",
+            [3; 32],
+            &signature,
+            &mut view,
+            Some(&proof),
+            sample(200_000 + RECOVERY_DELAY_SECS),
+            crypto,
+            &mut VecSink::default(),
+        );
+        if sealed {
+            assert_eq!(result.unwrap().object_hash, hash);
+        } else {
+            assert_eq!(result, Err(CoreError::AuthorRemovedUnsealed));
+        }
+    }
+    let expected = old
+        .account
+        .removal_manifest(old.device.account, old.device.id, crypto)
+        .unwrap();
+    let (rotation, built) = old
+        .account
+        .propose_key_rotation(
+            replacement.public_key(),
+            sample(200_000),
+            crypto,
+            &mut VecSink::default(),
+        )
+        .unwrap();
+    assert_eq!(rotation.signer_key, retired_key);
+    assert_eq!(
+        (built.count(), built.root()),
+        (expected.count(), expected.root())
+    );
+    assert_eq!(
+        rotation.roster.removals[0].authored_root,
+        Some(built.root())
+    );
+}

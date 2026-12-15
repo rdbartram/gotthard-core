@@ -285,6 +285,7 @@ impl Space {
         let own = self.group.own_leaf().ok_or(CoreError::NotInRoster)?;
         let member = self.group.member_at(target).ok_or(CoreError::NotInRoster)?;
         let (account, id) = identity_of(&member.credential)?;
+        owner.roster().effective(now);
         let index = owner.authored_frontier(account, id)?;
         let owner = owner.roster();
         let roster = owner.effective(now);

@@ -198,6 +198,7 @@ impl Drop for DeviceSnapshot {
 
 pub struct RestoredState {
     pub(crate) index: AuthoredIndex,
+    pub(crate) peers: crate::authored_index::PeerRoots,
     pub(crate) device: DeviceId,
     pub mls: Zeroizing<Vec<u8>>,
     pub roster: RosterView,
@@ -322,6 +323,7 @@ impl DeviceSnapshot {
 // not require a second owned copy of the MLS database.
 struct Sections<'a> {
     index: Checkpoints,
+    peers: crate::authored_index::PeerRoots,
     mls: &'a [u8],
     activity: BTreeMap<SpaceId, SavedActivity>,
     roster: RosterView,
@@ -370,7 +372,7 @@ fn restore<'a>(
     if !pending_vetoes.is_empty() {
         return Err(CoreError::Codec);
     }
-    let index = decode_checkpoints(section(AUTHORED_INDEX)?)?;
+    let (index, peers) = decode_checkpoints(section(AUTHORED_INDEX)?)?;
     let escrow = crate::recovery::EscrowState::decode_section(
         section(ESCROW)?,
         roster.tip().roster.account,
@@ -390,6 +392,7 @@ fn restore<'a>(
     }
     Ok(Sections {
         index,
+        peers,
         activity,
         mls,
         roster,
@@ -428,7 +431,8 @@ pub fn fuzz_snapshot_sections_roundtrip(
         },
         sections.escrow.as_ref(),
     )?;
-    snapshot.sections[5].1 = crate::authored_index::encode_checkpoints(&sections.index)?;
+    snapshot.sections[5].1 =
+        crate::authored_index::encode_checkpoints(&sections.index, &sections.peers)?;
     Ok(snapshot.encode()?.to_vec())
 }
 
@@ -579,6 +583,7 @@ pub(crate) fn open_state_with_events(
     }
     Ok(RestoredState {
         index,
+        peers: state.peers,
         device: expected_device,
         mls: Zeroizing::new(state.mls.to_vec()),
         activity: state.activity,

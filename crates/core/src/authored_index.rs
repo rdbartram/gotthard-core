@@ -7,7 +7,7 @@ use openmls_traits::crypto::OpenMlsCrypto;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) type ObjectHash = [u8; 32];
-type Author = (AccountId, DeviceId);
+pub(crate) type Author = (AccountId, DeviceId, u64);
 
 #[derive(Default, Clone)]
 struct AuthorLog {
@@ -22,12 +22,10 @@ pub(crate) struct AuthoredIndex(BTreeMap<Author, AuthorLog>);
 impl AuthoredIndex {
     pub(crate) fn record(
         &mut self,
-        account: AccountId,
-        device: DeviceId,
+        author: Author,
         hash: ObjectHash,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<(), CoreError> {
-        let author = (account, device);
         if let Some(log) = self.0.get_mut(&author) {
             if !log.seen.contains(&hash) {
                 log.frontier.append(hash, crypto)?;
@@ -49,23 +47,22 @@ impl AuthoredIndex {
         Ok(())
     }
 
-    pub(crate) fn frontier(&self, account: AccountId, device: DeviceId) -> FrontierAccumulator {
+    pub(crate) fn frontier(&self, author: Author) -> FrontierAccumulator {
         self.0
-            .get(&(account, device))
+            .get(&author)
             .map(|log| log.frontier.clone())
             .unwrap_or_default()
     }
 
     pub(crate) fn manifest(
         &self,
-        account: AccountId,
-        device: DeviceId,
+        author: Author,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<RemovalManifest, CoreError> {
-        let log = self.0.get(&(account, device));
+        let log = self.0.get(&author);
         let values = log.map(|log| log.values.as_slice()).unwrap_or_default();
         let manifest = frontier::build(values, crypto)?;
-        let expected = self.frontier(account, device);
+        let expected = self.frontier(author);
         if manifest.count() != expected.count() || manifest.root() != expected.root(crypto)? {
             return Err(CoreError::AuthoredIndexMismatch);
         }
@@ -103,12 +100,19 @@ pub struct PageCheckpoint {
 pub(crate) type Checkpoints = BTreeMap<Author, FrontierAccumulator>;
 const PAGE_HASHES: usize = 1024;
 
-pub(crate) fn decode_checkpoints(mut input: &[u8]) -> Result<Checkpoints, CoreError> {
+pub(crate) struct PeerRoot {
+    pub key: [u8; 32],
+    pub generation: u64,
+    pub commitment: crate::recovery::IndexCommitment,
+}
+pub(crate) type PeerRoots = BTreeMap<DeviceId, PeerRoot>;
+
+pub(crate) fn decode_checkpoints(mut input: &[u8]) -> Result<(Checkpoints, PeerRoots), CoreError> {
     use crate::store::read;
     let count = read::<u32>(&mut input)? as usize;
     let mut result = BTreeMap::new();
     for _ in 0..count {
-        let author = (read(&mut input)?, read(&mut input)?);
+        let author = (read(&mut input)?, read(&mut input)?, 0);
         if result
             .last_key_value()
             .is_some_and(|(prior, _)| prior >= &author)
@@ -118,23 +122,95 @@ pub(crate) fn decode_checkpoints(mut input: &[u8]) -> Result<Checkpoints, CoreEr
         let state: FrontierAccumulator = read(&mut input)?;
         result.insert(author, state);
     }
+    let mut peers = PeerRoots::new();
+    if !input.is_empty() {
+        let n = usize::from(read::<u8>(&mut input)?);
+        if (n == 0 && input.is_empty()) || n > crate::MAX_DEVICES_PER_ACCOUNT {
+            return Err(CoreError::Codec);
+        }
+        for _ in 0..n {
+            let key = read(&mut input)?;
+            let generation = read(&mut input)?;
+            let root: crate::recovery::IndexCommitment = read(&mut input)?;
+            if peers
+                .last_key_value()
+                .is_some_and(|(id, _)| *id >= root.device)
+                || root.count == 0
+            {
+                return Err(CoreError::Codec);
+            }
+            peers.insert(
+                root.device,
+                PeerRoot {
+                    key,
+                    generation,
+                    commitment: root,
+                },
+            );
+        }
+    }
+    if !input.is_empty() {
+        let n = read::<u32>(&mut input)?;
+        if n == 0 {
+            return Err(CoreError::Codec);
+        }
+        let mut previous = None;
+        for _ in 0..n {
+            let author = (
+                read(&mut input)?,
+                read(&mut input)?,
+                read::<u64>(&mut input)?,
+            );
+            if author.2 == 0 || previous.is_some_and(|old| old >= author) {
+                return Err(CoreError::Codec);
+            }
+            result.insert(author, read(&mut input)?);
+            previous = Some(author);
+        }
+    }
     if !input.is_empty() {
         return Err(CoreError::Codec);
     }
-    Ok(result)
+    Ok((result, peers))
 }
 
-pub(crate) fn encode_checkpoints(checkpoints: &Checkpoints) -> Result<Vec<u8>, CoreError> {
+pub(crate) fn encode_checkpoints(
+    checkpoints: &Checkpoints,
+    peers: &PeerRoots,
+) -> Result<Vec<u8>, CoreError> {
     use crate::store::put;
     let mut bytes = Vec::new();
+    let originals = checkpoints.iter().filter(|(author, _)| author.2 == 0);
+    let rotated = checkpoints.iter().filter(|(author, _)| author.2 != 0);
     put(
         &mut bytes,
-        &u32::try_from(checkpoints.len()).map_err(|_| CoreError::Codec)?,
+        &u32::try_from(originals.clone().count()).map_err(|_| CoreError::Codec)?,
     )?;
-    for ((account, device), state) in checkpoints {
+    for ((account, device, _), state) in originals {
         put(&mut bytes, account)?;
         put(&mut bytes, device)?;
         put(&mut bytes, state)?;
+    }
+    let rotated_count = u32::try_from(rotated.clone().count()).map_err(|_| CoreError::Codec)?;
+    if !peers.is_empty() || rotated_count > 0 {
+        put(
+            &mut bytes,
+            &u8::try_from(peers.len()).map_err(|_| CoreError::Codec)?,
+        )?;
+        for peer in peers.values() {
+            put(&mut bytes, &peer.key)?;
+            put(&mut bytes, &peer.generation)?;
+            put(&mut bytes, &peer.commitment)?;
+        }
+    }
+    if rotated_count != 0 {
+        put(&mut bytes, &rotated_count)?;
+        for ((account, device, generation), state) in rotated {
+            put(&mut bytes, account)?;
+            put(&mut bytes, device)?;
+            put(&mut bytes, generation)?;
+            put(&mut bytes, state)?;
+        }
     }
     Ok(bytes)
 }
@@ -153,7 +229,7 @@ impl AuthoredIndex {
         owner: DeviceId,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<(), CoreError> {
-        for (&(account, author), log) in &self.0 {
+        for (&(account, author, _), log) in &self.0 {
             let key = PageCheckpoint {
                 owner,
                 account,
@@ -179,7 +255,7 @@ impl AuthoredIndex {
         crypto: &impl OpenMlsCrypto,
     ) -> Result<Self, CoreError> {
         let mut result = Self::default();
-        for (&(account, author), expected) in checkpoints {
+        for (&(account, author, generation), expected) in checkpoints {
             let key = PageCheckpoint {
                 owner,
                 account,
@@ -197,11 +273,11 @@ impl AuthoredIndex {
                     return Err(CoreError::AuthoredIndexMismatch);
                 }
                 for hash in values {
-                    result.record(account, author, hash, crypto)?;
+                    result.record((account, author, generation), hash, crypto)?;
                 }
                 first += count as u64;
             }
-            if &result.frontier(account, author) != expected {
+            if &result.frontier((account, author, generation)) != expected {
                 return Err(CoreError::AuthoredIndexMismatch);
             }
         }
@@ -281,6 +357,103 @@ impl AuthoredIndexArchive {
     }
 }
 
+/// A delta decrypted only after its archive signature has been verified against
+/// the signing roster. Neither untrusted hashes nor parsed plaintext mint this evidence.
+pub(crate) struct SignedDelta {
+    pub(crate) object_hash: ObjectHash,
+    pub(crate) delta: AuthoredIndexArchive,
+}
+
+impl AuthoredIndex {
+    pub(crate) fn next_delta(
+        &self,
+        author: Author,
+        before: &FrontierAccumulator,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<Option<AuthoredIndexArchive>, CoreError> {
+        let (account, device, _) = author;
+        let values = self
+            .0
+            .get(&author)
+            .map(|log| log.values.as_slice())
+            .unwrap_or_default();
+        let first =
+            usize::try_from(before.count()).map_err(|_| CoreError::AuthoredIndexMismatch)?;
+        let tail = values
+            .get(first..)
+            .ok_or(CoreError::AuthoredIndexMismatch)?;
+        if tail.is_empty() {
+            return Ok(None);
+        }
+        let hashes = tail[..tail.len().min(PAGE_HASHES)].to_vec();
+        let mut after = before.clone();
+        for hash in &hashes {
+            after.append(*hash, crypto)?;
+        }
+        Ok(Some(AuthoredIndexArchive {
+            device,
+            before: before.clone(),
+            pages: vec![frontier::RemovalManifestPage {
+                account,
+                device,
+                first_index: before.count(),
+                hashes,
+            }],
+            after,
+        }))
+    }
+}
+
+/// Counts topologically order the graph. Cache one complete predecessor per
+/// endpoint, so alternative batch boundaries never trigger repeated searches.
+pub(crate) fn rebuild(
+    commitment: &crate::recovery::IndexCommitment,
+    entries: &[SignedDelta],
+    crypto: &impl OpenMlsCrypto,
+) -> Result<RemovalManifest, CoreError> {
+    let empty = (0, FrontierAccumulator::default().root(crypto)?);
+    let target = (commitment.count, commitment.root);
+    let mut edges = Vec::new();
+    for entry in entries {
+        let delta = &entry.delta;
+        if delta.device == commitment.device && delta.after.count() <= commitment.count {
+            let before = (delta.before.count(), delta.before.root(crypto)?);
+            let after = (delta.after.count(), delta.after.root(crypto)?);
+            edges.push((after, entry.object_hash, before, delta));
+        }
+    }
+    edges.sort_unstable_by_key(|(after, hash, _, _)| (*after, *hash));
+    let mut reachable = BTreeMap::new();
+    for (after, _, before, delta) in edges {
+        if before == empty || reachable.contains_key(&before) {
+            reachable.entry(after).or_insert((before, delta));
+        }
+    }
+    let mut state = target;
+    let mut chain = Vec::new();
+    while state != empty {
+        let (before, delta) = reachable
+            .get(&state)
+            .ok_or(CoreError::RemovalSealNotEscrowed)?;
+        chain.push(*delta);
+        state = *before;
+    }
+    let hashes = chain
+        .into_iter()
+        .rev()
+        .flat_map(|delta| &delta.pages)
+        .flat_map(|page| page.hashes.iter().copied())
+        .collect::<Vec<_>>();
+    let manifest = frontier::build(&hashes, crypto).map_err(|err| match err {
+        CoreError::Codec => CoreError::RemovalSealNotEscrowed,
+        other => other,
+    })?;
+    if (manifest.count(), manifest.root()) != target {
+        return Err(CoreError::RemovalSealNotEscrowed);
+    }
+    Ok(manifest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,6 +488,57 @@ mod tests {
             };
             assert!(delta.valid_transition(account, device, crypto).unwrap());
         }
+    }
+
+    #[test]
+    fn index_rebuild_picks_lowest_objecthash_among_equivalent_entries() {
+        let p = openmls_libcrux_crypto::Provider::default();
+        let crypto = p.crypto();
+        let account = AccountId([1; 32]);
+        let device = DeviceId([2; 16]);
+        let hashes = [[1; 32], [2; 32], [3; 32]];
+        let mut states = vec![FrontierAccumulator::default()];
+        for hash in hashes {
+            let mut state = states.last().unwrap().clone();
+            state.append(hash, crypto).unwrap();
+            states.push(state);
+        }
+        let commitment = crate::recovery::IndexCommitment {
+            device,
+            count: 3,
+            root: states[3].root(crypto).unwrap(),
+        };
+        let entry = |start: usize, end: usize, order: u8| {
+            let delta = AuthoredIndexArchive {
+                device,
+                before: states[start].clone(),
+                after: states[end].clone(),
+                pages: vec![frontier::RemovalManifestPage {
+                    account,
+                    device,
+                    first_index: start as u64,
+                    hashes: hashes[start..end].to_vec(),
+                }],
+            };
+            assert!(delta.valid_transition(account, device, crypto).unwrap());
+            SignedDelta {
+                object_hash: [order; 32],
+                delta,
+            }
+        };
+        // The lowest terminal hash has no prefix. The alternate path is complete.
+        for candidates in [
+            vec![entry(1, 3, 0), entry(0, 2, 2), entry(2, 3, 1)],
+            vec![entry(2, 3, 1), entry(0, 2, 2), entry(1, 3, 0)],
+        ] {
+            let manifest = rebuild(&commitment, &candidates, crypto).unwrap();
+            let page = manifest.pages(account, device).next().unwrap();
+            assert_eq!(page.hashes, hashes);
+        }
+        assert!(matches!(
+            rebuild(&commitment, &[entry(1, 3, 0)], crypto),
+            Err(CoreError::RemovalSealNotEscrowed)
+        ));
     }
 
     #[test]

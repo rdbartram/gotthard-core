@@ -1249,17 +1249,20 @@ fn m1_group_info_signer_leaf_policy_normal_and_recovery() {
         .unwrap();
     let gi_blank_leaf0_d2_signer = rejoined_s_rec.export_group_info(&d2.p, &d2.device).unwrap();
 
-    // Advance one more roster version via ordinary pairing: v1 ([d2]) -> v2 ([d2, d3], Device).
+    // Let the recovered device's sensitive index backfill mature on both local
+    // clocks before pairing. The extra roster edge keeps the post-update
+    // signer restriction under test.
     let t2 = clocks(
-        t1_done.wall_secs + NEW_DEVICE_COOL_OFF_SECS + 10,
-        t1_done.mono_secs + NEW_DEVICE_COOL_OFF_SECS + 10,
+        t1_done.wall_secs + RECOVERY_DELAY_SECS + 10,
+        t1_done.mono_secs + RECOVERY_DELAY_SECS + 10,
         10,
     );
-    let d3 = d2.add_own_device(&mut server, t2);
+    d2.sync(&mut server, t2).unwrap();
+    let d3 = d2.try_add_own_device(&mut server, t2).unwrap();
     let d3_p_blank = clone_provider(&d3.p);
     let mut dir_v2 = BTreeMap::from([(account, d2.account.roster().clone())]);
 
-    // Normal rejoin accepts a GroupInfo whose SIGNER (d2, leaf 1) is in the current roster (v2)
+    // Normal rejoin accepts a GroupInfo whose SIGNER (d2, leaf 1) is in the current roster
     // while a non-signer leaf (d1, leaf 0) matches only trusted roster history (v0).
     let (d3_joined, _) =
         Space::rejoin_external(&d3.p, &d3.device, &gi_d2_signer_d1_history, &mut dir_v2, t2)
@@ -1279,7 +1282,7 @@ fn m1_group_info_signer_leaf_policy_normal_and_recovery() {
     .expect("normal rejoin must preserve signer leaf index across blank slots");
     assert_eq!(d3_joined_blank.id(), s_rec.id());
 
-    // (c) Recovery-rejoin after one more roster update (v2 installed by Device) -> rejected.
+    // (c) Recovery-rejoin after one more roster device-signed update -> rejected.
     assert_eq!(
         Space::rejoin_external_for_recovery(
             &d2.p,
@@ -1294,9 +1297,9 @@ fn m1_group_info_signer_leaf_policy_normal_and_recovery() {
         Some(CoreError::AdmissionDenied(AdmissionReason::KeyNotInRoster))
     );
 
-    // Also verify that even a signer in the IMMEDIATE predecessor (v2) is rejected by
-    // rejoin_external_for_recovery when the current roster (v3) was NOT installed by Recovery:
-    // d3 exports a GroupInfo at v2, then d2 revokes d3 -> v3 ([d2], SignerKind::Device).
+    // Also verify that even a signer in the IMMEDIATE predecessor is rejected by
+    // rejoin_external_for_recovery when the current roster was NOT installed by Recovery:
+    // d3 exports a GroupInfo before d2 revokes d3 ([d2], SignerKind::Device).
     let s_d3 = Space::create(&d3.p, &d3.device, allow(), t2).unwrap();
     let gi_d3_v2 = s_d3.export_group_info(&d3.p, &d3.device).unwrap();
     let t3 = clocks(
