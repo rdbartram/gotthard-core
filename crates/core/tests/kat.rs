@@ -1091,6 +1091,27 @@ fn label_cases(v: &mut Vectors) {
         v.bytes(label, "okm", output.as_slice());
         v.text(label, "expect", "ok");
     }
+    let new_space = SpaceId([0x33; 32]);
+    let old = HistoryKey::from_bytes(SpaceId([0x11; 32]), 7, secret);
+    use gotthard_core::history::bridge::{
+        author_table_prefix, commitment_info, old_key_commitment, wrap_info,
+    };
+    v.bytes(
+        "bridge",
+        "commit_info",
+        &commitment_info(old.space, old.epoch).unwrap(),
+    );
+    v.bytes(
+        "bridge",
+        "commitment",
+        &old_key_commitment(&old, p.crypto()).unwrap(),
+    );
+    v.bytes(
+        "bridge",
+        "wrap_info",
+        &wrap_info(new_space, old.space, old.epoch).unwrap(),
+    );
+    v.bytes("bridge", "authors_prefix", &author_table_prefix(2).unwrap());
     // A valid GCM ciphertext made with the wrong KDF domain must be refused by
     // the real item opener, even when every other byte including the AAD and author signature matches.
     let history = HistoryKey::from_bytes(SpaceId(p.draw()), 1, secret);
@@ -1231,6 +1252,7 @@ fn author_cases(v: &mut Vectors) {
         ("chunked_object", SignedKind::ChunkedObject),
         ("history_wrap", SignedKind::HistoryWrap),
         ("archive_entry", SignedKind::ArchiveEntry),
+        ("history_bridge", SignedKind::HistoryBridge),
     ] {
         let aad = format!("gotthard kat {case} aad");
         let input = encode_author_sig_input(kind, aad.as_bytes(), ct_hash, author).unwrap();
@@ -1264,6 +1286,22 @@ fn author_cases(v: &mut Vectors) {
             &mut VecSink::default(),
         )
         .unwrap();
+        if kind == SignedKind::HistoryBridge {
+            v.error(
+                "bridge_as_wrap",
+                verify_object(
+                    SignedKind::HistoryWrap,
+                    aad.as_bytes(),
+                    ct_hash,
+                    &frozen,
+                    &mut view,
+                    now,
+                    p.crypto(),
+                    &mut VecSink::default(),
+                ),
+                CoreError::AuthorSignatureInvalid,
+            );
+        }
         if kind == SignedKind::Item {
             let mut bad = frozen.clone();
             bad.sig[0] ^= 1;
@@ -1443,6 +1481,14 @@ fn admin_approval_cases(v: &mut Vectors) {
 #[ignore = "explicitly replaces the reviewed history wrap vectors"]
 fn generate_history_wrap() {
     Vectors::write("history_wrap", history_cases);
+}
+
+#[cfg(feature = "kat-gen")]
+#[test]
+#[ignore = "explicitly replaces the C3 domain and author signature vectors"]
+fn generate_history_bridge_domains() {
+    Vectors::write("labels", label_cases);
+    Vectors::write("author_sig", author_cases);
 }
 
 fixtures! {
