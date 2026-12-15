@@ -611,13 +611,18 @@ fn restored_veto_retried_and_applied_by_missed_peer() {
     let mut store = StateStore::new(&mut keys, a.device.id);
     let snap = a
         .account
-        .snapshot_with_spaces(Vec::new(), &[&space])
+        .snapshot_with_spaces(gotthard_testkit::snapshot_export(&a.p), &[&space])
         .unwrap();
-    let wire = store.seal(None, &snap, &a.p).unwrap();
+    let wire = store
+        .seal_with_inventory(None, &snap, &a.p, gotthard_testkit::snapshot_inventory)
+        .unwrap();
     let state = store
-        .open_with_inventory(&wire, a.p.crypto(), &mut VecSink::default(), |_, ids| {
-            gotthard_testkit::snapshot_groups(&a.p, ids)
-        })
+        .open_with_inventory(
+            &wire,
+            a.p.crypto(),
+            &mut VecSink::default(),
+            gotthard_testkit::snapshot_inventory,
+        )
         .unwrap();
     let (restored_acct, _spaces) =
         Account::from_restored_with_spaces(&a.p, &a.device, acct_id, state, &[space.id()]).unwrap();

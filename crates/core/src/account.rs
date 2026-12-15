@@ -399,6 +399,9 @@ impl Account {
         for space in &spaces {
             space.encode_freshness(
                 &mut freshness,
+                space
+                    .snapshot_epoch(self.frozen_lineages.get(&space.id()))?
+                    .0,
                 self.roster.tip().roster.account,
                 self.own_device,
             )?;
@@ -423,6 +426,7 @@ impl Account {
                         self.roster.tip().roster.account,
                         self.own_device,
                         self.signer.public(),
+                        space.snapshot_epoch(self.frozen_lineages.get(&space.id()))?,
                     )?;
                 }
                 Ok(())
@@ -532,7 +536,13 @@ impl Account {
         for space_id in space_ids {
             let record = saved.spaces.remove(space_id).ok_or(CoreError::Codec)?;
             let timers = state.activity.remove(space_id).ok_or(CoreError::Codec)?;
-            let mut space = crate::space::Space::from_saved_group(p, device, record, timers)?;
+            let mut space = crate::space::Space::from_saved_group(
+                p,
+                device,
+                record,
+                timers,
+                state.frozen.get(space_id),
+            )?;
             state.lineage.check_group(space.mls_group())?;
             if let Some((floor, auth)) = state.floors.remove(space_id) {
                 if space.epoch_authenticator() != auth {

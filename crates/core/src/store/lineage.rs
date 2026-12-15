@@ -319,7 +319,7 @@ impl LineageTable {
         Ok(())
     }
 
-    pub(super) fn successor(&self, id: SpaceId) -> Option<SpaceId> {
+    pub(crate) fn successor(&self, id: SpaceId) -> Option<SpaceId> {
         self.entries.get(&id).and_then(|e| e.successor)
     }
 

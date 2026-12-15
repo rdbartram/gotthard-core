@@ -153,7 +153,8 @@ pub struct Space {
     history: HistoryChain,
     pending_history_key: Option<HistoryKey>,
     pub(crate) lineage_floor: Option<u64>,
-    // Once an ordinary commit wins the frozen parent, keep that witness until
+    // This process-local witness fails closed on restart. The freeze and MLS
+    // state share one generation. Once an ordinary commit wins, keep its witness until
     // the account clears the abandoned transition or captures its next generation.
     watched: std::sync::Mutex<Option<WatchedParent>>,
 }
@@ -265,9 +266,45 @@ impl Space {
                 .any(|e| matches!(e, SpaceEvent::PersonAdded(_)))
     }
 
+    // Native migration commits update a separate MLS handle. While waiting for
+    // a Welcome, capture the authenticated suspended epoch, even if the platform
+    // still holds the predecessor Space from immediately before that commit.
+    pub(crate) fn snapshot_epoch(
+        &self,
+        frozen: Option<&crate::migration::FrozenLineage>,
+    ) -> Result<(u64, [u8; 32]), CoreError> {
+        if let Some((record, stamp)) = frozen.and_then(|r| Some((r, r.suspension?))) {
+            if !record.matches_suspension(&self.group)
+                && (!self.group.is_active()
+                    || self.epoch() != record.seals.cutoff()
+                    || self.epoch_authenticator() != record.old_authenticator)
+            {
+                return Err(CoreError::SuccessorForkDetected);
+            }
+            return Ok((
+                record
+                    .seals
+                    .cutoff()
+                    .checked_add(1)
+                    .ok_or(CoreError::Codec)?,
+                stamp.authenticator,
+            ));
+        }
+        if !self.group.is_active() {
+            return Err(CoreError::MigrationRejected);
+        }
+        Ok((
+            self.epoch(),
+            self.epoch_authenticator()
+                .try_into()
+                .map_err(|_| CoreError::Codec)?,
+        ))
+    }
+
     pub(crate) fn encode_freshness(
         &self,
         out: &mut Vec<u8>,
+        epoch: u64,
         account: AccountId,
         device: DeviceId,
     ) -> Result<(), CoreError> {
@@ -276,7 +313,7 @@ impl Space {
             return Err(CoreError::NotInRoster);
         }
         self.freshness
-            .encode_group(out, self.id, self.epoch(), crate::MAX_GROUP_LEAVES)
+            .encode_group(out, self.id, epoch, crate::MAX_GROUP_LEAVES)
     }
 
     pub(crate) fn from_saved_group(
@@ -284,18 +321,25 @@ impl Space {
         device: &Device,
         saved: crate::freshness::SavedGroup,
         timers: crate::maintenance::SavedActivity,
+        frozen: Option<&crate::migration::FrozenLineage>,
     ) -> Result<Self, CoreError> {
         let id = saved.id;
         let group = MlsGroup::load(p.storage(), &GroupId::from_slice(&id.0))
             .map_err(mls)?
             .ok_or(CoreError::Codec)?;
         crate::check_suite(group.ciphersuite())?;
-        Self::check_local_member(&group, device.account, device.id, device.public_key())?;
+        let suspended = frozen.is_some_and(|r| r.matches_suspension(&group));
+        if !group.is_active() && !suspended {
+            return Err(CoreError::MigrationRejected);
+        }
+        Self::check_local_identity(&group, device.account, device.id, device.public_key())?;
         MembershipBudget::retained(&group, &BTreeSet::new())?;
         let rule = SpaceRule::read(group.extensions(), id)?;
         let freshness = saved.into_freshness(&group)?;
         let mut history = HistoryChain::new();
-        history.insert(HistoryKey::current(&group, id, p.crypto())?);
+        if !suspended {
+            history.insert(HistoryKey::current(&group, id, p.crypto())?);
+        }
         Ok(Self {
             activity: timers.bind(&group)?,
             watched: Default::default(),
@@ -336,9 +380,10 @@ impl Space {
         account: AccountId,
         device: DeviceId,
         key: &[u8],
+        epoch: (u64, [u8; 32]),
     ) -> Result<(), CoreError> {
-        Self::check_local_member(&self.group, account, device, key)?;
-        self.activity.encode(out, &self.group)
+        Self::check_local_identity(&self.group, account, device, key)?;
+        self.activity.encode_at(out, self.id, epoch.0, &epoch.1)
     }
 
     pub(crate) fn check_local_member(
@@ -347,9 +392,20 @@ impl Space {
         device: DeviceId,
         key: &[u8],
     ) -> Result<(), CoreError> {
+        if !group.is_active() {
+            return Err(CoreError::NotInRoster);
+        }
+        Self::check_local_identity(group, account, device, key)
+    }
+
+    fn check_local_identity(
+        group: &MlsGroup,
+        account: AccountId,
+        device: DeviceId,
+        key: &[u8],
+    ) -> Result<(), CoreError> {
         let own = group.own_leaf().ok_or(CoreError::NotInRoster)?;
-        if !group.is_active()
-            || identity_of(own.credential())? != (account, device)
+        if identity_of(own.credential())? != (account, device)
             || own.signature_key().as_slice() != key
         {
             return Err(CoreError::NotInRoster);

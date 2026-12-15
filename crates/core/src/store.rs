@@ -88,7 +88,21 @@ impl<'k, K: KeyStore> StateStore<'k, K> {
         snapshot: &DeviceSnapshot,
         provider: &impl OpenMlsProvider,
     ) -> Result<Vec<u8>, CoreError> {
-        seal_state(provider, snapshot, self.keystore, self.device, prev)
+        self.seal_with_inventory(prev, snapshot, provider, |_, _| {
+            Err(CoreError::StateInventoryRequired)
+        })
+    }
+
+    /// Validate groups imported from the exact section 1 export before sealing
+    /// a generation containing migration state. Import into isolated storage.
+    pub fn seal_with_inventory(
+        &mut self,
+        prev: Option<&[u8]>,
+        snapshot: &DeviceSnapshot,
+        provider: &impl OpenMlsProvider,
+        load: impl FnOnce(&[u8], &[SpaceId]) -> Result<Vec<openmls::prelude::MlsGroup>, CoreError>,
+    ) -> Result<Vec<u8>, CoreError> {
+        seal_state(provider, snapshot, self.keystore, self.device, prev, load)
     }
 
     /// Advance the trusted counter after the successor is durable.
@@ -376,7 +390,10 @@ impl Sections<'_> {
         record: &crate::freshness::SavedGroup,
         group: &openmls::prelude::MlsGroup,
     ) -> Result<(), CoreError> {
-        if !group.is_active()
+        if (!group.is_active()
+            && (record.id == self.freshness.account.id
+                || self.lineage.successor(record.id).is_some()
+                || !self.evidence.suspended_group(record.id, group)))
             || group.group_id().as_slice() != record.id.0
             || group.epoch().as_u64() != record.epoch
         {
@@ -392,7 +409,11 @@ impl Sections<'_> {
             return Err(CoreError::NotInRoster);
         }
         self.lineage.check_group(group)?;
-        self.evidence.check_group(group)
+        self.evidence.check_group(group)?;
+        self.activity
+            .get(&record.id)
+            .ok_or(CoreError::Codec)?
+            .check(group)
     }
 }
 
@@ -543,6 +564,7 @@ pub(crate) fn seal_state(
     keystore: &dyn KeyStore,
     device: DeviceId,
     prev: Option<&[u8]>,
+    load: impl FnOnce(&[u8], &[SpaceId]) -> Result<Vec<openmls::prelude::MlsGroup>, CoreError>,
 ) -> Result<Vec<u8>, CoreError> {
     let (found, previous) = match prev {
         Some(bytes) => {
@@ -579,18 +601,9 @@ pub(crate) fn seal_state(
             &sections.lineage,
         )?;
     }
+    sections.evidence.check_capture(&snapshot.frozen)?;
     if was_frozen || sections.requires_inventory() {
-        for record in
-            std::iter::once(&sections.freshness.account).chain(sections.freshness.spaces.values())
-        {
-            let group = openmls::prelude::MlsGroup::load(
-                p.storage(),
-                &openmls::prelude::GroupId::from_slice(&record.id.0),
-            )
-            .map_err(failed)?
-            .ok_or(CoreError::MigrationRejected)?;
-            sections.check_group(record, &group)?;
-        }
+        validate_inventory(&sections, load)?;
     }
     snapshot
         .index
@@ -753,6 +766,8 @@ mod tests {
         for seed in [
             include_bytes!("../../../fuzz/seeds/snapshot_sections/valid_snapshot.bin").as_slice(),
             include_bytes!("../../../fuzz/seeds/snapshot_sections/valid_scoped.bin").as_slice(),
+            include_bytes!("../../../fuzz/seeds/snapshot_sections/suspended_reinit.bin").as_slice(),
+            include_bytes!("../../../fuzz/seeds/snapshot_sections/adopted_lineage.bin").as_slice(),
         ] {
             assert_eq!(
                 super::fuzz_snapshot_sections_roundtrip(seed, p.crypto()).unwrap(),

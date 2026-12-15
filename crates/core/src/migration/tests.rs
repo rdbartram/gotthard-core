@@ -1453,7 +1453,7 @@ fn late_joiner_bridge_roundtrip(nested: bool) {
         .snapshot_with_spaces(export_storage(&late), &[&joined])
         .unwrap();
     let mut store = StateStore::new(&mut ks, late.device.id);
-    let first_save = store.seal(None, &snap, &late.p).unwrap();
+    let first_save = seal_export(&mut store, None, &snap, &late.p).unwrap();
     assert_eq!(
         store.open(&first_save, late.p.crypto(), &mut sink).err(),
         Some(CoreError::StateInventoryRequired)
@@ -1502,6 +1502,70 @@ fn late_joiner_bridge_roundtrip(nested: bool) {
         late_account.historical_context(old_id).err(),
         Some(CoreError::MigrationRejected)
     );
+    // Exercise publication of the binding as well as bridge decryption. The
+    // authorized signer signs an AEAD-valid payload containing a different key.
+    let c = pair.a.p.crypto();
+    let info = crate::history::bridge::wrap_info(target, old.space, old.epoch).unwrap();
+    let wrapping_key = c
+        .hkdf_expand(
+            crate::GOTTHARD_SUITE.hash_algorithm(),
+            new.as_bytes(),
+            &info,
+            crate::GOTTHARD_SUITE.aead_key_length(),
+        )
+        .unwrap();
+    let body = &joined
+        .mls_group()
+        .extensions()
+        .unknown(crate::space::LINEAGE)
+        .unwrap()
+        .0;
+    let mut wrong = [target.0.as_slice(), body].concat();
+    let nonce = [0x75; 12];
+    let mut substitute = old.as_bytes().to_vec();
+    substitute[0] ^= 1;
+    let ct = c
+        .aead_encrypt(
+            crate::GOTTHARD_SUITE.aead_algorithm(),
+            wrapping_key.as_slice(),
+            &substitute,
+            &nonce,
+            &wrong,
+        )
+        .unwrap();
+    let (sig, _) = crate::authorship::sign_object(
+        crate::authorship::SignedKind::HistoryBridge,
+        &wrong,
+        crate::authorship::ciphertext_hash(&nonce, &ct, c).unwrap(),
+        pair.a.device.signer(),
+        pair.account.author_ref(),
+        c,
+    )
+    .unwrap();
+    wrong.extend(nonce);
+    tls_codec::VLByteSlice(&ct)
+        .tls_serialize(&mut wrong)
+        .unwrap();
+    sig.tls_serialize(&mut wrong).unwrap();
+    assert_eq!(
+        edge.open_and_record(
+            &late_account,
+            joined,
+            &[&wrong],
+            &new,
+            &mut rosters,
+            &ALLOW,
+            NOW,
+            &mut sink,
+            imported.crypto()
+        )
+        .err(),
+        Some(CoreError::HistoryWrapInvalid)
+    );
+    assert_eq!(
+        late_account.historical_context(old_id).err(),
+        Some(CoreError::MigrationRejected)
+    );
     let key = edge
         .open_and_record(
             &late_account,
@@ -1529,7 +1593,7 @@ fn late_joiner_bridge_roundtrip(nested: bool) {
     let mut after = late_account
         .snapshot_with_spaces(export_storage(&late), &[joined])
         .unwrap();
-    let second = store.seal(Some(&first_save), &after, &imported).unwrap();
+    let second = seal_export(&mut store, Some(&first_save), &after, &imported).unwrap();
     let state = store
         .open_with_inventory(&second, imported.crypto(), &mut sink, |bytes, ids| {
             import_storage(&imported, bytes, ids)
@@ -1553,7 +1617,7 @@ fn late_joiner_bridge_roundtrip(nested: bool) {
 
     // Replaying the pre-bridge snapshot cannot erase the recorded edge.
     assert_eq!(
-        store.seal(Some(&second), &snap, &imported),
+        seal_export(&mut store, Some(&second), &snap, &imported),
         Err(CoreError::SuccessorForkDetected)
     );
     // Generate a coherent replacement edge for the same successor. Keep the
@@ -1598,7 +1662,7 @@ fn late_joiner_bridge_roundtrip(nested: bool) {
     section.extend(suffix);
     after.sections[7].1 = section;
     assert_eq!(
-        store.seal(Some(&second), &after, &imported),
+        seal_export(&mut store, Some(&second), &after, &imported),
         Err(CoreError::SuccessorForkDetected)
     );
     assert_eq!(ks.counter().unwrap(), 2);
@@ -1632,8 +1696,10 @@ fn receiver_restart_can_process_reinit_and_staged_parent_stays_frozen() {
         };
         let mut ks = keystore::InMemoryKeyStore::new().unwrap();
         let mut store = StateStore::new(&mut ks, actor.device.id);
-        let snap = account.snapshot_with_spaces(Vec::new(), &[live]).unwrap();
-        let sealed = store.seal(None, &snap, &actor.p).unwrap();
+        let snap = account
+            .snapshot_with_spaces(export_storage(actor), &[live])
+            .unwrap();
+        let sealed = seal_export(&mut store, None, &snap, &actor.p).unwrap();
         let state = store
             .open_with_inventory(
                 &sealed,
@@ -1753,9 +1819,13 @@ fn historical_suite_cannot_downgrade_live_traffic() {
 // The real platform owns its MLS export format. This fixture serializes the
 // entire memory backend so recovery loads only the chosen durable generation.
 fn export_storage(actor: &Actor) -> Vec<u8> {
+    export_provider(&actor.p)
+}
+
+fn export_provider(provider: &Provider) -> Vec<u8> {
     use tls_codec::VLByteSlice;
     let mut result = Vec::new();
-    for (key, value) in actor.p.storage().values.read().unwrap().iter() {
+    for (key, value) in provider.storage().values.read().unwrap().iter() {
         crate::store::put(&mut result, &VLByteSlice(key)).unwrap();
         crate::store::put(&mut result, &VLByteSlice(value)).unwrap();
     }
@@ -1777,6 +1847,17 @@ fn import_storage(
     }
     *p.storage().values.write().unwrap() = map;
     loaded(p, ids)
+}
+
+fn seal_export(
+    store: &mut crate::store::StateStore<'_, keystore::InMemoryKeyStore>,
+    prev: Option<&[u8]>,
+    snapshot: &crate::store::DeviceSnapshot,
+    p: &Provider,
+) -> Result<Vec<u8>, CoreError> {
+    store.seal_with_inventory(prev, snapshot, p, |bytes, ids| {
+        import_storage(&Provider::new().unwrap(), bytes, ids)
+    })
 }
 
 fn migrate_pair(pair: &mut Pair, target: SpaceId) -> Vec<u8> {
@@ -1812,7 +1893,7 @@ fn lineage_snapshot_roundtrip_preserves_retirement_and_floor() {
         .unwrap();
     let mut ks = keystore::InMemoryKeyStore::new().unwrap();
     let mut store = StateStore::new(&mut ks, pair.b.device.id);
-    let sealed = store.seal(None, &snapshot, &pair.b.p).unwrap();
+    let sealed = seal_export(&mut store, None, &snapshot, &pair.b.p).unwrap();
     let imported = Provider::new().unwrap();
     let state = store
         .open_with_inventory(
@@ -1868,14 +1949,14 @@ fn retry_successor_adoption_after_interrupted_save() {
         .snapshot_with_spaces(export_storage(&pair.b), &[&pair.receiver_space])
         .unwrap();
     let mut store = StateStore::new(&mut ks, device);
-    let one = store.seal(None, &before, &pair.b.p).unwrap();
+    let one = seal_export(&mut store, None, &before, &pair.b.p).unwrap();
     store.commit(1).unwrap();
     migrate_pair(&mut pair, tip);
     let after = pair
         .receiver_account
         .snapshot_with_spaces(export_storage(&pair.b), &[&pair.receiver_space])
         .unwrap();
-    let two = store.seal(Some(&one), &after, &pair.b.p).unwrap();
+    let two = seal_export(&mut store, Some(&one), &after, &pair.b.p).unwrap();
     let imported = Provider::new().unwrap();
     assert_eq!(
         store
@@ -1979,9 +2060,13 @@ fn frozen_partitions_survive_late_receipts_and_require_the_pinned_pages() {
         .unwrap();
     let mut valid = keystore::InMemoryKeyStore::new().unwrap();
     let device = pair.b.device.id;
-    let sealed = StateStore::new(&mut valid, device)
-        .seal(None, &snapshot, &pair.b.p)
-        .unwrap();
+    let sealed = seal_export(
+        &mut StateStore::new(&mut valid, device),
+        None,
+        &snapshot,
+        &pair.b.p,
+    )
+    .unwrap();
     let imported = Provider::new().unwrap();
     for replace in [false, true] {
         let mut incomplete = keystore::InMemoryKeyStore::new().unwrap();
@@ -2030,4 +2115,246 @@ fn frozen_partitions_survive_late_receipts_and_require_the_pinned_pages() {
             (0, [[hash; 32]].as_slice())
         );
     }
+}
+
+#[test]
+fn competing_reinit_reuses_the_losing_committers_frozen_partitions() {
+    for staged in [false, true] {
+        let mut pair = Pair::new(true);
+        let id = pair.sender_space.id();
+        let previous = staged.then(|| {
+            pair.propose(&GroupId::from_slice(&[141; 32]));
+            Arc::clone(&pair.account.frozen_lineages[&id].seals)
+        });
+        let mut keys = keystore::InMemoryKeyStore::new().unwrap();
+        let mut store = crate::store::StateStore::new(&mut keys, pair.a.device.id);
+        let before = pair
+            .account
+            .snapshot_with_spaces(export_storage(&pair.a), &[&pair.sender_space])
+            .unwrap();
+        let first = seal_export(&mut store, None, &before, &pair.a.p).unwrap();
+        store.commit(1).unwrap();
+        let target = GroupId::from_slice(&[142; 32]);
+        let ext = lineage_extensions(&pair.bob, &pair.b.p);
+        let wire = stage(
+            &pair.b.p,
+            &ALLOW,
+            MigrationHistory::space(&mut pair.receiver_account, &pair.receiver_space).unwrap(),
+            &mut pair.bob,
+            &pair.b.device,
+            target.clone(),
+            crate::GOTTHARD_SUITE,
+            ext,
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        let take = |pair: &mut Pair, allow: bool| {
+            receive(
+                &pair.a.p,
+                &ALLOW,
+                MigrationHistory::space(&mut pair.account, &pair.sender_space).unwrap(),
+                &mut pair.alice,
+                &wire,
+                |_, _, _, _| {
+                    if allow {
+                        Ok(())
+                    } else {
+                        Err(CoreError::PermissionDenied)
+                    }
+                },
+            )
+        };
+        assert_eq!(
+            take(&mut pair, false).err(),
+            Some(CoreError::PermissionDenied)
+        );
+        assert_eq!(pair.alice.pending_commit().is_some(), staged);
+        let winner = take(&mut pair, true).unwrap();
+        assert_eq!(winner.proposal.group_id(), &target);
+        assert!(!pair.alice.is_active());
+        let after = pair
+            .account
+            .snapshot_with_spaces(export_storage(&pair.a), &[&pair.sender_space])
+            .unwrap();
+        let second = seal_export(&mut store, Some(&first), &after, &pair.a.p).unwrap();
+        let imported = Provider::default();
+        let saved = store
+            .open_with_inventory(
+                &second,
+                imported.crypto(),
+                &mut crate::VecSink::default(),
+                |bytes, ids| import_storage(&imported, bytes, ids),
+            )
+            .unwrap();
+        let (restored, groups) = Account::from_restored_with_spaces(
+            &imported,
+            &pair.a.device,
+            pair.account.id(),
+            saved,
+            &[id],
+        )
+        .unwrap();
+        let restored_winner = Pending::from_suspended(&restored, groups[&id].mls_group()).unwrap();
+        assert_eq!(restored_winner.proposal, winner.proposal);
+        if let Some(previous) = previous {
+            assert!(Arc::ptr_eq(
+                &previous,
+                &pair.account.frozen_lineages[&id].seals
+            ));
+        }
+    }
+}
+
+#[test]
+fn stale_export_is_rejected_before_sealing_the_current_inventory() {
+    let mut pair = Pair::new(true);
+    let stale = export_storage(&pair.a);
+    let mut dir =
+        std::collections::BTreeMap::from([(pair.a.device.account, pair.account.roster().clone())]);
+    pair.sender_space
+        .self_update(&pair.a.p, &pair.a.device, &mut dir, NOW)
+        .unwrap();
+    let snapshot = pair
+        .account
+        .snapshot_with_spaces(stale, &[&pair.sender_space])
+        .unwrap();
+    let mut ks = keystore::InMemoryKeyStore::new().unwrap();
+    let mut store = crate::store::StateStore::new(&mut ks, pair.a.device.id);
+    assert_eq!(
+        store.seal(None, &snapshot, &pair.a.p),
+        Err(CoreError::StateInventoryRequired)
+    );
+    assert_eq!(
+        seal_export(&mut store, None, &snapshot, &pair.a.p),
+        Err(CoreError::MigrationRejected)
+    );
+    assert_eq!(crate::store::KeyStore::counter(&ks).unwrap(), 0);
+}
+
+#[test]
+#[ignore = "explicit generator for section 8 parser seeds"]
+fn generate_migrated_snapshot_seeds() {
+    let mut pair = Pair::new(true);
+    let prefix =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds/snapshot_sections");
+    let crypto = Provider::new().unwrap();
+    let save = |name: &str, account: &Account, space: &Space| {
+        // The parser corpus needs no MLS private storage or side-store secrets.
+        let snapshot = account.snapshot_with_spaces(Vec::new(), &[space]).unwrap();
+        let bytes = snapshot.sections.tls_serialize_detached().unwrap();
+        assert_eq!(
+            crate::store::fuzz_snapshot_sections_roundtrip(&bytes, crypto.crypto()).unwrap(),
+            bytes
+        );
+        std::fs::write(prefix.join(name), bytes).unwrap();
+    };
+    let target = SpaceId([141; 32]);
+    let (committer, mut receiver) = pair.suspend(&GroupId::from_slice(&target.0));
+    save(
+        "suspended_reinit.bin",
+        &pair.receiver_account,
+        &pair.receiver_space,
+    );
+    let (_, welcome) = pair.build(&committer).unwrap();
+    let group = receiver
+        .resume(&pair.b.p, &welcome, |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    let rule = crate::space::SpaceRule::read(group.extensions(), target).unwrap();
+    let space =
+        Space::from_admitted_group(group, target, rule, &pair.b.device, NOW, &pair.b.p).unwrap();
+    save("adopted_lineage.bin", &pair.receiver_account, &space);
+}
+#[test]
+fn suspended_space_saves_and_resumes_after_restart() {
+    use crate::store::{KeyStore, StateStore};
+    let mut pair = Pair::new(true);
+    let predecessor = pair.receiver_space.id();
+    let other = Space::create(&pair.b.p, &pair.b.device, Default::default(), NOW).unwrap();
+    let target = SpaceId([143; 32]);
+    pair.suspend(&GroupId::from_slice(&target.0));
+    let kp = pair.b.device.key_package(&pair.b.p).unwrap();
+    // No Welcome is available. Other activity and the account are still durable.
+    pair.receiver_account.self_update(&pair.b.p, NOW).unwrap();
+    let account_id = pair.receiver_account.id();
+    let first = pair
+        .receiver_account
+        .snapshot_with_spaces(export_storage(&pair.b), &[&pair.receiver_space, &other])
+        .unwrap();
+    let mut ks = keystore::InMemoryKeyStore::new().unwrap();
+    let mut store = StateStore::new(&mut ks, pair.b.device.id);
+    let sealed = seal_export(&mut store, None, &first, &pair.b.p).unwrap();
+    let imported = Provider::new().unwrap();
+    let state = store
+        .open_with_inventory(
+            &sealed,
+            imported.crypto(),
+            &mut crate::VecSink::default(),
+            |bytes, ids| import_storage(&imported, bytes, ids),
+        )
+        .unwrap();
+    let (mut account, mut spaces) = Account::from_restored_with_spaces(
+        &imported,
+        &pair.b.device,
+        account_id,
+        state,
+        &[predecessor, other.id()],
+    )
+    .unwrap();
+    assert_eq!(account.epoch(), pair.receiver_account.epoch());
+    assert!(!spaces[&predecessor].mls_group().is_active());
+    assert!(spaces[&predecessor].current_history_key().is_none());
+    assert!(account.frozen_lineages.contains_key(&predecessor));
+    let mut dir =
+        std::collections::BTreeMap::from([(pair.b.device.account, account.roster().clone())]);
+    spaces
+        .get_mut(&other.id())
+        .unwrap()
+        .self_update(&imported, &pair.b.device, &mut dir, NOW)
+        .unwrap();
+    let second = account
+        .snapshot_with_spaces(
+            export_provider(&imported),
+            &[&spaces[&predecessor], &spaces[&other.id()]],
+        )
+        .unwrap();
+    let _sealed_again = seal_export(&mut store, Some(&sealed), &second, &imported).unwrap();
+    // The committer can also restart before it sends the Welcome.
+    let sender_snapshot = pair
+        .account
+        .snapshot_with_spaces(export_storage(&pair.a), &[&pair.sender_space])
+        .unwrap();
+    let mut sender_keys = keystore::InMemoryKeyStore::new().unwrap();
+    let mut sender_store = StateStore::new(&mut sender_keys, pair.a.device.id);
+    let sender_sealed = seal_export(&mut sender_store, None, &sender_snapshot, &pair.a.p).unwrap();
+    let sender_provider = Provider::default();
+    let sender_state = sender_store
+        .open_with_inventory(
+            &sender_sealed,
+            sender_provider.crypto(),
+            &mut crate::VecSink::default(),
+            |bytes, ids| import_storage(&sender_provider, bytes, ids),
+        )
+        .unwrap();
+    let (sender_account, sender_spaces) = Account::from_restored_with_spaces(
+        &sender_provider,
+        &pair.a.device,
+        pair.account.id(),
+        sender_state,
+        &[predecessor],
+    )
+    .unwrap();
+    let committer =
+        Pending::from_suspended(&sender_account, sender_spaces[&predecessor].mls_group()).unwrap();
+    let (_, welcome) = committer
+        .build(&sender_provider, &pair.a.device, vec![kp], |_| Ok(()))
+        .unwrap();
+    let welcome = welcome.unwrap();
+    let mut pending = Pending::from_suspended(&account, spaces[&predecessor].mls_group()).unwrap();
+    let successor = pending
+        .resume(&imported, &welcome, |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(successor.group_id().as_slice(), target.0);
+    assert_eq!(ks.counter().unwrap(), 1);
 }

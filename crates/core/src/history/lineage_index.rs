@@ -64,6 +64,7 @@ impl ScopedHistory {
     pub(crate) fn decode_space(
         &mut self,
         space: SpaceId,
+        max_epoch: u64,
         input: &mut &[u8],
     ) -> Result<(), CoreError> {
         use crate::store::{read, vector};
@@ -78,7 +79,7 @@ impl ScopedHistory {
                 1 => Observation::Held,
                 _ => return Err(CoreError::Codec),
             };
-            if last.is_some_and(|previous| previous >= hash) || first > end {
+            if last.is_some_and(|previous| previous >= hash) || first > end || end > max_epoch {
                 return Err(CoreError::Codec);
             }
             last = Some(hash);

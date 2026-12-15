@@ -777,21 +777,29 @@ fn space_freshness_round_trip_requires_every_imported_group() {
     let ids = [space.id(), other.id()];
     let original = a
         .account
-        .snapshot_with_spaces(vec![9], &[&space, &other])
+        .snapshot_with_spaces(gotthard_testkit::snapshot_export(&a.p), &[&space, &other])
         .unwrap();
     let mut store = StateStore::new(&mut k, a.device.id);
-    let bytes = store.seal(None, &original, &a.p).unwrap();
+    let bytes = store
+        .seal_with_inventory(None, &original, &a.p, gotthard_testkit::snapshot_inventory)
+        .unwrap();
     let mut events = VecSink::default();
     let state = store
-        .open_with_inventory(&bytes, a.p.crypto(), &mut events, |_, ids| {
-            gotthard_testkit::snapshot_groups(&a.p, ids)
-        })
+        .open_with_inventory(
+            &bytes,
+            a.p.crypto(),
+            &mut events,
+            gotthard_testkit::snapshot_inventory,
+        )
         .unwrap();
     let (account, mut spaces) =
         Account::from_restored_with_spaces(&a.p, &a.device, a.account.id(), state, &ids).unwrap();
     // Reversing the caller's inventory preserves both canonical group sections.
     let snapshot = account
-        .snapshot_with_spaces(vec![9], &[&spaces[&ids[1]], &spaces[&ids[0]]])
+        .snapshot_with_spaces(
+            gotthard_testkit::snapshot_export(&a.p),
+            &[&spaces[&ids[1]], &spaces[&ids[0]]],
+        )
         .unwrap();
     assert_eq!(original.sections, snapshot.sections);
     spaces
