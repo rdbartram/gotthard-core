@@ -11,30 +11,41 @@ use gotthard_core::{
         SignedRoster, SignerKind, NEW_DEVICE_COOL_OFF_SECS, RECOVERY_DELAY_SECS,
     },
     space::{Space, SpaceRule},
-    AccountId, AdmissionReason, CoreError, DeviceId, TimeSample, VecSink, GOTTHARD_SUITE,
+    AccountId, AdmissionReason, CoreError, DeviceId, SpaceId, TimeSample, VecSink, GOTTHARD_SUITE,
     PROTOCOL_VERSION,
 };
 use gotthard_testkit::{sample, HonestServer, TestClient};
 use openmls::{
     messages::group_info::{GroupInfo, VerifiableGroupInfo},
     prelude::{
-        tls_codec::{Deserialize, Serialize, TlsSerialize, TlsSize, VLByteSlice, VLBytes},
-        EncryptedGroupSecrets, Extension, Extensions, ExternalPubExtension, GroupId,
-        HpkeCiphertext, HpkePublicKey, KeyPackage, MlsGroup, MlsGroupCreateConfig,
-        MlsMessageBodyIn, MlsMessageIn, OpenMlsProvider, MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY,
+        tls_codec::{
+            Deserialize, SecretVLBytes, Serialize, TlsSerialize, TlsSize, VLByteSlice, VLBytes,
+        },
+        Ciphersuite, EncryptedGroupSecrets, Extension, Extensions, ExternalPubExtension, GroupId,
+        HpkeCiphertext, HpkePublicKey, KeyPackage, LeafNodeParameters, MlsGroup,
+        MlsGroupCreateConfig, MlsMessageBodyIn, MlsMessageIn, OpenMlsCrypto, OpenMlsProvider,
+        ParentNode, MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY,
     },
 };
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::{
     signatures::Signer,
     storage::{traits as storage_traits, StorageProvider, CURRENT_VERSION},
+    types::{
+        AeadType, CryptoError, ExporterSecret, HashType, HpkeConfig, HpkeKeyPair, KemOutput,
+        SignatureScheme as TraitSigScheme,
+    },
 };
 use std::{
     collections::BTreeMap,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 const T: u64 = 100_000;
+// AGY-01 / RUSTSEC-2026-0331, two layers (GOT-41 T1 r1, I1): the end-to-end tests below send
+// real signed messages with a 1-byte parent key through the public paths; the unit tests in
+// wire::parent_key_tests check each call site of check_parent_node.
+const HYBRID_LEN: usize = 1184 + 32;
 
 fn allow() -> SpaceRule {
     SpaceRule::default()
@@ -179,6 +190,248 @@ fn clone_provider(src: &Provider) -> Provider {
     dst
 }
 
+/// Wrapper around `openmls_libcrux_crypto::Provider` that substitutes a 1-byte
+/// HPKE public key on the `target_call`-th `derive_hpke_keypair` invocation.
+/// This lets OpenMLS itself construct a cryptographically valid MLS `Commit`
+/// (with matching `parent_hash`, `tree_hash`, `confirmation_tag`, and AEAD
+/// framing) whose `UpdatePathNode` below a receiver's LCA carries a short key.
+struct PoisonCrypto<'a> {
+    inner: &'a openmls_libcrux_crypto::CryptoProvider,
+    calls: AtomicUsize,
+    target_call: usize,
+}
+
+impl OpenMlsCrypto for PoisonCrypto<'_> {
+    fn supports(&self, ciphersuite: Ciphersuite) -> Result<(), CryptoError> {
+        self.inner.supports(ciphersuite)
+    }
+    fn supported_ciphersuites(&self) -> Vec<Ciphersuite> {
+        self.inner.supported_ciphersuites()
+    }
+    fn hkdf_extract(
+        &self,
+        hash_type: HashType,
+        salt: &[u8],
+        ikm: &[u8],
+    ) -> Result<SecretVLBytes, CryptoError> {
+        self.inner.hkdf_extract(hash_type, salt, ikm)
+    }
+    fn hmac(
+        &self,
+        hash_type: HashType,
+        key: &[u8],
+        message: &[u8],
+    ) -> Result<SecretVLBytes, CryptoError> {
+        self.inner.hmac(hash_type, key, message)
+    }
+    fn hkdf_expand(
+        &self,
+        hash_type: HashType,
+        prk: &[u8],
+        info: &[u8],
+        okm_len: usize,
+    ) -> Result<SecretVLBytes, CryptoError> {
+        self.inner.hkdf_expand(hash_type, prk, info, okm_len)
+    }
+    fn hash(&self, hash_type: HashType, data: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        self.inner.hash(hash_type, data)
+    }
+    fn aead_encrypt(
+        &self,
+        alg: AeadType,
+        key: &[u8],
+        data: &[u8],
+        nonce: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        self.inner.aead_encrypt(alg, key, data, nonce, aad)
+    }
+    fn aead_decrypt(
+        &self,
+        alg: AeadType,
+        key: &[u8],
+        ct_tag: &[u8],
+        nonce: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        self.inner.aead_decrypt(alg, key, ct_tag, nonce, aad)
+    }
+    fn signature_key_gen(&self, alg: TraitSigScheme) -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
+        self.inner.signature_key_gen(alg)
+    }
+    fn verify_signature(
+        &self,
+        alg: TraitSigScheme,
+        data: &[u8],
+        pk: &[u8],
+        signature: &[u8],
+    ) -> Result<(), CryptoError> {
+        self.inner.verify_signature(alg, data, pk, signature)
+    }
+    fn sign(&self, alg: TraitSigScheme, data: &[u8], key: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        self.inner.sign(alg, data, key)
+    }
+    fn hpke_seal(
+        &self,
+        config: HpkeConfig,
+        pk_r: &[u8],
+        info: &[u8],
+        aad: &[u8],
+        ptxt: &[u8],
+    ) -> Result<HpkeCiphertext, CryptoError> {
+        self.inner.hpke_seal(config, pk_r, info, aad, ptxt)
+    }
+    fn hpke_open(
+        &self,
+        config: HpkeConfig,
+        input: &HpkeCiphertext,
+        sk_r: &[u8],
+        info: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        self.inner.hpke_open(config, input, sk_r, info, aad)
+    }
+    fn hpke_setup_sender_and_export(
+        &self,
+        config: HpkeConfig,
+        pk_r: &[u8],
+        info: &[u8],
+        exporter_context: &[u8],
+        exporter_length: usize,
+    ) -> Result<(KemOutput, ExporterSecret), CryptoError> {
+        self.inner.hpke_setup_sender_and_export(
+            config,
+            pk_r,
+            info,
+            exporter_context,
+            exporter_length,
+        )
+    }
+    fn hpke_setup_receiver_and_export(
+        &self,
+        config: HpkeConfig,
+        enc: &[u8],
+        sk_r: &[u8],
+        info: &[u8],
+        exporter_context: &[u8],
+        exporter_length: usize,
+    ) -> Result<ExporterSecret, CryptoError> {
+        self.inner.hpke_setup_receiver_and_export(
+            config,
+            enc,
+            sk_r,
+            info,
+            exporter_context,
+            exporter_length,
+        )
+    }
+    fn derive_hpke_keypair(
+        &self,
+        config: HpkeConfig,
+        ikm: &[u8],
+    ) -> Result<HpkeKeyPair, CryptoError> {
+        let mut kp = self.inner.derive_hpke_keypair(config, ikm)?;
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if n == self.target_call {
+            kp.public = vec![0x42];
+        }
+        Ok(kp)
+    }
+}
+
+struct PoisonProvider<'a> {
+    provider: &'a Provider,
+    crypto: PoisonCrypto<'a>,
+}
+
+impl<'a> PoisonProvider<'a> {
+    fn new(provider: &'a Provider, target_call: usize) -> Self {
+        Self {
+            provider,
+            crypto: PoisonCrypto {
+                inner: provider.crypto(),
+                calls: AtomicUsize::new(0),
+                target_call,
+            },
+        }
+    }
+}
+
+impl<'a> OpenMlsProvider for PoisonProvider<'a> {
+    type CryptoProvider = PoisonCrypto<'a>;
+    type RandProvider = <Provider as OpenMlsProvider>::RandProvider;
+    type StorageProvider = <Provider as OpenMlsProvider>::StorageProvider;
+
+    fn storage(&self) -> &Self::StorageProvider {
+        self.provider.storage()
+    }
+    fn crypto(&self) -> &Self::CryptoProvider {
+        &self.crypto
+    }
+    fn rand(&self) -> &Self::RandProvider {
+        self.provider.rand()
+    }
+}
+
+fn parent_key_len(parent: &ParentNode) -> usize {
+    let encoded = parent.tls_serialize_detached().unwrap();
+    let mut rest = encoded.as_slice();
+    VLBytes::tls_deserialize(&mut rest)
+        .unwrap()
+        .as_slice()
+        .len()
+}
+
+/// Produce a cryptographically valid MLS Commit (and optional post-merge GroupInfo)
+/// from `sender_provider` in a 3-leaf group where leaf 0 is the sender, Parent 1
+/// (below leaf 4's LCA) has a 1-byte encryption key, and Parent 3 (root) + all
+/// leaves have valid 1216-byte encryption keys.
+fn build_short_parent_commit_and_group_info(
+    sender_provider: &Provider,
+    sender_device: &Device,
+    group_id: SpaceId,
+) -> (Vec<u8>, Vec<u8>) {
+    // OpenMLS derives UpdatePath parent keys with a rayon par_iter. On a one-thread pool
+    // the derivations run in path order, so the substituted call always lands on the same
+    // node (GOT-41 T1 r1, I1): the first derivation is Parent 1, below leaf 4's LCA, and it
+    // gets the 1-byte key. No retry: if OpenMLS changes the order the test fails loudly.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    {
+        const PARENT_1_DERIVATION: usize = 0;
+        let cloned = clone_provider(sender_provider);
+        let mut group = MlsGroup::load(cloned.storage(), &GroupId::from_slice(&group_id.0))
+            .unwrap()
+            .unwrap();
+        let poison = PoisonProvider::new(&cloned, PARENT_1_DERIVATION);
+        let bundle = pool
+            .install(|| {
+                group.self_update(
+                    &poison,
+                    sender_device.signer(),
+                    LeafNodeParameters::default(),
+                )
+            })
+            .unwrap();
+        let commit_bytes = bundle.into_commit().tls_serialize_detached().unwrap();
+        group.merge_pending_commit(&cloned).unwrap();
+        let tree = group.export_ratchet_tree();
+        let parent_lens: Vec<usize> = tree.parents().map(parent_key_len).collect();
+        if parent_lens.len() >= 2 && parent_lens[0] == 1 && parent_lens[1] == HYBRID_LEN {
+            // Export GroupInfo using the unpoisoned provider so external_pub is valid 1216 B.
+            let gi = group
+                .export_group_info(cloned.crypto(), sender_device.signer(), true)
+                .unwrap()
+                .tls_serialize_detached()
+                .unwrap();
+            return (commit_bytes, gi);
+        }
+    }
+    panic!("the one-thread derivation order no longer puts the 1-byte key on Parent 1");
+}
+
 // ---------------------------------------------------------------------------
 // AGY-01 path 1: short or missing external_pub in GroupInfo
 // ---------------------------------------------------------------------------
@@ -292,7 +545,202 @@ fn agy01_short_external_pub_in_group_info_rejected_without_panic() {
     );
 }
 
-// Parent-key regression cases run in core unit tests (wire::parent_key_tests).
+// ---------------------------------------------------------------------------
+// AGY-01 path 2: short ParentNode encryption key in 3+ leaf RatchetTree
+// ---------------------------------------------------------------------------
+
+#[test]
+fn agy01_short_parent_node_in_ratchet_tree_rejected_without_panic() {
+    let mut server = HonestServer::default();
+    let (mut alice, _) = TestClient::first_device(&mut server, sample(T));
+    let (mut bob, _) = TestClient::first_device(&mut server, sample(T));
+    let (mut charlie, charlie_code) = TestClient::first_device(&mut server, sample(T));
+
+    // Create a 3-leaf Space: leaf 0 = Alice, leaf 2 = Bob, leaf 4 = Charlie.
+    let space_id = alice.create_space(&mut server, allow());
+    alice
+        .add_person(&mut server, space_id, bob.device.account)
+        .unwrap();
+    bob.sync(&mut server, sample(T)).unwrap();
+    alice
+        .add_person(&mut server, space_id, charlie.device.account)
+        .unwrap();
+    bob.sync(&mut server, sample(T)).unwrap();
+    charlie.sync(&mut server, sample(T)).unwrap();
+
+    // Build a valid 3-leaf GroupInfo whose Parent 1 encryption key is 1 byte
+    // (all 3 leaf keys and external_pub are valid 1216-byte X-Wing keys).
+    let (_commit, poisoned_gi) =
+        build_short_parent_commit_and_group_info(&alice.p, &alice.device, space_id);
+
+    // Recover Charlie onto a new device and try to rejoin the 3-leaf Space from poisoned_gi.
+    // On main, Parent 1 is on the external committer's copath -> panics in libcrux-kem!
+    let start = clocks(1_000_000, 100, 3);
+    let complete = clocks(
+        start.wall_secs + RECOVERY_DELAY_SECS,
+        start.mono_secs + RECOVERY_DELAY_SECS,
+        3,
+    );
+    let (mut charlie_new, _) = TestClient::recover(
+        &mut server,
+        &charlie_code,
+        charlie.device.account,
+        start,
+        complete,
+    )
+    .unwrap();
+    let mut dir = BTreeMap::from([
+        (alice.device.account, alice.account.roster().clone()),
+        (bob.device.account, bob.account.roster().clone()),
+        (charlie.device.account, charlie_new.account.roster().clone()),
+    ]);
+    assert_eq!(
+        Space::rejoin_external(
+            &charlie_new.p,
+            &charlie_new.device,
+            &poisoned_gi,
+            &mut dir,
+            complete
+        )
+        .err(),
+        Some(CoreError::Codec)
+    );
+
+    // Also test a 3+ leaf Welcome whose encrypted ratchet tree carries a 1-byte ParentNode key.
+    let (mut dave, _) = TestClient::first_device(&mut server, sample(T));
+    let dave_kp = dave.device.key_package(&dave.p).unwrap();
+    // Deterministic (GOT-41 T1 r1, I1): one-thread pool, first parent derivation poisoned.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let cloned = clone_provider(&alice.p);
+    let mut group = MlsGroup::load(cloned.storage(), &GroupId::from_slice(&space_id.0))
+        .unwrap()
+        .unwrap();
+    let poison = PoisonProvider::new(&cloned, 0);
+    let (_, welcome, _) = pool
+        .install(|| {
+            group.add_members(
+                &poison,
+                alice.device.signer(),
+                std::slice::from_ref(&dave_kp),
+            )
+        })
+        .unwrap();
+    group.merge_pending_commit(&cloned).unwrap();
+    assert!(
+        group
+            .export_ratchet_tree()
+            .parents()
+            .any(|p| parent_key_len(p) == 1),
+        "the Welcome's tree must carry a 1-byte ParentNode key"
+    );
+    let poisoned_welcome = welcome.tls_serialize_detached().unwrap();
+    let mut dave_dir = BTreeMap::from([
+        (alice.device.account, alice.account.roster().clone()),
+        (bob.device.account, bob.account.roster().clone()),
+        (charlie.device.account, charlie.account.roster().clone()),
+        (dave.device.account, dave.account.roster().clone()),
+    ]);
+    assert_eq!(
+        Space::join(
+            &dave.p,
+            &dave.device,
+            &poisoned_welcome,
+            &mut dave_dir,
+            sample(T)
+        )
+        .err(),
+        Some(CoreError::Codec)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// AGY-01 path 3: short UpdatePath parent key in 3+ leaf Space & Account
+// ---------------------------------------------------------------------------
+
+#[test]
+fn agy01_short_update_path_parent_key_rejected_in_space_and_account() {
+    // --- Part A: 3-leaf Space ---
+    let mut server = HonestServer::default();
+    let (mut alice, _) = TestClient::first_device(&mut server, sample(T));
+    let (mut bob, _) = TestClient::first_device(&mut server, sample(T));
+    let (mut charlie, _) = TestClient::first_device(&mut server, sample(T));
+
+    let space_id = alice.create_space(&mut server, allow());
+    alice
+        .add_person(&mut server, space_id, bob.device.account)
+        .unwrap();
+    bob.sync(&mut server, sample(T)).unwrap();
+    alice
+        .add_person(&mut server, space_id, charlie.device.account)
+        .unwrap();
+    bob.sync(&mut server, sample(T)).unwrap();
+    charlie.sync(&mut server, sample(T)).unwrap();
+
+    let (poison_space_commit, _) =
+        build_short_parent_commit_and_group_info(&alice.p, &alice.device, space_id);
+
+    let mut dir = BTreeMap::from([
+        (alice.device.account, alice.account.roster().clone()),
+        (bob.device.account, bob.account.roster().clone()),
+        (charlie.device.account, charlie.account.roster().clone()),
+    ]);
+    let charlie_space = charlie.spaces.get_mut(&space_id).unwrap();
+    let epoch_before = charlie_space.epoch();
+
+    // On main, Charlie accepts the commit (installing the 1-byte Parent 1 key) and then
+    // panics in libcrux-kem on Charlie's very next self_update!
+    assert_eq!(
+        charlie_space.process(&charlie.p, &poison_space_commit, &mut dir, sample(T + 1)),
+        Err(CoreError::Codec)
+    );
+    assert_eq!(charlie_space.epoch(), epoch_before);
+    // Live Space storage (including Alice's receive ratchet) was untouched by the trial rejection:
+    // an honest commit from Alice at the same epoch still succeeds, and Charlie can self_update.
+    let honest_alice = alice
+        .spaces
+        .get_mut(&space_id)
+        .unwrap()
+        .self_update(&alice.p, &alice.device, &mut dir, sample(T + 1))
+        .unwrap();
+    charlie_space
+        .process(&charlie.p, &honest_alice.commit, &mut dir, sample(T + 1))
+        .unwrap();
+    assert_eq!(charlie_space.epoch(), epoch_before + 1);
+    let honest = charlie_space
+        .self_update(&charlie.p, &charlie.device, &mut dir, sample(T + 2))
+        .unwrap();
+    assert_eq!(charlie_space.epoch(), epoch_before + 2);
+    assert!(!honest.commit.is_empty());
+
+    // --- Part B: 3-leaf Account ---
+    let mut acct_server = HonestServer::default();
+    let (mut d1, _) = TestClient::first_device(&mut acct_server, sample(T));
+    let mut d2 = d1.add_own_device(&mut acct_server, sample(T + 1));
+    let mut d3 = d1.add_own_device(&mut acct_server, sample(T + 2));
+    d2.sync(&mut acct_server, sample(T + 3)).unwrap();
+    d3.sync(&mut acct_server, sample(T + 3)).unwrap();
+    // Leaf 0 = d1, leaf 2 = d2, leaf 4 = d3.
+    let acct_id = d1.account.id();
+    let (poison_acct_commit, _) =
+        build_short_parent_commit_and_group_info(&d1.p, &d1.device, acct_id);
+
+    let acct_epoch_before = d3.account.epoch();
+    // On main, d3 accepts the commit (installing the 1-byte Parent 1 key) and then
+    // panics in libcrux-kem on d3's very next self_update!
+    assert_eq!(
+        d3.account
+            .process(&d3.p, &poison_acct_commit, sample(T + 4)),
+        Err(CoreError::Codec)
+    );
+    assert_eq!(d3.account.epoch(), acct_epoch_before);
+    // d3's live Account group remains healthy and can self_update without panic.
+    let honest_acct = d3.account.self_update(&d3.p, sample(T + 5)).unwrap();
+    assert_eq!(d3.account.epoch(), acct_epoch_before + 1);
+    assert!(!honest_acct.commit.is_empty());
+}
 
 // ---------------------------------------------------------------------------
 // AGY-04: Space::rejoin_external & complete_recovery leaf auth + GroupId check
