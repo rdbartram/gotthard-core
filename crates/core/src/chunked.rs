@@ -2,7 +2,7 @@
 
 mod commitment;
 use crate::authorship::{
-    ciphertext_hash, sign_object, verify_object, AuthorDirectory, AuthorRef, AuthorSig, SignedKind,
+    ciphertext_hash, sign_object, AuthorDirectory, AuthorRef, AuthorSig, SignedKind,
 };
 use crate::{SecurityEventSink, TimeSample};
 pub use commitment::{ChunkLeaves, ChunkObjectCommitment, MerklePath, SealedChunks};
@@ -619,7 +619,7 @@ pub fn open_object(
     output: impl Write,
     leaves: &ChunkLeaves,
     author: &AuthorSig,
-    dir: &mut crate::authorship::SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+    dir: &mut crate::authorship::ContentAuthorDirectory<'_, impl AuthorDirectory>,
     now: TimeSample,
     sink: &mut dyn SecurityEventSink,
     chain: &HistoryChain,
@@ -641,7 +641,7 @@ pub fn open_object_with_receipt(
     mut output: impl Write,
     leaves: &ChunkLeaves,
     author: &AuthorSig,
-    dir: &mut crate::authorship::SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+    dir: &mut crate::authorship::ContentAuthorDirectory<'_, impl AuthorDirectory>,
     now: TimeSample,
     sink: &mut dyn SecurityEventSink,
     chain: &HistoryChain,
@@ -665,12 +665,7 @@ pub fn open_object_with_receipt(
     let (verified, decrypt) = match status {
         crate::authorship::AuthorVerification::Held(author) => (author, None),
         other => (
-            crate::authorship::resolve_coverage(
-                other,
-                &mut dir.at(desc.header.space, desc.header.epoch),
-                None,
-                crypto,
-            )?,
+            other.accepted_content()?,
             Some(prepare_read_key(&desc, expected, chain, crypto)?),
         ),
     };
@@ -728,18 +723,13 @@ impl ChunkLeaves {
         &self,
         desc: &ChunkDescriptor,
         author: &AuthorSig,
-        dir: &mut crate::authorship::SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+        dir: &mut crate::authorship::ContentAuthorDirectory<'_, impl AuthorDirectory>,
         now: TimeSample,
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<[u8; 32], CoreError> {
         let (root, status) = self.classify_author(desc, author, dir, now, crypto, sink)?;
-        crate::authorship::resolve_coverage(
-            status,
-            &mut dir.at(desc.header.space, desc.header.epoch),
-            None,
-            crypto,
-        )?;
+        status.accepted_content()?;
         Ok(root)
     }
 
@@ -747,7 +737,7 @@ impl ChunkLeaves {
         &self,
         desc: &ChunkDescriptor,
         author: &AuthorSig,
-        dir: &mut crate::authorship::SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+        dir: &mut crate::authorship::ContentAuthorDirectory<'_, impl AuthorDirectory>,
         now: TimeSample,
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
@@ -760,12 +750,15 @@ impl ChunkLeaves {
             descriptor: *desc,
             root,
         };
-        let verified = crate::authorship::verify_object_or_hold(
+        let verified = dir.classify(
             SignedKind::ChunkedObject,
             &encode(&commitment)?,
             root,
             author,
-            &mut dir.at(desc.header.space, desc.header.epoch),
+            desc.header.space,
+            desc.header.epoch,
+            desc.header.version_tag,
+            desc.header.suite,
             now,
             crypto,
             sink,
@@ -790,7 +783,7 @@ pub fn open_chunk(
     record_bytes: &[u8],
     path: &MerklePath,
     author: &AuthorSig,
-    dir: &mut crate::authorship::SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+    dir: &mut crate::authorship::ContentAuthorDirectory<'_, impl AuthorDirectory>,
     now: TimeSample,
     sink: &mut dyn SecurityEventSink,
     chain: &HistoryChain,
@@ -837,7 +830,7 @@ pub fn open_chunk_at(
     mut input: impl Read + Seek,
     path: &MerklePath,
     author: &AuthorSig,
-    dir: &mut crate::authorship::SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+    dir: &mut crate::authorship::ContentAuthorDirectory<'_, impl AuthorDirectory>,
     now: TimeSample,
     sink: &mut dyn SecurityEventSink,
     chain: &HistoryChain,
@@ -883,7 +876,7 @@ fn open_proven_record(
     ct: &[u8],
     path: &MerklePath,
     author: &AuthorSig,
-    dir: &mut crate::authorship::SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+    dir: &mut crate::authorship::ContentAuthorDirectory<'_, impl AuthorDirectory>,
     now: TimeSample,
     sink: &mut dyn SecurityEventSink,
     chain: &HistoryChain,
@@ -897,16 +890,20 @@ fn open_proven_record(
         descriptor: *descriptor,
         root,
     };
-    verify_object(
+    dir.classify(
         SignedKind::ChunkedObject,
         &encode(&commitment)?,
         root,
         author,
-        &mut dir.at(descriptor.header.space, descriptor.header.epoch),
+        descriptor.header.space,
+        descriptor.header.epoch,
+        descriptor.header.version_tag,
+        descriptor.header.suite,
         now,
         crypto,
         sink,
-    )?;
+    )?
+    .accepted_content()?;
     let (key, aad) = prepare_read_key(descriptor, expected, chain, crypto)?;
     decrypt_chunk_ct(&key, descriptor, &aad, index, ct, crypto)
 }
