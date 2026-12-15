@@ -969,6 +969,7 @@ fn agy05_space_join_failed_welcome_does_not_burn_key_package() {
         .add_person(
             &bob.p,
             &bob.device,
+            bob.account.author_ref().roster_version,
             &mut alice_view_for_bob,
             vec![alice_kp.clone()],
             sample(T),
@@ -1022,6 +1023,7 @@ fn agy05_space_join_failed_welcome_does_not_burn_key_package() {
         .add_person(
             &charlie.p,
             &charlie.device,
+            charlie.account.author_ref().roster_version,
             &mut alice_view_for_charlie,
             vec![alice_kp],
             sample(T),
@@ -1234,7 +1236,14 @@ fn m1_group_info_signer_leaf_policy_normal_and_recovery() {
     // Remove d1 from rejoined_s_rec so leaf 0 becomes blank and leaf 1 (d2) is the sole signer.
     let mut d2_view_v1 = d2.account.roster().clone();
     rejoined_s_rec
-        .sync_person(&d2.p, &d2.device, &mut d2_view_v1, vec![], t1_done)
+        .sync_person(
+            &d2.p,
+            &d2.device,
+            d2.account.author_ref().roster_version,
+            &mut d2_view_v1,
+            vec![],
+            t1_done,
+        )
         .unwrap();
     let gi_blank_leaf0_d2_signer = rejoined_s_rec.export_group_info(&d2.p, &d2.device).unwrap();
 
@@ -2341,6 +2350,7 @@ fn m2_key_package_restore_failure_propagates_error() {
         .add_person(
             &charlie.p,
             &charlie.device,
+            charlie.account.author_ref().roster_version,
             &mut alice_view_for_charlie,
             vec![kp2],
             sample(T),

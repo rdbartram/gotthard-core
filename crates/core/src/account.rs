@@ -42,6 +42,8 @@ pub struct Account {
     id: SpaceId,
     roster: RosterView,
     history: HistoryChain,
+    // R1 escrow request and released share (snapshot section 7, GOT-42 T9).
+    pub(crate) escrow: Option<crate::recovery::EscrowState>,
 }
 
 pub struct AccountUpdate {
@@ -282,6 +284,7 @@ impl Account {
                 signer: device.shared_signer(),
                 own_device: device.id,
                 pending_requests: Mutex::default(),
+                escrow: None,
                 history,
             },
             first,
@@ -368,6 +371,7 @@ impl Account {
                 }
                 Ok(())
             },
+            self.escrow.as_ref(),
         )
     }
 
@@ -459,10 +463,21 @@ impl Account {
                 signer: device.shared_signer(),
                 own_device: device.id,
                 pending_requests: Mutex::new(state.pending_requests),
+                escrow: state.escrow.take(),
                 history,
             },
             spaces,
         ))
+    }
+
+    /// Reference the local signer at the installed roster version.
+    pub fn author_ref(&self) -> crate::authorship::AuthorRef {
+        let roster = &self.roster.tip().roster;
+        crate::authorship::AuthorRef {
+            account: roster.account,
+            device: self.own_device,
+            roster_version: roster.version,
+        }
     }
 
     pub fn roster(&mut self) -> &mut RosterView {
@@ -546,7 +561,7 @@ impl Account {
             )?;
             let message = AccountUpdate {
                 commit: encode(bundle.commit())?,
-                history_wrap: wrap(&prev, &next, p)?,
+                history_wrap: wrap(&prev, &next, p, self.signer.as_ref(), self.author_ref())?,
             };
             let (removed, refreshed) = changes(&self.group, staged, true);
             self.group.merge_pending_commit(p).map_err(mls)?;
@@ -588,6 +603,7 @@ impl Account {
             signer: device.shared_signer(),
             own_device: device.id,
             pending_requests: Mutex::default(),
+            escrow: None,
             history,
         }
     }
@@ -907,7 +923,17 @@ impl Account {
             let staged = self.group.pending_commit().ok_or_else(|| mls(()))?;
             let next_epoch = staged.group_context().epoch().as_u64();
             let h_next = HistoryKey::from_staged(staged, self.id, next_epoch, p.crypto())?;
-            let history_wrap = wrap(&h_prev, &h_next, p)?;
+            let history_wrap = wrap(
+                &h_prev,
+                &h_next,
+                p,
+                self.signer.as_ref(),
+                crate::authorship::AuthorRef {
+                    account: roster.roster.account,
+                    device: self.own_device,
+                    roster_version: roster.roster.version,
+                },
+            )?;
             let commit = encode(&commit)?;
             let welcome = encode(&welcome)?;
             let confirmation = offer.confirm(
@@ -1032,6 +1058,7 @@ impl Account {
             signer: device.shared_signer(),
             own_device: device.id,
             pending_requests: Mutex::default(),
+            escrow: None,
             history,
         })
     }

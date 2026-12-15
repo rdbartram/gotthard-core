@@ -632,8 +632,27 @@ fn archive_entry_removed_device_fails_closed_including_recovery() {
         .unwrap();
     let entry_by_alice1 = alice1.account.seal_archive(&alice1.p, &k_s, &gi_s).unwrap();
 
+    // Advance the account group to a fresh epoch (3) on alice2 so alice2's refreshed
+    // recovery seals target an unused escrow-share epoch slot (T9 honest-server invariant).
+    let acct_upd = alice2
+        .account
+        .self_update(&alice2.p, sample(1_300))
+        .unwrap();
+    let upd_wrap_bytes = acct_upd.history_wrap.tls_serialize_detached().unwrap();
+    server.put_blob(
+        gotthard_testkit::wrap_blob_key(
+            alice2.account.id(),
+            acct_upd.history_wrap.to_epoch,
+            &upd_wrap_bytes,
+            alice2.p.crypto(),
+        )
+        .unwrap(),
+        upd_wrap_bytes,
+    );
+    server.post(alice2.account.id().0, acct_upd.commit);
+
     // Wait past cool-off so alice2 and alice3 are established; alice2 revokes alice1 (immediate v3)
-    // and refreshes the recovery seal so its GroupInfo is signed by alice2 (in v3).
+    // and refreshes the recovery seals so the GroupInfo is signed by alice2 (in v3).
     let t_revoke = sample(1_300 + gotthard_core::roster::NEW_DEVICE_COOL_OFF_SECS + 10);
     let tip = alice2.account.roster().history().last().unwrap().clone();
     let mut next = tip.roster.clone();
@@ -661,11 +680,9 @@ fn archive_entry_removed_device_fails_closed_including_recovery() {
         gotthard_testkit::recovery_history_seal_blob_key(account),
         fresh_seals.history.tls_serialize_detached().unwrap(),
     );
-    server.put_blob(
-        gotthard_testkit::escrow_share_blob_key(
-            fresh_seals.escrow.account,
-            fresh_seals.escrow.account_epoch,
-        ),
+    server.escrow_upload(
+        fresh_seals.escrow.account,
+        fresh_seals.escrow.account_epoch,
         fresh_seals.escrow.share.to_vec(),
     );
 
@@ -809,14 +826,34 @@ fn archive_entry_removed_device_fails_closed_including_recovery() {
         1
     );
 
-    // 3. After a subsequent non-recovery roster update (pairing a new device -> v5 Device-signed),
+    // 3. After a subsequent non-recovery roster update (v5 Device-signed),
     //    unsealed entries from dropped devices still fail closed.
-    let t_pair = sample(200_000 + RECOVERY_DELAY_SECS + 100);
-    let _paired = recovered.add_own_device(&mut server, t_pair);
+    let t_v5 = sample(200_000 + RECOVERY_DELAY_SECS + 100);
+    let extra = Device::generate(&recovered.p, account).unwrap();
+    let tip_v4 = recovered.account.roster().history().last().unwrap().clone();
+    let mut next_v5 = tip_v4.roster.clone();
+    next_v5.prev = tip_v4.hash(recovered.p.crypto()).unwrap();
+    next_v5.version += 1;
+    next_v5.devices.push(gotthard_core::roster::RosterEntry {
+        device: extra.id,
+        signature_key: extra.public_key().to_vec(),
+        added_at: t_v5.wall_secs,
+    });
+    let v5 = next_v5
+        .sign(recovered.device.signer(), SignerKind::Device)
+        .unwrap();
     assert_eq!(
         recovered
             .account
-            .open_all_archives(&[entry_by_alice2], t_pair, recovered.p.crypto(), &mut sink)
+            .roster()
+            .apply(v5, t_v5, recovered.p.crypto())
+            .unwrap(),
+        RosterChange::Applied
+    );
+    assert_eq!(
+        recovered
+            .account
+            .open_all_archives(&[entry_by_alice2], t_v5, recovered.p.crypto(), &mut sink)
             .err(),
         Some(CoreError::AuthorRemovedUnsealed)
     );

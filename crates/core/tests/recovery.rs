@@ -18,9 +18,8 @@ use gotthard_core::{
     FRESHNESS_WARN_SECS, MAX_HISTORY_WALK, PROTOCOL_VERSION,
 };
 use gotthard_testkit::{
-    archive_blob_key, escrow_share_blob_key, recovery_history_seal_blob_key,
-    recovery_seal_blob_key, sample, wrap_edge_prefix, DeliveryServer, HonestServer,
-    InMemoryKeyStore, TestClient,
+    archive_blob_key, recovery_history_seal_blob_key, recovery_seal_blob_key, sample,
+    wrap_edge_prefix, DeliveryServer, HonestServer, InMemoryKeyStore, TestClient,
 };
 use openmls::prelude::{LeafNodeParameters, MlsGroup, MlsMessageBodyIn, MlsMessageIn};
 use openmls_libcrux_crypto::Provider;
@@ -224,6 +223,24 @@ fn recovered_device_is_added_to_shared_space_by_other_member() {
         recovered.read_item(&mut server, space, item_id).unwrap(),
         pt
     );
+}
+
+#[test]
+fn indispensable_account_wrap_from_removed_signer_fails_closed() {
+    let mut server = HonestServer::default();
+    let (mut a, code) = TestClient::first_device(&mut server, sample(10));
+    // This archive needs epoch zero, which is no longer the epoch in the recovery seal.
+    a.create_space(&mut server, ALLOW);
+    a.add_own_device(&mut server, sample(20));
+    let start = 50_000;
+    let result = TestClient::recover(
+        &mut server,
+        &code,
+        a.device.account,
+        sample(start),
+        sample(start + RECOVERY_DELAY_SECS),
+    );
+    assert_eq!(result.err(), Some(CoreError::AuthorRemovedUnsealed));
 }
 
 #[test]
@@ -444,10 +461,12 @@ fn lost_devices_removed_from_account_and_spaces_after_recovery() {
     .unwrap();
     server.post(personal.0, ext_commit);
     let mut own_view = recovered.account.roster().clone();
+    let roster_version = recovered.account.author_ref().roster_version;
     if let Some(rm) = rejoined_personal
         .sync_person(
             &recovered.p,
             &recovered.device,
+            roster_version,
             &mut own_view,
             vec![],
             t_done,
@@ -790,19 +809,25 @@ fn recovery_walks_history_across_deny_break_using_archive() {
     // Recovery MUST NOT have fabricated a wrap across the Deny break at edge 1 -> 2.
     assert!(server.list_blobs(&wrap_edge_prefix(space, 2)).is_empty());
 
-    // Recovered Alice reads the post-break item via wraps; pre-break archive key remains held
-    // (fail closed) until T6b coverage exists, and Bob still cannot read the pre-break item.
+    // Recovered Alice's pre-loss archive entries are held (AuthorRemovedUnsealed until T6b),
+    // and edge 2 -> 3 was wrapped by the dropped Alice device before recovery joined at epoch 4,
+    // so both epoch-2 and pre-break epoch-1 items fail closed on recovered Alice until T6/T6b;
+    // Bob (who observed epoch 2) still reads post_break_item and cannot read pre_break_item.
+    assert_eq!(
+        bob.read_item(&mut server, space, post_break_item).unwrap(),
+        post_break_pt
+    );
     assert_eq!(
         recovered
             .read_item(&mut server, space, post_break_item)
-            .unwrap(),
-        post_break_pt
+            .unwrap_err(),
+        CoreError::AuthorUnknown
     );
     assert_eq!(
         recovered
             .read_item(&mut server, space, pre_break_item)
             .unwrap_err(),
-        CoreError::ItemOpenFailed
+        CoreError::AuthorUnknown
     );
     assert_eq!(
         bob.read_item(&mut server, space, pre_break_item)
@@ -1120,7 +1145,7 @@ fn r1_fixture() -> (
     )
     .unwrap();
     let share: [u8; ESCROW_SHARE_LEN] = server
-        .get_blob(&escrow_share_blob_key(account, history.account_epoch))
+        .stored_escrow_share(account, history.account_epoch)
         .unwrap()
         .as_slice()
         .try_into()
@@ -1374,16 +1399,16 @@ fn recovery_rejects_server_rollback_to_older_history_seal() {
         "account epoch advanced"
     );
     assert!(server
-        .get_blob(&escrow_share_blob_key(account, old.account_epoch))
+        .stored_escrow_share(account, old.account_epoch)
         .is_some());
     drop(alice);
     drop(bob);
 
     // The server serves the old seal and its genuine old share under every key it is asked for.
     let old_share = server
-        .get_blob(&escrow_share_blob_key(account, old.account_epoch))
+        .stored_escrow_share(account, old.account_epoch)
         .unwrap();
-    server.put_blob(escrow_share_blob_key(account, new.account_epoch), old_share);
+    server.tamper_escrow_share(account, new.account_epoch, old_share);
     server.put_blob(recovery_history_seal_blob_key(account), old_history);
     let t0 = 10_000;
     let err = TestClient::recover(
