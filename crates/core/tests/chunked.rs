@@ -1,8 +1,12 @@
 use gotthard_core::{
+    authorship::{
+        ciphertext_hash, sign_object, AuthorRef, SignedKind, SpaceAuthorDirectory,
+        SpaceMembershipInterval,
+    },
     chunked::{
         chunk_offset, open_chunk, open_chunk_at, open_object, seal_object, ChunkDescriptor,
-        ChunkHeader, ChunkRecord, ItemFormat, ObjectId, TrustedItemRef, DESCRIPTOR_WIRE_LEN,
-        MAX_CHUNKS, NON_FINAL_RECORD_WIRE_LEN,
+        ChunkHeader, ChunkLeaves, ChunkObjectCommitment, ChunkRecord, ItemFormat, ObjectId,
+        SealedChunks, TrustedItemRef, DESCRIPTOR_WIRE_LEN, MAX_CHUNKS, NON_FINAL_RECORD_WIRE_LEN,
     },
     decode_exact,
     history::{HistoryChain, HistoryKey},
@@ -21,6 +25,158 @@ use openmls_traits::{crypto::OpenMlsCrypto, OpenMlsProvider};
 use std::io::{self, Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 use tls_codec::{Deserialize, Serialize, TlsSerialize, TlsSize, VLByteSlice};
 
+struct TestAuthor {
+    client: TestClient,
+    id: AuthorRef,
+}
+
+impl TestAuthor {
+    fn new() -> Self {
+        let client = TestClient::first_device(&mut HonestServer::default(), sample(1)).0;
+        let id = AuthorRef {
+            account: client.device.account,
+            device: client.device.id,
+            roster_version: 0,
+        };
+        Self { client, id }
+    }
+
+    fn membership(&self, expected: &TrustedItemRef) -> SpaceMembershipInterval {
+        SpaceMembershipInterval {
+            space: expected.space,
+            account: self.id.account,
+            first_epoch: expected.epoch,
+            last_epoch: expected.epoch,
+        }
+    }
+
+    // For the existing AEAD-specific tests, sign the deliberately constructed
+    // ciphertext so that it passes authorship and reaches the AEAD check.
+    fn sign_record(&self, desc: ChunkDescriptor, index: u32, bytes: &[u8]) -> SealedChunks {
+        let crypto = self.client.p.crypto();
+        let mut values = vec![[0u8; 32]; desc.header.total_chunks as usize];
+        if !bytes.is_empty() {
+            let nonce = [
+                &desc.prefix[..],
+                &index.to_be_bytes(),
+                &[u8::from(index + 1 == desc.header.total_chunks)],
+            ]
+            .concat();
+            let record: ChunkRecord = decode_exact(bytes).unwrap();
+            values[index as usize] = ciphertext_hash(&nonce, &record.ct, crypto).unwrap();
+        }
+        let leaves =
+            ChunkLeaves::from_pages(desc.header.total_chunks, [values.as_flattened()]).unwrap();
+        let root = leaves.root(crypto).unwrap();
+        let commitment = ChunkObjectCommitment {
+            descriptor: desc,
+            root,
+        };
+        let (author, object_hash) = sign_object(
+            SignedKind::ChunkedObject,
+            &commitment.tls_serialize_detached().unwrap(),
+            root,
+            self.client.device.signer(),
+            self.id,
+            crypto,
+        )
+        .unwrap();
+        SealedChunks {
+            commitment,
+            leaves,
+            author,
+            object_hash,
+        }
+    }
+
+    fn open_object(
+        &mut self,
+        signed: &SealedChunks,
+        expected: &TrustedItemRef,
+        input: impl Read,
+        output: impl Write,
+        chain: &HistoryChain,
+    ) -> Result<ChunkDescriptor, CoreError> {
+        let crypto = self.client.p.crypto();
+        open_object(
+            expected,
+            input,
+            output,
+            &signed.leaves,
+            &signed.author,
+            &mut SpaceAuthorDirectory {
+                membership: &[self.membership(expected)],
+                rosters: self.client.account.roster(),
+            },
+            sample(1),
+            &mut gotthard_core::VecSink::default(),
+            chain,
+            crypto,
+        )
+    }
+
+    fn open_chunk(
+        &mut self,
+        signed: &SealedChunks,
+        desc: &ChunkDescriptor,
+        expected: &TrustedItemRef,
+        index: u32,
+        record: &[u8],
+        chain: &HistoryChain,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, CoreError> {
+        let crypto = self.client.p.crypto();
+        let proof = signed.leaves.proof(
+            index.min(signed.commitment.descriptor.header.total_chunks - 1),
+            crypto,
+        )?;
+        open_chunk(
+            desc,
+            expected,
+            index,
+            record,
+            &proof,
+            &signed.author,
+            &mut SpaceAuthorDirectory {
+                membership: &[self.membership(expected)],
+                rosters: self.client.account.roster(),
+            },
+            sample(1),
+            &mut gotthard_core::VecSink::default(),
+            chain,
+            crypto,
+        )
+    }
+
+    fn open_at(
+        &mut self,
+        signed: &SealedChunks,
+        expected: &TrustedItemRef,
+        index: u32,
+        input: impl Read + Seek,
+        chain: &HistoryChain,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, CoreError> {
+        let crypto = self.client.p.crypto();
+        let proof = signed.leaves.proof(
+            index.min(signed.commitment.descriptor.header.total_chunks - 1),
+            crypto,
+        )?;
+        open_chunk_at(
+            expected,
+            index,
+            input,
+            &proof,
+            &signed.author,
+            &mut SpaceAuthorDirectory {
+                membership: &[self.membership(expected)],
+                rosters: self.client.account.roster(),
+            },
+            sample(1),
+            &mut gotthard_core::VecSink::default(),
+            chain,
+            crypto,
+        )
+    }
+}
 fn setup_chain(p: &Provider) -> (SpaceId, HistoryKey, HistoryChain) {
     let space = SpaceId::random(p.rand()).unwrap();
     let key = HistoryKey::from_bytes(space, 3, [0x5A; 32]);
@@ -159,6 +315,7 @@ fn pad_a4_64k(plaintext: &[u8]) -> Vec<u8> {
 #[test]
 fn roundtrip_zero_one_exact_plus_one_and_three_mib() {
     let p = Provider::new().unwrap();
+    let mut author = TestAuthor::new();
     let (space, key, chain) = setup_chain(&p);
 
     let cases: &[(usize, u32)] = &[
@@ -174,7 +331,7 @@ fn roundtrip_zero_one_exact_plus_one_and_three_mib() {
         let item = ItemId::random(p.rand()).unwrap();
         let pt = pattern_bytes(len, (len & 0xff) as u8);
         let mut wire = Vec::new();
-        let desc = seal_object(
+        let signed = seal_object(
             &key,
             item,
             1,
@@ -182,9 +339,12 @@ fn roundtrip_zero_one_exact_plus_one_and_three_mib() {
             len as u64,
             &pt[..],
             &mut wire,
+            author.client.device.signer(),
+            author.id,
             &p,
         )
         .unwrap();
+        let desc = signed.commitment.descriptor;
 
         assert_eq!(desc.header.version_tag, PROTOCOL_VERSION);
         assert_eq!(desc.header.suite, u16::from(GOTTHARD_SUITE));
@@ -196,8 +356,9 @@ fn roundtrip_zero_one_exact_plus_one_and_three_mib() {
 
         let trusted = desc.trusted_ref(ContentType::File);
         let mut opened = Vec::new();
-        let opened_desc =
-            open_object(&trusted, &wire[..], &mut opened, &chain, p.crypto()).unwrap();
+        let opened_desc = author
+            .open_object(&signed, &trusted, &wire[..], &mut opened, &chain)
+            .unwrap();
         assert_eq!(opened_desc, desc);
         assert_eq!(opened, pt);
 
@@ -215,11 +376,12 @@ fn roundtrip_zero_one_exact_plus_one_and_three_mib() {
 #[test]
 fn truncation_dropping_last_chunk_fails() {
     let p = Provider::new().unwrap();
+    let mut author = TestAuthor::new();
     let (_, key, chain) = setup_chain(&p);
     let item = ItemId::random(p.rand()).unwrap();
     let pt = pattern_bytes(CHUNK_BYTES * 2 + 100, 0x11);
     let mut wire = Vec::new();
-    let desc = seal_object(
+    let signed = seal_object(
         &key,
         item,
         1,
@@ -227,9 +389,12 @@ fn truncation_dropping_last_chunk_fails() {
         pt.len() as u64,
         &pt[..],
         &mut wire,
+        author.client.device.signer(),
+        author.id,
         &p,
     )
     .unwrap();
+    let desc = signed.commitment.descriptor;
     let (_, records) = split_wire_object(&wire);
     assert_eq!(records.len(), 3);
 
@@ -238,7 +403,9 @@ fn truncation_dropping_last_chunk_fails() {
     let trusted = desc.trusted_ref(ContentType::File);
     let mut out = Vec::new();
     assert_eq!(
-        open_object(&trusted, &truncated[..], &mut out, &chain, p.crypto()).unwrap_err(),
+        author
+            .open_object(&signed, &trusted, &truncated[..], &mut out, &chain,)
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
@@ -248,14 +415,15 @@ fn truncation_dropping_last_chunk_fails() {
     let truncated_rewritten = reassemble(&forged_desc, &records[..2]);
     out.clear();
     assert_eq!(
-        open_object(
-            &trusted,
-            &truncated_rewritten[..],
-            &mut out,
-            &chain,
-            p.crypto()
-        )
-        .unwrap_err(),
+        author
+            .open_object(
+                &signed,
+                &trusted,
+                &truncated_rewritten[..],
+                &mut out,
+                &chain,
+            )
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 }
@@ -263,11 +431,12 @@ fn truncation_dropping_last_chunk_fails() {
 #[test]
 fn extension_adding_chunk_fails() {
     let p = Provider::new().unwrap();
+    let mut author = TestAuthor::new();
     let (_, key, chain) = setup_chain(&p);
     let item = ItemId::random(p.rand()).unwrap();
     let pt = pattern_bytes(CHUNK_BYTES + 10, 0x22);
     let mut wire = Vec::new();
-    let desc = seal_object(
+    let signed = seal_object(
         &key,
         item,
         1,
@@ -275,9 +444,12 @@ fn extension_adding_chunk_fails() {
         pt.len() as u64,
         &pt[..],
         &mut wire,
+        author.client.device.signer(),
+        author.id,
         &p,
     )
     .unwrap();
+    let desc = signed.commitment.descriptor;
     let (_, records) = split_wire_object(&wire);
     let trusted = desc.trusted_ref(ContentType::File);
 
@@ -286,7 +458,9 @@ fn extension_adding_chunk_fails() {
     extended.extend_from_slice(&records[1]);
     let mut out = Vec::new();
     assert_eq!(
-        open_object(&trusted, &extended[..], &mut out, &chain, p.crypto()).unwrap_err(),
+        author
+            .open_object(&signed, &trusted, &extended[..], &mut out, &chain,)
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
@@ -295,7 +469,9 @@ fn extension_adding_chunk_fails() {
     extra_byte.push(0x00);
     out.clear();
     assert_eq!(
-        open_object(&trusted, &extra_byte[..], &mut out, &chain, p.crypto()).unwrap_err(),
+        author
+            .open_object(&signed, &trusted, &extra_byte[..], &mut out, &chain,)
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
@@ -307,14 +483,9 @@ fn extension_adding_chunk_fails() {
     let extended_rewritten = reassemble(&forged_desc, &extended_recs);
     out.clear();
     assert_eq!(
-        open_object(
-            &trusted,
-            &extended_rewritten[..],
-            &mut out,
-            &chain,
-            p.crypto()
-        )
-        .unwrap_err(),
+        author
+            .open_object(&signed, &trusted, &extended_rewritten[..], &mut out, &chain,)
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 }
@@ -322,11 +493,12 @@ fn extension_adding_chunk_fails() {
 #[test]
 fn reorder_swapping_two_chunks_fails() {
     let p = Provider::new().unwrap();
+    let mut author = TestAuthor::new();
     let (_, key, chain) = setup_chain(&p);
     let item = ItemId::random(p.rand()).unwrap();
     let pt = pattern_bytes(CHUNK_BYTES * 2 + 50, 0x33);
     let mut wire = Vec::new();
-    let desc = seal_object(
+    let signed = seal_object(
         &key,
         item,
         1,
@@ -334,9 +506,12 @@ fn reorder_swapping_two_chunks_fails() {
         pt.len() as u64,
         &pt[..],
         &mut wire,
+        author.client.device.signer(),
+        author.id,
         &p,
     )
     .unwrap();
+    let desc = signed.commitment.descriptor;
     let (_, mut records) = split_wire_object(&wire);
     records.swap(0, 1);
 
@@ -344,7 +519,9 @@ fn reorder_swapping_two_chunks_fails() {
     let trusted = desc.trusted_ref(ContentType::File);
     let mut out = Vec::new();
     assert_eq!(
-        open_object(&trusted, &reordered[..], &mut out, &chain, p.crypto()).unwrap_err(),
+        author
+            .open_object(&signed, &trusted, &reordered[..], &mut out, &chain,)
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 }
@@ -352,11 +529,12 @@ fn reorder_swapping_two_chunks_fails() {
 #[test]
 fn duplicate_chunk_fails() {
     let p = Provider::new().unwrap();
+    let mut author = TestAuthor::new();
     let (_, key, chain) = setup_chain(&p);
     let item = ItemId::random(p.rand()).unwrap();
     let pt = pattern_bytes(CHUNK_BYTES * 2 + 50, 0x44);
     let mut wire = Vec::new();
-    let desc = seal_object(
+    let signed = seal_object(
         &key,
         item,
         1,
@@ -364,9 +542,12 @@ fn duplicate_chunk_fails() {
         pt.len() as u64,
         &pt[..],
         &mut wire,
+        author.client.device.signer(),
+        author.id,
         &p,
     )
     .unwrap();
+    let desc = signed.commitment.descriptor;
     let (_, mut records) = split_wire_object(&wire);
     records[1] = records[0].clone();
 
@@ -374,7 +555,9 @@ fn duplicate_chunk_fails() {
     let trusted = desc.trusted_ref(ContentType::File);
     let mut out = Vec::new();
     assert_eq!(
-        open_object(&trusted, &duplicated[..], &mut out, &chain, p.crypto()).unwrap_err(),
+        author
+            .open_object(&signed, &trusted, &duplicated[..], &mut out, &chain,)
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 }
@@ -382,13 +565,14 @@ fn duplicate_chunk_fails() {
 #[test]
 fn cross_object_splice_fails() {
     let p = Provider::new().unwrap();
+    let mut author = TestAuthor::new();
     let (_, key, chain) = setup_chain(&p);
     let item = ItemId::random(p.rand()).unwrap();
     let pt_a = pattern_bytes(CHUNK_BYTES * 2 + 10, 0x51);
     let pt_b = pattern_bytes(CHUNK_BYTES * 2 + 10, 0x52);
 
     let mut wire_a = Vec::new();
-    let desc_a = seal_object(
+    let signed_a = seal_object(
         &key,
         item,
         1,
@@ -396,11 +580,14 @@ fn cross_object_splice_fails() {
         pt_a.len() as u64,
         &pt_a[..],
         &mut wire_a,
+        author.client.device.signer(),
+        author.id,
         &p,
     )
     .unwrap();
+    let desc_a = signed_a.commitment.descriptor;
     let mut wire_b = Vec::new();
-    let desc_b = seal_object(
+    let signed_b = seal_object(
         &key,
         item,
         1,
@@ -408,9 +595,12 @@ fn cross_object_splice_fails() {
         pt_b.len() as u64,
         &pt_b[..],
         &mut wire_b,
+        author.client.device.signer(),
+        author.id,
         &p,
     )
     .unwrap();
+    let desc_b = signed_b.commitment.descriptor;
     assert_ne!(desc_a.header.object_id, desc_b.header.object_id);
 
     let (_, mut recs_a) = split_wire_object(&wire_a);
@@ -421,18 +611,23 @@ fn cross_object_splice_fails() {
     let trusted_a = desc_a.trusted_ref(ContentType::File);
     let mut out = Vec::new();
     assert_eq!(
-        open_object(&trusted_a, &spliced[..], &mut out, &chain, p.crypto()).unwrap_err(),
+        author
+            .open_object(&signed_a, &trusted_a, &spliced[..], &mut out, &chain,)
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
     assert_eq!(
-        open_chunk(&desc_a, &trusted_a, 1, &recs_b[1], &chain, p.crypto()).unwrap_err(),
-        CoreError::ItemOpenFailed
+        author
+            .open_chunk(&signed_a, &desc_a, &trusted_a, 1, &recs_b[1], &chain,)
+            .unwrap_err(),
+        CoreError::AuthorSignatureInvalid
     );
 }
 
 #[test]
 fn cross_version_splice_fails() {
     let p = Provider::new().unwrap();
+    let mut author = TestAuthor::new();
     let (space, key, chain) = setup_chain(&p);
     let item = ItemId::random(p.rand()).unwrap();
     let pt = pattern_bytes(CHUNK_BYTES * 2 + 10, 0x61);
@@ -486,7 +681,15 @@ fn cross_version_splice_fails() {
     // Positive control: v2 record opens cleanly under v2.
     let rec_v2 = spec_encrypt_record(&key_v2, &nonce_0, &desc_v2.header, chunk0_pt, p.crypto());
     assert_eq!(
-        open_chunk(&desc_v2, &trusted_v2, 0, &rec_v2, &chain, p.crypto())
+        author
+            .open_chunk(
+                &author.sign_record(desc_v2, 0, &rec_v2,),
+                &desc_v2,
+                &trusted_v2,
+                0,
+                &rec_v2,
+                &chain,
+            )
             .unwrap()
             .as_slice(),
         chunk0_pt
@@ -494,7 +697,16 @@ fn cross_version_splice_fails() {
 
     // Splicing the v2 record (with identical object_id and prefix) into v1 fails.
     assert_eq!(
-        open_chunk(&desc_v1, &trusted_v1, 0, &rec_v2, &chain, p.crypto()).unwrap_err(),
+        author
+            .open_chunk(
+                &author.sign_record(desc_v1, 0, &rec_v2,),
+                &desc_v1,
+                &trusted_v1,
+                0,
+                &rec_v2,
+                &chain,
+            )
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
@@ -502,15 +714,16 @@ fn cross_version_splice_fails() {
     let rec_v2_key_v1_aad =
         spec_encrypt_record(&key_v2, &nonce_0, &desc_v1.header, chunk0_pt, p.crypto());
     assert_eq!(
-        open_chunk(
-            &desc_v1,
-            &trusted_v1,
-            0,
-            &rec_v2_key_v1_aad,
-            &chain,
-            p.crypto()
-        )
-        .unwrap_err(),
+        author
+            .open_chunk(
+                &author.sign_record(desc_v1, 0, &rec_v2_key_v1_aad,),
+                &desc_v1,
+                &trusted_v1,
+                0,
+                &rec_v2_key_v1_aad,
+                &chain,
+            )
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
@@ -518,21 +731,22 @@ fn cross_version_splice_fails() {
     let rec_v1_key_v2_aad =
         spec_encrypt_record(&key_v1, &nonce_0, &desc_v2.header, chunk0_pt, p.crypto());
     assert_eq!(
-        open_chunk(
-            &desc_v1,
-            &trusted_v1,
-            0,
-            &rec_v1_key_v2_aad,
-            &chain,
-            p.crypto()
-        )
-        .unwrap_err(),
+        author
+            .open_chunk(
+                &author.sign_record(desc_v1, 0, &rec_v1_key_v2_aad,),
+                &desc_v1,
+                &trusted_v1,
+                0,
+                &rec_v1_key_v2_aad,
+                &chain,
+            )
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
     // 2. End-to-end seal_object across two revisions also rejects full-object and chunk splices.
     let mut wire_v1 = Vec::new();
-    let sealed_desc_v1 = seal_object(
+    let signed_v1 = seal_object(
         &key,
         item,
         1,
@@ -540,11 +754,14 @@ fn cross_version_splice_fails() {
         pt.len() as u64,
         &pt[..],
         &mut wire_v1,
+        author.client.device.signer(),
+        author.id,
         &p,
     )
     .unwrap();
+    let sealed_desc_v1 = signed_v1.commitment.descriptor;
     let mut wire_v2 = Vec::new();
-    let _sealed_desc_v2 = seal_object(
+    let _ = seal_object(
         &key,
         item,
         2,
@@ -552,6 +769,8 @@ fn cross_version_splice_fails() {
         pt.len() as u64,
         &pt[..],
         &mut wire_v2,
+        author.client.device.signer(),
+        author.id,
         &p,
     )
     .unwrap();
@@ -564,26 +783,28 @@ fn cross_version_splice_fails() {
     let sealed_trusted_v1 = sealed_desc_v1.trusted_ref(ContentType::File);
     let mut out = Vec::new();
     assert_eq!(
-        open_object(
-            &sealed_trusted_v1,
-            &spliced[..],
-            &mut out,
-            &chain,
-            p.crypto()
-        )
-        .unwrap_err(),
+        author
+            .open_object(
+                &signed_v1,
+                &sealed_trusted_v1,
+                &spliced[..],
+                &mut out,
+                &chain,
+            )
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
     out.clear();
     assert_eq!(
-        open_object(
-            &sealed_trusted_v1,
-            &wire_v2[..],
-            &mut out,
-            &chain,
-            p.crypto()
-        )
-        .unwrap_err(),
+        author
+            .open_object(
+                &signed_v1,
+                &sealed_trusted_v1,
+                &wire_v2[..],
+                &mut out,
+                &chain,
+            )
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 }
@@ -591,6 +812,7 @@ fn cross_version_splice_fails() {
 #[test]
 fn last_flag_forgery_fails() {
     let p = Provider::new().unwrap();
+    let mut author = TestAuthor::new();
     let (space, key, chain) = setup_chain(&p);
     let item = ItemId::random(p.rand()).unwrap();
 
@@ -628,7 +850,15 @@ fn last_flag_forgery_fails() {
         p.crypto(),
     );
     assert_eq!(
-        open_chunk(&desc, &trusted, 0, &good_non_final, &chain, p.crypto())
+        author
+            .open_chunk(
+                &author.sign_record(desc, 0, &good_non_final,),
+                &desc,
+                &trusted,
+                0,
+                &good_non_final,
+                &chain,
+            )
             .unwrap()
             .as_slice(),
         non_final_pt.as_slice()
@@ -641,15 +871,16 @@ fn last_flag_forgery_fails() {
         p.crypto(),
     );
     assert_eq!(
-        open_chunk(
-            &desc,
-            &trusted,
-            0,
-            &wrong_flag_non_final,
-            &chain,
-            p.crypto()
-        )
-        .unwrap_err(),
+        author
+            .open_chunk(
+                &author.sign_record(desc, 0, &wrong_flag_non_final,),
+                &desc,
+                &trusted,
+                0,
+                &wrong_flag_non_final,
+                &chain,
+            )
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
@@ -667,7 +898,15 @@ fn last_flag_forgery_fails() {
         p.crypto(),
     );
     assert_eq!(
-        open_chunk(&desc, &trusted, 1, &good_final, &chain, p.crypto())
+        author
+            .open_chunk(
+                &author.sign_record(desc, 1, &good_final,),
+                &desc,
+                &trusted,
+                1,
+                &good_final,
+                &chain,
+            )
             .unwrap()
             .as_slice(),
         final_pt.as_slice()
@@ -680,7 +919,16 @@ fn last_flag_forgery_fails() {
         p.crypto(),
     );
     assert_eq!(
-        open_chunk(&desc, &trusted, 1, &wrong_flag_final, &chain, p.crypto()).unwrap_err(),
+        author
+            .open_chunk(
+                &author.sign_record(desc, 1, &wrong_flag_final,),
+                &desc,
+                &trusted,
+                1,
+                &wrong_flag_final,
+                &chain,
+            )
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 }
@@ -688,11 +936,12 @@ fn last_flag_forgery_fails() {
 #[test]
 fn wrong_count_in_descriptor_fails() {
     let p = Provider::new().unwrap();
+    let mut author = TestAuthor::new();
     let (_, key, chain) = setup_chain(&p);
     let item = ItemId::random(p.rand()).unwrap();
     let pt = pattern_bytes(CHUNK_BYTES * 2 + 100, 0x81);
     let mut wire = Vec::new();
-    let desc = seal_object(
+    let signed = seal_object(
         &key,
         item,
         1,
@@ -700,9 +949,12 @@ fn wrong_count_in_descriptor_fails() {
         pt.len() as u64,
         &pt[..],
         &mut wire,
+        author.client.device.signer(),
+        author.id,
         &p,
     )
     .unwrap();
+    let desc = signed.commitment.descriptor;
     let (_, recs) = split_wire_object(&wire);
     let trusted = desc.trusted_ref(ContentType::File);
 
@@ -710,7 +962,9 @@ fn wrong_count_in_descriptor_fails() {
     let mut wrong_desc = desc;
     wrong_desc.header.total_chunks = 4;
     assert_eq!(
-        open_chunk(&wrong_desc, &trusted, 0, &recs[0], &chain, p.crypto()).unwrap_err(),
+        author
+            .open_chunk(&signed, &wrong_desc, &trusted, 0, &recs[0], &chain,)
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
@@ -719,7 +973,9 @@ fn wrong_count_in_descriptor_fails() {
     zero_desc.header.total_chunks = 0;
     let empty_chain = HistoryChain::new();
     assert_eq!(
-        open_chunk(&zero_desc, &trusted, 0, &recs[0], &empty_chain, p.crypto()).unwrap_err(),
+        author
+            .open_chunk(&signed, &zero_desc, &trusted, 0, &recs[0], &empty_chain,)
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 }
@@ -727,11 +983,12 @@ fn wrong_count_in_descriptor_fails() {
 #[test]
 fn random_access_middle_final_and_out_of_range() {
     let p = Provider::new().unwrap();
+    let mut author = TestAuthor::new();
     let (_, key, chain) = setup_chain(&p);
     let item = ItemId::random(p.rand()).unwrap();
     let pt = pattern_bytes(CHUNK_BYTES * 3 + 777, 0x91);
     let mut wire = Vec::new();
-    let desc = seal_object(
+    let signed = seal_object(
         &key,
         item,
         1,
@@ -739,24 +996,35 @@ fn random_access_middle_final_and_out_of_range() {
         pt.len() as u64,
         &pt[..],
         &mut wire,
+        author.client.device.signer(),
+        author.id,
         &p,
     )
     .unwrap();
+    let desc = signed.commitment.descriptor;
     assert_eq!(desc.header.total_chunks, 4);
 
     let (_, recs) = split_wire_object(&wire);
     let trusted = desc.trusted_ref(ContentType::File);
 
     // Middle chunk (index 1 and 2) via open_chunk and open_chunk_at.
-    let c1 = open_chunk(&desc, &trusted, 1, &recs[1], &chain, p.crypto()).unwrap();
+    let c1 = author
+        .open_chunk(&signed, &desc, &trusted, 1, &recs[1], &chain)
+        .unwrap();
     assert_eq!(c1.as_slice(), &pt[CHUNK_BYTES..2 * CHUNK_BYTES]);
-    let c2 = open_chunk_at(&trusted, 2, Cursor::new(&wire), &chain, p.crypto()).unwrap();
+    let c2 = author
+        .open_at(&signed, &trusted, 2, Cursor::new(&wire), &chain)
+        .unwrap();
     assert_eq!(c2.as_slice(), &pt[2 * CHUNK_BYTES..3 * CHUNK_BYTES]);
 
     // Final chunk (index 3) via open_chunk and open_chunk_at.
-    let c3 = open_chunk(&desc, &trusted, 3, &recs[3], &chain, p.crypto()).unwrap();
+    let c3 = author
+        .open_chunk(&signed, &desc, &trusted, 3, &recs[3], &chain)
+        .unwrap();
     assert_eq!(c3.as_slice(), &pt[3 * CHUNK_BYTES..]);
-    let c3_seek = open_chunk_at(&trusted, 3, Cursor::new(&wire), &chain, p.crypto()).unwrap();
+    let c3_seek = author
+        .open_at(&signed, &trusted, 3, Cursor::new(&wire), &chain)
+        .unwrap();
     assert_eq!(c3_seek.as_slice(), &pt[3 * CHUNK_BYTES..]);
 
     // Out-of-range index fails at the early range guard BEFORE record parsing or seeking.
@@ -766,29 +1034,31 @@ fn random_access_middle_final_and_out_of_range() {
     //  - open_chunk_at would seek to a non-zero record offset.
     let empty_chain = HistoryChain::new();
     assert_eq!(
-        open_chunk(
-            &desc,
-            &trusted,
-            4,
-            &[0xbf, 0xff, 0xff, 0xff],
-            &empty_chain,
-            p.crypto()
-        )
-        .unwrap_err(),
+        author
+            .open_chunk(
+                &signed,
+                &desc,
+                &trusted,
+                4,
+                &[0xbf, 0xff, 0xff, 0xff],
+                &empty_chain,
+            )
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
     let mut rec_with_trailing = recs[0].clone();
     rec_with_trailing.push(0x00);
     assert_eq!(
-        open_chunk(
-            &desc,
-            &trusted,
-            4,
-            &rec_with_trailing,
-            &empty_chain,
-            p.crypto()
-        )
-        .unwrap_err(),
+        author
+            .open_chunk(
+                &signed,
+                &desc,
+                &trusted,
+                4,
+                &rec_with_trailing,
+                &empty_chain,
+            )
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
@@ -816,7 +1086,9 @@ fn random_access_middle_final_and_out_of_range() {
         non_zero_seeks: 0,
     };
     assert_eq!(
-        open_chunk_at(&trusted, 4, &mut spy, &empty_chain, p.crypto()).unwrap_err(),
+        author
+            .open_at(&signed, &trusted, 4, &mut spy, &empty_chain,)
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
     assert_eq!(spy.non_zero_seeks, 0);
@@ -825,6 +1097,7 @@ fn random_access_middle_final_and_out_of_range() {
 #[test]
 fn oversize_declared_count_fails_before_allocation() {
     let p = Provider::new().unwrap();
+    let mut author = TestAuthor::new();
     let (space, key, chain) = setup_chain(&p);
     let item = ItemId::random(p.rand()).unwrap();
     let object_id = ObjectId::random(p.rand()).unwrap();
@@ -840,7 +1113,9 @@ fn oversize_declared_count_fails_before_allocation() {
             MAX_ITEM_BYTES + 1,
             std::io::empty(),
             &mut out,
-            &p,
+            author.client.device.signer(),
+            author.id,
+            &p
         ),
         Err(CoreError::LimitExceeded { .. })
     ));
@@ -855,6 +1130,20 @@ fn oversize_declared_count_fails_before_allocation() {
         content_type: ContentType::File,
         format: ItemFormat::Chunked { object_id },
     };
+    let valid_desc = ChunkDescriptor {
+        header: ChunkHeader {
+            version_tag: PROTOCOL_VERSION,
+            suite: u16::from(GOTTHARD_SUITE),
+            space,
+            epoch: key.epoch,
+            item,
+            item_version: 1,
+            object_id,
+            total_chunks: 1,
+        },
+        prefix: [0u8; 7],
+    };
+    let placeholder = author.sign_record(valid_desc, 0, &[]);
     for bad_count in [MAX_CHUNKS + 1, u32::MAX] {
         let desc = ChunkDescriptor {
             header: ChunkHeader {
@@ -872,39 +1161,26 @@ fn oversize_declared_count_fails_before_allocation() {
         let wire = desc.tls_serialize_detached().unwrap();
         let mut pt_out = Vec::new();
         assert!(matches!(
-            open_object(&trusted, &wire[..], &mut pt_out, &empty_chain, p.crypto()),
+            author.open_object(&placeholder, &trusted, &wire[..], &mut pt_out, &empty_chain,),
             Err(CoreError::LimitExceeded { .. })
         ));
         assert!(matches!(
-            open_chunk(&desc, &trusted, 0, &[], &empty_chain, p.crypto()),
+            author.open_chunk(&placeholder, &desc, &trusted, 0, &[], &empty_chain,),
             Err(CoreError::LimitExceeded { .. })
         ));
     }
 
     // Oversize declared TLS vector length in a chunk record fails before allocating.
-    let valid_desc = ChunkDescriptor {
-        header: ChunkHeader {
-            version_tag: PROTOCOL_VERSION,
-            suite: u16::from(GOTTHARD_SUITE),
-            space,
-            epoch: key.epoch,
-            item,
-            item_version: 1,
-            object_id,
-            total_chunks: 1,
-        },
-        prefix: [0u8; 7],
-    };
     let mut forged_stream = valid_desc.tls_serialize_detached().unwrap();
     forged_stream.extend_from_slice(&[0xbf, 0xff, 0xff, 0xff]); // ~1 GiB MLS varint
     let mut pt_out = Vec::new();
     assert!(matches!(
-        open_object(
+        author.open_object(
+            &placeholder,
             &trusted,
             &forged_stream[..],
             &mut pt_out,
             &chain,
-            p.crypto()
         ),
         Err(CoreError::LimitExceeded { .. })
     ));
@@ -913,6 +1189,7 @@ fn oversize_declared_count_fails_before_allocation() {
 #[test]
 fn single_shot_revision_refused_as_chunked() {
     let p = Provider::new().unwrap();
+    let mut author = TestAuthor::new();
     let (space, key, chain) = setup_chain(&p);
     let item = ItemId::random(p.rand()).unwrap();
     let pt = b"single shot secret payload";
@@ -931,8 +1208,6 @@ fn single_shot_revision_refused_as_chunked() {
 
     // 1. Presenting raw single-shot wire bytes directly to open_object fails.
     let mut out = Vec::new();
-    assert!(open_object(&trusted, &single_wire[..], &mut out, &chain, p.crypto()).is_err());
-
     // 2. Even if an attacker wraps the single-shot ciphertext into a valid ChunkDescriptor + ChunkRecord
     //    for the exact same (space, epoch, item, version, content_type), key separation & AAD refuse it.
     let mut prefix = [0u8; 7];
@@ -953,14 +1228,23 @@ fn single_shot_revision_refused_as_chunked() {
     let rec = ChunkRecord { ct: sealed.ct }
         .tls_serialize_detached()
         .unwrap();
+    let fixture = author.sign_record(forged_desc, 0, &rec);
+    assert!(author
+        .open_object(&fixture, &trusted, &single_wire[..], &mut out, &chain,)
+        .is_err());
+
     let forged_wire = reassemble(&forged_desc, std::slice::from_ref(&rec));
     out.clear();
     assert_eq!(
-        open_object(&trusted, &forged_wire[..], &mut out, &chain, p.crypto()).unwrap_err(),
+        author
+            .open_object(&fixture, &trusted, &forged_wire[..], &mut out, &chain,)
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
     assert_eq!(
-        open_chunk(&forged_desc, &trusted, 0, &rec, &chain, p.crypto()).unwrap_err(),
+        author
+            .open_chunk(&fixture, &forged_desc, &trusted, 0, &rec, &chain,)
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 }
@@ -968,12 +1252,13 @@ fn single_shot_revision_refused_as_chunked() {
 #[test]
 fn chunked_revision_refused_as_single_shot() {
     let p = Provider::new().unwrap();
+    let author = TestAuthor::new();
     let (space, key, chain) = setup_chain(&p);
     let item = ItemId::random(p.rand()).unwrap();
     let pt = b"chunked secret payload";
 
     let mut wire = Vec::new();
-    let desc = seal_object(
+    let signed = seal_object(
         &key,
         item,
         7,
@@ -981,9 +1266,12 @@ fn chunked_revision_refused_as_single_shot() {
         pt.len() as u64,
         &pt[..],
         &mut wire,
+        author.client.device.signer(),
+        author.id,
         &p,
     )
     .unwrap();
+    let desc = signed.commitment.descriptor;
 
     // 1. Presenting raw chunked wire bytes directly to single-shot decode/open fails.
     if let Ok(decoded) = decode_exact::<SealedItem>(&wire) {
@@ -1023,11 +1311,12 @@ fn chunked_revision_refused_as_single_shot() {
 #[test]
 fn descriptor_checked_against_trusted_ref_before_key_lookup() {
     let p = Provider::new().unwrap();
+    let mut author = TestAuthor::new();
     let (_, key, chain) = setup_chain(&p);
     let item = ItemId::random(p.rand()).unwrap();
     let pt = b"hello";
     let mut wire = Vec::new();
-    let desc = seal_object(
+    let signed = seal_object(
         &key,
         item,
         4,
@@ -1035,9 +1324,12 @@ fn descriptor_checked_against_trusted_ref_before_key_lookup() {
         pt.len() as u64,
         &pt[..],
         &mut wire,
+        author.client.device.signer(),
+        author.id,
         &p,
     )
     .unwrap();
+    let desc = signed.commitment.descriptor;
     let (_, recs) = split_wire_object(&wire);
     let trusted = desc.trusted_ref(ContentType::Mail);
     let empty_chain = HistoryChain::new();
@@ -1046,7 +1338,9 @@ fn descriptor_checked_against_trusted_ref_before_key_lookup() {
     let mut bad_ver = desc;
     bad_ver.header.version_tag = 1;
     assert_eq!(
-        open_chunk(&bad_ver, &trusted, 0, &recs[0], &empty_chain, p.crypto()).unwrap_err(),
+        author
+            .open_chunk(&signed, &bad_ver, &trusted, 0, &recs[0], &empty_chain,)
+            .unwrap_err(),
         CoreError::UnsupportedVersion(1)
     );
 
@@ -1054,14 +1348,18 @@ fn descriptor_checked_against_trusted_ref_before_key_lookup() {
     let mut bad_suite = desc;
     bad_suite.header.suite = u16::from(Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519);
     assert_eq!(
-        open_chunk(&bad_suite, &trusted, 0, &recs[0], &empty_chain, p.crypto()).unwrap_err(),
+        author
+            .open_chunk(&signed, &bad_suite, &trusted, 0, &recs[0], &empty_chain,)
+            .unwrap_err(),
         CoreError::UnsupportedSuite
     );
 
     // Wrong content type in trusted reference -> fails AEAD because chunk_root binds content_type.
     let wrong_ct = desc.trusted_ref(ContentType::File);
     assert_eq!(
-        open_chunk(&desc, &wrong_ct, 0, &recs[0], &chain, p.crypto()).unwrap_err(),
+        author
+            .open_chunk(&signed, &desc, &wrong_ct, 0, &recs[0], &chain,)
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
@@ -1069,28 +1367,36 @@ fn descriptor_checked_against_trusted_ref_before_key_lookup() {
     let mut wrong_space = trusted;
     wrong_space.space = SpaceId([0xff; 32]);
     assert_eq!(
-        open_chunk(&desc, &wrong_space, 0, &recs[0], &chain, p.crypto()).unwrap_err(),
+        author
+            .open_chunk(&signed, &desc, &wrong_space, 0, &recs[0], &chain,)
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
     let mut wrong_epoch = trusted;
     wrong_epoch.epoch = 99;
     assert_eq!(
-        open_chunk(&desc, &wrong_epoch, 0, &recs[0], &chain, p.crypto()).unwrap_err(),
+        author
+            .open_chunk(&signed, &desc, &wrong_epoch, 0, &recs[0], &chain,)
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
     let mut wrong_item = trusted;
     wrong_item.item = ItemId([0xee; 16]);
     assert_eq!(
-        open_chunk(&desc, &wrong_item, 0, &recs[0], &chain, p.crypto()).unwrap_err(),
+        author
+            .open_chunk(&signed, &desc, &wrong_item, 0, &recs[0], &chain,)
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
     let mut wrong_ver = trusted;
     wrong_ver.item_version = 5;
     assert_eq!(
-        open_chunk(&desc, &wrong_ver, 0, &recs[0], &chain, p.crypto()).unwrap_err(),
+        author
+            .open_chunk(&signed, &desc, &wrong_ver, 0, &recs[0], &chain,)
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
@@ -1099,14 +1405,18 @@ fn descriptor_checked_against_trusted_ref_before_key_lookup() {
         object_id: ObjectId([0xdd; 32]),
     };
     assert_eq!(
-        open_chunk(&desc, &wrong_obj, 0, &recs[0], &chain, p.crypto()).unwrap_err(),
+        author
+            .open_chunk(&signed, &desc, &wrong_obj, 0, &recs[0], &chain,)
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
     let mut wrong_format = trusted;
     wrong_format.format = ItemFormat::SingleShot;
     assert_eq!(
-        open_chunk(&desc, &wrong_format, 0, &recs[0], &empty_chain, p.crypto()).unwrap_err(),
+        author
+            .open_chunk(&signed, &desc, &wrong_format, 0, &recs[0], &empty_chain,)
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 }
@@ -1114,6 +1424,7 @@ fn descriptor_checked_against_trusted_ref_before_key_lookup() {
 #[test]
 fn seal_aborts_on_stream_length_mismatch() {
     let p = Provider::new().unwrap();
+    let author = TestAuthor::new();
     let (_, key, _) = setup_chain(&p);
     let item = ItemId::random(p.rand()).unwrap();
 
@@ -1128,7 +1439,9 @@ fn seal_aborts_on_stream_length_mismatch() {
             100,
             &[0x11u8; 50][..],
             &mut out,
-            &p,
+            author.client.device.signer(),
+            author.id,
+            &p
         )
         .unwrap_err(),
         CoreError::Codec
@@ -1145,7 +1458,9 @@ fn seal_aborts_on_stream_length_mismatch() {
             0,
             &[0x22u8; 1][..],
             &mut out,
-            &p,
+            author.client.device.signer(),
+            author.id,
+            &p
         )
         .unwrap_err(),
         CoreError::Codec
@@ -1161,7 +1476,9 @@ fn seal_aborts_on_stream_length_mismatch() {
             50,
             &[0x33u8; 51][..],
             &mut out,
-            &p,
+            author.client.device.signer(),
+            author.id,
+            &p
         )
         .unwrap_err(),
         CoreError::Codec
@@ -1231,11 +1548,12 @@ fn chunk_record_bounded_decode_and_trailing_bytes_rejected() {
     }
 
     let p = Provider::new().unwrap();
+    let mut author = TestAuthor::new();
     let (_, key, chain) = setup_chain(&p);
     let item = ItemId::random(p.rand()).unwrap();
     let pt = b"trailing check";
     let mut wire = Vec::new();
-    let desc = seal_object(
+    let signed = seal_object(
         &key,
         item,
         1,
@@ -1243,16 +1561,21 @@ fn chunk_record_bounded_decode_and_trailing_bytes_rejected() {
         pt.len() as u64,
         &pt[..],
         &mut wire,
+        author.client.device.signer(),
+        author.id,
         &p,
     )
     .unwrap();
+    let desc = signed.commitment.descriptor;
     let (_, recs) = split_wire_object(&wire);
     let trusted = desc.trusted_ref(ContentType::File);
 
     let mut with_trailing = recs[0].clone();
     with_trailing.push(0x00);
     assert_eq!(
-        open_chunk(&desc, &trusted, 0, &with_trailing, &chain, p.crypto()).unwrap_err(),
+        author
+            .open_chunk(&signed, &desc, &trusted, 0, &with_trailing, &chain,)
+            .unwrap_err(),
         CoreError::Codec
     );
 }
@@ -1260,6 +1583,7 @@ fn chunk_record_bounded_decode_and_trailing_bytes_rejected() {
 #[test]
 fn conflicting_format_trusted_ref_rejected_in_both_orders() {
     let p = Provider::new().unwrap();
+    let mut author = TestAuthor::new();
     let (_, key, chain) = setup_chain(&p);
     let empty_chain = HistoryChain::new();
     let item = ItemId::random(p.rand()).unwrap();
@@ -1272,7 +1596,7 @@ fn conflicting_format_trusted_ref_rejected_in_both_orders() {
     assert_eq!(single_ref.format, ItemFormat::SingleShot);
 
     let mut chunked_wire = Vec::new();
-    let desc = seal_object(
+    let signed = seal_object(
         &key,
         item,
         3,
@@ -1280,9 +1604,12 @@ fn conflicting_format_trusted_ref_rejected_in_both_orders() {
         pt.len() as u64,
         &pt[..],
         &mut chunked_wire,
+        author.client.device.signer(),
+        author.id,
         &p,
     )
     .unwrap();
+    let desc = signed.commitment.descriptor;
     let (_, recs) = split_wire_object(&chunked_wire);
     let chunked_ref = desc.trusted_ref(ContentType::File);
     assert_eq!(
@@ -1294,7 +1621,9 @@ fn conflicting_format_trusted_ref_rejected_in_both_orders() {
 
     // Order 1: trusted reference says Chunked, storage serves single-shot bytes.
     let mut out = Vec::new();
-    assert!(open_object(&chunked_ref, &single_wire[..], &mut out, &chain, p.crypto()).is_err());
+    assert!(author
+        .open_object(&signed, &chunked_ref, &single_wire[..], &mut out, &chain,)
+        .is_err());
     assert_eq!(
         open_item_with_ref(&sealed_single, &chunked_ref, &chain, p.crypto()).unwrap_err(),
         CoreError::ItemOpenFailed
@@ -1307,33 +1636,39 @@ fn conflicting_format_trusted_ref_rejected_in_both_orders() {
     // Order 2: trusted reference says SingleShot, storage serves chunked bytes.
     out.clear();
     assert_eq!(
-        open_object(&single_ref, &chunked_wire[..], &mut out, &chain, p.crypto()).unwrap_err(),
+        author
+            .open_object(&signed, &single_ref, &chunked_wire[..], &mut out, &chain,)
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
     assert_eq!(
-        open_object(
-            &single_ref,
-            &chunked_wire[..],
-            &mut out,
-            &empty_chain,
-            p.crypto()
-        )
-        .unwrap_err(),
+        author
+            .open_object(
+                &signed,
+                &single_ref,
+                &chunked_wire[..],
+                &mut out,
+                &empty_chain,
+            )
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
     assert_eq!(
-        open_chunk(&desc, &single_ref, 0, &recs[0], &empty_chain, p.crypto()).unwrap_err(),
+        author
+            .open_chunk(&signed, &desc, &single_ref, 0, &recs[0], &empty_chain,)
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
     assert_eq!(
-        open_chunk_at(
-            &single_ref,
-            0,
-            Cursor::new(&chunked_wire),
-            &empty_chain,
-            p.crypto()
-        )
-        .unwrap_err(),
+        author
+            .open_at(
+                &signed,
+                &single_ref,
+                0,
+                Cursor::new(&chunked_wire),
+                &empty_chain,
+            )
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
     if let Ok(decoded_as_single) = decode_exact::<SealedItem>(&chunked_wire) {
@@ -1351,14 +1686,9 @@ fn conflicting_format_trusted_ref_rejected_in_both_orders() {
         pt
     );
     out.clear();
-    open_object(
-        &chunked_ref,
-        &chunked_wire[..],
-        &mut out,
-        &chain,
-        p.crypto(),
-    )
-    .unwrap();
+    author
+        .open_object(&signed, &chunked_ref, &chunked_wire[..], &mut out, &chain)
+        .unwrap();
     assert_eq!(out, pt);
 }
 
@@ -1382,6 +1712,7 @@ fn seal_object_writes_chunks_with_slice_write_all_not_byte_loop() {
     }
 
     let p = Provider::new().unwrap();
+    let mut author = TestAuthor::new();
     let (_, key, chain) = setup_chain(&p);
     let item = ItemId::random(p.rand()).unwrap();
     let pt = pattern_bytes(CHUNK_BYTES + 123, 0x3A);
@@ -1391,7 +1722,7 @@ fn seal_object_writes_chunks_with_slice_write_all_not_byte_loop() {
         calls: 0,
         max_per_write: usize::MAX,
     };
-    let desc = seal_object(
+    let signed = seal_object(
         &key,
         item,
         1,
@@ -1399,9 +1730,12 @@ fn seal_object_writes_chunks_with_slice_write_all_not_byte_loop() {
         pt.len() as u64,
         &pt[..],
         &mut sink,
+        author.client.device.signer(),
+        author.id,
         &p,
     )
     .unwrap();
+    let desc = signed.commitment.descriptor;
 
     // 1 write_all for descriptor + 2 writes per record (varint length + ciphertext slice) = 5.
     assert_eq!(sink.calls, 5);
@@ -1409,7 +1743,9 @@ fn seal_object_writes_chunks_with_slice_write_all_not_byte_loop() {
     // Wire bytes are canonical and open cleanly.
     let mut opened = Vec::new();
     let trusted = desc.trusted_ref(ContentType::File);
-    open_object(&trusted, &sink.buf[..], &mut opened, &chain, p.crypto()).unwrap();
+    author
+        .open_object(&signed, &trusted, &sink.buf[..], &mut opened, &chain)
+        .unwrap();
     assert_eq!(opened, pt);
 
     // Verify standalone ChunkRecord::tls_serialize also uses slice write_all (<= 2 calls)
@@ -1480,11 +1816,12 @@ fn interrupted_reads_on_length_prefix_and_body_succeed() {
     }
 
     let p = Provider::new().unwrap();
+    let mut author = TestAuthor::new();
     let (_, key, chain) = setup_chain(&p);
     let item = ItemId::random(p.rand()).unwrap();
     let pt = pattern_bytes(CHUNK_BYTES + 100, 0x4C);
     let mut wire = Vec::new();
-    let desc = seal_object(
+    let signed = seal_object(
         &key,
         item,
         1,
@@ -1492,9 +1829,12 @@ fn interrupted_reads_on_length_prefix_and_body_succeed() {
         pt.len() as u64,
         &pt[..],
         &mut wire,
+        author.client.device.signer(),
+        author.id,
         &p,
     )
     .unwrap();
+    let desc = signed.commitment.descriptor;
     let trusted = desc.trusted_ref(ContentType::File);
     let rec0_offset = DESCRIPTOR_WIRE_LEN as usize;
     let rec1_offset = (DESCRIPTOR_WIRE_LEN + NON_FINAL_RECORD_WIRE_LEN) as usize;
@@ -1508,7 +1848,9 @@ fn interrupted_reads_on_length_prefix_and_body_succeed() {
         interrupted_count: 0,
     };
     let mut out = Vec::new();
-    open_object(&trusted, &mut r1, &mut out, &chain, p.crypto()).unwrap();
+    author
+        .open_object(&signed, &trusted, &mut r1, &mut out, &chain)
+        .unwrap();
     assert_eq!(out, pt);
     assert_eq!(r1.interrupted_count, 1);
 
@@ -1522,7 +1864,9 @@ fn interrupted_reads_on_length_prefix_and_body_succeed() {
         interrupted_count: 0,
     };
     out.clear();
-    open_object(&trusted, &mut r2, &mut out, &chain, p.crypto()).unwrap();
+    author
+        .open_object(&signed, &trusted, &mut r2, &mut out, &chain)
+        .unwrap();
     assert_eq!(out, pt);
     assert_eq!(r2.interrupted_count, 4);
 
@@ -1534,7 +1878,9 @@ fn interrupted_reads_on_length_prefix_and_body_succeed() {
         max_chunk: 1,
         interrupted_count: 0,
     };
-    let tail = open_chunk_at(&trusted, 1, &mut r3, &chain, p.crypto()).unwrap();
+    let tail = author
+        .open_at(&signed, &trusted, 1, &mut r3, &chain)
+        .unwrap();
     assert_eq!(tail.as_slice(), &pt[CHUNK_BYTES..]);
     assert_eq!(r3.interrupted_count, 1);
 
@@ -1618,6 +1964,7 @@ fn testkit_read_chunked_item_validates_descriptor_before_fetching_wraps() {
 
     // Alice creates a space (epoch 0, Allow history by default) and posts a chunked item at epoch 0.
     let sp = alice.create_space(&mut srv, SpaceRule::default());
+    let membership = fixture_epoch_record(&alice, sp);
     let pt = pattern_bytes(CHUNK_BYTES + 77, 0x5E);
     let ref_a = alice
         .post_chunked_item(&mut srv, sp, ContentType::File, &pt)
@@ -1643,7 +1990,8 @@ fn testkit_read_chunked_item_validates_descriptor_before_fetching_wraps() {
     srv.wrap_list_calls = 0;
     srv.wrap_get_calls = 0;
     assert_eq!(
-        bob.read_chunked_item(&mut srv, &ref_a).unwrap_err(),
+        bob.read_chunked_item(&mut srv, &ref_a, &[membership])
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
     assert_eq!(srv.wrap_list_calls, 0);
@@ -1652,15 +2000,27 @@ fn testkit_read_chunked_item_validates_descriptor_before_fetching_wraps() {
 
     // Restore original object: Bob fetches wraps and reads the epoch-0 item cleanly.
     srv.put_blob(blob_key, original);
-    let opened = bob.read_chunked_item(&mut srv, &ref_a).unwrap();
+    let opened = bob
+        .read_chunked_item(&mut srv, &ref_a, &[membership])
+        .unwrap();
     assert_eq!(opened, pt);
     assert!(srv.wrap_list_calls > 0);
+}
+
+// Retain a trusted record from the publishing epoch before the group advances.
+fn fixture_epoch_record(client: &TestClient, space: SpaceId) -> SpaceMembershipInterval {
+    let id = openmls::prelude::GroupId::from_slice(&space.0);
+    let group = openmls::prelude::MlsGroup::load(client.p.storage(), &id)
+        .unwrap()
+        .unwrap();
+    SpaceMembershipInterval::at_group_epoch(&group, client.device.account).unwrap()
 }
 
 fn reject_chunked_attack(attack: impl FnOnce(ItemId, ItemId) -> Attack) {
     let mut s = MaliciousServer::default();
     let mut a = TestClient::first_device(&mut s, sample(1)).0;
     let sp = a.create_space(&mut s, SpaceRule::default());
+    let membership = fixture_epoch_record(&a, sp);
     let pt_a = pattern_bytes(CHUNK_BYTES + 42, 0xA1);
     let pt_b = pattern_bytes(CHUNK_BYTES + 42, 0xB2);
     let ref_a = a
@@ -1672,11 +2032,14 @@ fn reject_chunked_attack(attack: impl FnOnce(ItemId, ItemId) -> Attack) {
 
     s.attack(attack(ref_a.item, ref_b.item));
     assert_eq!(
-        a.read_chunked_item(&mut s, &ref_a),
+        a.read_chunked_item(&mut s, &ref_a, &[membership]),
         Err(CoreError::ItemOpenFailed)
     );
     s.clear_attacks();
-    assert_eq!(a.read_chunked_item(&mut s, &ref_a).unwrap(), pt_a);
+    assert_eq!(
+        a.read_chunked_item(&mut s, &ref_a, &[membership]).unwrap(),
+        pt_a
+    );
 }
 
 #[test]
@@ -1695,4 +2058,365 @@ fn malicious_server_chunked_rewrite_epoch_rejected() {
 #[test]
 fn malicious_server_chunked_swap_item_rejected() {
     reject_chunked_attack(|item, other| Attack::SwapItem { item, with: other });
+}
+
+/// Seven leaves exercise perfect subtrees of size 4, 2 and 1 and right-to-left bagging.
+struct SignedFixture {
+    author: TestAuthor,
+    sealed: SealedChunks,
+    records: Vec<Vec<u8>>,
+    wire: Vec<u8>,
+    plaintext: Vec<u8>,
+    chain: HistoryChain,
+}
+
+impl SignedFixture {
+    fn new() -> Self {
+        let author = TestAuthor::new();
+        let p = &author.client.p;
+        let (_, key, chain) = setup_chain(p);
+        let plaintext = pattern_bytes(6 * CHUNK_BYTES + 33, 0x6b);
+        let mut wire = Vec::new();
+        let sealed = seal_object(
+            &key,
+            ItemId([5; 16]),
+            9,
+            ContentType::File,
+            plaintext.len() as u64,
+            plaintext.as_slice(),
+            &mut wire,
+            author.client.device.signer(),
+            author.id,
+            p,
+        )
+        .unwrap();
+        let (_, records) = split_wire_object(&wire);
+        Self {
+            author,
+            sealed,
+            records,
+            wire,
+            plaintext,
+            chain,
+        }
+    }
+
+    fn read(
+        &mut self,
+        index: u32,
+        proof: &gotthard_core::chunked::MerklePath,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, CoreError> {
+        let desc = self.sealed.commitment.descriptor;
+        open_chunk(
+            &desc,
+            &desc.trusted_ref(ContentType::File),
+            index,
+            &self.records[index as usize],
+            proof,
+            &self.sealed.author,
+            &mut SpaceAuthorDirectory {
+                membership: &[self.author.membership(&desc.trusted_ref(ContentType::File))],
+                rosters: self.author.client.account.roster(),
+            },
+            sample(1),
+            &mut gotthard_core::VecSink::default(),
+            &self.chain,
+            self.author.client.p.crypto(),
+        )
+    }
+}
+
+#[test]
+fn chunked_random_access_verifies_merkle_path() {
+    use gotthard_core::chunked::MerklePath;
+    let mut f = SignedFixture::new();
+    let desc = f.sealed.commitment.descriptor;
+    assert_eq!(DESCRIPTOR_WIRE_LEN, 107);
+    let commitment = f.sealed.commitment.tls_serialize_detached().unwrap();
+    assert_eq!(&commitment[..107], &f.wire[..107]);
+    assert_eq!(&commitment[107..], &f.sealed.commitment.root);
+    for (i, expected) in f.plaintext.clone().chunks(CHUNK_BYTES).enumerate() {
+        let proof = f
+            .sealed
+            .leaves
+            .proof(i as u32, f.author.client.p.crypto())
+            .unwrap();
+        let encoded = proof.tls_serialize_detached().unwrap();
+        let decoded: MerklePath = decode_exact(&encoded).unwrap();
+        assert_eq!(decoded, proof);
+        assert_eq!(f.read(i as u32, &decoded).unwrap().as_slice(), expected);
+    }
+    let proof = f
+        .sealed
+        .leaves
+        .proof(3, f.author.client.p.crypto())
+        .unwrap();
+    // An invalid signature must fail even with an empty key chain (before key lookup or AEAD).
+    f.chain = HistoryChain::new();
+    f.sealed.author.sig[0] ^= 1;
+    assert_eq!(
+        f.read(3, &proof).unwrap_err(),
+        CoreError::AuthorSignatureInvalid
+    );
+    f.sealed.author.device = DeviceId([0; 16]);
+    assert_eq!(f.read(3, &proof).unwrap_err(), CoreError::AuthorUnknown);
+    assert_eq!(desc.header.total_chunks, 7);
+}
+
+#[test]
+fn chunked_full_read_recomputes_root() {
+    let mut f = SignedFixture::new();
+    let expected = f
+        .sealed
+        .commitment
+        .descriptor
+        .trusted_ref(ContentType::File);
+    let mut out = vec![];
+    f.author
+        .open_object(&f.sealed, &expected, f.wire.as_slice(), &mut out, &f.chain)
+        .unwrap();
+    assert_eq!(out, f.plaintext);
+    let last = f.wire.last_mut().unwrap();
+    *last ^= 1;
+    out.clear();
+    assert_eq!(
+        f.author
+            .open_object(&f.sealed, &expected, f.wire.as_slice(), &mut out, &f.chain,)
+            .unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+    assert_eq!(out.len(), 6 * CHUNK_BYTES);
+    // The detached signature is checked before writing even the first chunk.
+    f.sealed.author.sig[0] ^= 1;
+    out.clear();
+    assert_eq!(
+        f.author
+            .open_object(
+                &f.sealed,
+                &expected,
+                f.wire.as_slice(),
+                &mut out,
+                &HistoryChain::new(),
+            )
+            .unwrap_err(),
+        CoreError::AuthorSignatureInvalid
+    );
+    assert!(out.is_empty());
+}
+
+#[test]
+fn chunked_swapped_or_truncated_path_rejected() {
+    let mut f = SignedFixture::new();
+    let original = f
+        .sealed
+        .leaves
+        .proof(0, f.author.client.p.crypto())
+        .unwrap();
+    assert_eq!((original.path.len(), original.peaks.len()), (2, 2));
+    let mut swapped = original.clone();
+    swapped.path.swap(0, 1);
+    assert_eq!(
+        f.read(0, &swapped).unwrap_err(),
+        CoreError::AuthorSignatureInvalid
+    );
+    swapped = original.clone();
+    swapped.peaks.swap(0, 1);
+    assert_eq!(
+        f.read(0, &swapped).unwrap_err(),
+        CoreError::AuthorSignatureInvalid
+    );
+    let mut missing_sibling = original.clone();
+    missing_sibling.path.pop();
+    let mut missing_peak = original.clone();
+    missing_peak.peaks.pop();
+    for short in [missing_sibling, missing_peak] {
+        assert_eq!(f.read(0, &short).unwrap_err(), CoreError::ItemOpenFailed);
+        assert!(decode_exact::<gotthard_core::chunked::MerklePath>(
+            &short.tls_serialize_detached().unwrap()
+        )
+        .is_err());
+    }
+    assert_eq!(f.read(1, &original).unwrap_err(), CoreError::ItemOpenFailed);
+    let mut wrong_count = original;
+    wrong_count.count += 1;
+    assert_eq!(
+        f.read(0, &wrong_count).unwrap_err(),
+        CoreError::ItemOpenFailed
+    );
+}
+
+#[test]
+fn chunked_reordered_leaves_rejected() {
+    let mut f = SignedFixture::new();
+    let mut bytes = f.sealed.leaves.pages().next().unwrap().to_vec();
+    let (values, _) = bytes.as_chunks_mut::<32>();
+    values.swap(0, 1);
+    let desc = f.sealed.commitment.descriptor;
+    f.sealed.leaves =
+        ChunkLeaves::from_pages(desc.header.total_chunks, [bytes.as_slice()]).unwrap();
+    let mut out = Vec::new();
+    assert_eq!(
+        f.author
+            .open_object(
+                &f.sealed,
+                &desc.trusted_ref(ContentType::File),
+                f.wire.as_slice(),
+                &mut out,
+                &f.chain,
+            )
+            .unwrap_err(),
+        CoreError::AuthorSignatureInvalid
+    );
+    assert!(out.is_empty());
+}
+
+#[test]
+fn leaf_pages_and_proofs_respect_chunk_limits() {
+    use gotthard_core::chunked::MerklePath;
+    let page = vec![0xa5; gotthard_core::MAX_WIRE_MESSAGE_BYTES];
+    let pages = [page.as_slice(); 2];
+    let leaves = ChunkLeaves::from_pages(MAX_CHUNKS, pages).unwrap();
+    assert!(leaves.pages().eq(pages));
+    let p = Provider::new().unwrap();
+    let proof = leaves.proof(MAX_CHUNKS - 1, p.crypto()).unwrap();
+    assert_eq!((proof.path.len(), proof.peaks.len()), (16, 0));
+    let mut encoded = proof.tls_serialize_detached().unwrap();
+    assert_eq!(decode_exact::<MerklePath>(&encoded).unwrap(), proof);
+    encoded[16..18].copy_from_slice(&[0x42, 0x20]); // 544 bytes / 17 siblings.
+    assert!(decode_exact::<MerklePath>(&encoded).is_err());
+    assert!(ChunkLeaves::from_pages(MAX_CHUNKS, [page.as_slice()]).is_err());
+    assert!(ChunkLeaves::from_pages(MAX_CHUNKS - 1, pages).is_err());
+    assert!(ChunkLeaves::from_pages(1, [&[0; 31][..]]).is_err());
+    assert!(ChunkLeaves::from_pages(MAX_CHUNKS, [vec![0; page.len() + 32].as_slice()]).is_err());
+}
+
+#[test]
+fn chunked_accumulator_uses_spec_domains_and_bags_peaks_from_the_right() {
+    let f = SignedFixture::new();
+    let p = &f.author.client.p;
+    let desc = f.sealed.commitment.descriptor;
+    let hash = |input: &[u8]| -> [u8; 32] {
+        p.crypto()
+            .hash(GOTTHARD_SUITE.hash_algorithm(), input)
+            .unwrap()
+            .try_into()
+            .unwrap()
+    };
+    let node = |l: &[u8; 32], r: &[u8; 32]| hash(&[&[1][..], l, r].concat());
+    let mut leaves = Vec::new();
+    for (i, wire) in f.records.iter().enumerate() {
+        let record: ChunkRecord = decode_exact(wire).unwrap();
+        let i = i as u32;
+        let value = hash(
+            &[
+                &desc.prefix[..],
+                &i.to_be_bytes(),
+                &[u8::from(i == 6)],
+                &record.ct,
+            ]
+            .concat(),
+        );
+        leaves.push(hash(&[&[0][..], &value].concat()));
+    }
+    let ab = node(&leaves[0], &leaves[1]);
+    let abcd = node(&ab, &node(&leaves[2], &leaves[3]));
+    let ef = node(&leaves[4], &leaves[5]);
+    assert_eq!(
+        f.sealed.commitment.root,
+        node(&abcd, &node(&ef, &leaves[6]))
+    );
+    let proof = f.sealed.leaves.proof(3, p.crypto()).unwrap();
+    assert_eq!(proof.path, [leaves[2], ab]);
+    assert_eq!(proof.peaks, [ef, leaves[6]]);
+}
+
+#[test]
+fn chunked_author_requires_space_membership_at_the_object_epoch() {
+    let mut f = SignedFixture::new();
+    let desc = f.sealed.commitment.descriptor;
+    let expected = desc.trusted_ref(ContentType::File);
+    let member = f.author.membership(&expected);
+    let p = &f.author.client.p;
+    let proof = f.sealed.leaves.proof(0, p.crypto()).unwrap();
+    // The genuine signature and the device's valid account roster are insufficient.
+    for membership in [
+        None,
+        Some(SpaceMembershipInterval {
+            space: SpaceId([0; 32]),
+            ..member
+        }),
+        Some(SpaceMembershipInterval {
+            account: AccountId([0; 32]),
+            ..member
+        }),
+        Some(SpaceMembershipInterval {
+            first_epoch: expected.epoch + 1,
+            last_epoch: u64::MAX,
+            ..member
+        }),
+        Some(SpaceMembershipInterval {
+            first_epoch: 0,
+            last_epoch: expected.epoch - 1,
+            ..member
+        }),
+    ] {
+        let mut dir = SpaceAuthorDirectory {
+            rosters: f.author.client.account.roster(),
+            membership: membership.as_slice(),
+        };
+        let now = sample(1);
+        let mut sink = gotthard_core::VecSink::default();
+        let chain = HistoryChain::new();
+        assert_eq!(
+            open_chunk(
+                &desc,
+                &expected,
+                0,
+                &f.records[0],
+                &proof,
+                &f.sealed.author,
+                &mut dir,
+                now,
+                &mut sink,
+                &chain,
+                p.crypto()
+            )
+            .unwrap_err(),
+            CoreError::AuthorUnknown
+        );
+        assert_eq!(
+            open_chunk_at(
+                &expected,
+                0,
+                Cursor::new(&f.wire),
+                &proof,
+                &f.sealed.author,
+                &mut dir,
+                now,
+                &mut sink,
+                &chain,
+                p.crypto()
+            )
+            .unwrap_err(),
+            CoreError::AuthorUnknown
+        );
+        let mut out = Vec::new();
+        assert_eq!(
+            open_object(
+                &expected,
+                &f.wire[..],
+                &mut out,
+                &f.sealed.leaves,
+                &f.sealed.author,
+                &mut dir,
+                now,
+                &mut sink,
+                &chain,
+                p.crypto()
+            )
+            .unwrap_err(),
+            CoreError::AuthorUnknown
+        );
+        assert!(out.is_empty());
+    }
 }

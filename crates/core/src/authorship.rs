@@ -133,6 +133,89 @@ pub trait AuthorDirectory {
     ) -> AuthorStatus;
 }
 
+/// Inclusive membership interval taken from an authenticated space epoch record
+/// or authenticated Add/Remove history (spec/01). Supply this independently of
+/// the object and its untrusted author fields, like a trusted item reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpaceMembershipInterval {
+    pub space: crate::SpaceId,
+    pub account: AccountId,
+    pub first_epoch: u64,
+    pub last_epoch: u64,
+}
+
+impl SpaceMembershipInterval {
+    /// Capture a single-epoch record directly from a locally authenticated MLS group.
+    pub fn at_group_epoch(
+        group: &openmls::prelude::MlsGroup,
+        account: AccountId,
+    ) -> Result<Self, CoreError> {
+        let space = crate::SpaceId::from_group_id(group.group_id())?;
+        for member in group.members() {
+            if crate::device::identity_of(&member.credential)?.0 == account {
+                let epoch = group.epoch().as_u64();
+                return Ok(Self {
+                    space,
+                    account,
+                    first_epoch: epoch,
+                    last_epoch: epoch,
+                });
+            }
+        }
+        Err(CoreError::AuthorUnknown)
+    }
+}
+
+/// The two authenticated inputs to space authorship verification. A device
+/// roster alone cannot establish membership of the account in the space.
+pub struct SpaceAuthorDirectory<'a, D> {
+    pub rosters: &'a mut D,
+    pub membership: &'a [SpaceMembershipInterval],
+}
+
+impl<D: AuthorDirectory> SpaceAuthorDirectory<'_, D> {
+    /// Bind the directory to the space and epoch from the validated object header.
+    pub fn at(&mut self, space: crate::SpaceId, epoch: u64) -> impl AuthorDirectory + '_ {
+        EpochLookup {
+            rosters: self.rosters,
+            intervals: self.membership,
+            space,
+            epoch,
+        }
+    }
+}
+
+struct EpochLookup<'a, D> {
+    rosters: &'a mut D,
+    intervals: &'a [SpaceMembershipInterval],
+    space: crate::SpaceId,
+    epoch: u64,
+}
+impl<D: AuthorDirectory> AuthorDirectory for EpochLookup<'_, D> {
+    fn status(
+        &mut self,
+        account: AccountId,
+        device: DeviceId,
+        version: u64,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> AuthorStatus {
+        let status = self
+            .rosters
+            .status(account, device, version, now, crypto, sink);
+        if self.intervals.iter().any(|m| {
+            m.space == self.space
+                && m.account == account
+                && (m.first_epoch..=m.last_epoch).contains(&self.epoch)
+        }) {
+            status
+        } else {
+            AuthorStatus::Unknown
+        }
+    }
+}
+
 /// Authenticated author metadata produced after signature verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedAuthor {
@@ -229,7 +312,7 @@ pub fn object_hash(
     hash_32(&input, crypto)
 }
 
-fn hash_32(data: &[u8], crypto: &impl OpenMlsCrypto) -> Result<[u8; 32], CoreError> {
+pub(crate) fn hash_32(data: &[u8], crypto: &impl OpenMlsCrypto) -> Result<[u8; 32], CoreError> {
     let digest = crypto
         .hash(GOTTHARD_SUITE.hash_algorithm(), data)
         .map_err(|_| CoreError::Mls("author hash failed"))?;
