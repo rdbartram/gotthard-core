@@ -543,6 +543,7 @@ use gotthard_core::item::SealedItem;
 use gotthard_core::space::{HistoryAccess, SpaceRule};
 
 struct IndexRelease {
+    committed_count: usize,
     acct: Account,
     released: gotthard_core::account::ReleasedIndex,
     p: Provider,
@@ -568,6 +569,11 @@ fn index_release() -> IndexRelease {
     );
     let early = old.post_item(&mut s, space, b"before checkpoint");
     old.checkpoint_history(&mut s, sample(20)).unwrap();
+    let committed_count = old
+        .account
+        .removal_manifest(account, old.device.id, old.p.crypto())
+        .unwrap()
+        .count() as usize;
     let initial = chain(&mut s, account);
     let recovery = begin_recovery(&mut s, &code, account);
     let (_, history) = seals(&mut s, account);
@@ -644,6 +650,7 @@ fn index_release() -> IndexRelease {
     let early_hash = hash(&early);
     let late_hash = hash(&late);
     IndexRelease {
+        committed_count,
         acct,
         released,
         p: recovery.p,
@@ -661,6 +668,7 @@ fn index_release() -> IndexRelease {
 #[test]
 fn stolen_dropped_device_backdated_item_rejected_after_release() {
     let IndexRelease {
+        committed_count: _,
         mut acct,
         released,
         p,
@@ -788,4 +796,80 @@ fn post_release_seal_ignores_index_entries_after_a_loss() {
         .1
         .pages(f.old.device.account, f.old.device.id)
         .all(|p| !p.hashes.contains(&f.late_hash)));
+}
+
+#[test]
+fn rebuild_candidate_budget_exhaustion_is_retryable() {
+    use std::cell::Cell;
+    let mut f = index_release();
+    let budget = f.committed_count + gotthard_core::MAX_HISTORY_WALK;
+    let version = f.acct.author_ref().roster_version;
+    // The complete checkpoint is present first. Even a valid prefix cannot
+    // authorize signing when the rest of the delivery exceeds the budget.
+    let checkpoint = f
+        .entries
+        .iter()
+        .find(|e| {
+            e.account_epoch == f.released.history_key().epoch
+                && e.space_epoch == f.committed_count as u64
+        })
+        .unwrap();
+    let mut invalid = checkpoint.clone();
+    invalid.author.sig[0] ^= 1;
+    let consumed = Cell::new(0usize);
+    let flood = std::iter::once(checkpoint)
+        .chain(std::iter::repeat_n(&invalid, 10 * budget - 1))
+        .inspect(|_| {
+            consumed.set(consumed.get() + 1);
+            assert!(
+                consumed.get() <= budget + 1,
+                "continued reading beyond the candidate budget"
+            );
+        });
+    let mut events = VecSink::default();
+    assert!(matches!(
+        f.acct.propose_released_removals(
+            &f.released,
+            flood,
+            &[],
+            f.done,
+            f.p.crypto(),
+            &mut events
+        ),
+        Err(CoreError::RemovalSealNotEscrowed)
+    ));
+    assert_eq!(consumed.get(), budget + 1);
+    assert_eq!(f.acct.author_ref().roster_version, version);
+    assert!(f.acct.roster().pending().is_none());
+    assert!(!events
+        .0
+        .iter()
+        .any(|e| matches!(e, SecurityEvent::RemovalSealMissing { .. })));
+
+    // Header-ineligible entries use no budget. Exactly budget eligible entries
+    // (including invalid signatures) leave the final honest checkpoint admissible.
+    let mut wrong_space = checkpoint.clone();
+    wrong_space.space = gotthard_core::SpaceId([1; 32]);
+    let mut wrong_count = checkpoint.clone();
+    wrong_count.space_epoch = (f.committed_count as u64) + 1;
+    let retry = std::iter::repeat_n(&wrong_space, budget)
+        .chain(std::iter::repeat_n(&wrong_count, budget))
+        .chain(std::iter::repeat_n(&invalid, budget - 1))
+        .chain(std::iter::once(checkpoint));
+    let update = f
+        .acct
+        .propose_released_removals(
+            &f.released,
+            retry,
+            &[(f.old.device.id, f.early_hash)],
+            f.done,
+            f.p.crypto(),
+            &mut events,
+        )
+        .unwrap();
+    assert_eq!(update.manifests[0].1.count() as usize, f.committed_count);
+    assert!(!events
+        .0
+        .iter()
+        .any(|e| matches!(e, SecurityEvent::RemovalSealMissing { .. })));
 }
