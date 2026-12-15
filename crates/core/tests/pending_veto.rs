@@ -2,7 +2,7 @@ use gotthard_core::{
     account::{Account, AccountEvent},
     device::Device,
     recovery::{
-        complete_recovery, observe_recovery, open_recovery_seal, start_recovery, RecoverySeal,
+        complete_recovery, observe_recovery, open_immediate_seal, start_recovery, RecoverySeal,
     },
     roster::{
         PendingVeto, PendingVetoMessage, RosterChange, RosterEntry, RosterView, SignerKind,
@@ -131,7 +131,8 @@ fn concurrent_recovery_denies_converge() {
         .unwrap();
     let raw_seal = server.get_blob(&recovery_seal_blob_key(account)).unwrap();
     let seal: RecoverySeal = gotthard_core::decode_exact(&raw_seal).unwrap();
-    let (h_acct, acct_gi) = open_recovery_seal(&code, &seal, account, p_new.crypto()).unwrap();
+    let h_acct = open_immediate_seal(&code, &seal, account, p_new.crypto()).unwrap();
+    let acct_gi = h_acct.group_info.clone();
     assert_eq!(
         complete_recovery(
             &p_new,
@@ -139,8 +140,8 @@ fn concurrent_recovery_denies_converge() {
             &mut rec_view,
             &[],
             &acct_gi,
-            h_acct.space,
-            h_acct.epoch,
+            h_acct.account_group,
+            h_acct.account_epoch,
             after
         )
         .err()

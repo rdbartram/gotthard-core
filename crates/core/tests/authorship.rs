@@ -231,6 +231,7 @@ fn recovery_or_tenant_key_rejected_as_author() {
         ],
         recovery_seal_key: rec_seal_pk,
         tenant_seal_key: Some(tenant_seal_pk),
+        recovery_mode: Default::default(),
     }
     .sign(&tenant_signer, SignerKind::Device)
     .unwrap();

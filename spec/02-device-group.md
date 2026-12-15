@@ -287,12 +287,15 @@ This construction is provider-only (Q2.3).
    - `info = TLS(label "gotthard/v1/recovery-bind" as opaque<V>, uint16 version = PROTOCOL_VERSION, account_id)` (encoding per [00-overview.md](00-overview.md) §5);
    - `okm = HKDF-Expand(sk, info, 32)` via `OpenMlsCrypto::hkdf_expand`;
    - `(seal_sk, seal_pk) = derive_hpke_keypair(suite HPKE config, okm)` via `OpenMlsCrypto::derive_hpke_keypair`.
-   `seal_pk` is listed in the roster so devices can `hpke_seal` the account group's latest `H_acct` and GroupInfo to it. The stored recovery seal is:
+   `seal_pk` is listed in the roster so devices can seal the account group's latest GroupInfo and `H_acct` to it, in the two R1 tiers below. The common structures are:
 
    ```
+   enum { immediate(1), history(2), (255) } SealKind;   /* uint8; any other value gives Codec */
+
    struct {
        opaque label<V> = "gotthard/v1/recovery-bind";
        uint16 version = PROTOCOL_VERSION;
+       SealKind kind;
        opaque account_id[32];
        opaque account_group[32];
        uint64 account_epoch;
@@ -300,29 +303,24 @@ This construction is provider-only (Q2.3).
 
    struct {
        uint16 version = PROTOCOL_VERSION;
+       SealKind kind;
        opaque account_id[32];
        opaque account_group[32];
        uint64 account_epoch;
    } RecoverySealAad;
 
    struct {
-       opaque account_group[32];
-       uint64 account_epoch;
-       opaque history_key[32];
-       opaque group_info<V>;
-   } RecoverySealPayload;
-
-   struct {
        uint16 version_tag;
+       SealKind kind;
        opaque account[32];
        opaque account_group[32];
        uint64 account_epoch;
-       opaque kem_output<V>;
-       opaque ciphertext<V>;
+       opaque kem_output<V>;     /* immediate: HPKE encapsulation; history: empty */
+       opaque ciphertext<V>;     /* immediate: HPKE ciphertext; history: see R1 */
    } RecoverySeal;
    ```
 
-   Devices seal `tls(RecoverySealPayload)` with `OpenMlsCrypto::hpke_seal` under the roster's `recovery_seal_key`, `info = tls(RecoverySealInfo)`, and `aad = tls(RecoverySealAad)`. Opening verifies `version_tag` (`UnsupportedVersion` on mismatch), `account`, and the decrypted `(account_group, account_epoch)` against the outer fields, rejecting any other mismatch with `RecoveryKeyMismatch`.
+   Every open first checks `version_tag` (`UnsupportedVersion` on mismatch), then `kind`, `account`, and for the history tier the binding to the opened immediate tier (R1), rejecting any mismatch with `RecoveryKeyMismatch` before any decryption. There is no single seal that carries both the GroupInfo and `H_acct`: the code alone never yields a history key.
 4. The first device lists `pk` (and `seal_pk`) in roster version 0, shows the `GR1-` code once (to print or store in a password manager), and deletes `sk`.
 5. **Using it.** On a new device the user enters the code. The device:
    1. parses the `GR1-` string, checks `c`, and requires version `0x01`;
@@ -334,7 +332,16 @@ This construction is provider-only (Q2.3).
 
 Version 2 only ([version 2](00-overview.md#version-2)). Devices write two seals per account epoch, and add `uint8 kind` (`immediate(1)`, `history(2)`) to `RecoverySeal`, `RecoverySealInfo` and `RecoverySealAad`.
 
-- **Immediate tier.** `hpke_seal` to `recovery_seal_key` as above, with a payload of the account group's GroupInfo (and optionally single-person spaces' GroupInfos) and **no history key**. The F1 check (GroupInfo `group_id` and epoch match the seal) still applies.
+- **Immediate tier.** `kind = immediate`. Devices `hpke_seal` `tls(RecoveryImmediatePayload)` to `recovery_seal_key` with `info = tls(RecoverySealInfo)` and `aad = tls(RecoverySealAad)`, both with `kind = immediate`:
+  ```
+  struct {
+      opaque account_group[32];
+      uint64 account_epoch;
+      opaque group_info<V>;                /* the account group's GroupInfo */
+      opaque space_group_infos<V><V>;      /* optional single-person-space GroupInfos, at most 64 */
+  } RecoveryImmediatePayload;
+  ```
+  It carries **no history key**. Opening decodes exactly and requires the payload's `(account_group, account_epoch)` to equal the outer seal's and the GroupInfo's `group_id` and epoch to match them (F1). More than 64 `space_group_infos`, or any entry over the wire limit, gives `Codec` when sealing and `RecoveryKeyMismatch` when opening. The opener does not binding-check `space_group_infos`: a caller checks each entry against the space id and epoch it expects before using it.
 - **History tier:**
   ```
   inner = hpke_seal(recovery_seal_key, info(kind = history), aad, tls(RecoveryHistoryPayload))
@@ -345,10 +352,20 @@ Version 2 only ([version 2](00-overview.md#version-2)). Devices write two seals 
       uint64 account_epoch;
       IndexCommitment index_roots<V>;      /* Q2.16 ruling, round 2: one per device in the roster at account_epoch */
   } RecoveryHistoryPayload;
-  K_esc = HKDF-Expand(escrow_share, tls("gotthard/v1/recovery-bind", version, account_id, account_group, account_epoch, "escrow"), Nk)
-  outer = AEAD(K_esc, inner, aad = RecoverySealAad(kind = history))
+  struct { opaque kem_output<V>; opaque ciphertext<V>; } SealedInner;   /* inner, TLS-encoded */
+
+  K_esc = HKDF-Expand(escrow_share,
+                      tls(opaque label<V> = "gotthard/v1/recovery-bind", uint16 version,
+                          opaque account_id[32], opaque account_group[32], uint64 account_epoch,
+                          opaque purpose<V> = "escrow"),
+                      Nk)
+  nonce = 12 fresh bytes from the provider RNG
+  RecoverySeal.kem_output = empty
+  RecoverySeal.ciphertext = nonce ‖ AEAD-Seal(K_esc, nonce, aad = tls(RecoverySealAad(kind = history)), tls(SealedInner))
   ```
-  `escrow_share` is 32 fresh bytes from the provider RNG for each seal. The sealing device uploads it to the server, bound to `(account_id, account_epoch)`.
+  `escrow_share` is 32 fresh bytes from the provider RNG for each seal, so `K_esc` is used once and a random nonce is safe. The sealing device uploads the share to the server, bound to `(account_id, account_epoch)`. `info` and `aad` of the inner HPKE seal are `tls(RecoverySealInfo)` and `tls(RecoverySealAad)` with `kind = history`.
+- **`index_roots` rules.** At most `MAX_DEVICES_PER_ACCOUNT` (32) entries, strictly ascending by `device` (so unique). A violation gives `Codec`, both when sealing and after opening.
+- **Opening the history tier.** The device passes the immediate tier it actually opened for this recovery. The history seal's `(account_group, account_epoch)` must equal that immediate tier's, else `RecoveryKeyMismatch` before any decryption, so a server cannot roll recovery back to an older history seal and its share (F1, Q2.16). Then: a non-empty outer `kem_output` or a `ciphertext` shorter than nonce plus tag gives `RecoveryKeyMismatch`; the AEAD is opened under `K_esc` before HPKE; an AEAD, `SealedInner` or HPKE failure gives `RecoveryKeyMismatch`; a payload that does not decode exactly gives `Codec`; a payload `account_epoch` different from the seal's gives `RecoveryKeyMismatch`; then the `index_roots` rules apply.
 - **Release (service policy).** The server releases a share only when a recovery-signed `n+1` for the account has been pending for at least `RECOVERY_DELAY_SECS` by the server's clock, with no device-signed cancel and no verified device veto of **any** recovery under that parent, including a sibling proposal, exactly the F2 client rule. It checks every signature against the public roster chain. Business tenants have an extra path ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)).
 - **Client gate.** A device uses a released share only once its own view shows the recovery roster as effective, on both clocks, and then emits `EscrowReleased`. An early release by a server therefore helps only a thief colluding with that server.
 - **Tenant seal.** The same two tiers apply under `tenant_seal_key`.
