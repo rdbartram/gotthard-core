@@ -1468,3 +1468,149 @@ fn check_second_lifetime_seal(same_key: bool) {
         AuthorStatus::Removed { seal: None, .. }
     ));
 }
+
+/// A phone-signed roster that keeps the laptop's ID and `added_at` but lists the thief's key.
+fn key_swap(parent: &SignedRoster, f: &Setup, signer: &Device) -> SignedRoster {
+    let mut n = successor(f, parent);
+    let laptop = n.devices.iter_mut().find(|d| d.device == f.b.id).unwrap();
+    laptop.signature_key = f.c.public_key().to_vec();
+    device(n, signer)
+}
+
+fn with_tablet(f: &Setup) -> (Device, SignedRoster) {
+    let tablet = Device::generate(&f.p, f.a.account).unwrap();
+    let mut n = f.next();
+    n.devices.push(entry(&tablet));
+    (tablet, device(n, &f.a))
+}
+
+#[test]
+fn key_swap_by_other_device_refused() {
+    let f = Setup::new();
+    let c = f.p.crypto();
+    let (_, parent) = with_tablet(&f);
+    let mut view = f.view();
+    view.apply(parent.clone(), sample(T), c).unwrap();
+    let now = sample(T + 2 * NEW_DEVICE_COOL_OFF_SECS);
+    assert_eq!(
+        view.apply(key_swap(&parent, &f, &f.a), now, c),
+        Err(CoreError::Codec)
+    );
+    assert_eq!(view.effective(now), &parent.roster);
+    // The laptop itself may rotate to the same key.
+    assert_eq!(
+        view.apply(key_swap(&parent, &f, &f.b), now, c),
+        Ok(RosterChange::Applied)
+    );
+    assert!(view.contains_key(f.c.public_key(), now));
+}
+
+#[test]
+fn a_device_cannot_rotate_itself_and_another_device_together() {
+    let f = Setup::new();
+    let c = f.p.crypto();
+    let mut n = key_swap(&f.g, &f, &f.a).roster;
+    let replacement = Device::generate(&f.p, f.a.account).unwrap();
+    n.devices[0].signature_key = replacement.public_key().to_vec();
+    assert_eq!(
+        f.view().apply(device(n, &f.a), sample(T), c),
+        Err(CoreError::Codec)
+    );
+}
+
+#[test]
+fn key_swap_with_two_devices_never_becomes_pending() {
+    let f = Setup::new();
+    let c = f.p.crypto();
+    let mut view = f.view();
+    assert_eq!(
+        view.apply(key_swap(&f.g, &f, &f.a), sample(T), c),
+        Err(CoreError::Codec)
+    );
+    assert!(view.pending().is_none());
+    let later = sample(T + RECOVERY_DELAY_SECS);
+    assert_eq!(view.effective(later), &f.g.roster);
+}
+
+#[test]
+fn key_swap_leaves_a_pending_proposal_in_place() {
+    let f = Setup::new();
+    let c = f.p.crypto();
+    let (_, parent) = with_tablet(&f);
+    let mut view = f.view();
+    view.apply(parent.clone(), sample(T), c).unwrap();
+    let now = sample(T + 2 * NEW_DEVICE_COOL_OFF_SECS);
+    let mut n = successor(&f, &parent);
+    n.devices[0].added_at += 1;
+    let recovery = n.sign(f.r.signer(), SignerKind::Recovery).unwrap();
+    assert!(matches!(
+        view.apply(recovery.clone(), now, c),
+        Ok(RosterChange::PendingRecovery { .. })
+    ));
+    assert_eq!(
+        view.apply(key_swap(&parent, &f, &f.a), now, c),
+        Err(CoreError::Codec)
+    );
+    assert_eq!(view.pending().map(|(p, _)| p), Some(&recovery));
+}
+
+fn replace_once(state: &[u8], from: &SignedRoster, to: &SignedRoster) -> Vec<u8> {
+    let [from, to] = [from, to].map(|r| r.tls_serialize_detached().unwrap());
+    assert_eq!(from.len(), to.len());
+    let at: Vec<_> = state
+        .windows(from.len())
+        .enumerate()
+        .filter_map(|(i, w)| (w == from).then_some(i))
+        .collect();
+    assert_eq!(at.len(), 1);
+    let mut out = state.to_vec();
+    out[at[0]..at[0] + to.len()].copy_from_slice(&to);
+    out
+}
+
+#[test]
+fn key_swap_is_refused_on_replay_and_restart() {
+    let f = Setup::new();
+    let c = f.p.crypto();
+    let (_, parent) = with_tablet(&f);
+    let honest = key_swap(&parent, &f, &f.b);
+    let swapped = key_swap(&parent, &f, &f.a);
+    let chain = |tip: &SignedRoster| [f.g.clone(), parent.clone(), tip.clone()];
+    assert!(RosterView::from_history(&chain(&honest), sample(T), c).is_ok());
+    assert_eq!(
+        RosterView::from_history(&chain(&swapped), sample(T), c).err(),
+        Some(CoreError::Codec)
+    );
+
+    // Same encoded state, with only the signed roster replaced.
+    let state = RosterView::from_history(&chain(&honest), sample(T), c)
+        .unwrap()
+        .encode_state()
+        .unwrap();
+    assert!(RosterView::decode_state(&state, c).is_ok());
+    assert_eq!(
+        RosterView::decode_state(&replace_once(&state, &honest, &swapped), c).err(),
+        Some(CoreError::Codec)
+    );
+}
+
+#[test]
+fn pending_key_swap_is_refused_on_restart() {
+    let f = Setup::new();
+    let c = f.p.crypto();
+    let mut view = f.view();
+    let mut n = f.next();
+    n.recovery_seal_key = vec![3; 1216];
+    let sensitive = device(n, &f.a);
+    assert!(matches!(
+        view.apply(sensitive.clone(), sample(T), c),
+        Ok(RosterChange::PendingRecovery { .. })
+    ));
+    let state = view.encode_state().unwrap();
+    assert!(RosterView::decode_state(&state, c).is_ok());
+    let swapped = key_swap(&f.g, &f, &f.a);
+    assert_eq!(
+        RosterView::decode_state(&replace_once(&state, &sensitive, &swapped), c).err(),
+        Some(CoreError::Codec)
+    );
+}
