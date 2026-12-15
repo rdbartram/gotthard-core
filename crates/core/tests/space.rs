@@ -769,9 +769,16 @@ fn shared_space_peer_commits_our_leaf_update_and_checks_the_roster() {
     let proposal = y.propose_leaf_update(&b.p, &b.device).unwrap();
     x.process(&a.p, &proposal, &mut dir, now).unwrap();
     assert!(y.due_self_update(now));
+    // Without b's roster in dir, x still refreshes its own key (T2a r2 R1) and leaves out
+    // b's unverified Update proposal rather than committing it or stalling key refresh.
     let missing = dir.remove(&b.device.account).unwrap();
-    assert!(x.self_update(&a.p, &a.device, &mut dir, now).is_err());
+    let skip_update = x.self_update(&a.p, &a.device, &mut dir, now).unwrap();
     dir.insert(b.device.account, missing);
+    y.process(&b.p, &skip_update.commit, &mut dir, now).unwrap();
+    assert!(y.due_self_update(now));
+    // With b's roster present, a fresh Update proposal is verified and committed cleanly.
+    let proposal2 = y.propose_leaf_update(&b.p, &b.device).unwrap();
+    x.process(&a.p, &proposal2, &mut dir, now).unwrap();
     let update = x.self_update(&a.p, &a.device, &mut dir, now).unwrap();
     y.process(&b.p, &update.commit, &mut dir, now).unwrap();
     assert!(!y.due_self_update(now));

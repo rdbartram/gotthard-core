@@ -1075,8 +1075,11 @@ impl SpacePolicy {
 /// (P2 owner-removal records, T5 P5 demotion frontiers, and `RoleChanged` events).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PolicyDiff {
-    /// Accounts holding `ROLE_OWNER` that were removed from the space in this diff (P2).
+    /// Accounts holding `ROLE_OWNER` that were removed or demoted in this diff (P2).
     pub removed_owners: Vec<AccountId>,
+    /// Subset of `removed_owners` that were demoted to a non-owner role rather than removed
+    /// from the space (T2a r2 demotion notice).
+    pub demoted_owners: BTreeSet<AccountId>,
     /// Accounts that were removed from the space (`pre_live_accounts - post_live_accounts`
     /// or dropped from explicit assignments) or lost any group or content capability in
     /// this diff (T5 P5 frontiers).
@@ -1377,6 +1380,7 @@ pub(crate) fn check_policy_diff_with_hygiene(
                             if let Subject::Account(acct) = subject {
                                 if old_a.role_id == ROLE_OWNER && new_a.role_id != ROLE_OWNER {
                                     diff.removed_owners.push(acct);
+                                    diff.demoted_owners.insert(acct);
                                 }
                             }
                         }
@@ -1465,6 +1469,7 @@ pub(crate) fn check_policy_diff_with_hygiene(
                     if let Subject::Account(acct) = subject {
                         if old_a.role_id == ROLE_OWNER && new.default_role != ROLE_OWNER {
                             diff.removed_owners.push(acct);
+                            diff.demoted_owners.insert(acct);
                         }
                     }
                 } else {
@@ -1571,20 +1576,42 @@ pub enum OwnerRemovalCause {
     VoluntaryLeave = 2,
 }
 
-/// How the committer's authority was established when verifying an [`OwnerRemovalRecord`]
-/// (`spec/01` P2, T2a r1 I1).
+/// Authenticated commitment extracted from an admitted MLS commit (`SpaceCommitAad`)
+/// for a single removed or demoted `ROLE_OWNER` (`spec/01` P2, T2a r2 R3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnerRemovalCommitment {
+    pub epoch: u64,
+    pub account: AccountId,
+    pub by: AccountId,
+    pub cause: OwnerRemovalCause,
+    pub record_hash: [u8; 32],
+}
+
+/// How the committer's authority and commit binding were established when verifying an
+/// [`OwnerRemovalRecord`] (`spec/01` P2, T2a r1 I1, T2a r2 R3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OwnerRemovalAuthority {
-    /// Verified against `pre_commit_policy`: the committer held owner-level authority
-    /// (`member.remove` or `role.assign` with `ROLE_OWNER` ceiling).
+    /// Verified against both `commitment` and `pre_commit_policy`: `(epoch, removed_owner,
+    /// removed_by, cause, record_hash)` matched the admitted MLS commit and the committer
+    /// held owner-level authority (`member.remove` or `role.assign` with `ROLE_OWNER`
+    /// ceiling).
     OwnerAuthorized,
-    /// The record asserts [`OwnerRemovalCause::VoluntaryLeave`], which any member may commit
-    /// as a hygiene right. Because the record alone does not carry the leaver's MLS
-    /// `Proposal::Remove`, a verifier without independent proof of that leave receives this
-    /// explicit status and never accepts silently as owner-authorized.
+    /// Verified against `commitment`: the admitted MLS commit itself observed a valid
+    /// voluntary self-leave proposal from `removed_owner`, proving
+    /// [`OwnerRemovalCause::VoluntaryLeave`] (R3).
+    ProvenVoluntaryLeave,
+    /// No `commitment` from the MLS commit was supplied (e.g. a late joiner walking history)
+    /// and the record asserts [`OwnerRemovalCause::VoluntaryLeave`]. Because the record alone
+    /// does not carry the leaver's MLS `Proposal::Remove`, a verifier without the commit
+    /// receives this explicit status and never accepts silently as owner-authorized (I1, R3).
     UnprovenVoluntaryLeave,
-    /// No `pre_commit_policy` was supplied for a `RemovedByOwner` record; only authorship
-    /// and optional commitment hash were verified.
+    /// No `commitment` from the MLS commit was supplied (e.g. a late joiner walking history)
+    /// for a [`OwnerRemovalCause::RemovedByOwner`] record; authorship (and `pre_commit_policy`,
+    /// if provided) were verified, but binding to the MLS commit's `SpaceCommitAad` was not
+    /// checked (R3).
+    CommitmentNotChecked,
+    /// `commitment` matched the MLS commit for a [`OwnerRemovalCause::RemovedByOwner`] record,
+    /// but no `pre_commit_policy` was supplied to re-check owner capability/ceiling.
     PolicyNotChecked,
 }
 
@@ -1682,24 +1709,24 @@ impl OwnerRemovalRecord {
     }
 
     /// Verify a fetched or history-walked [`OwnerRemovalRecord`] against its expected
-    /// `(space, epoch)`, optional `expected_hash` from [`SpaceCommitAad`], optional
-    /// pre-commit [`SpacePolicy`], and authenticated space author directory.
+    /// `(space, epoch)`, optional authenticated [`OwnerRemovalCommitment`] from
+    /// `SpaceEvent::OwnerRemovalCommitted`, optional pre-commit [`SpacePolicy`], and
+    /// authenticated space author directory.
     ///
-    /// - For [`OwnerRemovalCause::RemovedByOwner`]: when `pre_commit_policy` is supplied,
-    ///   enforces that `removed_owner` held `ROLE_OWNER` and that the signing actor held
-    ///   `member.remove` or `role.assign` with `ROLE_OWNER` ceiling
-    ///   ([`OwnerRemovalAuthority::OwnerAuthorized`]).
-    /// - For [`OwnerRemovalCause::VoluntaryLeave`]: when `pre_commit_policy` is supplied,
-    ///   verifies that `removed_owner` held `ROLE_OWNER`, does not require `member.remove`
-    ///   from the committing member, and explicitly reports
-    ///   [`OwnerRemovalAuthority::UnprovenVoluntaryLeave`] because the record alone does
-    ///   not carry the leaver's MLS `Proposal::Remove` (I1).
+    /// - When `commitment` is `Some(c)` (members who processed the removal/demotion commit):
+    ///   enforces `c.epoch == expected_epoch`, `tbs.removed_owner == c.account`,
+    ///   `tbs.removed_by == c.by`, `tbs.cause == c.cause`, and `object_hash == c.record_hash`,
+    ///   rejecting any mismatch (including an eviction signed as `VoluntaryLeave` or a record
+    ///   naming a different owner) with `PermissionDenied(OwnerRemovalRecordInvalid)` (R3).
+    /// - When `commitment` is `None` (e.g. a late joiner walking history without the commit):
+    ///   reports [`OwnerRemovalAuthority::UnprovenVoluntaryLeave`] for `VoluntaryLeave` or
+    ///   [`OwnerRemovalAuthority::CommitmentNotChecked`] for `RemovedByOwner`.
     #[allow(clippy::too_many_arguments)]
     pub fn verify(
         &self,
         expected_space: SpaceId,
         expected_epoch: u64,
-        expected_hash: Option<[u8; 32]>,
+        commitment: Option<&OwnerRemovalCommitment>,
         pre_commit_policy: Option<&SpacePolicy>,
         dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
         now: TimeSample,
@@ -1713,14 +1740,23 @@ impl OwnerRemovalRecord {
         {
             return Err(deny(PermissionReason::OwnerRemovalRecordInvalid));
         }
-        let authority = match (self.tbs.cause, pre_commit_policy) {
-            (OwnerRemovalCause::RemovedByOwner, Some(policy)) => {
-                let target_is_owner = policy
-                    .assignment(&Subject::Account(self.tbs.removed_owner))
-                    .is_some_and(|a| a.role_id == ROLE_OWNER);
-                if !target_is_owner {
-                    return Err(deny(PermissionReason::OwnerRemovalRecordInvalid));
-                }
+        if let Some(c) = commitment {
+            if c.epoch != expected_epoch
+                || self.tbs.removed_owner != c.account
+                || self.tbs.removed_by != c.by
+                || self.tbs.cause != c.cause
+            {
+                return Err(deny(PermissionReason::OwnerRemovalRecordInvalid));
+            }
+        }
+        if let Some(policy) = pre_commit_policy {
+            let target_is_owner = policy
+                .assignment(&Subject::Account(self.tbs.removed_owner))
+                .is_some_and(|a| a.role_id == ROLE_OWNER);
+            if !target_is_owner {
+                return Err(deny(PermissionReason::OwnerRemovalRecordInvalid));
+            }
+            if self.tbs.cause == OwnerRemovalCause::RemovedByOwner {
                 let actor = {
                     let agent = Subject::AgentDevice(self.author.device);
                     if policy.assignment(&agent).is_some() {
@@ -1735,21 +1771,24 @@ impl OwnerRemovalRecord {
                 if !has_cap || policy.check_ceiling(&actor, ROLE_OWNER).is_err() {
                     return Err(deny(PermissionReason::OwnerRemovalRecordInvalid));
                 }
+            }
+        }
+        let authority = match (self.tbs.cause, commitment, pre_commit_policy) {
+            (OwnerRemovalCause::RemovedByOwner, Some(_), Some(_)) => {
                 OwnerRemovalAuthority::OwnerAuthorized
             }
-            (OwnerRemovalCause::VoluntaryLeave, Some(policy)) => {
-                let target_is_owner = policy
-                    .assignment(&Subject::Account(self.tbs.removed_owner))
-                    .is_some_and(|a| a.role_id == ROLE_OWNER);
-                if !target_is_owner {
-                    return Err(deny(PermissionReason::OwnerRemovalRecordInvalid));
-                }
+            (OwnerRemovalCause::RemovedByOwner, Some(_), None) => {
+                OwnerRemovalAuthority::PolicyNotChecked
+            }
+            (OwnerRemovalCause::RemovedByOwner, None, _) => {
+                OwnerRemovalAuthority::CommitmentNotChecked
+            }
+            (OwnerRemovalCause::VoluntaryLeave, Some(_), _) => {
+                OwnerRemovalAuthority::ProvenVoluntaryLeave
+            }
+            (OwnerRemovalCause::VoluntaryLeave, None, _) => {
                 OwnerRemovalAuthority::UnprovenVoluntaryLeave
             }
-            (OwnerRemovalCause::VoluntaryLeave, None) => {
-                OwnerRemovalAuthority::UnprovenVoluntaryLeave
-            }
-            (OwnerRemovalCause::RemovedByOwner, None) => OwnerRemovalAuthority::PolicyNotChecked,
         };
         let aad = self
             .tbs
@@ -1767,8 +1806,8 @@ impl OwnerRemovalRecord {
             crypto,
             sink,
         )?;
-        if let Some(want) = expected_hash {
-            if verified.object_hash != want {
+        if let Some(c) = commitment {
+            if verified.object_hash != c.record_hash {
                 return Err(deny(PermissionReason::OwnerRemovalRecordInvalid));
             }
         }

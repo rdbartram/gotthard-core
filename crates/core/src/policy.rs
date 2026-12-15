@@ -6,7 +6,8 @@ use crate::{
     decode_exact,
     device::identity_of,
     permissions::{
-        check_policy_diff_with_hygiene, GroupCaps, SpaceCommitAad, SpacePolicy, Subject, ROLE_OWNER,
+        check_policy_diff_with_hygiene, GroupCaps, OwnerRemovalCause, SpaceCommitAad, SpacePolicy,
+        Subject, ROLE_OWNER,
     },
     roster::{DeviceRoster, RosterView},
     space::{read_space_extensions, read_space_extensions_ordinary},
@@ -33,11 +34,12 @@ impl RosterDirectory for BTreeMap<AccountId, RosterView> {
 }
 
 /// Authenticated permission-relevant effects extracted by [`admit_with_context`] so
-/// `Space::process_with_events` can emit `OwnerRemoved`, `OwnerRemovalCommitted`, and
-/// `RoleChanged` after merge.
+/// `Space::process_with_events` can emit `OwnerRemoved`, `OwnerDemoted`,
+/// `OwnerRemovalCommitted`, and `RoleChanged` after merge.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AdmitOutcome {
-    pub(crate) owner_removals: Vec<(AccountId, [u8; 32])>,
+    /// `(account, cause, is_demotion, record_hash)` in ascending `AccountId` order.
+    pub(crate) owner_removals: Vec<(AccountId, OwnerRemovalCause, bool, [u8; 32])>,
     pub(crate) role_changes: Vec<(Subject, u16)>,
     pub(crate) committer: Option<(AccountId, DeviceId)>,
     pub(crate) committer_subject: Option<Subject>,
@@ -503,6 +505,7 @@ pub(crate) fn admit_with_context(
 
     // 4. Verify 0xF0A2 SpacePolicy diff (or mandatory cleanup on privileged/self-leave removal).
     let mut removed_owners_set: BTreeSet<AccountId> = BTreeSet::new();
+    let mut demoted_owners_set: BTreeSet<AccountId> = BTreeSet::new();
     let mut role_changes = Vec::new();
 
     if new_policy != old_policy {
@@ -515,6 +518,7 @@ pub(crate) fn admit_with_context(
             &self_left_accounts,
         )?;
         removed_owners_set.extend(diff.removed_owners);
+        demoted_owners_set.extend(diff.demoted_owners);
         role_changes = diff.role_changes;
     } else if new_policy.auto_promote
         && post_live_accounts
@@ -579,6 +583,15 @@ pub(crate) fn admit_with_context(
         removed_owners_set
             .into_iter()
             .zip(aad.owner_removal_hashes)
+            .map(|(account, hash)| {
+                let is_demotion = demoted_owners_set.contains(&account);
+                let cause = if !is_demotion && self_left_accounts.contains(&account) {
+                    OwnerRemovalCause::VoluntaryLeave
+                } else {
+                    OwnerRemovalCause::RemovedByOwner
+                };
+                (account, cause, is_demotion, hash)
+            })
             .collect()
     };
 

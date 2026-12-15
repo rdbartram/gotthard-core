@@ -1481,6 +1481,7 @@ impl TestClient {
         other: AccountId,
     ) -> Result<(), CoreError> {
         let mut dir = BTreeMap::new();
+        dir.insert(self.device.account, self.account.roster().clone());
         dir.insert(
             other,
             load_roster(s, &self.p, other, self.device.id, self.now)?,

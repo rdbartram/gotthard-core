@@ -172,11 +172,13 @@ pub enum SpaceEvent {
     RuleChanged,
     PolicyChanged,
     /// Authenticated P2 owner-removal/demotion commitment from a merged commit (`spec/01` P2,
-    /// T2a r1 I2). Remaining members MUST verify the fetched `OwnerRemovalRecord` for
-    /// `(epoch, account)` against `record_hash` post-merge.
+    /// T2a r2 R3). Remaining members MUST verify the fetched `OwnerRemovalRecord` against
+    /// `(epoch, account, by, cause, record_hash)` post-merge.
     OwnerRemovalCommitted {
         epoch: u64,
         account: AccountId,
+        by: AccountId,
+        cause: OwnerRemovalCause,
         record_hash: [u8; 32],
     },
     Application(Vec<u8>),
@@ -597,6 +599,10 @@ impl Space {
     ///
     /// Returns one private MLS `Proposal::Remove` message per own-account leaf for any
     /// remaining member to commit via [`Self::commit_pending_proposals`] or [`Self::self_update`].
+    /// Because an MLS proposal only lives for its epoch, a stored leave can be dropped if
+    /// another commit (such as `change_rule`) advances the epoch without consuming it; the
+    /// leaving account MUST call `leave_space` again after any epoch change that did not
+    /// remove it (r1-M2).
     pub fn leave_space(
         &mut self,
         p: &impl OpenMlsProvider,
@@ -666,10 +672,17 @@ impl Space {
                 Proposal::Update(_) => {
                     if let Sender::Member(sender_idx) = q.sender() {
                         if *sender_idx != self.group.own_leaf_index() {
-                            update_refs.push((
-                                *sender_idx,
-                                q.proposal_reference_ref().as_slice().to_vec(),
-                            ));
+                            // R1: leave out stored Updates that admission would refuse
+                            // (e.g. a device since revoked or missing from dir) so routine
+                            // key refresh always succeeds.
+                            if let Ok(member) = check_update(&self.group, q) {
+                                if check_member(&member, dir, now).is_ok() {
+                                    update_refs.push((
+                                        *sender_idx,
+                                        q.proposal_reference_ref().as_slice().to_vec(),
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -849,11 +862,19 @@ impl Space {
         for event in removals {
             sink.emit(event);
         }
-        for (owner, _) in outcome.owner_removals {
-            sink.emit(SecurityEvent::OwnerRemoved {
-                space: self.id,
-                account: owner,
-                by: device.account,
+        for (owner, _cause, is_demotion, _) in outcome.owner_removals {
+            sink.emit(if is_demotion {
+                SecurityEvent::OwnerDemoted {
+                    space: self.id,
+                    account: owner,
+                    by: device.account,
+                }
+            } else {
+                SecurityEvent::OwnerRemoved {
+                    space: self.id,
+                    account: owner,
+                    by: device.account,
+                }
             });
         }
         Ok(commit)
@@ -1292,6 +1313,7 @@ impl Space {
             new_policy.as_ref(),
             &[],
             OwnerRemovalCause::RemovedByOwner,
+            false,
             &mut SingleRoster(person),
             now,
             &mut NoopSink,
@@ -1407,6 +1429,7 @@ impl Space {
             new_policy.as_ref(),
             &removed_owners,
             OwnerRemovalCause::RemovedByOwner,
+            true,
             dir,
             now,
             sink,
@@ -1448,6 +1471,7 @@ impl Space {
             None,
             &[],
             OwnerRemovalCause::RemovedByOwner,
+            false,
             &mut SingleRoster(person),
             now,
             sink,
@@ -1549,6 +1573,7 @@ impl Space {
             new_policy.as_ref(),
             &[],
             OwnerRemovalCause::RemovedByOwner,
+            false,
             &mut SingleRoster(person),
             now,
             sink,
@@ -1585,6 +1610,7 @@ impl Space {
             None,
             &[],
             OwnerRemovalCause::RemovedByOwner,
+            true,
             dir,
             now,
             &mut NoopSink,
@@ -1648,6 +1674,7 @@ impl Space {
             Some(&candidate),
             &diff.removed_owners,
             OwnerRemovalCause::RemovedByOwner,
+            true,
             dir,
             now,
             sink,
@@ -1693,6 +1720,7 @@ impl Space {
             Some(&candidate),
             &[],
             OwnerRemovalCause::RemovedByOwner,
+            true,
             dir,
             now,
             &mut NoopSink,
@@ -1729,6 +1757,7 @@ impl Space {
             None,
             &[],
             OwnerRemovalCause::RemovedByOwner,
+            true,
             dir,
             now,
             &mut NoopSink,
@@ -1785,10 +1814,21 @@ impl Space {
         policy: Option<&SpacePolicy>,
         removed_owners: &[AccountId],
         cause: OwnerRemovalCause,
+        require_own_roster: bool,
         dir: &mut dyn RosterDirectory,
         now: TimeSample,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<SpaceCommit, CoreError> {
+        // r1-M4: run the same check_member verification on the committer's own device that
+        // receivers run, so a revoked local device cannot advance itself into an epoch peers
+        // refuse.
+        if require_own_roster || dir.view(&device.account).is_some() {
+            let own = self
+                .group
+                .member_at(self.group.own_leaf_index())
+                .ok_or(CoreError::NotInRoster)?;
+            check_member(&own, dir, now)?;
+        }
         let removals = self.removal_events(remove.iter().copied(), device.id, sink)?;
         let (records, aad_bytes) =
             self.build_owner_removal_aad(p, device, roster_version, removed_owners, cause)?;
@@ -1827,11 +1867,19 @@ impl Space {
         for event in removals {
             sink.emit(event)
         }
-        for (owner, _) in outcome.owner_removals {
-            sink.emit(SecurityEvent::OwnerRemoved {
-                space: self.id,
-                account: owner,
-                by: device.account,
+        for (owner, _cause, is_demotion, _) in outcome.owner_removals {
+            sink.emit(if is_demotion {
+                SecurityEvent::OwnerDemoted {
+                    space: self.id,
+                    account: owner,
+                    by: device.account,
+                }
+            } else {
+                SecurityEvent::OwnerRemoved {
+                    space: self.id,
+                    account: owner,
+                    by: device.account,
+                }
             });
         }
         if let Some(by_subj) = outcome.committer_subject {
@@ -2170,21 +2218,31 @@ impl Space {
                     sink.emit(event)
                 }
                 let merged_epoch = self.epoch();
-                for (removed_owner, record_hash) in outcome.owner_removals {
+                for (removed_owner, cause, is_demotion, record_hash) in outcome.owner_removals {
                     if let Some((by_acct, _)) = outcome.committer {
-                        sink.emit(SecurityEvent::OwnerRemoved {
-                            space: self.id,
+                        sink.emit(if is_demotion {
+                            SecurityEvent::OwnerDemoted {
+                                space: self.id,
+                                account: removed_owner,
+                                by: by_acct,
+                            }
+                        } else {
+                            SecurityEvent::OwnerRemoved {
+                                space: self.id,
+                                account: removed_owner,
+                                by: by_acct,
+                            }
+                        });
+                        // I2 + R3: return full authenticated commitment so remaining members can
+                        // verify (epoch, account, by, cause, record_hash) post-merge.
+                        events.push(SpaceEvent::OwnerRemovalCommitted {
+                            epoch: merged_epoch,
                             account: removed_owner,
                             by: by_acct,
+                            cause,
+                            record_hash,
                         });
                     }
-                    // I2: return epoch + committed record_hash so remaining members can run
-                    // the post-merge OwnerRemovalRecord::verify check against the commit AD.
-                    events.push(SpaceEvent::OwnerRemovalCommitted {
-                        epoch: merged_epoch,
-                        account: removed_owner,
-                        record_hash,
-                    });
                 }
                 if let Some(by_subj) = outcome.committer_subject {
                     for (subject, role_id) in outcome.role_changes {
@@ -2266,9 +2324,12 @@ impl Space {
                 if self.policy.is_sole_owner(*sender_acct) {
                     return Err(PermissionDenied(PermissionReason::LastOwnerProtected));
                 }
-                // I4: allow distinct self-leave proposals for the same leaf from different
-                // devices of the leaving account (bounded per (sender, target) and total per
-                // target <= MAX_DEVICES_PER_ACCOUNT), deduplicated at commit time.
+                // I4 + R2: keep distinct valid self-leave proposals for the same leaf (even
+                // from the same sender), bounded by MAX_DEVICES_PER_ACCOUNT per target, and
+                // deduplicate deterministically at commit time. Replacing an older proposal
+                // would drop a message whose single-use MLS secret-tree key was already
+                // consumed on receipt, allowing the server to strand a member in the
+                // [A, B] delivery order if a peer commits A.
                 let mut same_target_count = 0usize;
                 for existing in self.group.pending_proposals() {
                     if existing.proposal_reference_ref() == q.proposal_reference_ref() {
@@ -2276,9 +2337,6 @@ impl Space {
                     }
                     if matches!(existing.proposal(), Proposal::Remove(r) if r.removed() == target_idx)
                     {
-                        if existing.sender() == q.sender() {
-                            return Err(CoreError::Codec);
-                        }
                         same_target_count += 1;
                     }
                 }

@@ -1648,8 +1648,9 @@ fn owner_removal_record_cases(v: &mut Vectors) {
     use gotthard_core::{
         authorship::{encode_author_sig_input, SignedKind},
         permissions::{
-            Assignment, OwnerRemovalAuthority, OwnerRemovalCause, OwnerRemovalRecord,
-            SpaceCommitAad, SpacePolicy, Subject, VerifiedOwnerRemoval, ROLE_ADMIN, ROLE_OWNER,
+            Assignment, OwnerRemovalAuthority, OwnerRemovalCause, OwnerRemovalCommitment,
+            OwnerRemovalRecord, SpaceCommitAad, SpacePolicy, Subject, VerifiedOwnerRemoval,
+            ROLE_ADMIN, ROLE_OWNER,
         },
         PermissionReason,
     };
@@ -1735,11 +1736,18 @@ fn owner_removal_record_cases(v: &mut Vectors) {
     v.bytes(case, "signature", &record.author.sig);
     v.bytes(case, "commit_aad", &aad_bytes);
     let frozen: OwnerRemovalRecord = decode_exact(&v.sealed(case, &wire(&record))).unwrap();
+    let commitment = OwnerRemovalCommitment {
+        epoch,
+        account: removed_owner,
+        by: removed_by,
+        cause: OwnerRemovalCause::RemovedByOwner,
+        record_hash,
+    };
     let verified = frozen
         .verify(
             space,
             epoch,
-            Some(record_hash),
+            Some(&commitment),
             Some(&pre_policy),
             &mut dir,
             now,
@@ -1758,8 +1766,8 @@ fn owner_removal_record_cases(v: &mut Vectors) {
     frozen_aad.validate().unwrap();
     assert_eq!(frozen_aad, aad);
 
-    // Positive 2 (I1): VoluntaryLeave committed by a non-owner passes verification and
-    // explicitly reports UnprovenVoluntaryLeave (never OwnerAuthorized).
+    // Positive 2 (I1 + R3): VoluntaryLeave committed by a non-owner passes verification and
+    // reports ProvenVoluntaryLeave with the MLS commitment, or UnprovenVoluntaryLeave without.
     let mut non_owner_policy = SpacePolicy::genesis(removed_owner, false, None).unwrap();
     non_owner_policy.assignments.push(Assignment {
         subject: Subject::Account(removed_by),
@@ -1783,11 +1791,18 @@ fn owner_removal_record_cases(v: &mut Vectors) {
     v.bytes(vol_case, "object_hash", &vol_hash);
     let frozen_vol: OwnerRemovalRecord =
         decode_exact(&v.sealed(vol_case, &wire(&vol_record))).unwrap();
-    let vol_verified = frozen_vol
+    let vol_commitment = OwnerRemovalCommitment {
+        epoch,
+        account: removed_owner,
+        by: removed_by,
+        cause: OwnerRemovalCause::VoluntaryLeave,
+        record_hash: vol_hash,
+    };
+    let vol_verified_proven = frozen_vol
         .verify(
             space,
             epoch,
-            Some(vol_hash),
+            Some(&vol_commitment),
             Some(&non_owner_policy),
             &mut dir,
             now,
@@ -1796,7 +1811,26 @@ fn owner_removal_record_cases(v: &mut Vectors) {
         )
         .unwrap();
     assert_eq!(
-        vol_verified,
+        vol_verified_proven,
+        VerifiedOwnerRemoval {
+            object_hash: vol_hash,
+            authority: OwnerRemovalAuthority::ProvenVoluntaryLeave,
+        }
+    );
+    let vol_verified_unproven = frozen_vol
+        .verify(
+            space,
+            epoch,
+            None,
+            Some(&non_owner_policy),
+            &mut dir,
+            now,
+            p.crypto(),
+            &mut VecSink::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        vol_verified_unproven,
         VerifiedOwnerRemoval {
             object_hash: vol_hash,
             authority: OwnerRemovalAuthority::UnprovenVoluntaryLeave,
@@ -1822,14 +1856,14 @@ fn owner_removal_record_cases(v: &mut Vectors) {
     );
 
     // Negative 2: mismatched commitment hash in SpaceCommitAad fails OwnerRemovalRecordInvalid.
-    let mut bad_hash = record_hash;
-    bad_hash[0] ^= 0xFF;
+    let mut bad_commitment = commitment;
+    bad_commitment.record_hash[0] ^= 0xFF;
     v.error(
         "wrong_commitment_hash",
         frozen.verify(
             space,
             epoch,
-            Some(bad_hash),
+            Some(&bad_commitment),
             Some(&pre_policy),
             &mut dir,
             now,
@@ -1845,7 +1879,7 @@ fn owner_removal_record_cases(v: &mut Vectors) {
         frozen.verify(
             space,
             epoch,
-            Some(record_hash),
+            Some(&commitment),
             Some(&non_owner_policy),
             &mut dir,
             now,

@@ -106,6 +106,13 @@ pub enum SecurityEvent {
         account: AccountId,
         by: AccountId,
     },
+    /// An authenticated space commit demoted an account from `owner` to a non-owner role
+    /// without removing it from the space (spec/01 P2, T2a r2).
+    OwnerDemoted {
+        space: SpaceId,
+        account: AccountId,
+        by: AccountId,
+    },
     /// A `PendingTakeover` entered `SpacePolicy` (spec/01 P4, spec/03 P3).
     /// `effective_at` is the earliest local wall bound.
     TakeoverPending {
