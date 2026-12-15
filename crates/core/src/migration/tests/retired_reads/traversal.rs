@@ -603,3 +603,43 @@ fn interrupted_publication_reuploads_the_same_archive_and_bridge() {
         );
     }
 }
+
+#[test]
+fn stale_successor_cannot_publish_and_authorized_repair_can() {
+    let mut pair = Pair::new(true);
+    let old = space_at(&pair.a.p, &pair.a.device, pair.sender_space.id());
+    let mut blobs = Blobs::default();
+    let mut epochs = Epochs::default();
+    let id = SpaceId([99; 32]);
+    migrate(&mut pair, id, &mut epochs, &mut blobs);
+    let stale = space_at(&pair.a.p, &pair.a.device, id);
+    late_join(&mut pair, &mut blobs);
+    let mut authors = pair.account.roster().clone();
+    let first = epochs.epoch(id, 1).unwrap();
+    let mut prepare = |space, repair| {
+        pair.account.prepare_migration_publication(
+            &old,
+            space,
+            first,
+            &pair.a.device,
+            repair,
+            &BridgePermission(&ALLOW),
+            &mut authors,
+            NOW,
+            &mut VecSink::default(),
+            &pair.a.p,
+        )
+    };
+    assert_eq!(
+        prepare(&stale, false).err(),
+        Some(CoreError::MigrationRejected)
+    );
+    assert_eq!(
+        prepare(&pair.sender_space, false).err(),
+        Some(CoreError::SuccessorForkDetected)
+    );
+    assert!(prepare(&pair.sender_space, true)
+        .unwrap()
+        .bridge()
+        .is_some());
+}
