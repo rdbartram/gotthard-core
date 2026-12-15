@@ -1090,7 +1090,7 @@ fn d_suppressed_pending_veto_leaves_recipient_unchanged_until_delivered() {
 }
 
 // ---------------------------------------------------------------------------
-// GOT-42 T12 (part 1): end-to-end & malicious-server sweep across T1–T9 + T6
+// GOT-42 T12 (parts 1 & 2): end-to-end & malicious-server sweep (T1–T11 + T6)
 // ---------------------------------------------------------------------------
 
 mod got42_sweep {
@@ -1102,14 +1102,24 @@ mod got42_sweep {
             DESCRIPTOR_WIRE_LEN, NON_FINAL_RECORD_WIRE_LEN,
         },
         frontier::{build, prove, verify_pages, FrontierAccumulator},
-        history::{wrap_with_hash, HistoryChain, WrapVerification},
+        generate_recovery_key,
+        history::{wrap_with_hash, HistoryChain, HistoryKey, WrapVerification},
         item::{open_item_with_ref, seal_item_with_hash},
         recovery::{
-            observe_recovery, open_history_seal, open_immediate_seal, open_released_history_seal,
-            start_recovery, EscrowRequest, RecoverySeal, ESCROW_SHARE_LEN,
+            observe_recovery, observe_tenant_recovery, open_history_seal,
+            open_history_seal_with_keypair, open_immediate_seal, open_immediate_seal_with_keypair,
+            open_released_history_seal, open_released_history_seal_with_keypair,
+            seal_account_for_recovery, start_recovery, start_tenant_recovery, EscrowRequest,
+            RecoverySeal, ESCROW_SHARE_LEN,
         },
-        roster::{RemovalSeal, ServerTime, RECOVERY_DELAY_SECS},
-        AccountId, DeviceId, SecurityEvent, TimeSample, CHUNK_BYTES,
+        roster::{
+            AdminApproval, ChangeReason, DeviceRoster, RecoverySigner, RecoverySignerKind,
+            ReleaseDecision, RemovalSeal, RosterEntry, ServerTime, SignedTenantAdminSet,
+            TenantAccountAccess, TenantAdmin, TenantAdminSet, TenantHistoryRelease,
+            TenantRecoveryPolicy, NEW_DEVICE_COOL_OFF_SECS, RECOVERY_DELAY_SECS,
+        },
+        AccountId, DeviceId, RecoveryCode, SecurityEvent, TimeSample, CHUNK_BYTES,
+        PROTOCOL_VERSION,
     };
     use gotthard_testkit::{
         chunked_blob_key, recovery_history_seal_blob_key, recovery_seal_blob_key, wrap_blob_key,
@@ -1783,18 +1793,20 @@ mod got42_sweep {
             b.p.crypto(),
         )
         .unwrap();
-        // A tampered manifest page served by the malicious server is rejected.
+        // A tampered manifest page served by the malicious server is rejected (m1: exact error).
         let mut bad_pages = pages.clone();
         bad_pages[0].hashes[0][0] ^= 0x01;
-        assert!(verify_pages(
-            account,
-            a1.device.id,
-            manifest.root(),
-            manifest.count(),
-            &bad_pages,
-            b.p.crypto(),
-        )
-        .is_err());
+        assert_eq!(
+            verify_pages(
+                account,
+                a1.device.id,
+                manifest.root(),
+                manifest.count(),
+                &bad_pages,
+                b.p.crypto(),
+            ),
+            Err(CoreError::AuthorNotCovered)
+        );
 
         let mut acc = FrontierAccumulator::default();
         for h in covered_hashes {
@@ -2650,10 +2662,6 @@ mod got42_sweep {
         )
         .unwrap();
         let old_imm = open_immediate_seal(&code1, &old_imm_seal, account, a.p.crypto()).unwrap();
-        let old_share_vec = s
-            .stored_escrow_share(account, old_hist_seal.account_epoch)
-            .unwrap();
-        let old_share: [u8; ESCROW_SHARE_LEN] = old_share_vec.as_slice().try_into().unwrap();
         drop(a);
 
         // Recovery rotates code1 -> code2 and seals a new account epoch; honest server deletes
@@ -2686,7 +2694,20 @@ mod got42_sweep {
         let new_share: [u8; ESCROW_SHARE_LEN] = new_share_vec.as_slice().try_into().unwrap();
         assert_ne!(new_hist_seal.account_epoch, old_hist_seal.account_epoch);
 
-        // Malicious server replays retained old_share against new_hist_seal -> RecoveryKeyMismatch.
+        // Malicious operator retains the deleted pre-rotation share across escrow_delete_before
+        // and replays it through MaliciousServer::escrow_release on a later recovery (m2).
+        s.attack(Attack::RetainAndReplayEscrowShare {
+            account,
+            replay_epoch: old_hist_seal.account_epoch,
+        });
+        let replayed_raw = s
+            .escrow_release(account, new_hist_seal.account_epoch, [0x99; 32])
+            .expect("malicious server serves retained pre-rotation share");
+        let old_share: [u8; ESCROW_SHARE_LEN] = replayed_raw.as_slice().try_into().unwrap();
+        assert_ne!(old_share, new_share);
+        s.clear_attacks();
+
+        // Replayed old_share against new_hist_seal -> RecoveryKeyMismatch.
         assert_eq!(
             open_history_seal(
                 &code2,
@@ -2935,5 +2956,1200 @@ mod got42_sweep {
         }
 
         assert!(state(&mut b) == b_before);
+    }
+
+    // -----------------------------------------------------------------------
+    // GOT-42 T12 (part 2): T10 + S2 + T11 end-to-end & malicious-server sweep
+    // -----------------------------------------------------------------------
+
+    fn hex_bytes(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn tenant_seal_blob_key(account: AccountId) -> Vec<u8> {
+        format!("tenant-recovery-seal/{}", hex_bytes(&account.0)).into_bytes()
+    }
+
+    fn tenant_history_seal_blob_key(account: AccountId) -> Vec<u8> {
+        format!("tenant-recovery-history-seal/{}", hex_bytes(&account.0)).into_bytes()
+    }
+
+    fn pending_veto_key(account: AccountId, hash: &[u8; 32]) -> Vec<u8> {
+        format!("pending-veto/{}/{}", hex_bytes(&account.0), hex_bytes(hash)).into_bytes()
+    }
+
+    struct TenantFixture {
+        p: Provider,
+        account: AccountId,
+        a1: Device,
+        a2: Device,
+        fresh: Device,
+        user_code: RecoveryCode,
+        user_pk: Vec<u8>,
+        tenant_signer: Device,
+        tenant_kp: HpkeKeyPair,
+        adm1: Device,
+        adm1b: Device,
+        adm2: Device,
+        adm_old: Device,
+        outsider: Device,
+        set_v1: SignedTenantAdminSet,
+        set_v2: SignedTenantAdminSet,
+        genesis: SignedRoster,
+    }
+
+    impl TenantFixture {
+        fn new(access: TenantAccountAccess, history: TenantHistoryRelease) -> Self {
+            let p = Provider::new().unwrap();
+            let account = AccountId::random(p.rand()).unwrap();
+            let make = |acct| Device::generate(&p, acct).unwrap();
+            let (a1, a2, fresh, tenant_signer) =
+                (make(account), make(account), make(account), make(account));
+            let (user_code, user_pk) = generate_recovery_key(&p).unwrap();
+            let user_seal_pk = user_code.seal_keypair(account, p.crypto()).unwrap().public;
+            let (tenant_code, _) = generate_recovery_key(&p).unwrap();
+            let tenant_kp = tenant_code.seal_keypair(account, p.crypto()).unwrap();
+
+            let adm1_acct = AccountId::random(p.rand()).unwrap();
+            let adm2_acct = AccountId::random(p.rand()).unwrap();
+            let old_acct = AccountId::random(p.rand()).unwrap();
+            let out_acct = AccountId::random(p.rand()).unwrap();
+            let (adm1, adm1b, adm2, adm_old, outsider) = (
+                make(adm1_acct),
+                make(adm1_acct),
+                make(adm2_acct),
+                make(old_acct),
+                make(out_acct),
+            );
+            let to_admin = |d: &Device| TenantAdmin {
+                account: d.account,
+                device: d.id,
+                signature_key: d.public_key().to_vec(),
+            };
+            let set_v1 = SignedTenantAdminSet::sign(
+                TenantAdminSet {
+                    version: 1,
+                    admins: vec![to_admin(&adm1), to_admin(&adm_old)],
+                },
+                tenant_signer.signer(),
+            )
+            .unwrap();
+            let set_v2 = SignedTenantAdminSet::sign(
+                TenantAdminSet {
+                    version: 2,
+                    admins: vec![to_admin(&adm1), to_admin(&adm1b), to_admin(&adm2)],
+                },
+                tenant_signer.signer(),
+            )
+            .unwrap();
+
+            let entry = |d: &Device| RosterEntry {
+                device: d.id,
+                signature_key: d.public_key().to_vec(),
+                added_at: T,
+            };
+            let genesis = DeviceRoster {
+                version_tag: PROTOCOL_VERSION,
+                account,
+                version: 0,
+                prev: [0; 32],
+                devices: vec![entry(&a1), entry(&a2)],
+                recovery_signers: vec![
+                    RecoverySigner {
+                        kind: RecoverySignerKind::UserRecovery,
+                        signature_key: user_pk.clone(),
+                        threshold: 1,
+                        tenant_policy: None,
+                    },
+                    RecoverySigner {
+                        kind: RecoverySignerKind::TenantRecovery,
+                        signature_key: tenant_signer.public_key().to_vec(),
+                        threshold: 1,
+                        tenant_policy: Some(TenantRecoveryPolicy {
+                            account_access: access,
+                            history,
+                        }),
+                    },
+                ],
+                recovery_seal_key: user_seal_pk,
+                tenant_seal_key: Some(tenant_kp.public.clone()),
+                recovery_mode: Default::default(),
+                removals: Vec::new(),
+            }
+            .sign(a1.signer(), SignerKind::Device)
+            .unwrap();
+
+            Self {
+                p,
+                account,
+                a1,
+                a2,
+                fresh,
+                user_code,
+                user_pk,
+                tenant_signer,
+                tenant_kp,
+                adm1,
+                adm1b,
+                adm2,
+                adm_old,
+                outsider,
+                set_v1,
+                set_v2,
+                genesis,
+            }
+        }
+
+        fn view(&self) -> RosterView {
+            let mut v = RosterView::genesis(self.genesis.clone(), self.p.crypto()).unwrap();
+            v.effective(sample(T));
+            v
+        }
+
+        fn unsealed_removals(parent: &DeviceRoster, next: &DeviceRoster) -> Vec<RemovalSeal> {
+            let mut seals: Vec<_> = parent
+                .devices
+                .iter()
+                .filter(|d| !next.devices.iter().any(|n| n.device == d.device))
+                .map(RemovalSeal::unsealed)
+                .collect();
+            seals.sort_by_key(|s| s.device);
+            seals
+        }
+
+        fn tenant_recovery_roster(&self, at: u64) -> SignedRoster {
+            start_tenant_recovery(
+                &self.p,
+                self.tenant_signer.signer(),
+                std::slice::from_ref(&self.genesis),
+                &self.fresh,
+                sample(at),
+            )
+            .unwrap()
+        }
+
+        fn user_recovery_roster(&self, at: u64) -> SignedRoster {
+            let mut n = self.genesis.roster.clone();
+            n.version += 1;
+            n.prev = self.genesis.hash(self.p.crypto()).unwrap();
+            n.devices = vec![RosterEntry {
+                device: self.fresh.id,
+                signature_key: self.fresh.public_key().to_vec(),
+                added_at: at,
+            }];
+            n.removals = Self::unsealed_removals(&self.genesis.roster, &n);
+            let user_signer = self.user_code.bind(&self.user_pk, self.p.crypto()).unwrap();
+            n.sign(&user_signer, SignerKind::Recovery).unwrap()
+        }
+
+        fn approve(&self, by: &Device, roster_hash: [u8; 32], set_version: u64) -> AdminApproval {
+            AdminApproval::sign(
+                self.account,
+                roster_hash,
+                set_version,
+                by.account,
+                by.id,
+                by.signer(),
+            )
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn g_t10_tenant_immediate_recovery_and_s2_roster_fork() {
+        let f = TenantFixture::new(
+            TenantAccountAccess::Immediate,
+            TenantHistoryRelease::AfterDelay,
+        );
+        let crypto = f.p.crypto();
+        let chain = vec![f.genesis.clone()];
+        let g_hash = f.genesis.hash(crypto).unwrap();
+
+        // 1) Parent-roster tenant key only: user key and outsider key are refused.
+        let user_signer = f.user_code.bind(&f.user_pk, crypto).unwrap();
+        assert_eq!(
+            start_tenant_recovery(&f.p, &user_signer, &chain, &f.fresh, sample(T + 1)),
+            Err(CoreError::RosterUnauthorisedSigner)
+        );
+        assert_eq!(
+            start_tenant_recovery(&f.p, f.outsider.signer(), &chain, &f.fresh, sample(T + 1)),
+            Err(CoreError::RosterUnauthorisedSigner)
+        );
+        assert_eq!(
+            observe_tenant_recovery(
+                &chain,
+                f.user_recovery_roster(T + 1),
+                sample(T + 1),
+                crypto,
+                &mut VecSink::default(),
+            )
+            .err(),
+            Some(CoreError::RosterUnauthorisedSigner)
+        );
+        // A tenant-signed proposal that mutates recovery_signers or seal keys cannot apply at once.
+        {
+            let mut mutated = f.tenant_recovery_roster(T + 1).roster;
+            mutated.recovery_seal_key[0] ^= 0xFF;
+            let signed = mutated
+                .sign(f.tenant_signer.signer(), SignerKind::Recovery)
+                .unwrap();
+            let mut view = f.view();
+            assert!(matches!(
+                view.apply(signed, sample(T + 1), crypto),
+                Ok(RosterChange::PendingRecovery { .. })
+            ));
+            assert!(!view.contains_key(f.fresh.public_key(), sample(T + 2)));
+        }
+
+        // 2) Genuine parent-roster tenant-immediate recovery applies immediately via MaliciousServer.
+        {
+            let mut s = MaliciousServer::default();
+            s.set_server_time(ServerTime(T));
+            s.publish_roster(f.account, f.genesis.tls_serialize_detached().unwrap());
+            let proposal = f.tenant_recovery_roster(T + 1);
+            s.publish_roster(f.account, proposal.tls_serialize_detached().unwrap());
+
+            let served: Vec<SignedRoster> = s
+                .rosters(f.account)
+                .into_iter()
+                .map(|r| decode_exact(&r).unwrap())
+                .collect();
+            let mut sink = VecSink::default();
+            let mut view = observe_tenant_recovery(
+                &served[..1],
+                served[1].clone(),
+                sample(T + 1),
+                crypto,
+                &mut sink,
+            )
+            .unwrap();
+            assert_eq!(view.pending(), None);
+            assert!(view.contains_key(f.fresh.public_key(), sample(T + 1)));
+            assert!(!view.contains_key(f.a1.public_key(), sample(T + 1)));
+            assert!(sink.0.contains(&SecurityEvent::TenantRecoveryApplied {
+                account: f.account,
+                admin_approvals: 0,
+            }));
+
+            // A device-signed cancel at the same version cannot undo an immediate install.
+            let mut cancel = f.genesis.roster.clone();
+            cancel.version = 1;
+            cancel.prev = g_hash;
+            cancel.devices.pop();
+            let cancel = cancel.sign(f.a1.signer(), SignerKind::Device).unwrap();
+            assert_eq!(
+                view.apply(cancel, sample(T + 2), crypto),
+                Err(CoreError::RosterFork)
+            );
+        }
+
+        // 3) S2 ruling: any non-recovery pending proposal refuses tenant-immediate with RosterFork.
+        let t_cool = T + NEW_DEVICE_COOL_OFF_SECS + 1;
+        let leave_tenant = {
+            let mut n = f.genesis.roster.clone();
+            n.version = 1;
+            n.prev = g_hash;
+            n.recovery_signers
+                .retain(|r| r.kind != RecoverySignerKind::TenantRecovery);
+            n.tenant_seal_key = None;
+            n.sign(f.a1.signer(), SignerKind::Device).unwrap()
+        };
+        let switch_to_delayed = {
+            let mut n = f.genesis.roster.clone();
+            n.version = 1;
+            n.prev = g_hash;
+            for r in &mut n.recovery_signers {
+                if r.kind == RecoverySignerKind::TenantRecovery {
+                    r.tenant_policy = Some(TenantRecoveryPolicy {
+                        account_access: TenantAccountAccess::Delayed,
+                        history: TenantHistoryRelease::AfterDelay,
+                    });
+                }
+            }
+            n.sign(f.a1.signer(), SignerKind::Device).unwrap()
+        };
+        let unrelated_seal_rotation = {
+            let mut n = f.genesis.roster.clone();
+            n.version = 1;
+            n.prev = g_hash;
+            n.recovery_seal_key[0] ^= 0x01;
+            n.sign(f.a1.signer(), SignerKind::Device).unwrap()
+        };
+        let expiry_proposal = {
+            let mut n = f.genesis.roster.clone();
+            n.version = 1;
+            n.prev = g_hash;
+            let removed_entry = n
+                .devices
+                .iter()
+                .find(|d| d.device == f.a2.id)
+                .unwrap()
+                .clone();
+            n.devices.retain(|d| d.device != f.a2.id);
+            n.removals = vec![RemovalSeal::from_index(
+                &removed_entry,
+                &FrontierAccumulator::default(),
+                crypto,
+            )
+            .unwrap()];
+            n.sign_with_reason(f.a1.signer(), SignerKind::Device, ChangeReason::Expiry)
+                .unwrap()
+        };
+
+        for (label, pending) in [
+            ("leave_tenant", leave_tenant.clone()),
+            ("switch_to_delayed", switch_to_delayed),
+            ("unrelated_seal_rotation", unrelated_seal_rotation),
+            ("device_expiry", expiry_proposal),
+        ] {
+            let mut view = f.view();
+            let mut sink = VecSink::default();
+            let first = view.apply_with_events(pending.clone(), sample(t_cool), crypto, &mut sink);
+            assert!(
+                matches!(first, Ok(RosterChange::PendingRecovery { .. })),
+                "{label} must be pending: {first:?}"
+            );
+            let tenant = f.tenant_recovery_roster(t_cool + 1);
+            assert_eq!(
+                view.apply_with_events(tenant, sample(t_cool + 1), crypto, &mut sink),
+                Err(CoreError::RosterFork),
+                "S2: tenant-immediate must be refused with RosterFork when {label} is pending"
+            );
+            assert_eq!(view.pending().map(|(p, _)| p.clone()), Some(pending));
+            assert_eq!(view.history().last(), Some(&f.genesis));
+            assert!(!view.contains_key(f.fresh.public_key(), sample(t_cool + 2)));
+        }
+
+        // MaliciousServer tries to suppress the user's pending leave_tenant proposal from peer b
+        // after peer b has already seen it: peer b still rejects tenant-immediate with RosterFork.
+        {
+            let mut s = MaliciousServer::default();
+            s.set_server_time(ServerTime(T));
+            s.publish_roster(f.account, f.genesis.tls_serialize_detached().unwrap());
+            s.publish_roster(f.account, leave_tenant.tls_serialize_detached().unwrap());
+            let mut peer_b = f.view();
+            let initial_chain = s.rosters_for(f.account, f.a2.id);
+            let pending_seen: SignedRoster = decode_exact(&initial_chain[1]).unwrap();
+            assert!(matches!(
+                peer_b.apply(pending_seen, sample(t_cool), crypto),
+                Ok(RosterChange::PendingRecovery { .. })
+            ));
+            let tenant = f.tenant_recovery_roster(t_cool + 1);
+            s.publish_roster(f.account, tenant.tls_serialize_detached().unwrap());
+            s.attack(Attack::SuppressRoster {
+                account: f.account,
+                version: 1,
+                signer_kind: Some(SignerKind::Device),
+                from_device: f.a2.id,
+            });
+            let served_to_b = s.rosters_for(f.account, f.a2.id);
+            let tenant_from_server: SignedRoster =
+                decode_exact(served_to_b.last().unwrap()).unwrap();
+            assert_eq!(
+                peer_b.apply(tenant_from_server, sample(t_cool + 2), crypto),
+                Err(CoreError::RosterFork)
+            );
+            assert_eq!(peer_b.pending().map(|(p, _)| p.clone()), Some(leave_tenant));
+        }
+
+        // 4) Supersedes a pending user recovery (unless a surviving device already vetoed it).
+        {
+            let mut view = f.view();
+            let user_rec = f.user_recovery_roster(T + 1);
+            assert!(matches!(
+                view.apply(user_rec, sample(T + 1), crypto),
+                Ok(RosterChange::PendingRecovery { .. })
+            ));
+            let tenant = f.tenant_recovery_roster(T + 2);
+            let mut sink = VecSink::default();
+            assert_eq!(
+                view.apply_with_events(tenant.clone(), sample(T + 2), crypto, &mut sink),
+                Ok(RosterChange::Applied)
+            );
+            assert_eq!(view.pending(), None);
+            assert_eq!(view.history().last(), Some(&tenant));
+            assert!(sink
+                .0
+                .contains(&SecurityEvent::RecoveryCancelled { account: f.account }));
+            assert!(sink.0.contains(&SecurityEvent::TenantRecoveryApplied {
+                account: f.account,
+                admin_approvals: 0,
+            }));
+        }
+        {
+            let mut view = f.view();
+            let user_rec = f.user_recovery_roster(T + 1);
+            let user_hash = user_rec.hash(crypto).unwrap();
+            view.apply(user_rec, sample(T + 1), crypto).unwrap();
+            view.deny_pending(
+                user_hash,
+                f.a2.signer(),
+                sample(T + 2),
+                crypto,
+                &mut VecSink::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                view.apply(f.tenant_recovery_roster(T + 3), sample(T + 3), crypto),
+                Err(CoreError::RecoveryRateLimited)
+            );
+            assert!(!view.contains_key(f.fresh.public_key(), sample(T + 3)));
+        }
+    }
+
+    #[test]
+    fn g_t11_tenant_history_release_after_delay_two_admins_latest_and_write_once() {
+        // Part A: after_delay (72 h) + write-once share + latest share only + cross-seal isolation.
+        {
+            let f = TenantFixture::new(
+                TenantAccountAccess::Immediate,
+                TenantHistoryRelease::AfterDelay,
+            );
+            let crypto = f.p.crypto();
+            let acct_group = SpaceId([0x61; 32]);
+            let h_old = HistoryKey::from_bytes(acct_group, 2, [0x12; 32]);
+            let h_latest = HistoryKey::from_bytes(acct_group, 5, [0x34; 32]);
+
+            let seals_old = seal_account_for_recovery(
+                &f.p,
+                f.account,
+                &f.tenant_kp.public,
+                &h_old,
+                b"",
+                &[],
+                &[],
+            )
+            .unwrap();
+            let seals_latest = seal_account_for_recovery(
+                &f.p,
+                f.account,
+                &f.tenant_kp.public,
+                &h_latest,
+                b"",
+                &[],
+                &[],
+            )
+            .unwrap();
+            let user_seals = seal_account_for_recovery(
+                &f.p,
+                f.account,
+                &f.genesis.roster.recovery_seal_key,
+                &h_latest,
+                b"",
+                &[],
+                &[],
+            )
+            .unwrap();
+
+            let mut s = MaliciousServer::default();
+            s.set_server_time(ServerTime(T));
+            s.publish_roster(f.account, f.genesis.tls_serialize_detached().unwrap());
+            s.tenant_escrow_upload(f.account, 2, seals_old.escrow.share.to_vec());
+            s.tenant_escrow_upload(f.account, 5, seals_latest.escrow.share.to_vec());
+            s.escrow_upload(f.account, 5, user_seals.escrow.share.to_vec());
+
+            // Share write-once: a stolen device attempting to overwrite epoch 5 is ignored.
+            s.tenant_escrow_upload(f.account, 5, vec![0xEE; ESCROW_SHARE_LEN]);
+            assert_eq!(
+                s.stored_tenant_escrow_share(f.account, 5),
+                Some(seals_latest.escrow.share.to_vec())
+            );
+
+            let tenant_rec = f.tenant_recovery_roster(T + 1);
+            let t_hash = tenant_rec.hash(crypto).unwrap();
+            s.set_server_time(ServerTime(T + 1));
+            s.publish_roster(f.account, tenant_rec.tls_serialize_detached().unwrap());
+            s.set_tenant_admin_set(f.set_v2.clone());
+            // Even with 2 valid distinct admin approvals, after_delay waits 72 h.
+            s.put_admin_approval(f.approve(&f.adm1, t_hash, 2));
+            s.put_admin_approval(f.approve(&f.adm2, t_hash, 2));
+            s.set_server_time(ServerTime(T + 2));
+            assert_eq!(
+                s.tenant_escrow_decision(f.account, t_hash),
+                ReleaseDecision::NotYet {
+                    release_at: ServerTime(T + 1 + RECOVERY_DELAY_SECS)
+                }
+            );
+            assert_eq!(s.tenant_escrow_release(f.account, t_hash), None);
+
+            s.set_server_time(ServerTime(T + RECOVERY_DELAY_SECS));
+            assert_eq!(s.tenant_escrow_release(f.account, t_hash), None);
+
+            // At 72 h, server releases ONLY the latest share (epoch 5, never epoch 2).
+            s.set_server_time(ServerTime(T + 1 + RECOVERY_DELAY_SECS));
+            assert_eq!(
+                s.tenant_escrow_decision(f.account, t_hash),
+                ReleaseDecision::Release
+            );
+            let (rel_epoch, rel_share) = s
+                .tenant_escrow_release(f.account, t_hash)
+                .expect("after_delay releases at 72 h");
+            assert_eq!(rel_epoch, 5);
+            let share_arr: [u8; ESCROW_SHARE_LEN] = rel_share.as_slice().try_into().unwrap();
+            let imm = open_immediate_seal_with_keypair(
+                &f.tenant_kp,
+                &seals_latest.immediate,
+                f.account,
+                crypto,
+            )
+            .unwrap();
+            let (opened_h, _) = open_history_seal_with_keypair(
+                &f.tenant_kp,
+                &share_arr,
+                &seals_latest.history,
+                &imm,
+                f.account,
+                crypto,
+            )
+            .unwrap();
+            assert_eq!(opened_h.as_bytes(), h_latest.as_bytes());
+
+            // Cross-seal isolation: tenant roster never unlocks the user share, and user roster
+            // never unlocks the tenant share (even after 72 h).
+            assert_eq!(s.escrow_release(f.account, 5, t_hash), None);
+            let user_rec = f.user_recovery_roster(T + 1);
+            let u_hash = user_rec.hash(crypto).unwrap();
+            s.set_server_time(ServerTime(T + 1));
+            s.publish_roster(f.account, user_rec.tls_serialize_detached().unwrap());
+            s.set_server_time(ServerTime(T + 1 + RECOVERY_DELAY_SECS));
+            assert_eq!(
+                s.tenant_escrow_decision(f.account, u_hash),
+                ReleaseDecision::Unverified
+            );
+            assert_eq!(s.tenant_escrow_release(f.account, u_hash), None);
+        }
+
+        // Part B: two_admins_immediate + deny_tenant_history veto.
+        {
+            let f = TenantFixture::new(
+                TenantAccountAccess::Immediate,
+                TenantHistoryRelease::TwoAdminsImmediate,
+            );
+            let crypto = f.p.crypto();
+            let acct_group = SpaceId([0x62; 32]);
+            let h_latest = HistoryKey::from_bytes(acct_group, 7, [0x56; 32]);
+            let seals = seal_account_for_recovery(
+                &f.p,
+                f.account,
+                &f.tenant_kp.public,
+                &h_latest,
+                b"",
+                &[],
+                &[],
+            )
+            .unwrap();
+
+            let mut s = MaliciousServer::default();
+            s.set_server_time(ServerTime(T));
+            s.publish_roster(f.account, f.genesis.tls_serialize_detached().unwrap());
+            s.tenant_escrow_upload(f.account, 3, vec![0x99; ESCROW_SHARE_LEN]);
+            s.tenant_escrow_upload(f.account, 7, seals.escrow.share.to_vec());
+            s.set_tenant_admin_set(f.set_v2.clone());
+
+            let tenant_rec = f.tenant_recovery_roster(T + 1);
+            let t_hash = tenant_rec.hash(crypto).unwrap();
+            s.set_server_time(ServerTime(T + 1));
+            s.publish_roster(f.account, tenant_rec.tls_serialize_detached().unwrap());
+
+            // 0 approvals -> NotYet.
+            s.set_server_time(ServerTime(T + 2));
+            assert_eq!(s.tenant_escrow_release(f.account, t_hash), None);
+
+            // Two devices of the SAME admin account (adm1 + adm1b) -> still only 1 admin -> NotYet.
+            s.put_admin_approval(f.approve(&f.adm1, t_hash, 2));
+            s.put_admin_approval(f.approve(&f.adm1b, t_hash, 2));
+            assert_eq!(
+                s.tenant_escrow_decision(f.account, t_hash),
+                ReleaseDecision::NotYet {
+                    release_at: ServerTime(T + 1 + RECOVERY_DELAY_SECS)
+                }
+            );
+            assert_eq!(s.tenant_escrow_release(f.account, t_hash), None);
+
+            // Second distinct admin account (adm2) -> immediate release of latest share (epoch 7).
+            s.put_admin_approval(f.approve(&f.adm2, t_hash, 2));
+            assert_eq!(
+                s.tenant_escrow_decision(f.account, t_hash),
+                ReleaseDecision::Release
+            );
+            let (ep, rel) = s
+                .tenant_escrow_release(f.account, t_hash)
+                .expect("two distinct admins release immediately");
+            assert_eq!(ep, 7);
+            let share_arr: [u8; ESCROW_SHARE_LEN] = rel.as_slice().try_into().unwrap();
+            let imm =
+                open_immediate_seal_with_keypair(&f.tenant_kp, &seals.immediate, f.account, crypto)
+                    .unwrap();
+            let (opened_h, _) = open_history_seal_with_keypair(
+                &f.tenant_kp,
+                &share_arr,
+                &seals.history,
+                &imm,
+                f.account,
+                crypto,
+            )
+            .unwrap();
+            assert_eq!(opened_h.as_bytes(), h_latest.as_bytes());
+
+            // Surviving parent device vetoes via deny_tenant_history: blocks release immediately
+            // AND after 72 h, even with 2 distinct admin approvals.
+            let mut view = f.view();
+            assert_eq!(
+                view.apply(tenant_rec.clone(), sample(T + 1), crypto),
+                Ok(RosterChange::Applied)
+            );
+            // Non-parent device (fresh) cannot deny tenant history.
+            assert_eq!(
+                view.deny_tenant_history(t_hash, f.fresh.id, f.fresh.signer(), crypto),
+                Err(CoreError::RosterUnauthorisedSigner)
+            );
+            let deny_msg = view
+                .deny_tenant_history(t_hash, f.a1.id, f.a1.signer(), crypto)
+                .unwrap();
+            s.put_blob(
+                pending_veto_key(f.account, &t_hash),
+                deny_msg.tls_serialize_detached().unwrap(),
+            );
+            assert_eq!(
+                s.tenant_escrow_decision(f.account, t_hash),
+                ReleaseDecision::Vetoed
+            );
+            assert_eq!(s.tenant_escrow_release(f.account, t_hash), None);
+            s.set_server_time(ServerTime(T + 1 + RECOVERY_DELAY_SECS));
+            assert_eq!(
+                s.tenant_escrow_decision(f.account, t_hash),
+                ReleaseDecision::Vetoed
+            );
+            assert_eq!(s.tenant_escrow_release(f.account, t_hash), None);
+        }
+
+        // Calling deny_tenant_history on a still-pending delayed tenant roster -> NoPendingProposal.
+        {
+            let f = TenantFixture::new(
+                TenantAccountAccess::Delayed,
+                TenantHistoryRelease::TwoAdminsImmediate,
+            );
+            let crypto = f.p.crypto();
+            let tenant_rec = f.tenant_recovery_roster(T + 1);
+            let t_hash = tenant_rec.hash(crypto).unwrap();
+            let mut view = f.view();
+            assert!(matches!(
+                view.apply(tenant_rec, sample(T + 1), crypto),
+                Ok(RosterChange::PendingRecovery { .. })
+            ));
+            assert_eq!(
+                view.deny_tenant_history(t_hash, f.a1.id, f.a1.signer(), crypto),
+                Err(CoreError::NoPendingProposal)
+            );
+        }
+    }
+
+    #[test]
+    fn g_t11_malicious_server_withheld_deny_early_release_forged_and_stale_admin_list() {
+        // 1) Early tenant escrow release on a Delayed tenant recovery: client two-clock gate refuses.
+        {
+            let f = TenantFixture::new(
+                TenantAccountAccess::Delayed,
+                TenantHistoryRelease::AfterDelay,
+            );
+            let crypto = f.p.crypto();
+            let acct_group = SpaceId([0x71; 32]);
+            let h_acct = HistoryKey::from_bytes(acct_group, 3, [0x77; 32]);
+            let seals = seal_account_for_recovery(
+                &f.p,
+                f.account,
+                &f.tenant_kp.public,
+                &h_acct,
+                b"",
+                &[],
+                &[],
+            )
+            .unwrap();
+            let imm =
+                open_immediate_seal_with_keypair(&f.tenant_kp, &seals.immediate, f.account, crypto)
+                    .unwrap();
+
+            let mut s = MaliciousServer::default();
+            s.set_server_time(ServerTime(T));
+            s.publish_roster(f.account, f.genesis.tls_serialize_detached().unwrap());
+            s.tenant_escrow_upload(f.account, 3, seals.escrow.share.to_vec());
+
+            let t_start = T + 100;
+            let proposal = f.tenant_recovery_roster(t_start);
+            let p_hash = proposal.hash(crypto).unwrap();
+            s.set_server_time(ServerTime(t_start));
+            s.publish_roster(f.account, proposal.tls_serialize_detached().unwrap());
+
+            let mut view = f.view();
+            assert_eq!(
+                view.apply(proposal.clone(), sample(t_start), crypto),
+                Ok(RosterChange::PendingRecovery {
+                    effective_at: t_start + RECOVERY_DELAY_SECS
+                })
+            );
+            let req = EscrowRequest::for_recovery(f.account, &imm, &proposal, crypto).unwrap();
+
+            // Honest baseline: refused before 72 h.
+            s.set_server_time(ServerTime(t_start + 1));
+            assert_eq!(s.tenant_escrow_release(f.account, p_hash), None);
+
+            // MaliciousServer releases the tenant share early at t_start + 1.
+            s.attack(Attack::EarlyTenantEscrowRelease { account: f.account });
+            let (ep, early_raw) = s
+                .tenant_escrow_release(f.account, p_hash)
+                .expect("early attack releases tenant share");
+            assert_eq!(ep, 3);
+            let early_share: [u8; ESCROW_SHARE_LEN] = early_raw.as_slice().try_into().unwrap();
+            s.clear_attacks();
+
+            // Client gate refuses all three non-matured (wall, mono) combinations with zero events.
+            let expected_at = t_start + RECOVERY_DELAY_SECS;
+            let unmatured = [
+                TimeSample {
+                    wall_secs: t_start + 1,
+                    mono_secs: t_start + 1,
+                    boot_id: [1; 16],
+                },
+                TimeSample {
+                    wall_secs: expected_at + 10,
+                    mono_secs: t_start + 10,
+                    boot_id: [1; 16],
+                },
+                TimeSample {
+                    wall_secs: t_start + 10,
+                    mono_secs: expected_at + 10,
+                    boot_id: [1; 16],
+                },
+            ];
+            let mut sink = VecSink::default();
+            for now in unmatured {
+                assert_eq!(
+                    open_released_history_seal_with_keypair(
+                        &f.tenant_kp,
+                        &early_share,
+                        &seals.history,
+                        &imm,
+                        &req,
+                        &mut view,
+                        now,
+                        crypto,
+                        &mut sink,
+                    )
+                    .err(),
+                    Some(CoreError::RecoveryNotYetEffective { at: expected_at })
+                );
+            }
+            assert!(sink.0.is_empty());
+
+            // Once both local clocks mature, opening succeeds and emits EscrowReleased.
+            let (opened, _) = open_released_history_seal_with_keypair(
+                &f.tenant_kp,
+                &early_share,
+                &seals.history,
+                &imm,
+                &req,
+                &mut view,
+                sample(expected_at),
+                crypto,
+                &mut sink,
+            )
+            .unwrap();
+            assert_eq!(opened.as_bytes(), h_acct.as_bytes());
+            assert!(sink.0.contains(&SecurityEvent::EscrowReleased {
+                account: f.account,
+                account_epoch: 3,
+            }));
+        }
+
+        // 2) Immediate tenant recovery + two_admins_immediate: early release, withheld deny,
+        //    forged admin approval, tampered admin list, and replayed/stale admin list.
+        let f = TenantFixture::new(
+            TenantAccountAccess::Immediate,
+            TenantHistoryRelease::TwoAdminsImmediate,
+        );
+        let crypto = f.p.crypto();
+        let acct_group = SpaceId([0x72; 32]);
+        let h_acct = HistoryKey::from_bytes(acct_group, 4, [0x88; 32]);
+        let seals =
+            seal_account_for_recovery(&f.p, f.account, &f.tenant_kp.public, &h_acct, b"", &[], &[])
+                .unwrap();
+        let imm =
+            open_immediate_seal_with_keypair(&f.tenant_kp, &seals.immediate, f.account, crypto)
+                .unwrap();
+
+        let mut s = MaliciousServer::default();
+        s.set_server_time(ServerTime(T));
+        s.publish_roster(f.account, f.genesis.tls_serialize_detached().unwrap());
+        s.tenant_escrow_upload(f.account, 4, seals.escrow.share.to_vec());
+        s.set_tenant_admin_set(f.set_v2.clone());
+
+        let tenant_rec = f.tenant_recovery_roster(T + 1);
+        let t_hash = tenant_rec.hash(crypto).unwrap();
+        s.set_server_time(ServerTime(T + 1));
+        s.publish_roster(f.account, tenant_rec.tls_serialize_detached().unwrap());
+
+        // T9 client gate refuses an immediately-installed tenant roster even if server releases early.
+        let mut view = f.view();
+        assert_eq!(
+            view.apply(tenant_rec.clone(), sample(T + 1), crypto),
+            Ok(RosterChange::Applied)
+        );
+        let req = EscrowRequest::for_recovery(f.account, &imm, &tenant_rec, crypto).unwrap();
+        s.attack(Attack::EarlyTenantEscrowRelease { account: f.account });
+        let (_, early_raw) = s.tenant_escrow_release(f.account, t_hash).unwrap();
+        let early_share: [u8; ESCROW_SHARE_LEN] = early_raw.as_slice().try_into().unwrap();
+        s.clear_attacks();
+        let mut sink = VecSink::default();
+        assert_eq!(
+            open_released_history_seal_with_keypair(
+                &f.tenant_kp,
+                &early_share,
+                &seals.history,
+                &imm,
+                &req,
+                &mut view,
+                sample(T + 2),
+                crypto,
+                &mut sink,
+            )
+            .err(),
+            Some(CoreError::RecoveryKeyMismatch)
+        );
+        assert!(sink.0.is_empty());
+
+        // Start with 1 genuine approval from adm1 (current set version 2).
+        s.set_server_time(ServerTime(T + 2));
+        s.put_admin_approval(f.approve(&f.adm1, t_hash, 2));
+        assert_eq!(s.tenant_escrow_release(f.account, t_hash), None);
+
+        // 2a) Forged admin approvals injected by MaliciousServer are all refused.
+        let forged_outsider = f.approve(&f.outsider, t_hash, 2);
+        let forged_impersonation = AdminApproval::sign(
+            f.account,
+            t_hash,
+            2,
+            f.adm2.account,
+            f.adm2.id,
+            f.outsider.signer(),
+        )
+        .unwrap();
+        let mut forged_bad_sig = f.approve(&f.adm2, t_hash, 2);
+        forged_bad_sig.signature[0] ^= 0x80;
+        let replayed_other_hash = f.approve(&f.adm2, [0xAB; 32], 2);
+        let replayed_other_account = AdminApproval::sign(
+            AccountId([0xCD; 32]),
+            t_hash,
+            2,
+            f.adm2.account,
+            f.adm2.id,
+            f.adm2.signer(),
+        )
+        .unwrap();
+        let stale_version_approval = f.approve(&f.adm2, t_hash, 1);
+        let removed_admin_v2 = f.approve(&f.adm_old, t_hash, 2);
+        let tenant_key_self_approval = f.approve(&f.tenant_signer, t_hash, 2);
+
+        for bad in [
+            forged_outsider.clone(),
+            forged_impersonation,
+            forged_bad_sig,
+            replayed_other_hash,
+            replayed_other_account,
+            stale_version_approval,
+            removed_admin_v2,
+            tenant_key_self_approval,
+        ] {
+            s.clear_attacks();
+            s.attack(Attack::InjectAdminApproval { approval: bad });
+            assert_eq!(
+                s.tenant_escrow_decision(f.account, t_hash),
+                ReleaseDecision::NotYet {
+                    release_at: ServerTime(T + 1 + RECOVERY_DELAY_SECS)
+                }
+            );
+            assert_eq!(s.tenant_escrow_release(f.account, t_hash), None);
+        }
+
+        // 2b) Tampered / server-signed admin lists substituted by MaliciousServer are refused.
+        let mut tampered_set = f.set_v2.clone();
+        tampered_set.set.admins.push(TenantAdmin {
+            account: f.outsider.account,
+            device: f.outsider.id,
+            signature_key: f.outsider.public_key().to_vec(),
+        });
+        let outsider_signed_set =
+            SignedTenantAdminSet::sign(tampered_set.set.clone(), f.outsider.signer()).unwrap();
+        let adm1_signed_set =
+            SignedTenantAdminSet::sign(tampered_set.set.clone(), f.adm1.signer()).unwrap();
+        // Also: tenant recovery key listed inside a valid tenant-signed set still cannot approve.
+        let mut set_with_tenant_key = f.set_v2.set.clone();
+        set_with_tenant_key.admins.push(TenantAdmin {
+            account: f.tenant_signer.account,
+            device: f.tenant_signer.id,
+            signature_key: f.tenant_signer.public_key().to_vec(),
+        });
+        let tenant_key_set =
+            SignedTenantAdminSet::sign(set_with_tenant_key, f.tenant_signer.signer()).unwrap();
+
+        for (bad_set, extra_approval) in [
+            (tampered_set, forged_outsider.clone()),
+            (outsider_signed_set, forged_outsider.clone()),
+            (adm1_signed_set, forged_outsider),
+            (tenant_key_set, f.approve(&f.tenant_signer, t_hash, 2)),
+        ] {
+            s.clear_attacks();
+            s.attack(Attack::SubstituteTenantAdminSet { set: bad_set });
+            s.attack(Attack::InjectAdminApproval {
+                approval: extra_approval,
+            });
+            assert_eq!(s.tenant_escrow_release(f.account, t_hash), None);
+        }
+
+        // 2c) Stale tenant-signed admin list (set_v1) vs current approvals (version 2) -> refused.
+        s.clear_attacks();
+        s.put_admin_approval(f.approve(&f.adm2, t_hash, 2));
+        s.attack(Attack::SubstituteTenantAdminSet {
+            set: f.set_v1.clone(),
+        });
+        assert_eq!(
+            s.tenant_escrow_decision(f.account, t_hash),
+            ReleaseDecision::NotYet {
+                release_at: ServerTime(T + 1 + RECOVERY_DELAY_SECS)
+            }
+        );
+        assert_eq!(s.tenant_escrow_release(f.account, t_hash), None);
+
+        // Documented T11 / S0b residual (closed by pending T11b roster-pinned admin-set hash):
+        // if a removed admin (adm_old) from a prior tenant-signed set_v1 colludes with the server
+        // to sign fresh version-1 approvals for the new roster_hash while the server serves the
+        // stale set_v1, T11 alone cannot detect set rollback because set_v1's tenant signature is
+        // still valid.
+        s.attack(Attack::InjectAdminApproval {
+            approval: f.approve(&f.adm1, t_hash, 1),
+        });
+        s.attack(Attack::InjectAdminApproval {
+            approval: f.approve(&f.adm_old, t_hash, 1),
+        });
+        assert_eq!(
+            s.tenant_escrow_decision(f.account, t_hash),
+            ReleaseDecision::Release
+        );
+        s.clear_attacks();
+
+        // 2d) Withheld deny_tenant_history veto: honest baseline blocks; colluding server releases.
+        let deny_msg = view
+            .deny_tenant_history(t_hash, f.a1.id, f.a1.signer(), crypto)
+            .unwrap();
+        s.put_blob(
+            pending_veto_key(f.account, &t_hash),
+            deny_msg.tls_serialize_detached().unwrap(),
+        );
+        // Honest baseline: veto blocks even with 2 distinct v2 approvals.
+        assert_eq!(
+            s.tenant_escrow_decision(f.account, t_hash),
+            ReleaseDecision::Vetoed
+        );
+        assert_eq!(s.tenant_escrow_release(f.account, t_hash), None);
+
+        // Colluding server withholds the deny_tenant_history veto (documented operator-collusion limit).
+        s.attack(Attack::WithholdDenyFromTenantEscrow { account: f.account });
+        assert_eq!(
+            s.tenant_escrow_decision(f.account, t_hash),
+            ReleaseDecision::Release
+        );
+        let (_, leaked_raw) = s
+            .tenant_escrow_release(f.account, t_hash)
+            .expect("colluding server releases despite deny_tenant_history");
+        let leaked_share: [u8; ESCROW_SHARE_LEN] = leaked_raw.as_slice().try_into().unwrap();
+        let (leaked_h, _) = open_history_seal_with_keypair(
+            &f.tenant_kp,
+            &leaked_share,
+            &seals.history,
+            &imm,
+            f.account,
+            crypto,
+        )
+        .unwrap();
+        assert_eq!(leaked_h.as_bytes(), h_acct.as_bytes());
+
+        // Clearing attacks immediately restores honest veto enforcement.
+        s.clear_attacks();
+        assert_eq!(
+            s.tenant_escrow_decision(f.account, t_hash),
+            ReleaseDecision::Vetoed
+        );
+        assert_eq!(s.tenant_escrow_release(f.account, t_hash), None);
+    }
+
+    #[test]
+    fn g_t11_malicious_server_swapped_tenant_seal_rejected() {
+        let f = TenantFixture::new(
+            TenantAccountAccess::Immediate,
+            TenantHistoryRelease::TwoAdminsImmediate,
+        );
+        let crypto = f.p.crypto();
+        let acct_group = SpaceId([0x81; 32]);
+        let h_old = HistoryKey::from_bytes(acct_group, 1, [0x21; 32]);
+        let h_cur = HistoryKey::from_bytes(acct_group, 4, [0x42; 32]);
+
+        let tenant_old =
+            seal_account_for_recovery(&f.p, f.account, &f.tenant_kp.public, &h_old, b"", &[], &[])
+                .unwrap();
+        let tenant_cur =
+            seal_account_for_recovery(&f.p, f.account, &f.tenant_kp.public, &h_cur, b"", &[], &[])
+                .unwrap();
+        let user_cur = seal_account_for_recovery(
+            &f.p,
+            f.account,
+            &f.genesis.roster.recovery_seal_key,
+            &h_cur,
+            b"",
+            &[],
+            &[],
+        )
+        .unwrap();
+        // Another account sealed under the exact same tenant HPKE keypair (cross-account swap).
+        let other_account = AccountId::random(f.p.rand()).unwrap();
+        let other_tenant_seals = seal_account_for_recovery(
+            &f.p,
+            other_account,
+            &f.tenant_kp.public,
+            &h_cur,
+            b"",
+            &[],
+            &[],
+        )
+        .unwrap();
+
+        let mut s = MaliciousServer::default();
+        let imm_key = tenant_seal_blob_key(f.account);
+        let hist_key = tenant_history_seal_blob_key(f.account);
+        s.put_blob(
+            imm_key.clone(),
+            tenant_cur.immediate.tls_serialize_detached().unwrap(),
+        );
+        s.put_blob(
+            hist_key.clone(),
+            tenant_cur.history.tls_serialize_detached().unwrap(),
+        );
+
+        let cur_imm = open_immediate_seal_with_keypair(
+            &f.tenant_kp,
+            &decode_exact(&s.get_blob(&imm_key).unwrap()).unwrap(),
+            f.account,
+            crypto,
+        )
+        .unwrap();
+        let share_cur: [u8; ESCROW_SHARE_LEN] = *tenant_cur.escrow.share;
+        let share_old: [u8; ESCROW_SHARE_LEN] = *tenant_old.escrow.share;
+        let share_user: [u8; ESCROW_SHARE_LEN] = *user_cur.escrow.share;
+
+        // 1) Swapped immediate seals (user seal, or another account's tenant seal) -> RecoveryKeyMismatch.
+        for swapped_imm in [&user_cur.immediate, &other_tenant_seals.immediate] {
+            s.clear_attacks();
+            s.attack(Attack::SwapBlob {
+                key: imm_key.clone(),
+                with: swapped_imm.tls_serialize_detached().unwrap(),
+            });
+            let served: RecoverySeal = decode_exact(&s.get_blob(&imm_key).unwrap()).unwrap();
+            assert_eq!(
+                open_immediate_seal_with_keypair(&f.tenant_kp, &served, f.account, crypto).err(),
+                Some(CoreError::RecoveryKeyMismatch)
+            );
+        }
+
+        // 2) Swapped history seals: older-epoch tenant history seal & cross-account tenant history
+        //    seal fail BEFORE any HKDF/AEAD (F1 binding + outer account check).
+        let counting = CountingCrypto::new(crypto);
+        for (swapped_hist, share) in [
+            (&tenant_old.history, &share_old),
+            (&tenant_old.history, &share_cur),
+            (&other_tenant_seals.history, &share_cur),
+        ] {
+            s.clear_attacks();
+            s.attack(Attack::SwapBlob {
+                key: hist_key.clone(),
+                with: swapped_hist.tls_serialize_detached().unwrap(),
+            });
+            let served: RecoverySeal = decode_exact(&s.get_blob(&hist_key).unwrap()).unwrap();
+            counting.reset();
+            assert_eq!(
+                open_history_seal_with_keypair(
+                    &f.tenant_kp,
+                    share,
+                    &served,
+                    &cur_imm,
+                    f.account,
+                    &counting,
+                )
+                .err(),
+                Some(CoreError::RecoveryKeyMismatch)
+            );
+            assert_eq!(counting.hkdf_expands(), 0);
+            assert_eq!(counting.aead_decrypts(), 0);
+        }
+
+        // 3) Swapping the user history seal into the tenant slot (with either share), or pairing
+        //    the tenant history seal with the user escrow share -> RecoveryKeyMismatch.
+        s.clear_attacks();
+        s.attack(Attack::SwapBlob {
+            key: hist_key.clone(),
+            with: user_cur.history.tls_serialize_detached().unwrap(),
+        });
+        let served_user_hist: RecoverySeal = decode_exact(&s.get_blob(&hist_key).unwrap()).unwrap();
+        for share in [&share_cur, &share_user] {
+            assert_eq!(
+                open_history_seal_with_keypair(
+                    &f.tenant_kp,
+                    share,
+                    &served_user_hist,
+                    &cur_imm,
+                    f.account,
+                    crypto,
+                )
+                .err(),
+                Some(CoreError::RecoveryKeyMismatch)
+            );
+        }
+        s.clear_attacks();
+        let honest_hist: RecoverySeal = decode_exact(&s.get_blob(&hist_key).unwrap()).unwrap();
+        assert_eq!(
+            open_history_seal_with_keypair(
+                &f.tenant_kp,
+                &share_user,
+                &honest_hist,
+                &cur_imm,
+                f.account,
+                crypto,
+            )
+            .err(),
+            Some(CoreError::RecoveryKeyMismatch)
+        );
+        // Honest positive control after clear_attacks succeeds and recovers h_cur.
+        let (opened, _) = open_history_seal_with_keypair(
+            &f.tenant_kp,
+            &share_cur,
+            &honest_hist,
+            &cur_imm,
+            f.account,
+            crypto,
+        )
+        .unwrap();
+        assert_eq!(opened.as_bytes(), h_cur.as_bytes());
+        // Cross-check: tenant escrow share never opens the user history seal either.
+        let user_imm =
+            open_immediate_seal(&f.user_code, &user_cur.immediate, f.account, crypto).unwrap();
+        assert_eq!(
+            open_history_seal(
+                &f.user_code,
+                &share_cur,
+                &user_cur.history,
+                &user_imm,
+                f.account,
+                crypto,
+            )
+            .err(),
+            Some(CoreError::RecoveryKeyMismatch)
+        );
     }
 }
