@@ -6,7 +6,10 @@ use gotthard_core::{
     decode_exact,
     history::WrappedHistoryKey,
     item::{ContentType, SealedItem},
-    roster::{PendingVetoMessage, SignedRoster, SignerKind},
+    roster::{
+        escrow_release_allowed, PendingVetoMessage, ReleaseDecision, ServerTime, SignedRoster,
+        SignerKind,
+    },
     AccountId, DeviceId, ItemId, SpaceId,
 };
 use openmls::prelude::{
@@ -19,6 +22,11 @@ pub enum Attack {
     /// Release the escrow share of `account` on request, ignoring the release policy
     /// (no delay, cancel or veto check). The client gate must still refuse it.
     EarlyEscrowRelease {
+        account: AccountId,
+    },
+    /// Ignore `PendingVeto` blobs when evaluating the R1 escrow release policy for `account`,
+    /// releasing once the server delay has elapsed (models the R1 operator-collusion limit).
+    WithholdVetoFromEscrow {
         account: AccountId,
     },
     Replay {
@@ -91,6 +99,8 @@ pub struct MaliciousServer {
     inner: HonestServer,
     attacks: Vec<Attack>,
     item_revisions: BTreeMap<(SpaceId, ItemId, u32), Vec<u8>>,
+    pending_since: BTreeMap<[u8; 32], ServerTime>,
+    server_now: ServerTime,
 }
 
 impl MaliciousServer {
@@ -101,6 +111,11 @@ impl MaliciousServer {
 
     pub fn clear_attacks(&mut self) {
         self.attacks.clear()
+    }
+
+    /// Inspect a stored escrow share directly (for tests modelling retained pre-rotation shares).
+    pub fn stored_escrow_share(&self, account: AccountId, account_epoch: u64) -> Option<Vec<u8>> {
+        self.inner.stored_escrow_share(account, account_epoch)
     }
 
     fn roster_delivery(&mut self, id: AccountId, recipient: Option<DeviceId>) -> Vec<Vec<u8>> {
@@ -431,6 +446,14 @@ impl DeliveryServer for MaliciousServer {
     }
 
     fn publish_roster(&mut self, account: AccountId, r: Vec<u8>) {
+        if let Ok(signed) = decode_exact::<SignedRoster>(&r) {
+            if signed.signer_kind == SignerKind::Recovery {
+                let p = openmls_libcrux_crypto::Provider::default();
+                if let Ok(hash) = signed.hash(openmls::prelude::OpenMlsProvider::crypto(&p)) {
+                    self.pending_since.entry(hash).or_insert(self.server_now);
+                }
+            }
+        }
         self.inner.publish_roster(account, r)
     }
 
@@ -456,6 +479,33 @@ impl DeliveryServer for MaliciousServer {
         if early {
             return self.inner.stored_escrow_share(account, account_epoch);
         }
+        let withhold_veto = self
+            .attacks
+            .iter()
+            .any(|a| matches!(a, Attack::WithholdVetoFromEscrow { account: x } if *x == account));
+        if withhold_veto {
+            let since = *self.pending_since.get(&recovery_hash)?;
+            let chain: Vec<SignedRoster> = self
+                .inner
+                .rosters(account)
+                .into_iter()
+                .filter_map(|r| decode_exact(&r).ok())
+                .collect();
+            let p = openmls_libcrux_crypto::Provider::default();
+            if escrow_release_allowed(
+                account,
+                &chain,
+                &[],
+                recovery_hash,
+                since,
+                self.server_now,
+                openmls::prelude::OpenMlsProvider::crypto(&p),
+            ) == ReleaseDecision::Release
+            {
+                return self.inner.stored_escrow_share(account, account_epoch);
+            }
+            return None;
+        }
         self.inner
             .escrow_release(account, account_epoch, recovery_hash)
     }
@@ -465,6 +515,7 @@ impl DeliveryServer for MaliciousServer {
     }
 
     fn set_server_time(&mut self, now: gotthard_core::roster::ServerTime) {
+        self.server_now = now;
         self.inner.set_server_time(now)
     }
 
@@ -743,5 +794,59 @@ mod tests {
             from_device: c.device.id,
         });
         assert_eq!(s.list_blobs_for(b"pending-veto/", c.device.id), keys);
+    }
+
+    #[test]
+    fn withhold_veto_from_escrow_ignores_veto_after_delay_and_preserves_storage() {
+        use gotthard_core::roster::RECOVERY_DELAY_SECS;
+        use openmls::prelude::OpenMlsProvider;
+
+        let mut s = MaliciousServer::default();
+        let (mut a, code) = crate::TestClient::first_device(&mut s, crate::sample(100));
+        let account = a.device.account;
+        let epoch = a.account.epoch();
+        let chain: Vec<_> = a.account.roster().history().cloned().collect();
+        let p_new = openmls_libcrux_crypto::Provider::new().unwrap();
+        let rec_dev = gotthard_core::device::Device::generate(&p_new, account).unwrap();
+        let (proposal, _) = gotthard_core::recovery::start_recovery(
+            &p_new,
+            &code,
+            &chain,
+            &rec_dev,
+            crate::sample(200),
+        )
+        .unwrap();
+        let hash = proposal.hash(p_new.crypto()).unwrap();
+        s.set_server_time(ServerTime(200));
+        s.publish_roster(account, proposal.tls_serialize_detached().unwrap());
+        a.account
+            .roster()
+            .apply(proposal, crate::sample(200), a.p.crypto())
+            .unwrap();
+        a.deny_pending(
+            &mut s,
+            hash,
+            crate::sample(210),
+            &mut gotthard_core::VecSink::default(),
+        )
+        .unwrap();
+
+        // Honest behaviour: veto blocks release even after the 72 h delay.
+        s.set_server_time(ServerTime(200 + RECOVERY_DELAY_SECS));
+        assert_eq!(s.escrow_release(account, epoch, hash), None);
+
+        // Under WithholdVetoFromEscrow: still refuses before delay, releases once matured.
+        s.attack(Attack::WithholdVetoFromEscrow { account });
+        s.set_server_time(ServerTime(200 + RECOVERY_DELAY_SECS - 1));
+        assert_eq!(s.escrow_release(account, epoch, hash), None);
+        s.set_server_time(ServerTime(200 + RECOVERY_DELAY_SECS));
+        assert_eq!(
+            s.escrow_release(account, epoch, hash),
+            s.stored_escrow_share(account, epoch)
+        );
+
+        // Clearing attacks restores honest veto enforcement.
+        s.clear_attacks();
+        assert_eq!(s.escrow_release(account, epoch, hash), None);
     }
 }
