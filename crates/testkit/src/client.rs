@@ -50,6 +50,7 @@ pub struct TestClient {
     pub historical_membership: Vec<SpaceMembershipInterval>,
     /// Untrusted side-object proofs. Core verifies each against the effective roster.
     pub removal_proofs: RemovalProofs,
+    lineage_history: HistoryChain,
     archived_space_keys: BTreeMap<SpaceId, Vec<HistoryKey>>,
     sync_reports: SyncReports,
     /// Completed work from the most recent sync that returned an error. Cleared on success.
@@ -358,6 +359,7 @@ impl TestClient {
             recovery_backfill: None,
             personal_archive_epochs: BTreeSet::new(),
             index_cursor: Default::default(),
+            lineage_history: HistoryChain::new(),
             archived_space_keys: BTreeMap::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),
@@ -513,6 +515,7 @@ impl TestClient {
             recovery_backfill: None,
             personal_archive_epochs: BTreeSet::new(),
             index_cursor: Default::default(),
+            lineage_history: HistoryChain::new(),
             archived_space_keys: BTreeMap::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),
@@ -1625,9 +1628,13 @@ impl TestClient {
         let mut membership = self.space_membership(expected.space);
         if let Some(space) = self.spaces.get(&expected.space) {
             membership.extend(space.membership_at_current_epoch()?);
-        } else if !self
-            .personal_archive_epochs
-            .contains(&(expected.space, expected.epoch))
+        } else if self
+            .lineage_history
+            .get(expected.space, expected.epoch)
+            .is_none()
+            && !self
+                .personal_archive_epochs
+                .contains(&(expected.space, expected.epoch))
         {
             return Err(CoreError::NotInRoster);
         }
@@ -1717,6 +1724,55 @@ impl TestClient {
         Ok(plaintext.to_vec())
     }
 
+    /// Recover a predecessor key through the reader's accepted successor. Only
+    /// verified keys are retained across gaps for subsequent item and chunk reads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn walk_lineage(
+        &mut self,
+        server: &mut dyn DeliveryServer,
+        start: SpaceId,
+        target: (SpaceId, u64),
+        members: &impl gotthard_core::history::walk::MembershipHistory,
+        permission: &gotthard_core::history::walk::BridgePermission<'_>,
+        rosters: &mut impl AuthorDirectory,
+        membership: &[SpaceMembershipInterval],
+        evidence: &RetiredReadProofs,
+    ) -> Result<gotthard_core::history::walk::LineageStep, CoreError> {
+        use gotthard_core::history::walk::{LineageStep, LineageWalker};
+        let space = self.spaces.get(&start).ok_or(CoreError::NotInRoster)?;
+        let authority = self.account.content_read_authority(self.spaces.values())?;
+        let mut walker =
+            LineageWalker::new(&self.account, space, target.0, target.1, self.p.crypto())?;
+        let mut events = VecSink::default();
+        let mut observed = self.account.lineage_sink(&mut events);
+        let mut verification = WrapVerification {
+            authors: SpaceAuthorDirectory {
+                rosters,
+                membership,
+            }
+            .for_content(authority)
+            .with_retired_objects(evidence),
+            now: self.now,
+            sink: &mut observed,
+        };
+        let mut source = crate::server::HistoryDelivery(server);
+        let result = loop {
+            match walker.next_page(
+                &mut source,
+                members,
+                permission,
+                &mut verification,
+                &mut self.lineage_history,
+                self.p.crypto(),
+            ) {
+                Ok(LineageStep::More) => continue,
+                result => break result,
+            }
+        };
+        self.last_security_events.extend(events.0);
+        result
+    }
+
     fn prepare_read_history(
         &mut self,
         s: &mut dyn DeliveryServer,
@@ -1727,6 +1783,9 @@ impl TestClient {
         let mut archived = HistoryChain::new();
         if self.spaces.contains_key(&expected.space) {
             self.fetch_item_history(s, expected.space, expected.epoch, membership, evidence)?;
+        } else if let Some(key) = self.lineage_history.get(expected.space, expected.epoch) {
+            self.account.historical_context(expected.space)?;
+            archived.insert(key.clone());
         } else {
             if !self
                 .personal_archive_epochs
@@ -2148,6 +2207,7 @@ impl TestClient {
             recovery_backfill: None,
             personal_archive_epochs: BTreeSet::new(),
             index_cursor: Default::default(),
+            lineage_history: HistoryChain::new(),
             archived_space_keys: BTreeMap::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),

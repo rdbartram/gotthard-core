@@ -834,3 +834,30 @@ fn held_manifest_count_requires_a_complete_sorted_stream() {
         assert_eq!(check(pages), Err(CoreError::Codec));
     }
 }
+
+#[test]
+fn delivery_pages_bound_candidates_and_scope_authors_to_successor() {
+    use gotthard_core::history::walk::{LineageBlobs, LineageProofBlobs};
+    use gotthard_testkit::{
+        server::HistoryDelivery, wrap_edge_prefix, DeliveryServer, HonestServer,
+    };
+    let mut server = HonestServer::default();
+    let id = SpaceId([35; 32]);
+    let prefix = wrap_edge_prefix(id, 12);
+    for n in 0..=gotthard_core::limits::MAX_WRAP_CANDIDATES_PER_EDGE {
+        let mut key = prefix.clone();
+        key.extend_from_slice(&n.to_be_bytes());
+        server.put_blob(key, vec![5]);
+    }
+    let mut delivery = HistoryDelivery(&mut server);
+    assert_eq!(
+        delivery.wraps(id, 12),
+        Err(CoreError::LimitExceeded {
+            what: "wrap candidates"
+        })
+    );
+    assert_eq!(delivery.wraps(id, 11), Ok(vec![]));
+    delivery.put_author_page(id, 2, vec![1, 2, 3]);
+    assert_eq!(delivery.author_page(id, 2), Some(vec![1, 2, 3]));
+    assert_eq!(delivery.author_page(SpaceId([36; 32]), 2), None);
+}

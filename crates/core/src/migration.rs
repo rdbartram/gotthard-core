@@ -44,7 +44,7 @@ where
 
 // Reload under the transaction lock. A stale owner must not publish a transition
 // from a different epoch, leaf or branch of this group.
-fn current(p: &impl OpenMlsProvider, old: &MlsGroup) -> Result<MlsGroup, CoreError> {
+pub(crate) fn current(p: &impl OpenMlsProvider, old: &MlsGroup) -> Result<MlsGroup, CoreError> {
     let group = MlsGroup::load(p.storage(), old.group_id())
         .map_err(mls)?
         .ok_or(CoreError::MigrationRejected)?;

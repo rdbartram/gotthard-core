@@ -298,6 +298,39 @@ impl LineageTable {
         Ok(())
     }
 
+    /// The child edge has already authenticated this exact nested extension.
+    /// Install its predecessor only after opening the inner bridge.
+    pub(crate) fn record_nested_edge(
+        &mut self,
+        successor: SpaceId,
+        bytes: &[u8],
+    ) -> Result<(), CoreError> {
+        let child = self
+            .entries
+            .get(&successor)
+            .ok_or(CoreError::MigrationRejected)?;
+        if child.successor.is_none() || child.lineage.as_deref() != Some(bytes) {
+            return Err(CoreError::SuccessorForkDetected);
+        }
+        let lineage = Lineage::decode_for(bytes, Some(successor))?;
+        let id = lineage.fields.old_space;
+        registered(
+            lineage.fields.old_protocol_version,
+            lineage.fields.old_suite,
+        )?;
+        let parent = Entry {
+            suite: lineage.fields.old_suite,
+            version: lineage.fields.old_protocol_version,
+            lineage: lineage.prev_lineage.map(<[u8]>::to_vec),
+            successor: Some(successor),
+        };
+        if self.entries.get(&id).is_some_and(|entry| entry != &parent) {
+            return Err(CoreError::SuccessorForkDetected);
+        }
+        self.entries.insert(id, parent);
+        Ok(())
+    }
+
     pub(super) fn needs_inventory(&self) -> bool {
         !self.entries.is_empty()
     }

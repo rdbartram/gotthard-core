@@ -728,6 +728,28 @@ impl Account {
         Ok(())
     }
 
+    fn check_content_write(&self, key: &HistoryKey) -> Result<(), CoreError> {
+        if self
+            .lineage
+            .lock()
+            .map_err(mls)?
+            .content_context(key.space)?
+            .is_some()
+        {
+            return Err(CoreError::MigrationRejected);
+        }
+        if let Some(frozen) = self.frozen_lineages.get(&key.space) {
+            if !frozen
+                .ordinary_won
+                .load(std::sync::atomic::Ordering::Acquire)
+                || key.epoch <= frozen.seals.cutoff()
+            {
+                return Err(CoreError::MigrationRejected);
+            }
+        }
+        Ok(())
+    }
+
     pub fn seal_item(
         &self,
         key: &HistoryKey,
@@ -737,6 +759,7 @@ impl Account {
         plaintext: &[u8],
         provider: &impl OpenMlsProvider,
     ) -> Result<crate::item::SealedItem, CoreError> {
+        self.check_content_write(key)?;
         let (sealed, hash) = crate::item::seal_item_with_hash(
             key,
             item,
@@ -768,6 +791,7 @@ impl Account {
         output: impl std::io::Write,
         provider: &impl OpenMlsProvider,
     ) -> Result<crate::chunked::SealedChunks, CoreError> {
+        self.check_content_write(key)?;
         let sealed = crate::chunked::seal_object(
             key,
             item,

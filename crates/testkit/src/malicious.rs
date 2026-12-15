@@ -379,6 +379,10 @@ impl DeliveryServer for MaliciousServer {
         self.get_blob(key)
     }
 
+    fn list_blob_page(&mut self, prefix: &[u8], limit: usize) -> Vec<Vec<u8>> {
+        self.inner.list_blob_page(prefix, limit)
+    }
+
     fn list_blobs(&mut self, prefix: &[u8]) -> Vec<Vec<u8>> {
         self.inner.list_blobs(prefix)
     }

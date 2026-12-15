@@ -51,18 +51,21 @@ fn publish(pair: &Pair) -> Published {
 
 /// Install an authenticated successor carrying a real one-row membership table.
 fn retire(pair: &mut Pair) -> (Vec<u8>, Vec<u8>) {
+    retire_to(pair, SpaceId([88; 32]), pair.alice.epoch().as_u64())
+}
+fn retire_to(pair: &mut Pair, id: SpaceId, first_epoch: u64) -> (Vec<u8>, Vec<u8>) {
     let epoch = pair.alice.epoch().as_u64();
     let page = encode_author_page(
         0,
         &[AuthorTableEntry {
             account: pair.a.device.account,
-            first_epoch: epoch,
+            first_epoch,
             last_epoch: epoch,
         }],
     )
     .unwrap();
     let digest = author_table_digest([&page], epoch, &mut [0; 160], pair.a.p.crypto()).unwrap();
-    let target = GroupId::from_slice(&[88; 32]);
+    let target = GroupId::from_slice(&id.0);
     let mut ext = lineage_extensions(&pair.alice, &pair.a.p);
     let mut lineage =
         Lineage::decode_exact(&ext.unknown(crate::space::LINEAGE).unwrap().0).unwrap();
@@ -1027,3 +1030,5 @@ fn release_attestation_checks_recovery_parent_and_same_account_signer() {
 
 mod archive_entries;
 mod history_sources;
+
+mod traversal;

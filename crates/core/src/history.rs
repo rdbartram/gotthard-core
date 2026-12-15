@@ -3,6 +3,7 @@
 pub mod author_table;
 pub mod bridge;
 pub mod lineage_index;
+pub mod walk;
 pub use crate::authored_index::AuthoredIndexArchive;
 use crate::authorship::{
     ciphertext_hash, sign_object, AuthorDirectory, AuthorRef, AuthorSig, ContentAuthorDirectory,

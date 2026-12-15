@@ -387,6 +387,7 @@ impl Evidence {
                 Ok((
                     id,
                     FrozenLineage {
+                        ordinary_won: Default::default(),
                         suspension: r.suspension,
                         old_authenticator: r.authenticator.to_vec(),
                         proposal: r.proposal.clone(),

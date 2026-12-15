@@ -162,7 +162,7 @@ pub struct Space {
 struct WatchedParent {
     epoch: u64,
     authenticator: Vec<u8>,
-    ordinary_won: bool,
+    ordinary_won: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn mls<E>(_: E) -> CoreError {
@@ -218,7 +218,7 @@ impl Space {
         *self.watched.lock().unwrap_or_else(|p| p.into_inner()) = Some(WatchedParent {
             epoch: frozen.seals.cutoff(),
             authenticator: frozen.old_authenticator.clone(),
-            ordinary_won: false,
+            ordinary_won: frozen.ordinary_won.clone(),
         });
     }
 
@@ -230,7 +230,7 @@ impl Space {
                 .unwrap_or_else(|p| p.into_inner())
                 .as_ref()
                 .is_some_and(|w| {
-                    w.ordinary_won
+                    w.ordinary_won.load(std::sync::atomic::Ordering::Acquire)
                         && w.epoch == frozen.seals.cutoff()
                         && w.authenticator == frozen.old_authenticator
                 })
@@ -239,7 +239,8 @@ impl Space {
     fn observe_ordinary_merge(&mut self, epoch: u64, authenticator: &[u8]) {
         if let Some(w) = self.watched.get_mut().unwrap_or_else(|p| p.into_inner()) {
             if w.epoch == epoch && w.authenticator == authenticator && self.group.is_active() {
-                w.ordinary_won = true;
+                w.ordinary_won
+                    .store(true, std::sync::atomic::Ordering::Release);
             }
         }
     }
