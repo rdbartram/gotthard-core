@@ -91,6 +91,8 @@ For each device of each member account, the `ObjectHash`es of objects this devic
 - **No cap** (GOT-42 O3, decided 2026-12-14). Entries are never dropped or truncated, so a removal seal always covers every object this device accepted from that author.
 - The roster view (section 2) also carries each `RemovalSeal` and the tenant `TenantRecoveryPolicy`.
 
+An empty section 6 encodes as the four-byte author count `00 00 00 00`. Before releasing a nonempty restored index or advancing a pending snapshot counter, validate its side-store values against every recorded frontier.
+
 ### Escrow (GOT-42)
 
 Section 7 holds `uint8 present`. If present:
@@ -110,7 +112,9 @@ EscrowSection =
 
 The account of the request is the restored roster's account. A body of any other length gives `Codec`. A share is stored only for the request's `account_epoch`; another epoch gives `RecoveryKeyMismatch`. The section is cleared (`present = 0`) once the history tier has been opened and the keys installed. A restored device re-checks local effectiveness before it uses a stored share ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)).
 
-An empty section 6 encodes as the four-byte author count `00 00 00 00`. Before releasing a nonempty restored index or advancing a pending snapshot counter, validate its side-store values against every recorded frontier.
+The client stores no `AdminApproval`s and no tenant admin set; the tenant gate checks the ones supplied at open time ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)).
+
+Section 2 ends with two optional trailing fields, in order: the uint16-counted matured versions, then the tenant install (GOT-42 T11b): `uint64 version`, the local observation (`uint64 wall`, `uint64 elapsed`) and `uint8 denied` (0 or 1). With a tenant install and no matured versions the count is 0; a zero count with nothing after it is invalid. The version must name a roster the view installed as tenant-immediate, and the observation must not be ahead of the roster clock.
 
 ### Lineage
 
@@ -125,7 +129,7 @@ struct {
 struct { LineageEntry entries<V>; } LineageSection;
 ```
 
-Use the [Lineage codec](01-history-keys.md#encoding-and-opening). A present successor is a fixed 32-byte group ID. A present Lineage is the group's own extension body in place. The vector length counts encoded bytes. The empty section body is one zero byte. Order entries by strictly ascending space ID. A forward pointer marks a retired group. For every edge the successor's Lineage describes that predecessor, names its exact suite and protocol version and embeds the predecessor group’s exact extension body, if present. Reject missing reciprocal links, self-links, conflicting successors, cycles, inconsistent nested bytes and unknown suite/version pairs. Count edges against the authenticated group inventory times `MAX_BRIDGE_DEPTH` with checked arithmetic, and bound each path independently. An unmigrated live group needs no edge.
+Use the [Lineage codec](01-history-keys.md#encoding-and-opening). A present successor is a fixed 32-byte group ID. A present Lineage is the group's own extension body in place. The vector length counts encoded bytes. The empty section body is one zero byte. Order entries by strictly ascending space ID. A forward pointer marks a retired group. For every edge the successor's Lineage describes that predecessor, names its exact suite and protocol version and embeds the predecessor group’s exact extension body, if present. Reject missing reciprocal links, self-links, conflicting successors, cycles, inconsistent nested bytes and unknown suite/version pairs. Count edges against the authenticated live (non-retired) group inventory times `MAX_BRIDGE_DEPTH` with checked arithmetic (retired groups do not add to the multiplier, since each live group has at most `MAX_BRIDGE_DEPTH` retired ancestors on its linear chain), and bound each path independently. An unmigrated live group needs no edge.
 
 Restore the entire table against the authenticated MLS inventory, including successor extensions and the live suite/version floors, before installing or returning state. Commit adoption, bindings and retirement with the same rollback-protected snapshot generation as the MLS state. Persist the table even when empty. Recovery from an interrupted save preserves either the old complete generation or the new complete generation under the save/open rules below. Replaying a transition cannot overwrite a conflicting binding.
 
@@ -147,7 +151,7 @@ A late joiner may persist its authenticated live successor while waiting for a b
 
 Write the freeze marker, both partition commitments and the MLS export in one generation. Protect the ordered hashes in immutable side-store pages of up to 64 hashes keyed by device, space, cutoff, partition, count, root and first index. Verify counts, order, disjointness and roots before releasing a generation or advancing its counter. The aggregate frozen hash payload reconstructed on open is bounded by the snapshot byte limit. Reopening a staged parent permits confirmation of the exact proposal. Clearing MLS pending state alone preserves the freeze. An authenticated commit winning the same parent supersedes the abandoned transition. An ordinary winner clears the freeze on capture or subsequent migration admission. Its in-memory witness expires on restart, so clearing MLS pending state alone cannot establish abandonment. A competing ReInit winner retains both frozen local partitions and binds them to its authenticated proposal. While the successor Welcome is outstanding, retain the suspended predecessor and its freeze across saves. Other spaces and the account can advance normally. A suspended predecessor cannot resume ordinary traffic. A receiver that reopens before processing the ReInit uses its saved floor and scoped observations. After adoption, an exact Welcome replay is idempotent and a different Welcome for the same binding is a fork.
 
-**Pre-C3 version-2 upgrade.** Normal restore always requires section 8. An explicit one-time local upgrade may import an authenticated seven-section v2 snapshot only when the platform can establish its pre-C3 generation and that this device has never adopted C3. Verify the existing seal, rollback counter, roster, complete live MLS inventory and absence of migration bindings before bootstrapping. Start with the verified live groups and an empty edge table. Write the complete C3 snapshot and mark the upgrade in rollback-protected local state atomically, before serving any reads or migrations. A retry must recover a consistent generation. If provenance or atomicity cannot be established, refuse the upgrade and require a fresh authenticated bootstrap. A missing section on a normal C3 open never selects this path.
+**Pre-C3 version-2 snapshots.** Restore always requires all eight mandatory sections (1–8); seven-section v2 snapshots have no upgrade path and are refused, requiring a fresh authenticated bootstrap.
 
 ## Save and open
 

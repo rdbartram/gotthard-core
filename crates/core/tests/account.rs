@@ -399,6 +399,12 @@ fn create_binds_generated_user_and_tenant_material() {
         kind: RecoverySignerKind::TenantRecovery,
         signature_key: tenant_pk,
         threshold: 1,
+        tenant_policy: Some(gotthard_core::roster::TenantRecoveryPolicy {
+            admin_set_version: 0,
+            admin_set_hash: [0; 32],
+            account_access: gotthard_core::roster::TenantAccountAccess::Delayed,
+            history: gotthard_core::roster::TenantHistoryRelease::AfterDelay,
+        }),
     };
     let (_, first) = Account::create(
         &p,
@@ -851,6 +857,99 @@ fn honest_self_update_across_expiry_maturity() {
     a.account.process(&a.p, &update.commit, now).unwrap();
     assert_eq!(a.account.epoch(), b.account.epoch());
     assert!(!a.account.roster().contains_key(c.device.public_key(), now));
+}
+
+#[test]
+fn tenant_seal_is_sealed_to_the_tenant_key_with_its_own_share() {
+    use gotthard_core::{
+        generate_recovery_key,
+        recovery::{open_history_seal_with_keypair, open_immediate_seal_with_keypair},
+        roster::RecoverySigner,
+    };
+    let p = Provider::new().unwrap();
+    let id = AccountId::random(p.rand()).unwrap();
+    let device = Device::generate(&p, id).unwrap();
+    let (user, pk) = generate_recovery_key(&p).unwrap();
+    let (tenant, tenant_pk) = generate_recovery_key(&p).unwrap();
+    let user_kp = user.seal_keypair(id, p.crypto()).unwrap();
+    let tenant_kp = tenant.seal_keypair(id, p.crypto()).unwrap();
+    let signer = RecoverySigner {
+        kind: RecoverySignerKind::TenantRecovery,
+        signature_key: tenant_pk,
+        threshold: 1,
+        tenant_policy: Some(gotthard_core::roster::TenantRecoveryPolicy {
+            admin_set_version: 0,
+            admin_set_hash: [0; 32],
+            account_access: gotthard_core::roster::TenantAccountAccess::Immediate,
+            history: gotthard_core::roster::TenantHistoryRelease::TwoAdminsImmediate,
+        }),
+    };
+    let (account, _) = Account::create(
+        &p,
+        &device,
+        pk.clone(),
+        user_kp.public.clone(),
+        Some((signer, tenant_kp.public.clone())),
+        sample(T),
+    )
+    .unwrap();
+    account
+        .seal_item(
+            account.current_history_key().unwrap(),
+            gotthard_core::ItemId([7; 16]),
+            1,
+            gotthard_core::item::ContentType::Mail,
+            b"pre-loss",
+            &p,
+        )
+        .unwrap();
+    let manifest = account.removal_manifest(id, device.id, p.crypto()).unwrap();
+    let user_seals = account.seal_recovery(&p).unwrap();
+    let tenant_seals = account.seal_tenant_recovery(&p).unwrap().unwrap();
+    assert_ne!(user_seals.escrow.share, tenant_seals.escrow.share);
+    assert_eq!(
+        user_seals.escrow.account_epoch,
+        tenant_seals.escrow.account_epoch
+    );
+    // Only the tenant key opens the tenant seal.
+    assert!(
+        open_immediate_seal_with_keypair(&user_kp, &tenant_seals.immediate, id, p.crypto())
+            .is_err()
+    );
+    let immediate =
+        open_immediate_seal_with_keypair(&tenant_kp, &tenant_seals.immediate, id, p.crypto())
+            .unwrap();
+    assert!(open_history_seal_with_keypair(
+        &tenant_kp,
+        &user_seals.escrow.share,
+        &tenant_seals.history,
+        &immediate,
+        id,
+        p.crypto()
+    )
+    .is_err());
+    let (_, roots) = open_history_seal_with_keypair(
+        &tenant_kp,
+        &tenant_seals.escrow.share,
+        &tenant_seals.history,
+        &immediate,
+        id,
+        p.crypto(),
+    )
+    .unwrap();
+    assert_eq!(
+        roots,
+        vec![gotthard_core::recovery::IndexCommitment {
+            device: device.id,
+            root: manifest.root(),
+            count: 1,
+        }]
+    );
+
+    // No tenant recovery: no tenant seal.
+    let (plain, _) =
+        Account::create(&p, &device, pk, user_kp.public.clone(), None, sample(T)).unwrap();
+    assert!(plain.seal_tenant_recovery(&p).unwrap().is_none());
 }
 
 #[path = "support/removals.rs"]

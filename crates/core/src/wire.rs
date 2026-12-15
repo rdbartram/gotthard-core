@@ -7,7 +7,7 @@ use tls_codec::{Deserialize, Error as TlsError, Size, TlsVarInt};
 
 // InvalidVectorLength also represents non-minimal varints in tls_codec.
 // Tag only an explicit bound failure across the TLS Deserialize boundary.
-const OVER_LIMIT: &str = "gotthard: vector exceeds limit";
+pub(crate) const OVER_LIMIT: &str = "gotthard: vector exceeds limit";
 
 /// Read a canonical TLS variable-length integer while retrying `ErrorKind::Interrupted`
 /// and preserving partial reads.
