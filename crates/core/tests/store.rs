@@ -577,12 +577,12 @@ fn version_and_suite_precede_device_and_unwrap() {
     let mut bytes = seal(&a, &mut store, None);
     bytes[4] ^= 1;
     bytes[3] ^= 1;
-    bytes[1] = 2;
+    bytes[1] = 1;
     assert!(matches!(
         store.open(&bytes, a.p.crypto(), &mut VecSink::default()),
-        Err(CoreError::UnsupportedVersion(2))
+        Err(CoreError::UnsupportedVersion(1))
     ));
-    bytes[1] = 1;
+    bytes[..2].copy_from_slice(&gotthard_core::PROTOCOL_VERSION.to_be_bytes());
     assert!(matches!(
         store.open(&bytes, a.p.crypto(), &mut VecSink::default()),
         Err(CoreError::UnsupportedSuite)

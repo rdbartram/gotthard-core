@@ -41,18 +41,16 @@ impl HistoryKey {
         if SpaceId::from_group_id(group.group_id())? != space {
             return Err(CoreError::HistoryWrapInvalid);
         }
-        let exported = Zeroizing::new(
-            group
-                .export_secret(crypto, labels::HISTORY, &space.0, HISTORY_KEY_LEN)
-                .map_err(|_| CoreError::Mls("history key export failed"))?,
-        );
-        if exported.len() != HISTORY_KEY_LEN {
+        let exported = group
+            .export_secret(crypto, labels::HISTORY, &space.0, HISTORY_KEY_LEN)
+            .map_err(|_| CoreError::Mls("history key export failed"))?;
+        if exported.as_slice().len() != HISTORY_KEY_LEN {
             return Err(CoreError::HistoryWrapInvalid);
         }
         Ok(Self {
             space,
             epoch: group.epoch().as_u64(),
-            key: exported,
+            key: Zeroizing::new(exported.as_slice().to_vec()),
         })
     }
 
@@ -68,18 +66,16 @@ impl HistoryKey {
         if SpaceId::from_group_id(ctx.group_id())? != space || ctx.epoch().as_u64() != epoch {
             return Err(CoreError::HistoryWrapInvalid);
         }
-        let exported = Zeroizing::new(
-            staged
-                .export_secret(crypto, labels::HISTORY, &space.0, HISTORY_KEY_LEN)
-                .map_err(|_| CoreError::Mls("staged history key export failed"))?,
-        );
-        if exported.len() != HISTORY_KEY_LEN {
+        let exported = staged
+            .export_secret(crypto, labels::HISTORY, &space.0, HISTORY_KEY_LEN)
+            .map_err(|_| CoreError::Mls("staged history key export failed"))?;
+        if exported.as_slice().len() != HISTORY_KEY_LEN {
             return Err(CoreError::HistoryWrapInvalid);
         }
         Ok(Self {
             space,
             epoch,
-            key: exported,
+            key: Zeroizing::new(exported.as_slice().to_vec()),
         })
     }
 

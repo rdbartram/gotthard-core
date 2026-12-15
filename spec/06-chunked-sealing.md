@@ -86,7 +86,7 @@ For a complete read, pin the same descriptor throughout. Consume and verify indi
 
 ### Authorship commitment (GOT-42)
 
-**Draft for Ryan (GOT-42).** A chunked object is signed once, over a commitment, so random access never needs every record.
+A chunked object is signed once, over a commitment, so random access never needs every record.
 
 ```
 leaf_i = Hash(nonce_i ‖ ct_i)                 /* per chunk, in index order */
@@ -95,7 +95,7 @@ ChunkObjectCommitment = tls(ChunkDescriptor) ‖ merkle_root(leaf_0 … leaf_{to
 
 - The `AuthorSig` ([01](01-history-keys.md#authorship-signatures-q17-resolved), `kind = chunked_object`) has `object_aad = ChunkObjectCommitment` and `ct_hash` = the Merkle root.
 - The tree is the accumulator of [02 Removal seals](02-device-group.md#removal-seals-got-42-g5): the same domain separation, peaks, bagging and `AccumulatorProof`. It is applied to `x_i = Hash(nonce_i ‖ ct_i)` in chunk-index order, with `count = total_chunks`. The KAT only confirms it.
-- Version 2 only ([GOT-42 protocol version](00-overview.md#got-42-protocol-version)).
+- Version 2 only ([version 2](00-overview.md#version-2)).
 - **Random access** fetches the record plus one `AccumulatorProof` (at most 16 path hashes plus 16 peaks for 65,536 chunks), and checks the path and the signature before the AEAD.
 - **A complete read** recomputes the root from every record.
 - The leaf list (up to 65,536 × 32 bytes) is a side object, paged at `MAX_WIRE_MESSAGE_BYTES`.

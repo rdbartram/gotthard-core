@@ -49,6 +49,7 @@ impl Setup {
             }],
             recovery_seal_key: vec![1; 1216],
             tenant_seal_key: None,
+            recovery_mode: Default::default(),
         }
         .sign(a.signer(), SignerKind::Device)
         .unwrap();

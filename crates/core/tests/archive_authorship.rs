@@ -652,10 +652,21 @@ fn archive_entry_removed_device_fails_closed_including_recovery() {
         RosterChange::Applied
     );
     server.publish_roster(account, v3.tls_serialize_detached().unwrap());
-    let fresh_seal = alice2.account.seal_recovery(&alice2.p).unwrap();
+    let fresh_seals = alice2.account.seal_recovery(&alice2.p).unwrap();
     server.put_blob(
         gotthard_testkit::recovery_seal_blob_key(account),
-        fresh_seal.tls_serialize_detached().unwrap(),
+        fresh_seals.immediate.tls_serialize_detached().unwrap(),
+    );
+    server.put_blob(
+        gotthard_testkit::recovery_history_seal_blob_key(account),
+        fresh_seals.history.tls_serialize_detached().unwrap(),
+    );
+    server.put_blob(
+        gotthard_testkit::escrow_share_blob_key(
+            fresh_seals.escrow.account,
+            fresh_seals.escrow.account_epoch,
+        ),
+        fresh_seals.escrow.share.to_vec(),
     );
 
     // alice2 (currently listed at v3) seals an archive entry and publishes it to the server

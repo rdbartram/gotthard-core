@@ -384,6 +384,8 @@ fn extra_unknown_extension_is_not_a_rule_change() {
         .ciphersuite(gotthard_core::GOTTHARD_SUITE)
         .capabilities(
             Capabilities::builder()
+                .credentials(vec![openmls::prelude::CredentialType::Basic])
+                .ciphersuites(vec![gotthard_core::GOTTHARD_SUITE])
                 .extensions(vec![rule, extra])
                 .build(),
         )

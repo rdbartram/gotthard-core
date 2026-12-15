@@ -5,8 +5,9 @@ pub use keystore::InMemoryKeyStore;
 pub mod malicious;
 pub mod server;
 pub use client::{
-    archive_blob_key, chunked_blob_key, item_blob_key, recovery_seal_blob_key,
-    select_settled_chain, wrap_blob_key, wrap_edge_prefix, TestClient,
+    archive_blob_key, chunked_blob_key, escrow_share_blob_key, item_blob_key,
+    recovery_history_seal_blob_key, recovery_seal_blob_key, select_settled_chain, wrap_blob_key,
+    wrap_edge_prefix, TestClient,
 };
 pub use malicious::{Attack, MaliciousServer};
 pub use server::{DeliveryServer, HonestServer};

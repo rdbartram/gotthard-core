@@ -228,7 +228,7 @@ impl SavedActivity {
 pub(crate) fn propose_leaf_update(
     group: &mut MlsGroup,
     p: &impl OpenMlsProvider,
-    signer: &openmls_basic_credential::SignatureKeyPair,
+    signer: &crate::device::SignatureKeyPair,
 ) -> Result<MlsMessageOut, CoreError> {
     let own = Sender::Member(group.own_leaf_index());
     let leaf = group.own_leaf().ok_or(CoreError::NotInRoster)?;

@@ -45,6 +45,7 @@ impl Setup {
             }],
             recovery_seal_key: vec![1; 1216],
             tenant_seal_key: None,
+            recovery_mode: Default::default(),
         }
         .sign(a.signer(), SignerKind::Device)
         .unwrap();
@@ -473,7 +474,7 @@ fn signature_and_hash_bind_the_spec_02_transcripts() {
         types::{HashType, SignatureScheme},
     };
     let f = Setup::new();
-    let mut transcript = b"\x12gotthard/v1/roster\x00\x01".to_vec();
+    let mut transcript = b"\x12gotthard/v1/roster\x00\x02".to_vec();
     transcript.extend(f.g.roster.tls_serialize_detached().unwrap());
     // Device role (1), MLS variable-length public key (32).
     transcript.extend([1, 32]);
