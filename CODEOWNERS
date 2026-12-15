@@ -1,4 +1,8 @@
 /spec/ @rdbartram
 /models/ @rdbartram
 /crates/core/ @rdbartram
+/.github/ @rdbartram
+/scripts/ @rdbartram
+/deny.toml @rdbartram
 /cooldown-allow.toml @rdbartram
+/CODEOWNERS @rdbartram

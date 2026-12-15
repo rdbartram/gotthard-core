@@ -235,3 +235,80 @@ impl RosterView {
         Ok(())
     }
 }
+
+impl crate::authorship::AuthorDirectory for RosterView {
+    fn status(
+        &mut self,
+        account: AccountId,
+        device: DeviceId,
+        roster_version: u64,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> crate::authorship::AuthorStatus {
+        use crate::authorship::AuthorStatus;
+        if self.current.roster.account != account {
+            return AuthorStatus::Unknown;
+        }
+        self.effective_with_events(now, crypto, sink);
+        let tip_version = self.current.roster.version;
+        if roster_version > tip_version || tip_version - roster_version > MAX_HISTORY_WALK as u64 {
+            return AuthorStatus::Unknown;
+        }
+        let Some(target) = self
+            .history()
+            .find(|signed| signed.roster.version == roster_version)
+        else {
+            return AuthorStatus::Unknown;
+        };
+        let Some(entry) = target
+            .roster
+            .devices
+            .iter()
+            .find(|entry| entry.device == device)
+        else {
+            return AuthorStatus::Unknown;
+        };
+        // Recovery and tenant signer keys are never valid authors.
+        let is_recovery_or_tenant = target
+            .roster
+            .recovery_signers
+            .iter()
+            .chain(self.current.roster.recovery_signers.iter())
+            .any(|signer| signer.signature_key == entry.signature_key);
+        if is_recovery_or_tenant {
+            return AuthorStatus::Unknown;
+        }
+        let still_effective = self
+            .current
+            .roster
+            .devices
+            .iter()
+            .any(|cur| cur.device == device && cur.signature_key == entry.signature_key);
+        if still_effective {
+            AuthorStatus::Listed(entry.signature_key.clone())
+        } else {
+            AuthorStatus::Removed {
+                pk: entry.signature_key.clone(),
+                seal: None,
+            }
+        }
+    }
+}
+
+impl crate::authorship::AuthorDirectory for std::collections::BTreeMap<AccountId, RosterView> {
+    fn status(
+        &mut self,
+        account: AccountId,
+        device: DeviceId,
+        roster_version: u64,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> crate::authorship::AuthorStatus {
+        self.get_mut(&account)
+            .map_or(crate::authorship::AuthorStatus::Unknown, |view| {
+                view.status(account, device, roster_version, now, crypto, sink)
+            })
+    }
+}

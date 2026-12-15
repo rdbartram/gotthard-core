@@ -53,7 +53,7 @@ Other actors that the stubs consider:
 - **Metadata is visible.** The server sees sizes, timings, counts, opaque identifiers and who fetches what.
 - **Plain browsers.** In the web client's reduced-verification mode, the server can serve modified client code that reads everything the user sees, including a URL fragment. The constructions protect native clients, and the web client once its code can be verified. The models assume honest client code.
 - **Availability is not protected.** The server can always refuse service or delete ciphertext.
-- **Recovery depends on the available archive.** With no surviving device, the printed recovery code opens a matching recovery seal and recovers the account history key. That key opens the archived space history keys. Business tenants with admin-assisted recovery enabled can use the corresponding tenant seal. Family and personal accounts have no tenant seal. The 72-hour roster delay governs admitting the new device. A holder of the code can open an available seal immediately, and the server can withhold seals or archives. See [device recovery](02-device-group.md) and [tenant recovery](03-admin-assisted-recovery.md).
+- **The recovery code reads history after 72 hours, or at once with the operator.** Under R1 (GOT-42 G2/G3) the recovery code alone opens only the account's GroupInfo at once. Archived history needs a per-seal escrow share that the server releases only after a recovery-signed roster has been pending for `RECOVERY_DELAY_SECS` with no cancel and no veto ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)). A code thief who is not the operator therefore waits 72 hours, announced and vetoable. **A code thief colluding with the operator reads history at once.** With no device left to veto, the thief gets everything after 72 hours. Business admin recovery has its own release rule ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)).
 
 ## 3. Components
 
@@ -82,6 +82,20 @@ The construction briefs list four components: the exporter, HKDF-Expand, AEAD an
   - signatures: Ed25519.
 - **No negotiation, no fallback.** Any other suite is rejected. Agility comes only from a new protocol version plus a migration (MLS ReInit), never from runtime negotiation.
 - **`PROTOCOL_VERSION: u16 = 2`.** It is bound into every signature, every AEAD associated data and every wrap. Any other value is rejected. A client never accepts a version lower than the one it already uses; the server cannot lower it.
+
+#### Version 2
+
+Every GOT-42 wire and snapshot change exists **only at `PROTOCOL_VERSION = 2`**. Version 2 is the current version: it came with the openmls 0.10 switch (GOT-41 D1 and GOT-49) as one bump. Version 2 is the version-1 format plus exactly these changes:
+
+1. `AuthorSig` on items, chunked objects, history wraps and archive entries ([01](01-history-keys.md#authorship-signatures-q17-resolved), [06](06-chunked-sealing.md#authorship-commitment-got-42));
+2. `RosterTBS.removals`, `RosterTBS.recovery_mode` (only `escrowed(1)` is valid) and the `RemovalManifest` ([02](02-device-group.md#removal-seals-got-42-g5));
+3. `RecoverySigner.tenant_policy` ([02](02-device-group.md#tenant-signed-rosters-got-42-g4));
+4. `kind` in `RecoverySeal`, `RecoverySealInfo` and `RecoverySealAad`, and the escrowed history tier ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3));
+5. `AdminApproval` under `gotthard/v1/admin-approval` ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4));
+6. mandatory snapshot sections 6 and 7 ([07](07-state-store.md#authored-object-index-got-42));
+7. the openmls 0.10 switch: suite code point `0x0010` (§4) and signing through the provider signer.
+
+**Migration.** Version-1 encodings, signatures and KATs stay frozen, and a version-2 client rejects them (`UnsupportedVersion`); there is no dual-version reader. No persistent version-1 data exists, because the openmls 0.10 code-point change already forces a flag day (design-got41 C1). Groups, rosters and snapshots are therefore created afresh at version 2, and a version-1 snapshot is refused rather than upgraded.
 - **Opaque identifiers (D-021).** Group IDs, and so `space_id`, are 32 random bytes. Handshake messages go out as `PrivateMessage`; only external commits are public. Space ratchet trees and space GroupInfo never reach the server in plaintext.
 
 ### Constants
@@ -174,10 +188,13 @@ Every implemented label is a constant in `crates/core/src/labels.rs`. This regis
 | `gotthard/v1/share-link` | Share-link wrap keys |
 | `gotthard/v1/index-manifest` | Manifest signatures (search index) |
 | `gotthard/v1/item-sig` | Author signatures on items |
+| `gotthard/v1/admin-approval` | Business admin approvals of a tenant recovery ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
 
 G0 (2026-12-12, see spec/README.md, G0 decisions 4) adopted two labels, `gotthard/v1/index-manifest` (manifest signatures, 04 Q4.2) and `gotthard/v1/item-sig` (author signatures on items, 01 Q1.7), bringing the G0 registry to 12 labels. The local state store adds `gotthard/v1/state`. D-024 adds the two chunked-sealing labels (`gotthard/v1/item-chunk` for the chunk root and `gotthard/v1/item-chunk-key` for the per-object chunk key) under `PROTOCOL_VERSION = 1` (see [06](06-chunked-sealing.md) Q6.3: stays v1 pre-G0; registry frozen at G0; any later change bumps the version).
 
 A signature label for wraps, if one is needed, is still open and is decided in Task 10. The recovery seal of 02 Q2.1(A) reuses `recovery-bind`.
+
+`gotthard/v1/item-sig` signs every authored object: items, chunked-object commitments, history wraps and account archive entries. The kind is a `SignedKind` field inside the signed bytes ([01](01-history-keys.md#authorship-signatures-q17-resolved)), so the registry stays at the G0 set (GOT-42 G1). The R1 escrow key uses `gotthard/v1/recovery-bind` with an `"escrow"` context ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)). Business admin approvals have their own label, `gotthard/v1/admin-approval` (the one new label, at version 2), so they never share the roster signing domain.
 
 ## 7. Common rules for every construction
 
@@ -198,6 +215,9 @@ A signature label for wraps, if one is needed, is still open and is decided in T
 | `ExpiryCancelled { account, device }` | A device-signed `PendingVeto` or ordinary update drops the active pending expiry under this parent. |
 | `RecoveryCancelled { account }` | A device-signed `PendingVeto` or ordinary update drops the active pending recovery proposal. |
 | `DeviceChangeCancelled { account }` | A device-signed `PendingVeto` or ordinary update drops the active pending sensitive device change (Q2.4). |
+| `EscrowReleased { account, account_epoch }` | The device opened an R1 history tier with a released escrow share, after its own view showed the recovery roster as effective (spec/02). |
+| `TenantRecoveryApplied { account, admin_approvals }` | A tenant-signed roster was applied at once under a `TenantRecoveryPolicy` with immediate account access (spec/03). |
+| `RemovalSealMissing { account, device }` | Local and advisory: objects from a removed device are held until its removal seal is published after the history release (spec/02 Q2.16, decided). |
 | `ForkDetected { account, version }` | An **authenticated** conflicting roster is rejected as a fork: a competing version `n` signed by a signer that version `n-1` authorises, or a version `n+1` signed by a signer that version `n` authorises but that does not chain to it. A verified veto matching an already-installed successor also reports a fork and preserves the installed chain. |
 | `AccountEvent::AppliedDespiteVeto(version)` | The first merged account commit while the version remains current reports that this receiver installed a vetoed proposal classified locally as ordinary. |
 | `DeviceAdded { account, device }` | A device enters the effective roster, including when a pending roster matures. |

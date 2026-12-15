@@ -6,7 +6,7 @@ all-features = true
 ignore = [
     { id = "RUSTSEC-2026-0329", reason = "libcrux-hmac-drbg 0.0.1: panics only when a single request is a non-zero multiple of 65536 bytes; our and OpenMLS's request lengths are small and never attacker-chosen." },
     { id = "RUSTSEC-2026-0330", reason = "libcrux-kem 0.0.9: panics on a short encapsulation seed; seeds come from our own RNG at a fixed length." },
-    { id = "RUSTSEC-2026-0331", reason = "libcrux-kem 0.0.9: a short hybrid public key causes a DoS panic; compensating control is hybrid public-key length validation on every input path in gotthard-core before libcrux is called (S0 Tasks 8/9/13); there is no panic boundary." },
+    { id = "RUSTSEC-2026-0331", reason = "libcrux-kem 0.0.9: a short hybrid public key causes a DoS panic; compensating control is hybrid public-key length validation before libcrux; GOT-44 AGY-01 found unchecked GroupInfo ExternalPub, parent-node and UpdatePath paths, fix in GOT-44-F1; there is no panic boundary; remove this exception when libcrux-kem >= 0.0.10." },
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5: only reachable through p256/p384 in openmls_basic_credential; our only suite is Ed25519." },
     { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3: affects 4.0-4.1.3 only when built on nightly; we pin stable." },
 ]
