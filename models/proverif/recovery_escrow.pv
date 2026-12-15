@@ -22,8 +22,11 @@
      over-approximates, so the ordering query could not be proved; the veto
      correspondence for rosters is in device_group.pv and admin_recovery.pv.
    - The admin set has two admin accounts with one device key each. The tenant
-     recovery key skT signs it and is honest: a holder of skT can already sign
-     rosters (admin_recovery.pv). Its transport and rotation are S0b.
+     recovery key skT signs it, and skT is the attacker's: one rogue admin holds
+     the whole tenant key (T11b r1, I1). The set counts only if its hash equals
+     setH, the hash the person's device-signed parent roster names; a set skT
+     signs alone, with a sock-puppet second admin, counts nothing. Its transport
+     and rotation are S0b.
    - Admin 1 approves any roster the network sends it (a careless or rogue admin).
      Admin 2 approves the genuine recovery only in runs where the attacker lets
      it (the second flag), so a run with one admin's approvals exists.
@@ -35,7 +38,13 @@
    - E1: R0, the history tier is not escrowed (the HPKE layer is published bare).
    - E2: the server releases without maturity or approvals.
    - E3: the server counts one admin account twice.
-   - E4: the server uses an admin list without checking the tenant signature. *)
+   - E4: the server uses an admin list without checking the tenant signature.
+   - E5: the server uses a tenant-signed admin list without checking it is the
+     one the parent roster names (setH). *)
+
+(* Precise actions let ProVerif rebuild the E5 trace (the table lookups under an
+   attacker-chosen admin list); without it that control is only "cannot be proved". *)
+set preciseActions = true.
 
 free c: channel.
 
@@ -54,11 +63,12 @@ reduc forall m: bitstring, k: skey; getmess(sign(m, k), pk(k)) = m.
 fun hpke(bitstring, pkey): bitstring.
 reduc forall m: bitstring, k: skey; hpke_open(hpke(m, pk(k)), k) = m.
 fun senc(bitstring, bitstring): bitstring.
+fun hash(bitstring): bitstring.
 reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
 
 table sessionkeys(bitstring, bitstring, pkey). (* r, admin account, key: the list in use *)
 
-event Scenario(bitstring, bool, bool, bool, bool). (* r, E1, E2, E3, E4 *)
+event Scenario(bitstring, bool, bool, bool, bool, bool). (* r, E1, E2, E3, E4, E5 *)
 event HistoryKey(bitstring, bitstring).      (* r, H *)
 event Matured(bitstring).
 event Approved(bitstring, bitstring).        (* r, admin account *)
@@ -67,28 +77,31 @@ event Released(bitstring).
 
 (* R1 secrecy: the history key reaches the attacker only after a release. *)
 query r: bitstring, h: bitstring;
-  event(Scenario(r, false, false, false, false)) && event(HistoryKey(r, h)) && attacker(h) ==> event(Released(r)).
+  event(Scenario(r, false, false, false, false, false)) && event(HistoryKey(r, h)) && attacker(h) ==> event(Released(r)).
 (* Server policy: a release follows maturity or approvals by both admin accounts. *)
 query r: bitstring;
-  event(Scenario(r, false, false, false, false)) && event(Released(r)) ==> event(Matured(r)) || (event(Approved(r, admin1)) && event(Approved(r, admin2))).
+  event(Scenario(r, false, false, false, false, false)) && event(Released(r)) ==> event(Matured(r)) || (event(Approved(r, admin1)) && event(Approved(r, admin2))).
 
 (* Mutation E1 (R0): the history key leaks with no release. *)
 query r: bitstring, h: bitstring; (* control: E1 *)
-  event(Scenario(r, true, false, false, false)) && event(HistoryKey(r, h)) && attacker(h) ==> event(Released(r)).
+  event(Scenario(r, true, false, false, false, false)) && event(HistoryKey(r, h)) && attacker(h) ==> event(Released(r)).
 (* Mutation E2: release without maturity or approvals. *)
 query r: bitstring; (* control: E2 *)
-  event(Scenario(r, false, true, false, false)) && event(Released(r)) ==> event(Matured(r)) || (event(Approved(r, admin1)) && event(Approved(r, admin2))).
+  event(Scenario(r, false, true, false, false, false)) && event(Released(r)) ==> event(Matured(r)) || (event(Approved(r, admin1)) && event(Approved(r, admin2))).
 (* Mutation E3: one admin account counted twice. *)
 query r: bitstring; (* control: E3 *)
-  event(Scenario(r, false, false, true, false)) && event(Released(r)) ==> event(Matured(r)) || (event(Approved(r, admin1)) && event(Approved(r, admin2))).
+  event(Scenario(r, false, false, true, false, false)) && event(Released(r)) ==> event(Matured(r)) || (event(Approved(r, admin1)) && event(Approved(r, admin2))).
 (* Mutation E4: the admin list is not verified under the tenant key. *)
 query r: bitstring; (* control: E4 *)
-  event(Scenario(r, false, false, false, true)) && event(Released(r)) ==> event(Matured(r)) || (event(Approved(r, admin1)) && event(Approved(r, admin2))).
+  event(Scenario(r, false, false, false, true, false)) && event(Released(r)) ==> event(Matured(r)) || (event(Approved(r, admin1)) && event(Approved(r, admin2))).
+(* Mutation E5: the admin set is not checked against the hash the parent names. *)
+query r: bitstring; (* control: E5 *)
+  event(Scenario(r, false, false, false, false, true)) && event(Released(r)) ==> event(Matured(r)) || (event(Approved(r, admin1)) && event(Approved(r, admin2))).
 (* Both release paths are reachable in the baseline. *)
 query r: bitstring; (* sanity *)
-  event(Scenario(r, false, false, false, false)) && event(ReleasedByApprovals(r)).
+  event(Scenario(r, false, false, false, false, false)) && event(ReleasedByApprovals(r)).
 query r: bitstring; (* sanity *)
-  event(Scenario(r, false, false, false, false)) && event(Matured(r)) && event(Released(r)).
+  event(Scenario(r, false, false, false, false, false)) && event(Matured(r)) && event(Released(r)).
 
 let Admin1(sk1: skey) =
   in(c, r: bitstring);
@@ -116,7 +129,8 @@ let Approve(r: bitstring, share: bitstring, e3: bool, ka: pkey, kb: pkey,
   event ReleasedByApprovals(r);
   Release(r, share).
 
-let Server(r: bitstring, share: bitstring, e2: bool, e3: bool, e4: bool, pkT: pkey) =
+let Server(r: bitstring, share: bitstring, e2: bool, e3: bool, e4: bool, e5: bool,
+           pkT: pkey, setH: bitstring) =
     ( in(c, =tick);
       event Matured(r);
       Release(r, share) )
@@ -127,29 +141,30 @@ let Server(r: bitstring, share: bitstring, e2: bool, e3: bool, e4: bool, pkT: pk
         Approve(r, share, e3, ka, kb, acc1, s1, acc2, s2)
       ) else (
         let (=tag_admin_set, =admin1, ka: pkey, =admin2, kb: pkey) = getmess(lst, pkT) in
+        if e5 || hash(lst) = setH then
         Approve(r, share, e3, ka, kb, acc1, s1, acc2, s2)
       ) )
   | ( if e2 then Release(r, share) ).
 
-let Session(r: bitstring, share: bitstring, e2: bool, e3: bool, e4: bool, pkT: pkey,
-            second: bool, sk2: skey) =
-    Server(r, share, e2, e3, e4, pkT)
+let Session(r: bitstring, share: bitstring, e2: bool, e3: bool, e4: bool, e5: bool,
+            pkT: pkey, setH: bitstring, second: bool, sk2: skey) =
+    Server(r, share, e2, e3, e4, e5, pkT, setH)
   | (if second then Admin2(sk2, r)).
 
-let Recovery(sealSk: skey, sk2: skey, pkT: pkey) =
-  in(c, (e1: bool, e2: bool, e3: bool, e4: bool, second: bool));
+let Recovery(sealSk: skey, sk2: skey, pkT: pkey, setH: bitstring) =
+  in(c, (e1: bool, e2: bool, e3: bool, e4: bool, e5: bool, second: bool));
   new r: bitstring;
   new h: bitstring;
   new share: bitstring;
-  event Scenario(r, e1, e2, e3, e4);
+  event Scenario(r, e1, e2, e3, e4, e5);
   event HistoryKey(r, h);
   out(c, r);
   if e1 then (
     out(c, hpke(h, pk(sealSk)));
-    Session(r, share, e2, e3, e4, pkT, second, sk2)
+    Session(r, share, e2, e3, e4, e5, pkT, setH, second, sk2)
   ) else (
     out(c, senc(hpke(h, pk(sealSk)), share));
-    Session(r, share, e2, e3, e4, pkT, second, sk2)
+    Session(r, share, e2, e3, e4, e5, pkT, setH, second, sk2)
   ).
 
 process
@@ -159,6 +174,9 @@ process
   new skT: skey;
   out(c, sealSk);
   out(c, (pk(sk1), pk(sk2), pk(skT)));
-  (* The tenant recovery key signs the admin list. *)
-  out(c, sign((tag_admin_set, admin1, pk(sk1), admin2, pk(sk2)), skT));
-  ( ! Admin1(sk1) | ! Recovery(sealSk, sk2, pk(skT)) )
+  (* The tenant recovery key signs the admin list; the person's device-signed
+     roster names its hash. The tenant key itself is the rogue admin's. *)
+  let adminSet = sign((tag_admin_set, admin1, pk(sk1), admin2, pk(sk2)), skT) in
+  out(c, adminSet);
+  out(c, skT);
+  ( ! Admin1(sk1) | ! Recovery(sealSk, sk2, pk(skT), hash(adminSet)) )

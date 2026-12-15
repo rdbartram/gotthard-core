@@ -28,7 +28,7 @@ use zeroize::{Zeroize, Zeroizing};
 mod escrow;
 pub use escrow::{
     check_escrow_usable, open_released_history_seal, open_released_history_seal_with_keypair,
-    EscrowRequest, EscrowState,
+    open_tenant_history_seal, EscrowRequest, EscrowState,
 };
 
 /// Which R1 tier a [`RecoverySeal`] carries (spec/02 "R1: immediate and history tiers").

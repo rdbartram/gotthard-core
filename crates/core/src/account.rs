@@ -668,6 +668,36 @@ impl Account {
         )
     }
 
+    /// Seal both R1 tiers to the roster's `tenant_seal_key` (GOT-42 T11 m3), with its own
+    /// fresh escrow share for the tenant share slot. `None` when tenant recovery is off.
+    pub fn seal_tenant_recovery(
+        &self,
+        p: &impl OpenMlsProvider,
+    ) -> Result<Option<crate::recovery::RecoverySeals>, CoreError> {
+        let tip = &self.roster.tip().roster;
+        let Some(tenant_seal_key) = tip.tenant_seal_key.as_deref() else {
+            return Ok(None);
+        };
+        let account_epoch = self.epoch();
+        let account_key =
+            self.history
+                .get(self.id, account_epoch)
+                .ok_or(CoreError::HistoryGap {
+                    epoch: account_epoch,
+                })?;
+        let group_info = self.export_group_info(p)?;
+        crate::recovery::seal_account_for_recovery(
+            p,
+            tip.account,
+            tenant_seal_key,
+            account_key,
+            &group_info,
+            &[],
+            &[],
+        )
+        .map(Some)
+    }
+
     /// Open every archive entry in `entries` under this account's recovered `HistoryChain`.
     ///
     /// Bounds `entries.len()` by `MAX_HISTORY_WALK` before allocating. Verifies same-account

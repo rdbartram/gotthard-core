@@ -63,6 +63,8 @@ impl Setup {
             signature_key: tenant.public_key().to_vec(),
             threshold: 1,
             tenant_policy: Some(gotthard_core::roster::TenantRecoveryPolicy {
+                admin_set_version: 0,
+                admin_set_hash: [0; 32],
                 account_access: gotthard_core::roster::TenantAccountAccess::Delayed,
                 history: gotthard_core::roster::TenantHistoryRelease::AfterDelay,
             }),
@@ -356,6 +358,8 @@ fn tenant_recovery_requires_seal_and_observes_delay() {
         signature_key: f.c.public_key().to_vec(),
         threshold: 1,
         tenant_policy: Some(gotthard_core::roster::TenantRecoveryPolicy {
+            admin_set_version: 0,
+            admin_set_hash: [0; 32],
             account_access: gotthard_core::roster::TenantAccountAccess::Delayed,
             history: gotthard_core::roster::TenantHistoryRelease::AfterDelay,
         }),

@@ -42,6 +42,9 @@ pub trait DeliveryServer {
     /// Store the R1 escrow share for the history-tier seal at `account_epoch`. An honest
     /// server keeps the first share for an epoch and ignores later writes (S0b: reject them).
     fn escrow_upload(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>);
+    /// Store the tenant seal's escrow share for `account_epoch` (GOT-42 T11). First write
+    /// wins, as for the user seal.
+    fn tenant_escrow_upload(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>);
     /// Ask for the share at `account_epoch` for the recovery roster `recovery_hash`. An honest
     /// server answers only when [`escrow_release_allowed`] says [`ReleaseDecision::Release`],
     /// and only for the one epoch the recovery roster was first released for.
@@ -101,14 +104,6 @@ impl HonestServer {
             self.now,
             p.crypto(),
         )
-    }
-
-    /// Store the tenant seal's escrow share for `account_epoch`. First write wins, as for the
-    /// user seal.
-    pub fn tenant_escrow_upload(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>) {
-        self.tenant_escrow
-            .entry((account, account_epoch))
-            .or_insert(share);
     }
 
     /// Replace the tenant's admin set. The release rule verifies its tenant signature, so a set
@@ -332,6 +327,12 @@ impl DeliveryServer for HonestServer {
         // First write wins: a stolen device must not be able to replace the share for a seal
         // and so block a later recovery.
         self.escrow.entry((account, account_epoch)).or_insert(share);
+    }
+
+    fn tenant_escrow_upload(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>) {
+        self.tenant_escrow
+            .entry((account, account_epoch))
+            .or_insert(share);
     }
 
     fn escrow_release(
