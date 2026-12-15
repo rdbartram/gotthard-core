@@ -313,3 +313,114 @@ impl RosterView {
         Ok(message)
     }
 }
+
+impl RosterView {
+    /// Record a parent device's [`RosterView::deny_tenant_history`] for the tenant roster this
+    /// view installed at once. The message must name that roster and verify against its
+    /// parent. It does not undo account access; it blocks the tenant history gate.
+    pub fn receive_tenant_history_deny(
+        &mut self,
+        message: &PendingVetoMessage,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<(), CoreError> {
+        let install = self.tenant_install.ok_or(CoreError::NoPendingProposal)?;
+        let installed = self
+            .effective_version(install.version)
+            .ok_or(CoreError::NoPendingProposal)?;
+        if installed != &message.proposal || installed.hash(crypto)? != message.veto.proposal_hash {
+            return Err(CoreError::NoPendingProposal);
+        }
+        let parent_version = install
+            .version
+            .checked_sub(1)
+            .ok_or(CoreError::RosterChainMissing)?;
+        let parent = self
+            .effective_version(parent_version)
+            .ok_or(CoreError::RosterChainMissing)?;
+        message.verify(parent, crypto)?;
+        if let Some(t) = self.tenant_install.as_mut() {
+            t.denied = true;
+        }
+        Ok(())
+    }
+
+    /// The client gate for the tenant history tier (GOT-42 T11b, spec/03).
+    ///
+    /// In order:
+    /// - the roster named by `roster_hash` still pending here: `RecoveryNotYetEffective`;
+    /// - not held by this view as an account `account` roster signed by its parent's
+    ///   `tenant_recovery` signer: `RecoveryKeyMismatch`;
+    /// - installed after the 72-hour delay: only if this view's own timer promoted it;
+    /// - installed at once: a recorded history deny gives `PendingVetoed`; otherwise it opens
+    ///   72 h after this view's install on both clocks, or earlier under the parent's
+    ///   `two_admins_immediate` with two distinct admin accounts approving against the
+    ///   tenant-signed admin set. A view without its install observation refuses.
+    pub fn check_tenant_history(
+        &mut self,
+        account: AccountId,
+        roster_hash: [u8; 32],
+        now: TimeSample,
+        approvals: Option<EscrowApprovals<'_>>,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<(), CoreError> {
+        let obs = self.advance(now);
+        if let Some((pending, at)) = self.pending() {
+            if pending.hash(crypto)? == roster_hash {
+                return Err(CoreError::RecoveryNotYetEffective { at });
+            }
+        }
+        let mut found = None;
+        let mut previous: Option<&SignedRoster> = None;
+        for r in self.history() {
+            if r.hash(crypto)? == roster_hash {
+                found = previous.map(|p| (p, r));
+                break;
+            }
+            previous = Some(r);
+        }
+        let (parent, roster) = found.ok_or(CoreError::RecoveryKeyMismatch)?;
+        if roster.roster.account != account || roster.signer_kind != SignerKind::Recovery {
+            return Err(CoreError::RecoveryKeyMismatch);
+        }
+        let signer = parent
+            .roster
+            .recovery_signers
+            .iter()
+            .find(|s| s.signature_key == roster.signer_key)
+            .ok_or(CoreError::RecoveryKeyMismatch)?;
+        if signer.kind != RecoverySignerKind::TenantRecovery {
+            return Err(CoreError::RecoveryKeyMismatch);
+        }
+        let version = roster.roster.version;
+        if !self.installed_immediately(roster) {
+            // A delayed tenant recovery: effective here only after this view's own 72 h.
+            return if self.matured_versions.contains(&version) {
+                Ok(())
+            } else {
+                Err(CoreError::RecoveryKeyMismatch)
+            };
+        }
+        let install = self
+            .tenant_install
+            .filter(|t| t.version == version)
+            .ok_or(CoreError::RecoveryKeyMismatch)?;
+        if install.denied {
+            return Err(CoreError::PendingVetoed);
+        }
+        if obs.matured(install.installed, RECOVERY_DELAY_SECS) {
+            return Ok(());
+        }
+        let two_admins = signer.tenant_policy.map(|p| p.history)
+            == Some(TenantHistoryRelease::TwoAdminsImmediate);
+        if let (true, Some(given)) = (two_admins, approvals) {
+            if distinct_admin_approvals(account, roster_hash, &signer.signature_key, given, crypto)?
+                >= 2
+            {
+                return Ok(());
+            }
+        }
+        Err(CoreError::RecoveryNotYetEffective {
+            at: install.installed.wall.saturating_add(RECOVERY_DELAY_SECS),
+        })
+    }
+}

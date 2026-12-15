@@ -6,7 +6,8 @@ pub mod malicious;
 pub mod server;
 pub use client::{
     archive_blob_key, chunked_blob_key, item_blob_key, recovery_history_seal_blob_key,
-    recovery_seal_blob_key, select_settled_chain, wrap_blob_key, wrap_edge_prefix, TestClient,
+    recovery_seal_blob_key, select_settled_chain, tenant_history_seal_blob_key,
+    tenant_seal_blob_key, wrap_blob_key, wrap_edge_prefix, TestClient,
 };
 pub use malicious::{Attack, MaliciousServer};
 pub use server::{DeliveryServer, HonestServer};

@@ -509,6 +509,18 @@ pub struct RosterView {
     pending: Option<Pending>,
     // Conflicting roster hashes already reported or just cancelled (S0a A7).
     quiet_forks: VecDeque<[u8; 32]>,
+    // The latest tenant roster this view installed at once (GOT-42 G4), for the tenant
+    // history gate (T11b).
+    tenant_install: Option<TenantInstall>,
+}
+
+/// A tenant-immediate install: its version, the local observation at install, and whether a
+/// parent device has denied its history release.
+#[derive(Clone, Copy)]
+pub(crate) struct TenantInstall {
+    pub(crate) version: u64,
+    pub(crate) installed: Observation,
+    pub(crate) denied: bool,
 }
 
 impl RosterView {
@@ -639,6 +651,7 @@ impl RosterView {
             clock: None,
             pending: None,
             quiet_forks: VecDeque::new(),
+            tenant_install: None,
         })
     }
 
@@ -1236,6 +1249,11 @@ impl RosterView {
             // recovery, gives the new devices a full cool-off from now.
             self.pending = None;
             self.install(next, now, false);
+            self.tenant_install = Some(TenantInstall {
+                version: self.current.roster.version,
+                installed: now,
+                denied: false,
+            });
             return Ok(RosterChange::Applied);
         }
         if delayed && next.reason == ChangeReason::Expiry {

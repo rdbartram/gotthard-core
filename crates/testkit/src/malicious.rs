@@ -438,6 +438,11 @@ impl DeliveryServer for MaliciousServer {
         self.inner.escrow_upload(account, account_epoch, share)
     }
 
+    fn tenant_escrow_upload(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>) {
+        self.inner
+            .tenant_escrow_upload(account, account_epoch, share)
+    }
+
     fn escrow_release(
         &mut self,
         account: AccountId,

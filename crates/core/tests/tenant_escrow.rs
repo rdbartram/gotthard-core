@@ -551,3 +551,216 @@ fn server_releases_tenant_share_only_for_tenant_roster() {
     s.set_server_time(ServerTime(T + RECOVERY_DELAY_SECS));
     assert_eq!(s.escrow_release(f.account, 4, h), None);
 }
+
+// --- T11b: the client gate for the tenant history tier (spec/03) ---
+
+const INSTALL: u64 = T + 1;
+
+fn installed_view(f: &Setup, r: &SignedRoster) -> RosterView {
+    let mut view = RosterView::genesis(f.g.clone(), f.p.crypto()).unwrap();
+    view.effective(sample(T));
+    let mut sink = VecSink::default();
+    assert_eq!(
+        view.apply_with_events(r.clone(), sample(INSTALL), f.p.crypto(), &mut sink),
+        Ok(RosterChange::Applied)
+    );
+    view
+}
+
+fn gate(
+    f: &Setup,
+    view: &mut RosterView,
+    r: &SignedRoster,
+    now: gotthard_core::TimeSample,
+    approvals: &[AdminApproval],
+    set: &SignedTenantAdminSet,
+) -> Result<(), CoreError> {
+    let given = EscrowApprovals {
+        admin_set: set,
+        approvals,
+    };
+    view.check_tenant_history(f.account, f.hash(r), now, Some(given), f.p.crypto())
+}
+
+fn not_yet() -> Result<(), CoreError> {
+    Err(CoreError::RecoveryNotYetEffective {
+        at: INSTALL + RECOVERY_DELAY_SECS,
+    })
+}
+
+#[test]
+fn tenant_gate_waits_72h_on_both_clocks() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let mut view = installed_view(&f, &r);
+    let ready = INSTALL + RECOVERY_DELAY_SECS;
+    assert_eq!(
+        gate(&f, &mut view, &r, sample(T + 2), &[], &f.set),
+        not_yet()
+    );
+    assert_eq!(
+        gate(&f, &mut view, &r, sample(ready - 1), &[], &f.set),
+        not_yet()
+    );
+    // A wall-clock jump alone does not open it.
+    let mut jumped = sample(ready - 1);
+    jumped.wall_secs = ready + 1_000;
+    assert_eq!(gate(&f, &mut view, &r, jumped, &[], &f.set), not_yet());
+    let mut fresh = installed_view(&f, &r);
+    assert_eq!(gate(&f, &mut fresh, &r, sample(ready), &[], &f.set), Ok(()));
+}
+
+#[test]
+fn tenant_gate_two_admins_open_early_only_with_signed_set() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let h = f.hash(&r);
+    let mut view = installed_view(&f, &r);
+    let one = [f.approve(&f.adm1, h), f.approve(&f.adm1b, h)];
+    assert_eq!(
+        gate(&f, &mut view, &r, sample(T + 2), &one, &f.set),
+        not_yet()
+    );
+    let two = [f.approve(&f.adm1, h), f.approve(&f.outsider, h)];
+    let mut forged = f.set.clone();
+    forged.set.admins.push(admin(&f.outsider));
+    assert_eq!(
+        gate(&f, &mut view, &r, sample(T + 2), &two, &forged),
+        not_yet()
+    );
+    let self_signed = SignedTenantAdminSet::sign(forged.set.clone(), f.outsider.signer()).unwrap();
+    assert_eq!(
+        gate(&f, &mut view, &r, sample(T + 2), &two, &self_signed),
+        not_yet()
+    );
+    let good = [f.approve(&f.adm1, h), f.approve(&f.adm2, h)];
+    assert_eq!(
+        gate(&f, &mut view, &r, sample(T + 2), &good, &f.set),
+        Ok(())
+    );
+}
+
+#[test]
+fn tenant_gate_after_delay_policy_ignores_approvals() {
+    let f = Setup::new(
+        TenantAccountAccess::Immediate,
+        TenantHistoryRelease::AfterDelay,
+    );
+    let r = f.tenant_signed();
+    let h = f.hash(&r);
+    let mut view = installed_view(&f, &r);
+    let good = [f.approve(&f.adm1, h), f.approve(&f.adm2, h)];
+    assert_eq!(
+        gate(&f, &mut view, &r, sample(T + 2), &good, &f.set),
+        not_yet()
+    );
+}
+
+#[test]
+fn tenant_gate_history_deny_blocks_both_paths_and_persists() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let h = f.hash(&r);
+    let view = installed_view(&f, &r);
+    let deny = view
+        .deny_tenant_history(h, f.a.id, f.a.signer(), f.p.crypto())
+        .unwrap();
+    let mut receiver = installed_view(&f, &r);
+    assert_eq!(
+        receiver.receive_tenant_history_deny(&deny, f.p.crypto()),
+        Ok(())
+    );
+    let good = [f.approve(&f.adm1, h), f.approve(&f.adm2, h)];
+    let ready = INSTALL + RECOVERY_DELAY_SECS;
+    assert_eq!(
+        gate(&f, &mut receiver, &r, sample(T + 2), &good, &f.set),
+        Err(CoreError::PendingVetoed)
+    );
+    // Restored from its snapshot, the view still refuses after 72 h.
+    let bytes = receiver.encode_state().unwrap();
+    let mut restored = RosterView::decode_state(&bytes, f.p.crypto()).unwrap();
+    assert_eq!(
+        gate(&f, &mut restored, &r, sample(ready), &good, &f.set),
+        Err(CoreError::PendingVetoed)
+    );
+    // A deny for a roster this view did not install at once is refused.
+    let mut genesis_only = RosterView::genesis(f.g.clone(), f.p.crypto()).unwrap();
+    assert_eq!(
+        genesis_only.receive_tenant_history_deny(&deny, f.p.crypto()),
+        Err(CoreError::NoPendingProposal)
+    );
+}
+
+#[test]
+fn tenant_gate_needs_the_install_observation() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let view = installed_view(&f, &r);
+    let ready = INSTALL + RECOVERY_DELAY_SECS;
+    let bytes = view.encode_state().unwrap();
+    // Round trip keeps the observation.
+    let mut restored = RosterView::decode_state(&bytes, f.p.crypto()).unwrap();
+    assert_eq!(
+        gate(&f, &mut restored, &r, sample(ready), &[], &f.set),
+        Ok(())
+    );
+    // Without the trailing tenant install (u16 count 0, u64 version, 16-byte observation,
+    // flag), the view cannot show 72 h passed and refuses.
+    let stripped = &bytes[..bytes.len() - (2 + 8 + 16 + 1)];
+    let mut rebuilt = RosterView::decode_state(stripped, f.p.crypto()).unwrap();
+    assert_eq!(
+        gate(&f, &mut rebuilt, &r, sample(ready), &[], &f.set),
+        Err(CoreError::RecoveryKeyMismatch)
+    );
+    // A bad flag byte, or a zero count with nothing after it, is not a snapshot.
+    let mut bad_flag = bytes.clone();
+    *bad_flag.last_mut().unwrap() = 2;
+    assert!(RosterView::decode_state(&bad_flag, f.p.crypto()).is_err());
+    assert!(RosterView::decode_state(&bytes[..bytes.len() - (8 + 16 + 1)], f.p.crypto()).is_err());
+}
+
+#[test]
+fn tenant_gate_refuses_code_recovery_and_waits_for_delayed_access() {
+    let f = two_admins();
+    let code = f.code_signed();
+    let mut view = RosterView::genesis(f.g.clone(), f.p.crypto()).unwrap();
+    view.effective(sample(T));
+    let mut sink = VecSink::default();
+    view.apply_with_events(code.clone(), sample(INSTALL), f.p.crypto(), &mut sink)
+        .unwrap();
+    assert_eq!(
+        gate(&f, &mut view, &code, sample(T + 2), &[], &f.set),
+        not_yet()
+    );
+    let ready = INSTALL + RECOVERY_DELAY_SECS;
+    assert_eq!(
+        gate(&f, &mut view, &code, sample(ready), &[], &f.set),
+        Err(CoreError::RecoveryKeyMismatch)
+    );
+
+    let d = Setup::new(
+        TenantAccountAccess::Delayed,
+        TenantHistoryRelease::TwoAdminsImmediate,
+    );
+    let r = d.tenant_signed();
+    let h = d.hash(&r);
+    let good = [d.approve(&d.adm1, h), d.approve(&d.adm2, h)];
+    let mut view = RosterView::genesis(d.g.clone(), d.p.crypto()).unwrap();
+    view.effective(sample(T));
+    view.apply_with_events(r.clone(), sample(INSTALL), d.p.crypto(), &mut sink)
+        .unwrap();
+    // Approvals do not shorten a delayed account access.
+    assert_eq!(
+        gate(&d, &mut view, &r, sample(T + 2), &good, &d.set),
+        not_yet()
+    );
+    assert_eq!(gate(&d, &mut view, &r, sample(ready), &[], &d.set), Ok(()));
+    // Rebuilt without its own timer's record (the trailing matured versions: count, one
+    // version), the view cannot show it waited and refuses.
+    let bytes = view.encode_state().unwrap();
+    let mut rebuilt = RosterView::decode_state(&bytes[..bytes.len() - 4], d.p.crypto()).unwrap();
+    assert_eq!(
+        gate(&d, &mut rebuilt, &r, sample(ready + 1), &[], &d.set),
+        Err(CoreError::RecoveryKeyMismatch)
+    );
+}

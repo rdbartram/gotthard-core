@@ -119,6 +119,16 @@ pub fn recovery_history_seal_blob_key(account: AccountId) -> Vec<u8> {
     format!("recovery_seal_history/{}", hex(&account.0)).into_bytes()
 }
 
+/// Blob key for the tenant seal's immediate tier: `tenant_seal/<account id>` (GOT-42 T11).
+pub fn tenant_seal_blob_key(account: AccountId) -> Vec<u8> {
+    format!("tenant_seal/{}", hex(&account.0)).into_bytes()
+}
+
+/// Blob key for the tenant seal's history tier: `tenant_seal_history/<account id>`.
+pub fn tenant_history_seal_blob_key(account: AccountId) -> Vec<u8> {
+    format!("tenant_seal_history/{}", hex(&account.0)).into_bytes()
+}
+
 /// Blob key for a sealed item: `item/<space id>/<item id>`.
 pub fn item_blob_key(space: SpaceId, item: ItemId) -> Vec<u8> {
     format!("item/{}/{}", hex(&space.0), hex(&item.0)).into_bytes()
@@ -919,6 +929,22 @@ impl TestClient {
             seals.escrow.account_epoch,
             seals.escrow.share.to_vec(),
         );
+        // The tenant seal, when tenant recovery is on, with its own share (T11 m3).
+        if let Some(tenant) = self.account.seal_tenant_recovery(&self.p)? {
+            s.put_blob(
+                tenant_seal_blob_key(self.device.account),
+                bytes(&tenant.immediate)?,
+            );
+            s.put_blob(
+                tenant_history_seal_blob_key(self.device.account),
+                bytes(&tenant.history)?,
+            );
+            s.tenant_escrow_upload(
+                tenant.escrow.account,
+                tenant.escrow.account_epoch,
+                tenant.escrow.share.to_vec(),
+            );
+        }
         Ok(seals.escrow.account_epoch)
     }
 
