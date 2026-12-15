@@ -24,11 +24,12 @@ use openmls_traits::{crypto::OpenMlsCrypto, types::SignatureScheme, OpenMlsProvi
 use std::collections::BTreeMap;
 use tls_codec::Serialize;
 
-const ALL_KINDS: [SignedKind; 4] = [
+const ALL_KINDS: [SignedKind; 5] = [
     SignedKind::Item,
     SignedKind::ChunkedObject,
     SignedKind::HistoryWrap,
     SignedKind::ArchiveEntry,
+    SignedKind::HistoryBridge,
 ];
 
 #[test]
@@ -881,6 +882,7 @@ fn wrong_kind_or_aad_or_ct_hash_fails() {
         SignedKind::ChunkedObject,
         SignedKind::HistoryWrap,
         SignedKind::ArchiveEntry,
+        SignedKind::HistoryBridge,
     ] {
         assert_eq!(
             verify_object(

@@ -2,6 +2,7 @@
 
 pub const STATE: &str = "gotthard/v1/state";
 pub const HISTORY: &str = "gotthard/v1/history";
+pub const HISTORY_BRIDGE: &str = "gotthard/v1/history-bridge";
 pub const HISTORY_WRAP: &str = "gotthard/v1/history-wrap";
 pub const ITEM: &str = "gotthard/v1/item";
 /// Chunked item root key (D-024, spec/06).
@@ -26,6 +27,7 @@ pub const ALL: &[&str] = &[
     STATE,
     HISTORY,
     HISTORY_WRAP,
+    HISTORY_BRIDGE,
     ITEM,
     ITEM_CHUNK,
     ITEM_CHUNK_KEY,
