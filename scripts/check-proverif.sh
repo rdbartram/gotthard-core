@@ -33,7 +33,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-models=(history_keys device_group admin_recovery index_segment share_link chunked_sealing)
+models=(history_keys device_group admin_recovery index_segment share_link chunked_sealing item_authorship)
 
 if [ -n "${PROVERIF:-}" ]; then
   pv() { $PROVERIF "$@"; }
@@ -54,7 +54,43 @@ trap 'rm -rf "$tmp"' EXIT
 fail=0
 bad() { echo "FAIL: $*"; fail=1; }
 
-for m in "${models[@]}"; do
+# Run the identical security query under each tagged mutation. Keep the
+# production model runnable directly in ProVerif. Only the mode and the set
+# of queries change. Mutated queries must have a reconstructed counterexample.
+authorship_control() {
+  local control=$1
+  awk -v control="$control" '
+    /^query[[:space:]]/ {
+      in_query = 1
+      keep = 0
+      if (index($0, "(* fails: ")) {
+        tags = $0
+        sub(/^.*\(\* fails: /, "", tags)
+        sub(/ \*\).*$/, "", tags)
+        if (tags !~ /^A[1-8]( A[1-8])*$/) {
+          print "invalid authorship control list: " tags > "/dev/stderr"
+          exit 1
+        }
+        keep = index(" " tags " ", " " control " ") != 0
+      } else if (!index($0, "(* sanity *)")) {
+        print "untagged authorship security query: " $0 > "/dev/stderr"
+        exit 1
+      }
+      if (keep) selected++
+    }
+    in_query {
+      if (keep) print
+      if (/\.[[:space:]]*(\(\*.*\*\)[[:space:]]*)?$/) in_query = 0
+      next
+    }
+    /^  let mode = baseline in$/ { sub(/baseline/, control); switches++ }
+    { print }
+    END { if (switches != 1 || !selected || in_query) exit 1 }
+  ' models/proverif/item_authorship.pv
+}
+
+for run in "${models[@]}" item_authorship:A{1..8}; do
+  m=${run%%:*}
   f="models/proverif/$m.pv"
   if [ ! -f "$f" ]; then bad "$f is missing"; continue; fi
 
@@ -71,6 +107,13 @@ for m in "${models[@]}"; do
     bad "$f declares a private free channel"
   fi
 
+  control=""
+  if [[ "$run" == *:* ]]; then
+    control=${run#*:}
+    f="$tmp/$control.pv"
+    authorship_control "$control" > "$f" || { bad "invalid $control mutation"; continue; }
+  fi
+
   # Query statements in source order: S = sanity, K = known false (spec
   # defect for G0), Q = must be true.
   { grep -E '^query\b' "$f" || true; } | while IFS= read -r line; do
@@ -81,7 +124,7 @@ for m in "${models[@]}"; do
     esac
   done > "$tmp/kinds"
   nq=$(wc -l < "$tmp/kinds" | tr -d ' ')
-  if ! grep -qx S "$tmp/kinds"; then bad "$f has no sanity query"; fi
+  if [ -z "$control" ] && ! grep -qx S "$tmp/kinds"; then bad "$f has no sanity query"; fi
 
   set +e
   pv "$f" > "$tmp/out" 2>&1
@@ -101,12 +144,17 @@ for m in "${models[@]}"; do
     bad "$f: $nq query statements but $nr RESULT lines"; continue
   fi
 
-  echo "== $f"
+  echo "== models/proverif/$m.pv${control:+ ($control negative control)}"
   i=0
   while IFS= read -r res; do
     i=$((i + 1))
     kind=$(sed -n "${i}p" "$tmp/kinds")
-    if [ "$kind" = S ]; then
+    if [ -n "$control" ]; then
+      case "$res" in
+        *' is false.') echo "  ok ($control counterexample)  $res" ;;
+        *) bad "$control: expected a counterexample: $res" ;;
+      esac
+    elif [ "$kind" = S ]; then
       case "$res" in
         *' is false.') echo "  ok (sanity, is false)   $res" ;;
         *) bad "$f: sanity query is not false (unreachable?): $res" ;;
