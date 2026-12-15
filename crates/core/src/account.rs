@@ -263,6 +263,7 @@ impl Account {
         roster.effective(now);
         let id = SpaceId::random(p.rand())?;
         let config = MlsGroupCreateConfig::builder()
+            .capabilities(crate::space::capabilities())
             .ciphersuite(GOTTHARD_SUITE)
             .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
             .use_ratchet_tree_extension(true)

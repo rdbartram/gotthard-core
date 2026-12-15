@@ -75,6 +75,103 @@ fn check_inline_proposal<'a>(
     Ok(())
 }
 
+// The space layer alone carries the authenticated history-rule extension.
+// Account migration supplies its separate admission guard.
+fn check_space_lineage(
+    old: &MlsGroup,
+    proposal: &ReInitProposal,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<(), CoreError> {
+    use crate::history::{
+        bridge::{old_key_commitment, Lineage},
+        HistoryKey,
+    };
+    use crate::space::{SpaceRule, LINEAGE, RULE};
+    if old.extensions().unknown(RULE).is_none() {
+        return Ok(());
+    }
+    let mismatch = CoreError::SuccessorForkDetected;
+    let id = SpaceId::from_group_id(old.group_id())?;
+    let target = SpaceId::from_group_id(proposal.group_id())?;
+    let next = proposal.extensions();
+    SpaceRule::read(old.extensions(), id)?;
+    SpaceRule::read(next, target).map_err(|_| mismatch.clone())?;
+    // Retain each authenticated policy extension byte-for-byte. The strict
+    // SpaceRule parser rejects any unsupported type in the negotiated set.
+    for ext in old.extensions().iter() {
+        if ext.extension_type() != ExtensionType::RequiredCapabilities
+            && ext.extension_type() != ExtensionType::Unknown(LINEAGE)
+            && !next.iter().any(|value| value == ext)
+        {
+            return Err(mismatch);
+        }
+    }
+    let body = next.unknown(LINEAGE).ok_or(mismatch.clone())?;
+    let record = Lineage::decode_for(&body.0, Some(target)).map_err(|_| mismatch.clone())?;
+    let f = &record.fields;
+    if f.old_space != id
+        || f.old_last_epoch != old.epoch().as_u64()
+        || f.old_protocol_version != crate::PROTOCOL_VERSION
+        || f.old_suite != u16::from(old.ciphersuite())
+        || old.ciphersuite() != crate::GOTTHARD_SUITE
+        || f.old_epoch_authenticator.as_slice() != old.epoch_authenticator().as_slice()
+        || record.prev_lineage != old.extensions().unknown(LINEAGE).map(|b| b.0.as_slice())
+    {
+        return Err(mismatch);
+    }
+    // The authenticated predecessor suite above selects the pinned hash used by
+    // old_key_commitment. The proposal's successor suite cannot select it.
+    let history = HistoryKey::current(old, id, crypto)?;
+    if old_key_commitment(&history, crypto)? != f.old_key_commitment {
+        return Err(mismatch);
+    }
+    limits::group_leaves(old.members().take(crate::MAX_GROUP_LEAVES + 1).count())?;
+    if !old.export_ratchet_tree().leaves().all(supports_lineage) {
+        return Err(CoreError::MigrationRejected);
+    }
+    Ok(())
+}
+
+/// Called by the space admission hook with local evidence for this predecessor.
+/// An authenticated difference in the migrator's inventory is advisory only.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "used by space migration admission")
+)]
+pub(crate) fn advise_local_claims(
+    proposal: &ReInitProposal,
+    local: &crate::history::lineage_index::LineageSeals,
+    author_table_hash: [u8; 32],
+    sink: &mut dyn crate::SecurityEventSink,
+) -> Result<(), CoreError> {
+    let body = proposal
+        .extensions()
+        .unknown(crate::space::LINEAGE)
+        .ok_or(CoreError::SuccessorForkDetected)?;
+    let record = crate::history::bridge::Lineage::decode_exact(&body.0)?;
+    let f = record.fields;
+    if (f.old_space, f.old_last_epoch) != (local.space(), local.cutoff()) {
+        return Err(CoreError::AuthoredIndexMismatch);
+    }
+    if f.lineage_root != local.ordinary().root()
+        || f.lineage_count != local.ordinary().count()
+        || f.held_root != local.held().root()
+        || f.author_table_hash != author_table_hash
+    {
+        sink.emit(crate::SecurityEvent::LineageMismatch {
+            space: local.space(),
+            epoch: local.cutoff(),
+        });
+    }
+    Ok(())
+}
+
+fn supports_lineage(leaf: &LeafNode) -> bool {
+    leaf.capabilities()
+        .extensions()
+        .contains(&ExtensionType::Unknown(crate::space::LINEAGE))
+}
+
 fn check<'a>(
     p: &impl OpenMlsProvider,
     old: &MlsGroup,
@@ -92,6 +189,7 @@ fn check<'a>(
     crate::check_suite(proposal.ciphersuite())?;
     available(p, proposal.group_id())?;
     wire::check_staged_commit_tree(staged, old, p.crypto())?;
+    check_space_lineage(old, proposal, p.crypto())?;
     admit(old, sender, proposal)?;
     Ok(proposal)
 }
@@ -204,12 +302,38 @@ impl Pending {
         Ok((self, g))
     }
     fn check_successor(&self, group: &MlsGroup) -> Result<(), CoreError> {
-        if group.epoch().as_u64() != 1
-            || group.extensions() != self.proposal.extensions()
-            || group.group_id() != self.proposal.group_id()
-            || group.ciphersuite() != self.proposal.ciphersuite()
+        self.check_parameters(
+            group.group_id(),
+            group.epoch(),
+            group.ciphersuite(),
+            group.extensions(),
+        )
+    }
+
+    fn check_parameters(
+        &self,
+        id: &GroupId,
+        epoch: GroupEpoch,
+        suite: Ciphersuite,
+        extensions: &Extensions<GroupContext>,
+    ) -> Result<(), CoreError> {
+        if epoch.as_u64() != 1
+            || extensions != self.proposal.extensions()
+            || id != self.proposal.group_id()
+            || suite != self.proposal.ciphersuite()
         {
-            return Err(CoreError::MigrationRejected);
+            return Err(
+                if self
+                    .proposal
+                    .extensions()
+                    .unknown(crate::space::LINEAGE)
+                    .is_some()
+                {
+                    CoreError::SuccessorForkDetected
+                } else {
+                    CoreError::MigrationRejected
+                },
+            );
         }
         Ok(())
     }
@@ -350,6 +474,15 @@ impl Pending {
             for kp in &kps {
                 crate::account::check_package(kp)?;
                 let leaf = kp.leaf_node();
+                if self
+                    .proposal
+                    .extensions()
+                    .unknown(crate::space::LINEAGE)
+                    .is_some()
+                    && !supports_lineage(leaf)
+                {
+                    return Err(CoreError::MigrationRejected);
+                }
                 crate::device::identity_of(leaf.credential())?;
                 offered.push((
                     leaf.credential().serialized_content().to_vec(),
@@ -365,8 +498,6 @@ impl Pending {
                 .reinit_info(self.proposal.clone())
                 .ok_or(CoreError::MigrationRejected)?;
             let (mut new, bundle) = MlsGroup::builder()
-                // T3 adds Lineage (0xF0A3) to these leaf capabilities and to the
-                // required capabilities checked in the negotiated extensions.
                 .with_capabilities(crate::space::capabilities())
                 .with_wire_format_policy(old.configuration().wire_format_policy())
                 .use_ratchet_tree_extension(true)
@@ -440,6 +571,16 @@ impl Pending {
             if expected != actual {
                 return Err(CoreError::MigrationRejected);
             }
+            let ctx = staged.group_context();
+            if ctx.protocol_version() != self.proposal.version() {
+                return Err(CoreError::MigrationRejected);
+            }
+            self.check_parameters(
+                ctx.group_id(),
+                ctx.epoch(),
+                ctx.ciphersuite(),
+                ctx.extensions(),
+            )?;
             admit(&staged)?;
             let new = staged.into_group(tx).map_err(mls)?;
             self.check_successor(&new)?;

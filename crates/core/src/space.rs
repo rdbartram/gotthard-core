@@ -24,12 +24,16 @@ use openmls_libcrux_crypto::Provider;
 use std::collections::{BTreeMap, BTreeSet};
 use tls_codec::Serialize;
 
-const RULE: u16 = 0xF0A1;
+pub(crate) const LINEAGE: u16 = 0xF0A3;
+pub(crate) const RULE: u16 = 0xF0A1;
 pub(crate) fn capabilities() -> Capabilities {
     Capabilities::builder()
         .ciphersuites(vec![GOTTHARD_SUITE])
         .credentials(vec![CredentialType::Basic])
-        .extensions(vec![ExtensionType::Unknown(RULE)])
+        .extensions(vec![
+            ExtensionType::Unknown(RULE),
+            ExtensionType::Unknown(LINEAGE),
+        ])
         .build()
 }
 
@@ -47,23 +51,52 @@ pub struct SpaceRule {
 
 impl SpaceRule {
     fn extensions(self) -> Result<Extensions<GroupContext>, CoreError> {
+        self.with_lineage(None)
+    }
+
+    fn with_lineage(
+        self,
+        lineage: Option<&UnknownExtension>,
+    ) -> Result<Extensions<GroupContext>, CoreError> {
         let byte = match self.history_for_new_people {
             HistoryAccess::Allow => 1,
             HistoryAccess::Deny => 0,
         };
-        Extensions::from_vec(vec![
+        let mut entries = vec![Extension::Unknown(RULE, UnknownExtension(vec![byte]))];
+        let mut required = vec![ExtensionType::Unknown(RULE)];
+        if let Some(body) = lineage {
+            required.push(ExtensionType::Unknown(LINEAGE));
+            entries.push(Extension::Unknown(LINEAGE, body.clone()));
+        }
+        entries.insert(
+            0,
             Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
-                &[ExtensionType::Unknown(RULE)],
+                &required,
                 &[],
                 &[],
             )),
-            Extension::Unknown(RULE, UnknownExtension(vec![byte])),
-        ])
-        .map_err(mls)
+        );
+        Extensions::from_vec(entries).map_err(mls)
     }
-    pub(crate) fn read(ctx: &Extensions<GroupContext>) -> Result<Self, CoreError> {
-        if ctx.iter().take(3).count() != 2 {
+
+    pub(crate) fn ordinary(
+        old: &Extensions<GroupContext>,
+        next: &Extensions<GroupContext>,
+        id: SpaceId,
+    ) -> Result<Self, CoreError> {
+        if old.unknown(LINEAGE) != next.unknown(LINEAGE) {
+            return Err(CoreError::SuccessorForkDetected);
+        }
+        Self::read(next, id)
+    }
+
+    pub(crate) fn read(ctx: &Extensions<GroupContext>, id: SpaceId) -> Result<Self, CoreError> {
+        let lineage = ctx.unknown(LINEAGE);
+        if ctx.iter().count() != 2 + usize::from(lineage.is_some()) {
             return Err(CoreError::Codec);
+        }
+        if let Some(body) = lineage {
+            crate::history::bridge::Lineage::decode_for(&body.0, Some(id))?;
         }
         let ext = ctx.unknown(RULE).ok_or(CoreError::Codec)?;
         let history_for_new_people = match ext.0.as_slice() {
@@ -76,7 +109,7 @@ impl SpaceRule {
         };
         // Check the complete set, including RequiredCapabilities. Only the
         // rule byte may vary, even when MLS supports additional extensions.
-        let allowed = rule.extensions()?;
+        let allowed = rule.with_lineage(lineage)?;
         if !allowed
             .iter()
             .all(|expected| ctx.iter().any(|ext| ext == expected))
@@ -215,7 +248,7 @@ impl Space {
         crate::check_suite(group.ciphersuite())?;
         Self::check_local_member(&group, device.account, device.id, device.public_key())?;
         MembershipBudget::retained(&group, &BTreeSet::new())?;
-        let rule = SpaceRule::read(group.extensions())?;
+        let rule = SpaceRule::read(group.extensions(), id)?;
         let freshness = saved.into_freshness(&group)?;
         let mut history = HistoryChain::new();
         history.insert(HistoryKey::current(&group, id, p.crypto())?);
@@ -497,7 +530,7 @@ impl Space {
         let recovery = expected.is_some();
         let gi = crate::wire::decode_group_info(group_info, crate::MAX_GROUP_LEAVES)?;
         let id = SpaceId::from_group_id(gi.group_id())?;
-        let rule = SpaceRule::read(gi.group_context().extensions())?;
+        let rule = SpaceRule::read(gi.group_context().extensions(), id)?;
 
         let denied = AdmissionDenied(ExternalJoinNotAllowed);
         if let Some((expected_space, expected_epoch)) = expected {
@@ -612,7 +645,7 @@ impl Space {
         let (staged, kp_guard) = crate::wire::stage_welcome(p, welcome, crate::MAX_GROUP_LEAVES)?;
         let result = (|| {
             let id = SpaceId::from_group_id(staged.group_context().group_id())?;
-            let rule = SpaceRule::read(staged.group_context().extensions())?;
+            let rule = SpaceRule::read(staged.group_context().extensions(), id)?;
             let mut devices = BTreeMap::<AccountId, BTreeSet<DeviceId>>::new();
             let mut own = false;
             for m in staged.members() {
@@ -870,6 +903,9 @@ impl Space {
             Some(k) => k.clone(),
             None => HistoryKey::current(&self.group, self.id, p.crypto())?,
         };
+        let rule_update = rule
+            .map(|new| new.with_lineage(self.group.extensions().unknown(LINEAGE)))
+            .transpose()?;
         let mut builder = self
             .group
             .commit_builder()
@@ -877,9 +913,9 @@ impl Space {
             .propose_adds(add)
             .propose_removals(remove)
             .force_self_update(true);
-        if let Some(rule) = rule {
+        if let Some(update) = rule_update {
             builder = builder
-                .propose_group_context_extensions(rule.extensions()?)
+                .propose_group_context_extensions(update)
                 .map_err(mls)?;
         }
         let bundle = builder
@@ -893,7 +929,11 @@ impl Space {
             let staged = self.group.pending_commit().ok_or_else(|| mls(()))?;
             let next_epoch = staged.group_context().epoch().as_u64();
             let h_next = HistoryKey::from_staged(staged, self.id, next_epoch, p.crypto())?;
-            let staged_rule = SpaceRule::read(staged.group_context().extensions())?;
+            let staged_rule = SpaceRule::ordinary(
+                self.group.extensions(),
+                staged.group_context().extensions(),
+                self.id,
+            )?;
             let deny_join = self.lineage_break(staged_rule, &self.events(staged, staged_rule)?);
             let history_wrap = if deny_join {
                 None
@@ -938,7 +978,11 @@ impl Space {
                 return Err(CoreError::HistoryWrapInvalid);
             }
         }
-        let rule = SpaceRule::read(pending.group_context().extensions())?;
+        let rule = SpaceRule::ordinary(
+            self.group.extensions(),
+            pending.group_context().extensions(),
+            self.id,
+        )?;
         let deny_break = self.lineage_break(rule, &self.events(pending, rule)?);
         self.group.merge_pending_commit(p).map_err(mls)?;
         if deny_break {
@@ -946,7 +990,7 @@ impl Space {
         }
         self.activity.reconcile(&self.group, &removed, refreshed);
         self.freshness.forget_removed(removed);
-        self.rule = SpaceRule::read(self.group.extensions())?;
+        self.rule = SpaceRule::read(self.group.extensions(), self.id)?;
         let key = match self.pending_history_key.take() {
             Some(k) => k,
             None => HistoryKey::current(&self.group, self.id, p.crypto())?,
@@ -1041,7 +1085,11 @@ impl Space {
                 }
                 crate::wire::check_staged_commit_tree(&commit, &trial, p.crypto())?;
                 admit(&commit, &self.group, dir, now)?;
-                let rule = SpaceRule::read(commit.group_context().extensions())?;
+                let rule = SpaceRule::ordinary(
+                    self.group.extensions(),
+                    commit.group_context().extensions(),
+                    self.id,
+                )?;
                 let mut events = self.events(&commit, rule)?;
                 let deny_break = self.lineage_break(rule, &events);
                 let removals = if let Some(path) = commit.update_path_leaf_node() {
@@ -1246,16 +1294,23 @@ mod rule_tests {
         let valid = SpaceRule::default().extensions().unwrap();
         let mut entries: Vec<_> = valid.iter().cloned().collect();
         entries.reverse();
-        SpaceRule::read(&Extensions::from_vec(entries.clone()).unwrap()).unwrap();
+        SpaceRule::read(
+            &Extensions::from_vec(entries.clone()).unwrap(),
+            SpaceId([0; 32]),
+        )
+        .unwrap();
         entries.push(Extension::Unknown(RULE + 1, UnknownExtension(vec![1])));
         assert_eq!(
-            SpaceRule::read(&Extensions::from_vec(entries).unwrap()),
+            SpaceRule::read(&Extensions::from_vec(entries).unwrap(), SpaceId([0; 32])),
             Err(CoreError::Codec)
         );
         let missing =
             Extensions::from_vec(vec![Extension::Unknown(RULE, UnknownExtension(vec![1]))])
                 .unwrap();
-        assert_eq!(SpaceRule::read(&missing), Err(CoreError::Codec));
+        assert_eq!(
+            SpaceRule::read(&missing, SpaceId([0; 32])),
+            Err(CoreError::Codec)
+        );
     }
 }
 
