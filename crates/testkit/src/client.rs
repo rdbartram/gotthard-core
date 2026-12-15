@@ -1354,8 +1354,10 @@ impl TestClient {
 
         // Open all account archive entries (preserving pre-Deny-break keys) and latest per space.
         let entries = load_archives(s, account)?;
-        let all_archives = account_grp.open_all_archives(&entries, p.crypto())?;
-        let latest_spaces = account_grp.archives_to_rejoin(&entries, p.crypto())?;
+        let all_archives =
+            account_grp.open_all_archives(&entries, complete, p.crypto(), &mut sink)?;
+        let latest_spaces =
+            account_grp.archives_to_rejoin(&entries, complete, p.crypto(), &mut sink)?;
 
         let mut archived_by_space: BTreeMap<SpaceId, Vec<HistoryKey>> = BTreeMap::new();
         for (space_id, key, _) in all_archives {

@@ -794,7 +794,7 @@ fn complete_recovery_emits_pending_and_completed_events() {
 #[test]
 fn recovery_seal_and_archive_bounds_and_tamper_rejected() {
     let mut server = HonestServer::default();
-    let (alice, code) = TestClient::first_device(&mut server, sample(10));
+    let (mut alice, code) = TestClient::first_device(&mut server, sample(10));
     let account = alice.device.account;
 
     let raw_seal = server.get_blob(&recovery_seal_blob_key(account)).unwrap();
@@ -836,10 +836,16 @@ fn recovery_seal_and_archive_bounds_and_tamper_rejected() {
     let k2 = HistoryKey::from_bytes(sp, 3, [0x22; 32]);
     let e1 = alice.account.seal_archive(&alice.p, &k1, b"gi-1").unwrap();
     let e2 = alice.account.seal_archive(&alice.p, &k2, b"gi-2").unwrap();
+    let mut arch_sink = VecSink::default();
     assert_eq!(
         alice
             .account
-            .archives_to_rejoin(&[e1.clone(), e2], alice.p.crypto())
+            .archives_to_rejoin(
+                &[e1.clone(), e2],
+                sample(10),
+                alice.p.crypto(),
+                &mut arch_sink
+            )
             .err(),
         Some(CoreError::HistoryWrapInvalid)
     );
@@ -849,7 +855,7 @@ fn recovery_seal_and_archive_bounds_and_tamper_rejected() {
     assert_eq!(
         alice
             .account
-            .archives_to_rejoin(&over_limit, alice.p.crypto())
+            .archives_to_rejoin(&over_limit, sample(10), alice.p.crypto(), &mut arch_sink)
             .err(),
         Some(CoreError::LimitExceeded {
             what: "history edges"

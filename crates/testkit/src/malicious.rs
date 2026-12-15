@@ -485,6 +485,12 @@ mod tests {
             account_epoch: 5,
             nonce: [0; 12],
             ct: vec![12],
+            author: gotthard_core::authorship::AuthorSig {
+                account: AccountId([3; 32]),
+                device: DeviceId([4; 16]),
+                roster_version: 0,
+                sig: vec![0xCC; 64],
+            },
         }
         .tls_serialize_detached()
         .unwrap();

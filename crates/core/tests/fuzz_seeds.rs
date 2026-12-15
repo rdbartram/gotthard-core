@@ -128,6 +128,12 @@ fn generate_fuzz_seeds() {
         account_epoch: 1,
         nonce: [0x24; 12],
         ct: vec![0x5A; 64],
+        author: AuthorSig {
+            account: AccountId([0x55; 32]),
+            device: FIXED_DEVICE,
+            roster_version: 0,
+            sig: vec![0x66; 64],
+        },
     };
     let archive_dir = base.join("archive_entry");
     std::fs::create_dir_all(&archive_dir).unwrap();
