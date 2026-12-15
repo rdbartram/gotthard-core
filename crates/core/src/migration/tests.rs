@@ -1334,11 +1334,24 @@ fn restored_evidence_cannot_stage_or_confirm_native_reinit() {
 
 #[test]
 fn migrated_members_open_initial_bridge_and_device_repair() {
+    late_joiner_bridge_roundtrip(false);
+}
+
+#[test]
+fn late_joiner_opens_only_the_verified_edge_of_a_nested_lineage() {
+    late_joiner_bridge_roundtrip(true);
+}
+
+fn late_joiner_bridge_roundtrip(nested: bool) {
     use crate::history::{
         bridge::signed::{BridgeEpoch, CheckedLineage, Publication},
         HistoryKey,
     };
     let mut pair = Pair::new(true);
+    let earliest = pair.sender_space.id();
+    if nested {
+        migrate_pair(&mut pair, SpaceId([43; 32]));
+    }
     let old_epoch = BridgeEpoch::capture(&pair.alice).unwrap();
     let old = HistoryKey::current(&pair.alice, pair.sender_space.id(), pair.a.p.crypto()).unwrap();
     let target = SpaceId([42; 32]);
@@ -1531,6 +1544,13 @@ fn migrated_members_open_initial_bridge_and_device_repair() {
     )
     .unwrap();
     assert!(restored.historical_context(old_id).is_ok());
+    if nested {
+        assert_eq!(
+            restored.historical_context(earliest).err(),
+            Some(CoreError::MigrationRejected)
+        );
+    }
+
     // Replaying the pre-bridge snapshot cannot erase the recorded edge.
     assert_eq!(
         store.seal(Some(&second), &snap, &imported),
@@ -1561,7 +1581,10 @@ fn migrated_members_open_initial_bridge_and_device_repair() {
         if id == replacement {
             rows.push(1);
             rows.extend(target.0);
-            rows.push(0);
+            rows.push(u8::from(lineage.prev_lineage.is_some()));
+            if let Some(body) = lineage.prev_lineage {
+                rows.extend(body);
+            }
         } else {
             rows.extend([0, 1]);
             rows.extend(lineage.encode().unwrap());
