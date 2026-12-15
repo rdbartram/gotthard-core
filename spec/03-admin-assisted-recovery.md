@@ -111,7 +111,38 @@ The tenant sets a `TenantRecoveryPolicy` ([02](02-device-group.md#tenant-signed-
   ```
   - `signature = Sign(tenant_recovery_sk, tls(TenantAdminSetTBS))`.
   - The tag keeps the set and approval signatures apart under the one new label.
-  - Its transport, rotation and key-transparency entry belong to S0b. The set that counts is the one the effective device-signed roster names by version and hash ([02](02-device-group.md#tenant-signed-rosters-got-42-g4)), so neither the server nor a holder of the tenant key alone can present another, older or newer. Removing an admin therefore also takes a device-signed roster change. The client checks approvals against it at the tenant gate below, and stores none ([07](07-state-store.md)).
+  - Its transport is described [below](#delivering-the-policy-and-the-admin-set-draft-for-ryan). Its key-transparency entry belongs to a later S0b task. The set that counts is the one the effective device-signed roster names by version and hash ([02](02-device-group.md#tenant-signed-rosters-got-42-g4)), so neither the server nor a holder of the tenant key alone can present another, older or newer. Removing an admin therefore also takes a device-signed roster change. The client checks approvals against it at the tenant gate below, and stores none ([07](07-state-store.md)).
+
+### Delivering the policy and the admin set (draft for Ryan)
+
+> **Draft for Ryan (S0b T3).** The server only carries these objects. It cannot change them, and a device copies them into its roster only through a device-signed change.
+
+**The signed policy.** The tenant recovery key signs the `TenantRecoveryPolicy` under its own label:
+
+```
+struct {
+    opaque label<V> = "gotthard/v1/tenant-policy";
+    uint16 version = PROTOCOL_VERSION;
+    opaque tenant_id[32];
+    uint64 policy_version;             /* starts at 1; 0 is refused */
+    TenantRecoveryPolicy policy;       /* encoded as in the roster */
+} TenantPolicyTBS;
+```
+
+On the wire: the fields from `tenant_id` on, then `opaque signature<V>` of exactly 64 bytes. Decoding is exact. The policy hash is the SHA-256 of `TenantPolicyTBS`.
+
+**The enrolment anchor.** The Setup code delivers `TenantEnrolmentAnchor { tenant, recovery_key, seal_key }`. `recovery_key` is the tenant signing key from above, and the same key that business spaces pin in their `TenantAnchor`. `seal_key` is a separate HPKE key. Every use of the signing key has its own label or tag, so a signature for one purpose never verifies for another.
+
+**Enrolment.** In this order:
+
+1. The account has no `tenant_recovery` signer yet, else `TenantAlreadyEnrolled`.
+2. The policy names the anchor's tenant, and the policy and the admin set verify under the anchor's `recovery_key`, else `TenantSignatureInvalid`.
+3. The set's version and hash are the ones the policy names, else `AdminSetMismatch`. Without a set, the policy must name version 0 and a zero hash. A real set never has version 0.
+4. The device signs a roster that adds the `tenant_recovery` signer with this policy, and the `tenant_seal_key`. That change is sensitive: 72 hours, and any device can veto it.
+
+**Updates.** A new policy or a new admin set always comes as a newly signed policy. The anchor's `recovery_key` and `seal_key` must be the enrolled ones, else `TenantSignatureInvalid`; an update never changes a key. Steps 2 and 3 then apply. An older admin set, or another one with the same version, gives `AdminSetRollback`. An update that changes nothing gives `Codec`. The result is a sensitive device-signed change like enrolment. Until it takes effect, only the old admin set counts.
+
+**Known gap.** The roster does not store `policy_version`, so a device cannot yet refuse an older policy. A server can replay one that the tenant really signed: at enrolment, or in an update if it names the same admin set. The tenant's key-transparency entry closes this in a later S0b task. Until then the 72-hour wait and the veto are the only protection against it.
 
 ### Tenant history after account ReInit
 
@@ -186,7 +217,7 @@ Under delayed release the tenant waits 72 hours without a veto. Early release un
 ## Non-goals
 
 - **A malicious admin.** Under `account_access = immediate`, one admin takes over an account **at once**. The controls are the notice, the Change log, and the history wait: one admin gets history only after 72 h, and the person's remaining devices can veto. Two colluding admins under `two_admins_immediate` get history at once. One admin who holds the whole tenant key cannot stand in for the second: a new admin set it signs counts only once the person's devices name it in a device-signed roster (T11b r1, I1). Under `delayed`, the 72-hour cancel applies as before. If the person has no device left, nobody cancels.
-- **Verifying the tenant's signature on the policy at enrolment.** Devices copy the `TenantRecoveryPolicy` into the roster through a device-signed update, which is sensitive. Delivering the tenant-signed policy and checking its signature belongs to S0b, with the admin set.
+- **Refusing an older policy that the tenant really signed (draft for Ryan, S0b T3).** Devices check the tenant's signature at enrolment and on every update, but not yet whether the policy is the latest one. See the known gap [above](#delivering-the-policy-and-the-admin-set-draft-for-ryan).
 - **Notice against a withholding server.** As in [02](02-device-group.md) Q2.2, notice to every device needs key transparency (next S0 plan).
 - **Restoring data without the escrow release.** The tenant seal (G0 decision 2) restores data only through the R1 history tier, so a server that refuses release denies it. This is an availability limit.
 - **The implementation.** S0 specifies and models it; building it is out of scope for S0.

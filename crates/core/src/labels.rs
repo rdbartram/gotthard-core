@@ -24,6 +24,9 @@ pub const ITEM_SIG: &str = "gotthard/v1/item-sig";
 /// Business admin approvals of a tenant recovery; version 2 only (spec/03, GOT-42 G4).
 pub const ADMIN_APPROVAL: &str = "gotthard/v1/admin-approval";
 
+/// Tenant recovery policy signed by the tenant; version 2 only (spec/03, S0b T3).
+pub const TENANT_POLICY: &str = "gotthard/v1/tenant-policy";
+
 /// Every label, for uniqueness and prefix checks.
 pub const ALL: &[&str] = &[
     STATE,
@@ -44,4 +47,5 @@ pub const ALL: &[&str] = &[
     INDEX_MANIFEST,
     ITEM_SIG,
     ADMIN_APPROVAL,
+    TENANT_POLICY,
 ];

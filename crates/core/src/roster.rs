@@ -3,6 +3,7 @@ mod admin;
 mod decode;
 mod escrow;
 mod state;
+mod tenant_directory;
 pub use state::HistoricalAuthorKey;
 mod veto;
 use crate::clock::{ElapsedClock, Observation};
@@ -24,6 +25,7 @@ use openmls_traits::{
     types::{HashType, SignatureScheme},
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+pub use tenant_directory::{SignedTenantPolicy, TenantEnrolmentAnchor};
 use tls_codec::{Serialize, TlsDeserialize, TlsSerialize, TlsSize};
 pub use veto::{PendingVeto, PendingVetoMessage};
 

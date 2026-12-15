@@ -34,7 +34,7 @@ pub mod wire;
 pub use clock::{TimeSample, REBOOT_CREDIT_CAP_SECS};
 pub use error::{AdmissionReason, CoreError, PermissionReason};
 pub use events::{SecurityEvent, SecurityEventSink, VecSink};
-pub use ids::{AccountId, DeviceId, ItemId, SpaceId};
+pub use ids::{AccountId, DeviceId, ItemId, SpaceId, TenantId};
 pub use limits::{
     CHUNK_BYTES, DEVICE_EXPIRY_SECS, FRESHNESS_WARN_SECS, MAX_CONTENT_KIND_BYTES,
     MAX_CONTENT_RULES_PER_ROLE, MAX_DEVICES_PER_ACCOUNT, MAX_FORK_EVENTS_RETAINED,

@@ -14,7 +14,7 @@ use crate::{
     },
     roster::{
         DeviceRoster, RecoverySigner, RecoverySignerKind, RosterChange, RosterEntry, RosterView,
-        SignedRoster, SignerKind,
+        SignedRoster, SignedTenantAdminSet, SignedTenantPolicy, SignerKind, TenantEnrolmentAnchor,
     },
     AccountId, AdmissionReason, CoreError, DeviceId, SecurityEventSink, SpaceId, TimeSample,
     GOTTHARD_SUITE, PROTOCOL_VERSION,
@@ -919,6 +919,58 @@ impl Account {
         self.roster
             .apply_with_events(proposal.clone(), now, crypto, sink)?;
         Ok((proposal, manifest))
+    }
+
+    /// Join a tenant (spec/03). The signed change is applied to the own view and returned for
+    /// publishing. It is sensitive: 72 hours, and any device can veto it. On an error nothing
+    /// is proposed.
+    pub fn enrol_tenant(
+        &mut self,
+        anchor: &TenantEnrolmentAnchor,
+        policy: &SignedTenantPolicy,
+        set: Option<&SignedTenantAdminSet>,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<SignedRoster, CoreError> {
+        let current = self.roster.effective_with_events(now, crypto, sink);
+        let next = anchor.enrol(current, policy, set, crypto)?;
+        self.sign_tenant_change(next, now, crypto, sink)
+    }
+
+    /// Change the tenant policy, the admin set or both, under the keys already enrolled. The
+    /// only way to do so after enrolment; delayed and vetoable like [`Self::enrol_tenant`].
+    pub fn propose_tenant_policy_update(
+        &mut self,
+        anchor: &TenantEnrolmentAnchor,
+        policy: &SignedTenantPolicy,
+        set: Option<&SignedTenantAdminSet>,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<SignedRoster, CoreError> {
+        let current = self.roster.effective_with_events(now, crypto, sink);
+        let next = anchor.update(current, policy, set, crypto)?;
+        self.sign_tenant_change(next, now, crypto, sink)
+    }
+
+    fn sign_tenant_change(
+        &mut self,
+        mut next: DeviceRoster,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<SignedRoster, CoreError> {
+        next.removals = Vec::new();
+        next.version = next
+            .version
+            .checked_add(1)
+            .ok_or(CoreError::RosterChainMissing)?;
+        next.prev = self.roster.tip().hash(crypto)?;
+        let proposal = next.sign(&self.signer, SignerKind::Device)?;
+        self.roster
+            .apply_with_events(proposal.clone(), now, crypto, sink)?;
+        Ok(proposal)
     }
 
     /// Bind the expiry to all objects accepted locally for this device.
