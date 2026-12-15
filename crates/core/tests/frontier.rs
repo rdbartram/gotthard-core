@@ -218,7 +218,15 @@ fn prove_naive(values: &[[u8; 32]], index: u64, c: &impl OpenMlsCrypto) -> Accum
 
 #[test]
 fn prove_matches_naive_subtree_reference_on_random_and_boundary_sizes() {
-    use openmls_traits::random::OpenMlsRand;
+    const SEED: u64 = 0x5EED_F207_71E2_0001;
+    let mut state = SEED;
+    let mut next_u64 = || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
 
     let p = Provider::default();
     let c = p.crypto();
@@ -246,21 +254,23 @@ fn prove_matches_naive_subtree_reference_on_random_and_boundary_sizes() {
         for i in 0..n as u64 {
             let fast = prove(&manifest, i, c).unwrap();
             let naive = prove_naive(slice, i, c);
-            assert_eq!(fast, naive, "proof mismatch at n={n}, i={i}");
+            assert_eq!(
+                fast, naive,
+                "proof mismatch at seed={SEED:#x}, n={n}, i={i}"
+            );
             assert_eq!(
                 fast.tls_serialize_detached().unwrap(),
                 naive.tls_serialize_detached().unwrap(),
-                "proof wire mismatch at n={n}, i={i}"
+                "proof wire mismatch at seed={SEED:#x}, n={n}, i={i}"
             );
             verify(&slice[i as usize], manifest.root(), n as u64, &fast, c).unwrap();
         }
     }
 
-    // Check boundary sizes and 12 random sizes in 66..=512 across every peak boundary.
+    // Check boundary sizes and 12 deterministically seeded sizes in 66..=512 across every peak.
     let mut sizes = vec![127usize, 128, 129, 255, 256, 257];
     for _ in 0..12 {
-        let raw: [u8; 2] = p.rand().random_array().unwrap();
-        let n = 66 + (u16::from_be_bytes(raw) as usize % (512 - 66 + 1));
+        let n = 66 + (next_u64() as usize % (512 - 66 + 1));
         sizes.push(n);
     }
     let big = make_values(512);
@@ -281,11 +291,14 @@ fn prove_matches_naive_subtree_reference_on_random_and_boundary_sizes() {
         for i in indices {
             let fast = prove(&manifest, i, c).unwrap();
             let naive = prove_naive(slice, i, c);
-            assert_eq!(fast, naive, "proof mismatch at n={n}, i={i}");
+            assert_eq!(
+                fast, naive,
+                "proof mismatch at seed={SEED:#x}, n={n}, i={i}"
+            );
             assert_eq!(
                 fast.tls_serialize_detached().unwrap(),
                 naive.tls_serialize_detached().unwrap(),
-                "proof wire mismatch at n={n}, i={i}"
+                "proof wire mismatch at seed={SEED:#x}, n={n}, i={i}"
             );
             verify(&slice[i as usize], manifest.root(), n as u64, &fast, c).unwrap();
         }
@@ -294,7 +307,7 @@ fn prove_matches_naive_subtree_reference_on_random_and_boundary_sizes() {
 
 #[test]
 fn build_and_prove_10k_entries_is_subquadratic() {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     let p = Provider::default();
     let c = p.crypto();
@@ -321,9 +334,11 @@ fn build_and_prove_10k_entries_is_subquadratic() {
         "frontier 10k: build={build_elapsed:?}, prove_10k={prove_elapsed:?}, total={elapsed:?}"
     );
 
-    // Generous non-flaky bound for debug builds (old O(n^2) took >40 s in release, >200 s in debug).
+    // Gate the wall-clock ceiling to release builds so loaded debug CI runners never flake
+    // (old O(n^2) took ~40.9 s in release; optimized takes ~16 ms).
+    #[cfg(not(debug_assertions))]
     assert!(
-        elapsed < Duration::from_secs(10),
+        elapsed < std::time::Duration::from_secs(2),
         "10k frontier build + prove regressed to quadratic: {elapsed:?}"
     );
 

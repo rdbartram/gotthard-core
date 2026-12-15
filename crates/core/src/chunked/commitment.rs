@@ -1,6 +1,7 @@
 //! Chunk commitments and their bounded spec/02 accumulator proofs.
 use super::*;
 use crate::authorship::AuthorSig;
+use std::sync::OnceLock;
 
 type Hash = [u8; 32];
 const MAX_DEPTH: usize = 16;
@@ -22,17 +23,6 @@ pub struct SealedChunks {
 }
 
 use crate::frontier::{leaf, node};
-
-// Split off the leftmost peak (half the tree for a perfect subtree). This
-// computes the spec/02 right-bagged root, including for non-power-of-two counts.
-fn root(values: &[Hash], crypto: &impl OpenMlsCrypto) -> Result<Hash, CoreError> {
-    let mut iter = values.iter().copied();
-    fold_tree(
-        values.len(),
-        &mut || iter.next().ok_or(CoreError::ItemOpenFailed),
-        crypto,
-    )
-}
 
 // Consume exactly count successive values. Memory overhead is one stack frame
 // per level, including when the values come directly from a stream of records.
@@ -62,15 +52,86 @@ fn peaks(count: u32) -> impl Iterator<Item = usize> {
         .filter(move |size| count as usize & size != 0)
 }
 
+#[derive(Debug)]
+struct ChunkTree {
+    levels: Vec<Vec<Hash>>,
+    peaks: Vec<Hash>,
+    root: Hash,
+}
+
+impl ChunkTree {
+    fn build(values: &[Hash], crypto: &impl OpenMlsCrypto) -> Result<Self, CoreError> {
+        if values.is_empty() {
+            return Err(CoreError::ItemOpenFailed);
+        }
+        let mut level_0 = Vec::with_capacity(values.len());
+        for value in values {
+            level_0.push(leaf(value, crypto)?);
+        }
+        let mut levels = Vec::new();
+        levels.push(level_0);
+        while let Some(prev) = levels.last() {
+            let pairs = prev.len() / 2;
+            if pairs == 0 {
+                break;
+            }
+            let mut next = Vec::with_capacity(pairs);
+            for j in 0..pairs {
+                next.push(node(&prev[2 * j], &prev[2 * j + 1], crypto)?);
+            }
+            levels.push(next);
+        }
+        let mut peak_hashes = Vec::with_capacity((values.len() as u64).count_ones() as usize);
+        for level in levels.iter().rev() {
+            if level.len() % 2 == 1 {
+                if let Some(&peak) = level.last() {
+                    peak_hashes.push(peak);
+                }
+            }
+        }
+        let mut ordered = peak_hashes.iter().rev();
+        let last = *ordered.next().ok_or(CoreError::ItemOpenFailed)?;
+        let root = ordered.try_fold(last, |acc, next| node(next, &acc, crypto))?;
+        Ok(Self {
+            levels,
+            peaks: peak_hashes,
+            root,
+        })
+    }
+}
+
 /// Consecutive Hash(nonce || ct) values, held outside the object stream.
 /// Each wire page is a concatenation of 32-byte hashes in chunk order.
+///
+/// Lazily caches the `2n - popcount(n) < 2n` internal Merkle nodes and peaks on the first
+/// [`root`](Self::root) or [`proof`](Self::proof) call (roughly `~3 * 32 * n` bytes total once
+/// built, bounded by `MAX_CHUNKS`), so subsequent [`proof`](Self::proof) calls run in `O(log n)`
+/// lookups with zero extra hashing.
 #[derive(Debug)]
-pub struct ChunkLeaves(pub(super) Vec<Hash>);
+pub struct ChunkLeaves {
+    pub(super) values: Vec<Hash>,
+    tree: OnceLock<ChunkTree>,
+}
 
 impl ChunkLeaves {
+    pub(super) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            values: Vec::with_capacity(capacity),
+            tree: OnceLock::new(),
+        }
+    }
+
+    fn tree(&self, crypto: &impl OpenMlsCrypto) -> Result<&ChunkTree, CoreError> {
+        if let Some(tree) = self.tree.get() {
+            return Ok(tree);
+        }
+        let built = ChunkTree::build(&self.values, crypto)?;
+        Ok(self.tree.get_or_init(|| built))
+    }
+
     /// Wire pages in publication order, each at most one bounded message.
     pub fn pages(&self) -> impl Iterator<Item = &[u8]> {
-        self.0
+        self.values
             .chunks(MAX_WIRE_MESSAGE_BYTES / 32)
             .map(|page| page.as_flattened())
     }
@@ -97,46 +158,51 @@ impl ChunkLeaves {
         if leaves.len() != count as usize {
             return Err(CoreError::ItemOpenFailed);
         }
-        Ok(Self(leaves))
+        Ok(Self {
+            values: leaves,
+            tree: OnceLock::new(),
+        })
     }
 
     /// Bag the ordered peaks of the complete leaf list.
     pub fn root(&self, crypto: &impl OpenMlsCrypto) -> Result<Hash, CoreError> {
-        root(&self.0, crypto)
+        Ok(self.tree(crypto)?.root)
     }
 
     /// Construct the bottom-up sibling path and left-to-right list of other peaks.
+    ///
+    /// Lazily builds the internal Merkle levels on first use (`O(n)` hashes once) and serves every
+    /// proof in `O(log n)` array lookups with zero extra hashing.
     pub fn proof(&self, index: u32, crypto: &impl OpenMlsCrypto) -> Result<MerklePath, CoreError> {
-        let count = self.0.len() as u32;
+        let count = self.values.len() as u32;
         if index >= count {
             return Err(CoreError::ItemOpenFailed);
         }
-        let mut path = Vec::new();
-        let mut other_peaks = Vec::new();
-        let mut start = 0;
-        for size in peaks(count) {
+        let tree = self.tree(crypto)?;
+        let idx = index as usize;
+        let mut start = 0usize;
+        let mut found = None;
+        for (position, size) in peaks(count).enumerate() {
             let end = start + size;
-            let mut subtree = &self.0[start..end];
-            if (start..end).contains(&(index as usize)) {
-                let mut offset = index as usize - start;
-                while subtree.len() > 1 {
-                    let half = subtree.len() / 2;
-                    let (left, right) = subtree.split_at(half);
-                    let (next, sibling) = if offset < half {
-                        (left, right)
-                    } else {
-                        offset -= half;
-                        (right, left)
-                    };
-                    path.push(root(sibling, crypto)?);
-                    subtree = next;
-                }
-                path.reverse();
-            } else {
-                other_peaks.push(root(subtree, crypto)?);
+            if idx < end {
+                found = Some((position, size.ilog2() as usize));
+                break;
             }
             start = end;
         }
+        let (position, height) = found.ok_or(CoreError::ItemOpenFailed)?;
+        let mut path = Vec::with_capacity(height);
+        for h in 0..height {
+            let sibling = tree
+                .levels
+                .get(h)
+                .and_then(|level| level.get((idx >> h) ^ 1))
+                .copied()
+                .ok_or(CoreError::ItemOpenFailed)?;
+            path.push(sibling);
+        }
+        let mut other_peaks = tree.peaks.clone();
+        other_peaks.remove(position);
         Ok(MerklePath {
             index: index.into(),
             count: count.into(),
