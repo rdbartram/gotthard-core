@@ -39,10 +39,24 @@ fn bag(
 }
 
 /// At most 64 peaks in descending height. The caller owns uniqueness of appended values.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, TlsSerialize, TlsSize)]
 pub struct FrontierAccumulator {
     count: u64,
     peaks: Vec<Hash>,
+}
+
+impl Deserialize for FrontierAccumulator {
+    fn tls_deserialize<R: Read>(input: &mut R) -> Result<Self, Error> {
+        let count = u64::tls_deserialize(input)?;
+        let expected = count.count_ones() as usize;
+        // Exactly one peak per occupied height. Check the byte length before allocating.
+        if crate::wire::read_varint(input)? != (expected * 32) as u64 {
+            return Err(Error::InvalidInput);
+        }
+        let mut peaks = vec![[0; 32]; expected];
+        input.read_exact(peaks.as_flattened_mut())?;
+        Ok(Self { count, peaks })
+    }
 }
 
 impl FrontierAccumulator {
@@ -340,4 +354,35 @@ pub fn verify(
         return Err(CoreError::AuthorNotCovered);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod index_state_tests {
+    use super::*;
+    use openmls_traits::OpenMlsProvider;
+    use tls_codec::Serialize;
+
+    #[test]
+    fn authored_index_state_encodes_only_count_and_canonical_peaks() {
+        let p = openmls_libcrux_crypto::Provider::default();
+        let mut acc = FrontierAccumulator::default();
+        for i in 0..7 {
+            acc.append([i; 32], p.crypto()).unwrap();
+        }
+        let encoded = acc.tls_serialize_detached().unwrap();
+        let mut expected = 7u64.to_be_bytes().to_vec();
+        expected.extend_from_slice(&[0x40, 96]);
+        expected.extend_from_slice(acc.peaks().as_flattened());
+        assert_eq!(encoded, expected);
+        assert_eq!(
+            crate::decode_exact::<FrontierAccumulator>(&encoded),
+            Ok(acc)
+        );
+        let mut invalid = encoded;
+        invalid[7] = 8;
+        assert_eq!(
+            crate::decode_exact::<FrontierAccumulator>(&invalid),
+            Err(CoreError::Codec)
+        );
+    }
 }

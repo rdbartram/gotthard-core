@@ -1,4 +1,6 @@
 //! Device-local sealed state. Persist atomically before committing the counter (spec/07).
+use crate::authored_index::{decode_checkpoints, AuthoredIndex, Checkpoints};
+pub use crate::authored_index::{AuthoredPageStore, PageCheckpoint};
 use crate::{
     check_version,
     freshness::FreshnessSection,
@@ -11,6 +13,7 @@ use crate::{
 use crate::{maintenance::SavedActivity, SpaceId};
 use openmls::prelude::{OpenMlsCrypto, OpenMlsProvider, OpenMlsRand};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use tls_codec::{Deserialize, Serialize, Size, TlsDeserialize, TlsSerialize, TlsSize};
 use zeroize::Zeroize;
 pub use zeroize::Zeroizing;
@@ -23,18 +26,20 @@ pub const ROSTER_VIEW: u16 = 2;
 pub const PENDING_REQUESTS: u16 = 3;
 pub const FRESHNESS: u16 = 4;
 pub const PENDING_VETO_STATE: u16 = 5;
-/// Authored-object index peaks (spec/07). Until T6b populates it, the only accepted body is
-/// the empty index: `uint32 count = 0`.
+/// Authored-object index peaks in canonical author order (spec/07).
 pub const AUTHORED_INDEX: u16 = 6;
 /// R1 escrow request and released share (spec/07 "Escrow", GOT-42 T9).
 pub const ESCROW: u16 = 7;
-const EMPTY_AUTHORED_INDEX: [u8; 4] = [0, 0, 0, 0];
 
 /// One trusted device namespace. Wrap authenticated DEKs with a non-exportable
 /// platform key dedicated to [crate::labels::STATE]. Both wrap and unwrap
 /// must require that secret. Serialize writers and
 /// make advancement atomic and durable. Never allow the counter to decrease.
 pub trait KeyStore {
+    /// Protected, append-only storage outside the snapshot size limit.
+    fn authored_pages(&self) -> Option<&dyn AuthoredPageStore> {
+        None
+    }
     fn wrap(&self, dek: &[u8]) -> Result<Vec<u8>, CoreError>;
     fn unwrap(&self, wrapped: &[u8]) -> Result<Zeroizing<Vec<u8>>, CoreError>;
     fn counter(&self) -> Result<u64, CoreError>;
@@ -180,6 +185,7 @@ pub(crate) fn vector<'a>(input: &mut &'a [u8], max: usize) -> Result<&'a [u8], C
 
 /// Plaintext sections. Never log or persist these bytes outside the envelope.
 pub struct DeviceSnapshot {
+    pub(crate) index: Arc<AuthoredIndex>,
     pub sections: Vec<(u16, Vec<u8>)>,
 }
 impl Drop for DeviceSnapshot {
@@ -191,6 +197,8 @@ impl Drop for DeviceSnapshot {
 }
 
 pub struct RestoredState {
+    pub(crate) index: AuthoredIndex,
+    pub(crate) peers: crate::authored_index::PeerRoots,
     pub(crate) device: DeviceId,
     pub mls: Zeroizing<Vec<u8>>,
     pub roster: RosterView,
@@ -209,6 +217,14 @@ impl RestoredState {
 }
 
 impl DeviceSnapshot {
+    /// Import plaintext sections backed by an existing protected side store.
+    pub fn from_sections(sections: Vec<(u16, Vec<u8>)>) -> Self {
+        Self {
+            sections,
+            index: Arc::default(),
+        }
+    }
+
     /// Assemble a roster-only snapshot with all seven sections and a group-activity
     /// count of zero (spec/07).
     ///
@@ -239,6 +255,7 @@ impl DeviceSnapshot {
         bound(pending.len(), MAX_DEVICES_PER_ACCOUNT)?;
         bound(freshness.len(), MAX_SNAPSHOT_BYTES)?;
         let mut result = Self {
+            index: Arc::default(),
             sections: vec![(MLS_STORAGE, std::mem::take(&mut *mls))],
         };
         result.sections.push((ROSTER_VIEW, view.encode_state()?));
@@ -262,7 +279,7 @@ impl DeviceSnapshot {
             .push((PENDING_VETO_STATE, std::mem::take(&mut *pending_vetoes)));
         result
             .sections
-            .push((AUTHORED_INDEX, EMPTY_AUTHORED_INDEX.to_vec()));
+            .push((AUTHORED_INDEX, 0u32.to_be_bytes().to_vec()));
         let mut escrow = crate::recovery::EscrowState::encode_section(escrow)?;
         result.sections.push((ESCROW, std::mem::take(&mut *escrow)));
         Ok(result)
@@ -305,6 +322,8 @@ impl DeviceSnapshot {
 // Borrow the opaque storage while validating, so sealing large records does
 // not require a second owned copy of the MLS database.
 struct Sections<'a> {
+    index: Checkpoints,
+    peers: crate::authored_index::PeerRoots,
     mls: &'a [u8],
     activity: BTreeMap<SpaceId, SavedActivity>,
     roster: RosterView,
@@ -353,9 +372,7 @@ fn restore<'a>(
     if !pending_vetoes.is_empty() {
         return Err(CoreError::Codec);
     }
-    if section(AUTHORED_INDEX)? != EMPTY_AUTHORED_INDEX {
-        return Err(CoreError::Codec);
-    }
+    let (index, peers) = decode_checkpoints(section(AUTHORED_INDEX)?)?;
     let escrow = crate::recovery::EscrowState::decode_section(
         section(ESCROW)?,
         roster.tip().roster.account,
@@ -374,6 +391,8 @@ fn restore<'a>(
         prev_id = Some(id);
     }
     Ok(Sections {
+        index,
+        peers,
         activity,
         mls,
         roster,
@@ -391,7 +410,7 @@ pub fn fuzz_snapshot_sections_roundtrip(
 ) -> Result<Vec<u8>, CoreError> {
     // Plaintext seeds omit the envelope; use a fixed local device for its binding check.
     let sections = restore(bytes, DeviceId([0x55; 16]), crypto)?;
-    let snapshot = DeviceSnapshot::with_activity(
+    let mut snapshot = DeviceSnapshot::with_activity(
         sections.mls.to_vec(),
         &sections.roster,
         &sections.pending_requests,
@@ -412,6 +431,8 @@ pub fn fuzz_snapshot_sections_roundtrip(
         },
         sections.escrow.as_ref(),
     )?;
+    snapshot.sections[5].1 =
+        crate::authored_index::encode_checkpoints(&sections.index, &sections.peers)?;
     Ok(snapshot.encode()?.to_vec())
 }
 
@@ -450,7 +471,16 @@ pub(crate) fn seal_state(
     };
     let plaintext = snapshot.encode()?;
     // Public section construction must never let a bad record strand the counter.
-    restore(&plaintext, device, p.crypto())?;
+    let sections = restore(&plaintext, device, p.crypto())?;
+    snapshot
+        .index
+        .persist(keystore.authored_pages(), device, p.crypto())?;
+    AuthoredIndex::restore(
+        keystore.authored_pages(),
+        device,
+        &sections.index,
+        p.crypto(),
+    )?;
     let dek = Zeroizing::new(p.rand().random_array::<DEK_LEN>().map_err(failed)?);
     let nonce = p.rand().random_array::<12>().map_err(failed)?;
     let wrapped = keystore.wrap(dek.as_slice())?;
@@ -533,10 +563,27 @@ pub(crate) fn open_state_with_events(
         return Err(CoreError::StateRollback { found, expected });
     }
     let state = restore(&pt, expected_device, crypto)?;
+    let index = AuthoredIndex::restore(
+        keystore.authored_pages(),
+        expected_device,
+        &state.index,
+        crypto,
+    )
+    .inspect_err(|err| {
+        if matches!(err, CoreError::AuthoredIndexMismatch) {
+            sink.emit(SecurityEvent::StateRollbackRefused {
+                device: expected_device,
+                found,
+                expected,
+            });
+        }
+    })?;
     if found != expected {
         commit_sealed(keystore, found)?;
     }
     Ok(RestoredState {
+        index,
+        peers: state.peers,
         device: expected_device,
         mls: Zeroizing::new(state.mls.to_vec()),
         activity: state.activity,

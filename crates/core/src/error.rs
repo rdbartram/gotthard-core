@@ -26,6 +26,10 @@ pub enum CoreError {
     LimitExceeded { what: &'static str },
     #[error("device state counter refused: found {found}, expected {expected} or its successor")]
     StateRollback { found: u64, expected: u64 },
+    #[error("published values disagree with the authenticated authored index")]
+    AuthoredIndexMismatch,
+    #[error("removal seal is outside the committed pre-loss index")]
+    RemovalSealNotEscrowed,
     #[error("persisted state awaits counter commit: reopen it before sealing")]
     StatePendingCommit,
     #[error("migration admission failed")]

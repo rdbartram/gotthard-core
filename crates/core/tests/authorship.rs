@@ -526,6 +526,13 @@ fn removed_author_fails_closed_and_hold_requires_opt_in() {
         })
     );
 
+    let advisory = SecurityEvent::RemovalSealMissing {
+        account: alice.device.account,
+        device: alice.device.id,
+    };
+    assert_eq!(sink.0.last(), Some(&advisory));
+    let events_before_invalid = sink.0.len();
+
     // An invalid signature claiming a removed unsealed device still fails signature verification
     // rather than returning Held or AuthorRemovedUnsealed.
     let mut forged_old = sig_old_v0.clone();
@@ -556,6 +563,8 @@ fn removed_author_fails_closed_and_hold_requires_opt_in() {
         ),
         Err(CoreError::AuthorSignatureInvalid)
     );
+
+    assert_eq!(sink.0.len(), events_before_invalid);
 
     // The newly matured v1 device is now Listed and accepted by verify_object.
     let verified_new = verify_object(
@@ -745,9 +754,15 @@ fn matured_roster_promotion_during_verify_emits_roster_events() {
         ),
         Err(CoreError::AuthorRemovedUnsealed)
     );
+    let missing = SecurityEvent::RemovalSealMissing {
+        account: alice.device.account,
+        device: alice.device.id,
+    };
+    direct_sink.0.push(missing.clone());
     assert_eq!(verify_sink.0, direct_sink.0);
+    verify_sink.0.clear();
 
-    // Subsequent verification against the already-promoted view emits no duplicate events.
+    // A retry emits the hold advisory again, without duplicating promotion events.
     let _ = verify_object_or_hold(
         SignedKind::Item,
         aad,
@@ -759,7 +774,7 @@ fn matured_roster_promotion_during_verify_emits_roster_events() {
         &mut verify_sink,
     )
     .unwrap();
-    assert_eq!(verify_sink.0, direct_sink.0);
+    assert_eq!(verify_sink.0, vec![missing]);
 
     // Advancing via a BTreeMap<AccountId, RosterView> directory also emits the exact same events.
     let mut map_dir: BTreeMap<AccountId, RosterView> =
@@ -1103,4 +1118,100 @@ fn author_sig_kat_vectors() {
             digest.as_slice()
         );
     }
+}
+
+#[test]
+fn old_key_rotation_coverage_requires_the_retiring_signer() {
+    use gotthard_core::frontier::{build, prove};
+    use gotthard_core::roster::RemovalSeal;
+    let mut server = HonestServer::default();
+    let (mut old, _) = TestClient::first_device(&mut server, sample(10));
+    let peer = old.add_own_device(&mut server, sample(11));
+    let replacement = Device::generate(&old.p, old.device.account).unwrap();
+    let base = old.account.roster().clone();
+    let parent = base.history().last().unwrap();
+    let crypto = old.p.crypto();
+    let (signature, hash) = sign_object(
+        SignedKind::Item,
+        b"rotation",
+        [3; 32],
+        old.device.signer(),
+        old.account.author_ref(),
+        crypto,
+    )
+    .unwrap();
+    let manifest = build(&[hash], crypto).unwrap();
+    let proof = prove(&manifest, 0, crypto).unwrap();
+    let mut next = parent.roster.clone();
+    next.version += 1;
+    next.prev = parent.hash(crypto).unwrap();
+    let entry = next
+        .devices
+        .iter_mut()
+        .find(|entry| entry.device == old.device.id)
+        .unwrap();
+    let retired_key =
+        std::mem::replace(&mut entry.signature_key, replacement.public_key().to_vec());
+    for sealed in [false, true] {
+        if sealed {
+            next.removals = vec![RemovalSeal {
+                device: old.device.id,
+                signature_key: retired_key.clone(),
+                authored_count: 1,
+                authored_root: Some(manifest.root()),
+            }];
+            let other = next
+                .clone()
+                .sign(peer.device.signer(), SignerKind::Device)
+                .unwrap();
+            assert_eq!(
+                base.clone().apply(other, sample(200_000), crypto),
+                Err(CoreError::Codec)
+            );
+        }
+        let mut view = base.clone();
+        let update = next
+            .clone()
+            .sign(old.device.signer(), SignerKind::Device)
+            .unwrap();
+        view.apply(update, sample(200_000), crypto).unwrap();
+        let result = gotthard_core::authorship::verify_object_with_proof(
+            SignedKind::Item,
+            b"rotation",
+            [3; 32],
+            &signature,
+            &mut view,
+            Some(&proof),
+            sample(200_000 + RECOVERY_DELAY_SECS),
+            crypto,
+            &mut VecSink::default(),
+        );
+        if sealed {
+            assert_eq!(result.unwrap().object_hash, hash);
+        } else {
+            assert_eq!(result, Err(CoreError::AuthorRemovedUnsealed));
+        }
+    }
+    let expected = old
+        .account
+        .removal_manifest(old.device.account, old.device.id, crypto)
+        .unwrap();
+    let (rotation, built) = old
+        .account
+        .propose_key_rotation(
+            replacement.public_key(),
+            sample(200_000),
+            crypto,
+            &mut VecSink::default(),
+        )
+        .unwrap();
+    assert_eq!(rotation.signer_key, retired_key);
+    assert_eq!(
+        (built.count(), built.root()),
+        (expected.count(), expected.root())
+    );
+    assert_eq!(
+        rotation.roster.removals[0].authored_root,
+        Some(built.root())
+    );
 }

@@ -110,8 +110,8 @@ struct {
 - **Coverage of the root.** `authored_root` is the accumulator root over the `ObjectHash` values ([01](01-history-keys.md#authorship-signatures-q17-resolved)) of every object signed by that device that the signing device had accepted, across the account group and all spaces, in acceptance order. Each value appears once. `authored_count` is the number of values. **There is no cap** (GOT-42 O3, decided). No entry is ever dropped.
 - **The list itself** is a `RemovalManifest` side object, paged at `MAX_WIRE_MESSAGE_BYTES` and stored by the server. The signed root authenticates it.
 - **Acceptance.**
-  - `removals` must name exactly the devices of `n` that are missing from `n+1`, with their keys, in ascending device order. Otherwise reject with `Codec`.
-  - An entry for a device that is still listed is invalid.
+  - `removals` must name every device of `n` missing from `n+1`, with its retiring key. Additional entries are permitted only for a rotation or a post-release seal as specified below. Entries are in ascending device order. Otherwise reject with `Codec`.
+  - A same-ID signing-key rotation retires the old (device ID, signature key) pair. The rotating device signs the successor roster with its old key and includes a removal seal for its old-key authored index. Readers consume that seal exactly as for an ordinary removal. If a rotation has no seal, readers hold old-key objects under O1. A seal for a retained ID is valid only on the rotation edge, for the retiring key, with that key as roster signer.
   - Adding a root in a later version for a device dropped without one (Q2.16) is a sensitive change.
 - **Readers.** An object by a removed device is accepted only with a membership proof against its root. Objects the sealing device never saw, such as ones withheld by the server, are lost. That is attributable and is an availability limit, not a forgery.
 - **One building block for both uses.** The Merkle manifest and proof are independent of the roster, so the space-permissions frontier (P5) uses the same building block.
@@ -439,7 +439,7 @@ Archive entries carry an `AuthorSig` (`kind = archive_entry`) by a device of the
     - `pages` carries the hashes appended since the device's previous index entry. They are non-empty, `first_index` runs consecutively from `before.count`, and the total equals `after.count − before.count`.
     - `before` and `after` are the device's accumulator states over **all** hashes it has authored, in append order.
   - **Validity.** An entry is *valid* when appending its hashes to `before.peaks` gives exactly `after.peaks`, and its `peaks` lengths equal the number of 1-bits in `count`, at most 64. A malformed entry gives `Codec`. A well-formed entry that does not append correctly is ignored.
-  - It is sealed under `K_arch` with `space_id` set to all zeroes, and signed by **that** device (`AuthorSig`, `kind = archive_entry`).
+  - The reserved all-zero `space_id` selects the index payload. Set `space_epoch = after.count` in the signed archive AAD and require equality on opening. Seal under `K_arch` and sign with **that** device's key (`AuthorSig`, `kind = archive_entry`). Ordinary space archives use a nonzero space ID.
 - **Pre-loss cut-off: a commitment, not an epoch label (Q2.16 ruling, round 2, 2026-12-15).** An epoch label does not work. A stolen device keeps `K_arch` and its signing key for every epoch up to the loss, so it could upload entries after the recovery and label them with old epochs.
   - **What each seal commits to.** Every history-tier seal commits, in `RecoveryHistoryPayload.index_roots`, to one `IndexCommitment` per device in the roster at that `account_epoch`:
     - for the sealing device itself, its own current root and count;
@@ -448,11 +448,10 @@ Archive entries carry an `AuthorSig` (`kind = archive_entry`) by a device of the
   - **Rebuilding `D`'s pre-loss index (deterministic).** For a dropped device `D` with commitment `(root, count)`, the recovered device collects `D`'s self-signed, valid `AuthoredIndexArchive` entries, ignoring epoch labels. It then walks the cumulative chain **backwards** from the committed state:
     1. Set `state = (count, root)`.
     2. While `state.count > 0`, select the valid entries whose `after` has `after.count = state.count` and `bag(after.peaks) = state.root`.
-    3. If there are several, take the one with the lowest `ObjectHash`. Under collision resistance they carry the same `before` and pages.
-    4. Prepend its hashes, then set `state = (before.count, bag(before.peaks))`.
-    5. If at some step no entry matches, `D`'s pre-loss index is empty, and building a seal gives `RemovalSealNotEscrowed`.
-    - **Why an injected entry cannot wipe the honest index.** An entry that does not lie on the chain ending at the committed state is ignored. That covers conflicting forks, entries labelled with old epochs, and entries extending beyond `count`. So injected entries never remove or reorder the honest chain.
-    - **Cost.** The walk takes at most `count` steps, because each entry adds at least one hash.
+    3. Consider matching terminal entries in ascending `ObjectHash` order. Choose the first whose `before` has a complete verified chain to the canonical empty state. Two valid entries can share an endpoint and have different batch boundaries.
+    4. Memoize the result for each (count, root). Counts strictly decrease along a backward path. A reader can equivalently compute reachable states once in ascending count order. Retain the lowest-hash eligible entry per reachable endpoint.
+    5. Reassemble in append order and verify the complete sequence against the commitment in the opened history tier. If any prefix is missing, try the next candidate. If no complete chain exists, fail with `RemovalSealNotEscrowed`. A partial chain grants no coverage.
+    - **Cost.** For each dropped device, admit at most its committed `count + MAX_HISTORY_WALK` candidate entries per rebuild attempt. Before signature verification or decryption, discard entries for another account, space or device, and entries whose signed count label is zero or exceeds the device's commitment. Charge every remaining entry, including duplicates and invalid signatures. The first excess candidate stops the attempt with `RemovalSealNotEscrowed`. Leave the removal pending for retry and publish no roster or partial manifest. Enforce the 32-device commitment bound and per-page wire limits. Memoize reachable states and use only the selected complete chain.
     - A device absent from `index_roots`, or with `count = 0`, has an empty pre-loss index.
   - **Decoding `index_roots`.**
     - At most `MAX_DEVICES_PER_ACCOUNT` (32) entries.

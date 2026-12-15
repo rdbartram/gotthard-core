@@ -234,13 +234,7 @@ fn generate_fuzz_seeds() {
     let mut sink = VecSink::default();
     let expiry_proposal = multi
         .account
-        .propose_expiry(
-            &multi.p,
-            second.device.id,
-            &Default::default(),
-            at,
-            &mut sink,
-        )
+        .propose_expiry(&multi.p, second.device.id, at, &mut sink)
         .unwrap();
     let expiry_hash = expiry_proposal.hash(multi.p.crypto()).unwrap();
     multi
@@ -274,9 +268,7 @@ fn generate_fuzz_seeds() {
     std::fs::write(sections_dir.join("valid_snapshot.bin"), &sections_bytes).unwrap();
     // T11b r1 (review m3): the same snapshot with a roster view that holds a tenant-immediate
     // install, so section 2 carries its trailing optional field (and a zero matured count).
-    let mut snap3 = DeviceSnapshot {
-        sections: snap2.sections.clone(),
-    };
+    let mut snap3 = DeviceSnapshot::from_sections(snap2.sections.clone());
     let view_state = tenant_installed_view(&multi.p).encode_state().unwrap();
     for (tag, bytes) in &mut snap3.sections {
         if *tag == gotthard_core::store::ROSTER_VIEW {
@@ -414,9 +406,8 @@ fn committed_fuzz_seeds_are_valid() {
 
     // snapshot_sections
     let sections_wire = std::fs::read(base.join("snapshot_sections/valid_snapshot.bin")).unwrap();
-    let snapshot = DeviceSnapshot {
-        sections: gotthard_core::decode_exact(&sections_wire).unwrap(),
-    };
+    let snapshot =
+        DeviceSnapshot::from_sections(gotthard_core::decode_exact(&sections_wire).unwrap());
     let envelope = store.seal(None, &snapshot, &p).unwrap();
     let restored = store
         .open(&envelope, crypto, &mut VecSink::default())
@@ -433,9 +424,8 @@ fn committed_fuzz_seeds_are_valid() {
 
     // snapshot_sections with a tenant install (T11b r1, review m3)
     let tenant_wire = std::fs::read(base.join("snapshot_sections/tenant_install.bin")).unwrap();
-    let tenant_snapshot = DeviceSnapshot {
-        sections: gotthard_core::decode_exact(&tenant_wire).unwrap(),
-    };
+    let tenant_snapshot =
+        DeviceSnapshot::from_sections(gotthard_core::decode_exact(&tenant_wire).unwrap());
     assert_eq!(
         tenant_snapshot.sections.tls_serialize_detached().unwrap(),
         tenant_wire

@@ -52,6 +52,11 @@ pub enum SecurityEvent {
         account: AccountId,
         device: DeviceId,
     },
+    /// The authenticated author was removed without a coverage seal. Retain the object for retry.
+    RemovalSealMissing {
+        account: AccountId,
+        device: DeviceId,
+    },
     /// A known device ID now has a different signature key; treat it as a new device.
     DeviceKeyChanged {
         account: AccountId,

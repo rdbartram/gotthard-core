@@ -2114,27 +2114,25 @@ mod got42_sweep {
         let mut s = MaliciousServer::default();
         let (mut a1, code) = TestClient::first_device(&mut s, sample(T));
         let account = a1.device.account;
-        let a1_entry = a1.account.roster().history().last().unwrap().roster.devices[0].clone();
         let a1_author = a1.account.author_ref();
 
         let space = a1.create_space(&mut s, SpaceRule::default());
-        let h0 = a1.spaces[&space].current_history_key().unwrap().clone();
         a1.update_space(&mut s, space).unwrap();
         let h1 = a1.spaces[&space].current_history_key().unwrap().clone();
         let membership = a1.space_membership(space);
         let h_acct = a1.account.current_history_key().unwrap().clone();
 
-        let (pre_item, pre_item_hash) = seal_item_with_hash(
-            &h1,
-            ItemId::random(a1.p.rand()).unwrap(),
-            1,
-            ContentType::Mail,
-            b"written before loss",
-            a1.device.signer(),
-            a1_author,
-            &a1.p,
-        )
-        .unwrap();
+        let pre_item = a1
+            .account
+            .seal_item(
+                &h1,
+                ItemId::random(a1.p.rand()).unwrap(),
+                1,
+                ContentType::Mail,
+                b"written before loss",
+                &a1.p,
+            )
+            .unwrap();
         let pre_item_aad = pre_item.header.tls_serialize_detached().unwrap();
         let pre_item_ct_hash =
             ciphertext_hash(&pre_item.nonce, &pre_item.ct, a1.p.crypto()).unwrap();
@@ -2143,6 +2141,31 @@ mod got42_sweep {
             .account
             .seal_archive_with_hash(&a1.p, &h1, b"pre-loss archive")
             .unwrap();
+
+        let pre_item_hash = gotthard_core::authorship::object_hash(
+            SignedKind::Item,
+            &pre_item_aad,
+            pre_item_ct_hash,
+            a1_author,
+            a1.p.crypto(),
+        )
+        .unwrap();
+        a1.checkpoint_history(&mut s, sample(T + 1)).unwrap();
+        let manifest = a1
+            .account
+            .removal_manifest(account, a1.device.id, a1.p.crypto())
+            .unwrap();
+        let mut proofs = RemovalProofs::new();
+        for page in manifest.pages(account, a1.device.id) {
+            for (offset, hash) in page.hashes.iter().enumerate() {
+                proofs.insert(
+                    *hash,
+                    prove(&manifest, page.first_index + offset as u64, a1.p.crypto()).unwrap(),
+                );
+            }
+        }
+        assert!(proofs.contains_key(&pre_item_hash));
+        assert!(proofs.contains_key(&pre_archive_hash));
 
         // Device a1 is lost (kept in scope only to simulate stolen-device post-loss backdating).
         let t_rec_start = T + 1_000;
@@ -2213,44 +2236,19 @@ mod got42_sweep {
             Ok(AuthorVerification::Held(v)) if v.object_hash == pre_item_hash
         ));
 
-        // Now recovered attaches a late device-signed RemovalSeal covering only the genuine
-        // pre-loss hashes (sensitive change: matures after RECOVERY_DELAY_SECS).
-        let pre_hashes = [pre_item_hash, pre_archive_hash];
-        let manifest = build(&pre_hashes, recovered.p.crypto()).unwrap();
-        let mut acc = FrontierAccumulator::default();
-        for h in pre_hashes {
-            acc.append(h, recovered.p.crypto()).unwrap();
-        }
-        let proofs: RemovalProofs = pre_hashes
+        // The recovery path has already rebuilt and signed the pre-loss checkpoint.
+        let (proposal, matures_at) = recovered.account.roster().pending().unwrap();
+        assert_eq!(proposal.signer_kind, SignerKind::Device);
+        let seal = proposal
+            .roster
+            .removals
             .iter()
-            .enumerate()
-            .map(|(i, h)| {
-                (
-                    *h,
-                    prove(&manifest, i as u64, recovered.p.crypto()).unwrap(),
-                )
-            })
-            .collect();
-
-        let parent = recovered.account.roster().history().last().unwrap().clone();
-        let mut next = parent.roster.clone();
-        next.prev = parent.hash(recovered.p.crypto()).unwrap();
-        next.version += 1;
-        next.removals =
-            vec![RemovalSeal::from_index(&a1_entry, &acc, recovered.p.crypto()).unwrap()];
-        let late_seal_roster = next
-            .sign(recovered.device.signer(), SignerKind::Device)
+            .find(|r| r.device == a1.device.id)
             .unwrap();
-        s.publish_roster(account, late_seal_roster.tls_serialize_detached().unwrap());
-        let t_backfill = t_rec_done + 100;
-        recovered
-            .account
-            .roster()
-            .apply(late_seal_roster, sample(t_backfill), recovered.p.crypto())
-            .unwrap();
-
-        // Still held (AuthorRemovedUnsealed) 1 s before the sensitive late-seal delay elapses.
-        let t_before_seal = sample(t_backfill + RECOVERY_DELAY_SECS - 1);
+        assert_eq!(seal.authored_root, Some(manifest.root()));
+        assert_eq!(seal.authored_count, manifest.count());
+        assert_eq!(matures_at, t_rec_done + RECOVERY_DELAY_SECS);
+        let t_before_seal = sample(matures_at - 1);
         {
             let mut dir = SpaceAuthorDirectory {
                 rosters: &mut recovered.account.roster().with_proofs(&proofs),
@@ -2272,7 +2270,8 @@ mod got42_sweep {
 
         // Once the late removal seal matures, covered pre-loss objects open with proofs, while
         // a post-loss backdated item from stolen a1 is rejected with AuthorNotCovered.
-        let t_after_seal = sample(t_backfill + RECOVERY_DELAY_SECS);
+        let t_after_seal = sample(matures_at);
+        recovered.sync(&mut s, t_after_seal).unwrap();
         let (post_loss_forged, _) = seal_item_with_hash(
             &h1,
             ItemId::random(a1.p.rand()).unwrap(),
@@ -2334,7 +2333,6 @@ mod got42_sweep {
             .unwrap();
         assert_eq!(opened_hk.as_bytes(), h1.as_bytes());
         assert_eq!(opened_gi, b"pre-loss archive");
-        let _ = h0;
     }
 
     #[test]

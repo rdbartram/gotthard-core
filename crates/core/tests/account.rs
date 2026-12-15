@@ -835,13 +835,7 @@ fn honest_self_update_across_expiry_maturity() {
     let start = T + 2 + DEVICE_EXPIRY_SECS;
     let expiry = a
         .account
-        .propose_expiry(
-            &a.p,
-            c.device.id,
-            &Default::default(),
-            sample(start),
-            &mut VecSink::default(),
-        )
+        .propose_expiry(&a.p, c.device.id, sample(start), &mut VecSink::default())
         .unwrap();
     b.account
         .roster()
@@ -899,6 +893,17 @@ fn tenant_seal_is_sealed_to_the_tenant_key_with_its_own_share() {
         sample(T),
     )
     .unwrap();
+    account
+        .seal_item(
+            account.current_history_key().unwrap(),
+            gotthard_core::ItemId([7; 16]),
+            1,
+            gotthard_core::item::ContentType::Mail,
+            b"pre-loss",
+            &p,
+        )
+        .unwrap();
+    let manifest = account.removal_manifest(id, device.id, p.crypto()).unwrap();
     let user_seals = account.seal_recovery(&p).unwrap();
     let tenant_seals = account.seal_tenant_recovery(&p).unwrap().unwrap();
     assert_ne!(user_seals.escrow.share, tenant_seals.escrow.share);
@@ -923,15 +928,23 @@ fn tenant_seal_is_sealed_to_the_tenant_key_with_its_own_share() {
         p.crypto()
     )
     .is_err());
-    assert!(open_history_seal_with_keypair(
+    let (_, roots) = open_history_seal_with_keypair(
         &tenant_kp,
         &tenant_seals.escrow.share,
         &tenant_seals.history,
         &immediate,
         id,
-        p.crypto()
+        p.crypto(),
     )
-    .is_ok());
+    .unwrap();
+    assert_eq!(
+        roots,
+        vec![gotthard_core::recovery::IndexCommitment {
+            device: device.id,
+            root: manifest.root(),
+            count: 1,
+        }]
+    );
 
     // No tenant recovery: no tenant seal.
     let (plain, _) =

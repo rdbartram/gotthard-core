@@ -1,6 +1,11 @@
 {
   "deterministic": true,
   "cases": {
+    "authored_index": {
+      "account": "0086687fbadafd87b613449a0d214cf7cea7702de043c39ae5037ef9c486acb4",
+      "object_hash": "e4b44f75a512a89af34d7892ad60436973cf37a759c914cfa31940966ea5c234",
+      "section": "000000010086687fbadafd87b613449a0d214cf7cea7702de043c39ae5037ef9c486acb4ce7e5ad784f9acc3ed064f8813324a2c0000000000000001201a530e9fef326972188dc91af4ac1216305d7402513826db21002daf2a65b760"
+    },
     "ciphertext_bit": {
       "error": "Mls",
       "expect": "error",

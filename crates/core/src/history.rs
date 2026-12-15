@@ -1,7 +1,7 @@
 //! Epoch history keys, backward wrap chains, and account archive entries (spec 01 and 02).
 
 pub mod bridge;
-
+pub use crate::authored_index::AuthoredIndexArchive;
 use crate::authorship::{
     ciphertext_hash, sign_object, verify_object, AuthorDirectory, AuthorRef, AuthorSig, SignedKind,
     SpaceAuthorDirectory,
@@ -264,7 +264,7 @@ fn encode(value: &impl tls_codec::Serialize) -> Result<Vec<u8>, CoreError> {
     value.tls_serialize_detached().map_err(|_| CoreError::Codec)
 }
 
-fn wrap_info_and_aad(
+pub(crate) fn wrap_info_and_aad(
     space: SpaceId,
     from_epoch: u64,
     to_epoch: u64,
@@ -376,7 +376,7 @@ fn unwrap_one(
     w: &WrappedHistoryKey,
     crypto: &impl OpenMlsCrypto,
     verification: &mut WrapVerification<'_, impl AuthorDirectory>,
-) -> Result<HistoryKey, CoreError> {
+) -> Result<(HistoryKey, crate::authorship::AcceptedObject), CoreError> {
     check_version(w.version_tag)?;
     if w.space != newer.space
         || w.to_epoch != newer.epoch
@@ -388,7 +388,7 @@ fn unwrap_one(
     }
 
     let (info, aad) = wrap_info_and_aad(w.space, w.from_epoch, w.to_epoch)?;
-    verify_object(
+    let verified = verify_object(
         SignedKind::HistoryWrap,
         &aad,
         ciphertext_hash(&w.nonce, &w.ct, crypto)?,
@@ -421,11 +421,14 @@ fn unwrap_one(
         return Err(CoreError::HistoryWrapInvalid);
     }
 
-    Ok(HistoryKey {
-        space: w.space,
-        epoch: w.from_epoch,
-        key: plaintext,
-    })
+    Ok((
+        HistoryKey {
+            space: w.space,
+            epoch: w.from_epoch,
+            key: plaintext,
+        },
+        crate::authorship::AcceptedObject(verified),
+    ))
 }
 
 fn index_wraps<'a>(
@@ -456,14 +459,17 @@ fn unwrap_edge(
     target_epoch: u64,
     crypto: &impl OpenMlsCrypto,
     verification: &mut WrapVerification<'_, impl AuthorDirectory>,
+    mut accepted: impl FnMut(crate::authorship::AcceptedObject),
 ) -> Result<HistoryKey, CoreError> {
     // Open every candidate on this edge: skip failed candidates (e.g. losing-branch wraps),
     // and reject as a fork if two candidates both open to different keys.
+    let mut receipts = Vec::new();
     let mut recovered: Option<HistoryKey> = None;
     let mut last_err: Option<CoreError> = None;
     for w in candidates {
         match unwrap_one(cur, w, crypto, verification) {
-            Ok(candidate) => {
+            Ok((candidate, receipt)) => {
+                receipts.push(receipt);
                 if let Some(prev) = &recovered {
                     if prev.as_bytes() != candidate.as_bytes() {
                         return Err(CoreError::HistoryWrapInvalid);
@@ -478,7 +484,10 @@ fn unwrap_edge(
         }
     }
     match recovered {
-        Some(key) => Ok(key),
+        Some(key) => {
+            receipts.into_iter().for_each(&mut accepted);
+            Ok(key)
+        }
         None => Err(last_err.unwrap_or(CoreError::HistoryGap {
             epoch: target_epoch,
         })),
@@ -532,7 +541,7 @@ pub fn unwrap_chain(
             epoch: target_epoch,
         })?;
         let cur = out.last().ok_or(CoreError::HistoryWrapInvalid)?;
-        let next_key = unwrap_edge(cur, candidates, target_epoch, crypto, verification)?;
+        let next_key = unwrap_edge(cur, candidates, target_epoch, crypto, verification, |_| {})?;
         cur_epoch = next_key.epoch;
         out.push(next_key);
     }
@@ -627,6 +636,15 @@ impl<'a> HistoryWalker<'a> {
         crypto: &impl OpenMlsCrypto,
         verification: &mut WrapVerification<'_, impl AuthorDirectory>,
     ) -> Result<Option<Vec<HistoryKey>>, CoreError> {
+        self.next_page_observing(crypto, verification, |_| {})
+    }
+
+    pub fn next_page_observing(
+        &mut self,
+        crypto: &impl OpenMlsCrypto,
+        verification: &mut WrapVerification<'_, impl AuthorDirectory>,
+        mut accepted: impl FnMut(crate::authorship::AcceptedObject),
+    ) -> Result<Option<Vec<HistoryKey>>, CoreError> {
         if self.is_done() {
             return Ok(None);
         }
@@ -649,7 +667,14 @@ impl<'a> HistoryWalker<'a> {
                 .ok_or(CoreError::HistoryGap {
                     epoch: target_epoch,
                 })?;
-            let next_key = unwrap_edge(&cur, candidates, target_epoch, crypto, verification)?;
+            let next_key = unwrap_edge(
+                &cur,
+                candidates,
+                target_epoch,
+                crypto,
+                verification,
+                &mut accepted,
+            )?;
             cur = next_key.clone();
             out.push(next_key);
         }
@@ -674,6 +699,16 @@ impl<'a> HistoryWalker<'a> {
         crypto: &impl OpenMlsCrypto,
         verification: &mut WrapVerification<'_, impl AuthorDirectory>,
     ) -> Result<WalkStep, CoreError> {
+        self.next_page_into_observing(chain, crypto, verification, |_| {})
+    }
+
+    pub fn next_page_into_observing(
+        &mut self,
+        chain: &mut HistoryChain,
+        crypto: &impl OpenMlsCrypto,
+        verification: &mut WrapVerification<'_, impl AuthorDirectory>,
+        mut accepted: impl FnMut(crate::authorship::AcceptedObject),
+    ) -> Result<WalkStep, CoreError> {
         if chain.get(self.cur.space, self.cur.epoch).is_none() {
             chain.insert(self.cur.clone());
         }
@@ -686,8 +721,14 @@ impl<'a> HistoryWalker<'a> {
             }
             let target_epoch = self.cur.epoch - 1;
             if let Some(candidates) = self.by_to_epoch.get(&self.cur.epoch) {
-                let next_key =
-                    unwrap_edge(&self.cur, candidates, target_epoch, crypto, verification)?;
+                let next_key = unwrap_edge(
+                    &self.cur,
+                    candidates,
+                    target_epoch,
+                    crypto,
+                    verification,
+                    &mut accepted,
+                )?;
                 chain.insert(next_key.clone());
                 self.cur = next_key;
             } else if let Some(archived) = chain.get(self.cur.space, target_epoch).cloned() {
@@ -709,7 +750,7 @@ impl<'a> HistoryWalker<'a> {
     }
 }
 
-fn archive_info_and_aad(
+pub(crate) fn archive_info_and_aad(
     account_id: AccountId,
     account_epoch: u64,
     space: SpaceId,
@@ -743,8 +784,6 @@ pub(crate) fn seal_archive_with_key(
     signer: &impl openmls_traits::signatures::Signer,
     author: crate::authorship::AuthorRef,
 ) -> Result<(ArchiveEntry, [u8; 32]), CoreError> {
-    use crate::authorship::{ciphertext_hash, sign_object, SignedKind};
-
     crate::limits::wire(group_info.len())?;
     if author.account != account_id {
         return Err(CoreError::AuthorUnknown);
@@ -767,12 +806,35 @@ pub(crate) fn seal_archive_with_key(
     payload.history_key.zeroize();
     let pt = Zeroizing::new(encoded?);
 
-    let (info, aad) = archive_info_and_aad(
+    if space_key.space == SpaceId([0; 32]) {
+        return Err(CoreError::Codec);
+    }
+    seal_archive_payload(
+        p,
         account_id,
-        account_key.epoch,
+        account_key,
         space_key.space,
         space_key.epoch,
-    )?;
+        &pt,
+        signer,
+        author,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn seal_archive_payload(
+    p: &impl OpenMlsProvider,
+    account_id: AccountId,
+    account_key: &HistoryKey,
+    space: SpaceId,
+    space_epoch: u64,
+    pt: &[u8],
+    signer: &impl openmls_traits::signatures::Signer,
+    author: AuthorRef,
+) -> Result<(ArchiveEntry, [u8; 32]), CoreError> {
+    use crate::authorship::SignedKind;
+    crate::limits::wire(pt.len())?;
+    let (info, aad) = archive_info_and_aad(account_id, account_key.epoch, space, space_epoch)?;
     let k_arch = p
         .crypto()
         .hkdf_expand(
@@ -791,7 +853,7 @@ pub(crate) fn seal_archive_with_key(
         .aead_encrypt(
             GOTTHARD_SUITE.aead_algorithm(),
             k_arch.as_slice(),
-            &pt,
+            pt,
             &nonce,
             &aad,
         )
@@ -809,8 +871,8 @@ pub(crate) fn seal_archive_with_key(
     Ok((
         ArchiveEntry {
             version_tag: PROTOCOL_VERSION,
-            space: space_key.space,
-            space_epoch: space_key.epoch,
+            space,
+            space_epoch,
             account_epoch: account_key.epoch,
             nonce,
             ct,
@@ -833,7 +895,7 @@ pub(crate) fn seal_archive_with_key(
 ///
 /// Fails closed via [`crate::authorship::verify_object`]: removed devices without a removal
 /// seal (including a device dropped by total-loss recovery) return
-/// [`CoreError::AuthorRemovedUnsealed`] until T6b escrowed-index coverage is supplied.
+/// [`CoreError::AuthorRemovedUnsealed`] until escrow-derived coverage is supplied.
 #[allow(clippy::too_many_arguments)]
 fn verify_archive_author(
     crypto: &impl OpenMlsCrypto,
@@ -843,7 +905,7 @@ fn verify_archive_author(
     roster: &mut impl AuthorDirectory,
     now: crate::TimeSample,
     sink: &mut dyn crate::SecurityEventSink,
-) -> Result<(), CoreError> {
+) -> Result<crate::authorship::VerifiedAuthor, CoreError> {
     use crate::authorship::{ciphertext_hash, verify_object, SignedKind};
 
     if entry.author.account != account_id {
@@ -859,17 +921,16 @@ fn verify_archive_author(
         now,
         crypto,
         sink,
-    )?;
-    Ok(())
+    )
 }
 
-fn decrypt_archive_with_key(
+pub(crate) fn decrypt_archive_payload(
     crypto: &impl OpenMlsCrypto,
     info: &[u8],
     aad: &[u8],
     account_key: &HistoryKey,
     entry: &ArchiveEntry,
-) -> Result<(HistoryKey, Vec<u8>), CoreError> {
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
     if account_key.epoch != entry.account_epoch
         || account_key.key.len() != HISTORY_KEY_LEN
         || entry.ct.len() < GOTTHARD_SUITE.aead_algorithm().tag_size()
@@ -885,7 +946,7 @@ fn decrypt_archive_with_key(
             GOTTHARD_SUITE.aead_key_length(),
         )
         .map_err(|_| CoreError::HistoryWrapInvalid)?;
-    let pt = Zeroizing::new(
+    Ok(Zeroizing::new(
         crypto
             .aead_decrypt(
                 GOTTHARD_SUITE.aead_algorithm(),
@@ -895,7 +956,20 @@ fn decrypt_archive_with_key(
                 aad,
             )
             .map_err(|_| CoreError::HistoryWrapInvalid)?,
-    );
+    ))
+}
+
+fn decrypt_archive_with_key(
+    crypto: &impl OpenMlsCrypto,
+    info: &[u8],
+    aad: &[u8],
+    account_key: &HistoryKey,
+    entry: &ArchiveEntry,
+) -> Result<(HistoryKey, Vec<u8>), CoreError> {
+    if entry.space == SpaceId([0; 32]) {
+        return Err(CoreError::HistoryWrapInvalid);
+    }
+    let pt = decrypt_archive_payload(crypto, info, aad, account_key, entry)?;
     let mut payload: ArchivePayload =
         decode_exact(&pt).map_err(|_| CoreError::HistoryWrapInvalid)?;
     if payload.space_id != entry.space
@@ -932,7 +1006,7 @@ pub(crate) fn open_archive_from_chain(
     roster: &mut impl AuthorDirectory,
     now: crate::TimeSample,
     sink: &mut dyn crate::SecurityEventSink,
-) -> Result<(HistoryKey, Vec<u8>), CoreError> {
+) -> Result<(HistoryKey, Vec<u8>, crate::authorship::AcceptedObject), CoreError> {
     check_version(entry.version_tag)?;
     crate::limits::wire(entry.ct.len())?;
     let (info, aad) = archive_info_and_aad(
@@ -942,14 +1016,15 @@ pub(crate) fn open_archive_from_chain(
         entry.space_epoch,
     )?;
     // Verify authorship BEFORE history key lookup, HKDF, or AEAD (spec/01, spec/02).
-    verify_archive_author(crypto, account_id, entry, &aad, roster, now, sink)?;
+    let verified = verify_archive_author(crypto, account_id, entry, &aad, roster, now, sink)?;
     let account_key =
         history
             .get(account_group_id, entry.account_epoch)
             .ok_or(CoreError::HistoryGap {
                 epoch: entry.account_epoch,
             })?;
-    decrypt_archive_with_key(crypto, &info, &aad, account_key, entry)
+    let (key, group_info) = decrypt_archive_with_key(crypto, &info, &aad, account_key, entry)?;
+    Ok((key, group_info, crate::authorship::AcceptedObject(verified)))
 }
 
 #[cfg(test)]

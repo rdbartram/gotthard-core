@@ -1,0 +1,605 @@
+//! Authenticated authored-index archives and post-release removal proposals.
+use super::*;
+use crate::{
+    authored_index::{rebuild, AuthoredIndexArchive, SignedDelta},
+    authorship::{ciphertext_hash, verify_object_or_hold, AuthorVerification, SignedKind},
+    frontier::{FrontierAccumulator, RemovalManifest},
+    history::{archive_info_and_aad, decrypt_archive_payload, seal_archive_payload},
+    recovery::IndexCommitment,
+};
+use zeroize::Zeroizing;
+
+const INDEX_SPACE: SpaceId = SpaceId([0; 32]);
+
+/// Cursor for incremental local archive publication. Advance it only after the
+/// returned entry is durable. Starting again at zero is safe after interruption.
+#[derive(Default)]
+pub struct IndexArchiveCursor {
+    state: FrontierAccumulator,
+    owner: Option<(crate::authored_index::Author, Vec<u8>)>,
+}
+
+/// Authority to rebuild roots for exactly the recovery whose history tier opened.
+/// Only the gated opener constructs this value.
+pub struct ReleasedIndex {
+    pub(crate) recovery: [u8; 32],
+    pub(crate) roots: Vec<IndexCommitment>,
+    pub(crate) key: HistoryKey,
+}
+
+impl ReleasedIndex {
+    pub fn history_key(&self) -> &HistoryKey {
+        &self.key
+    }
+}
+
+pub struct RecoveryManifests {
+    pub roster: SignedRoster,
+    pub manifests: Vec<(DeviceId, RemovalManifest)>,
+}
+
+impl Account {
+    /// Index an outgoing wrap after checking its actual local signer and signed transcript.
+    pub fn record_published_wrap(
+        &self,
+        wrap: &WrappedHistoryKey,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<(), CoreError> {
+        use crate::authorship::{encode_author_sig_input, AuthorRef};
+        let own = self.checked_author_ref()?;
+        if wrap.author.account != own.account
+            || wrap.author.device != own.device
+            || !self.roster.history().any(|r| {
+                r.roster.version == wrap.author.roster_version
+                    && r.roster
+                        .devices
+                        .iter()
+                        .any(|d| d.device == own.device && d.signature_key == self.signer.public())
+            })
+        {
+            return Err(CoreError::AuthorUnknown);
+        }
+        let (_, aad) =
+            crate::history::wrap_info_and_aad(wrap.space, wrap.from_epoch, wrap.to_epoch)?;
+        let author = AuthorRef {
+            account: wrap.author.account,
+            device: wrap.author.device,
+            roster_version: wrap.author.roster_version,
+        };
+        let input = encode_author_sig_input(
+            SignedKind::HistoryWrap,
+            &aad,
+            ciphertext_hash(&wrap.nonce, &wrap.ct, crypto)?,
+            author,
+        )?;
+        crypto
+            .verify_signature(
+                openmls_traits::types::SignatureScheme::ED25519,
+                &input,
+                self.signer.public(),
+                &wrap.author.sig,
+            )
+            .map_err(|_| CoreError::AuthorSignatureInvalid)?;
+        self.record_accepted(
+            crate::authorship::AcceptedObject(crate::authorship::VerifiedAuthor {
+                account: author.account,
+                device: author.device,
+                roster_version: author.roster_version,
+                object_hash: crate::authorship::hash_32(&input, crypto)?,
+            }),
+            crypto,
+        )
+    }
+
+    pub fn next_index_archive(
+        &self,
+        p: &impl OpenMlsProvider,
+        cursor: &IndexArchiveCursor,
+    ) -> Result<Option<(ArchiveEntry, IndexArchiveCursor)>, CoreError> {
+        let author = self.checked_author_ref()?;
+        let lifetime = self.index_author(author.account, author.device, author.roster_version);
+        let owner = (lifetime, self.signer.to_public_vec());
+        if cursor.owner.as_ref().is_some_and(|saved| saved != &owner) {
+            return Err(CoreError::NotInRoster);
+        }
+        let index = self.index.lock().map_err(mls)?;
+        let Some(delta) = index.next_delta(lifetime, &cursor.state, p.crypto())? else {
+            return Ok(None);
+        };
+        let key = self.current_history_key().ok_or(CoreError::HistoryGap {
+            epoch: self.epoch(),
+        })?;
+        let pt = Zeroizing::new(encode(&delta)?);
+        let (entry, _) = seal_archive_payload(
+            p,
+            author.account,
+            key,
+            INDEX_SPACE,
+            delta.after.count(),
+            &pt,
+            self.signer.as_ref(),
+            author,
+        )?;
+        Ok(Some((
+            entry,
+            IndexArchiveCursor {
+                state: delta.after,
+                owner: Some(owner),
+            },
+        )))
+    }
+
+    fn verified_index_delta(
+        &mut self,
+        entry: &ArchiveEntry,
+        released: Option<&ReleasedIndex>,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<SignedDelta, CoreError> {
+        crate::check_version(entry.version_tag)?;
+        crate::limits::wire(entry.ct.len())?;
+        let account = self.author_ref().account;
+        if entry.space != INDEX_SPACE || entry.author.account != account {
+            return Err(CoreError::Codec);
+        }
+        let (info, aad) =
+            archive_info_and_aad(account, entry.account_epoch, INDEX_SPACE, entry.space_epoch)?;
+        let hash = ciphertext_hash(&entry.nonce, &entry.ct, crypto)?;
+        let checked = verify_object_or_hold(
+            SignedKind::ArchiveEntry,
+            &aad,
+            hash,
+            &entry.author,
+            &mut self.roster,
+            now,
+            crypto,
+            sink,
+        )?;
+        let verified = match checked {
+            AuthorVerification::Accepted(author) if released.is_none() => author,
+            AuthorVerification::Held(author) if released.is_some() => author,
+            _ => return Err(CoreError::RemovalSealNotEscrowed),
+        };
+        if let Some(release) = released {
+            let signer = self
+                .roster
+                .history()
+                .find(|v| v.roster.version == verified.roster_version)
+                .and_then(|v| {
+                    v.roster
+                        .devices
+                        .iter()
+                        .find(|d| d.device == verified.device)
+                })
+                .ok_or(CoreError::AuthorUnknown)?;
+            if !self.roster.tip().roster.removals.iter().any(|s| {
+                s.device == signer.device
+                    && s.signature_key == signer.signature_key
+                    && s.authored_root.is_none()
+            }) || !release
+                .roots
+                .iter()
+                .any(|r| r.device == signer.device && entry.space_epoch <= r.count)
+            {
+                return Err(CoreError::RemovalSealNotEscrowed);
+            }
+        }
+        let key = released
+            .map(|release| &release.key)
+            .filter(|k| k.epoch == entry.account_epoch)
+            .or_else(|| self.history.get(self.id, entry.account_epoch))
+            .ok_or(CoreError::HistoryGap {
+                epoch: entry.account_epoch,
+            })?;
+        let pt = decrypt_archive_payload(crypto, &info, &aad, key, entry)?;
+        let delta: AuthoredIndexArchive = crate::decode_exact(&pt)?;
+        if delta.after.count() != entry.space_epoch
+            || !delta.valid_transition(account, verified.device, crypto)?
+        {
+            return Err(CoreError::RemovalSealNotEscrowed);
+        }
+        Ok(SignedDelta {
+            object_hash: verified.object_hash,
+            delta,
+        })
+    }
+
+    /// Observe a peer's self-signed cumulative index while its signing key is listed.
+    pub fn observe_peer_index(
+        &mut self,
+        entry: &ArchiveEntry,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<(), CoreError> {
+        let delta = self
+            .verified_index_delta(entry, None, now, crypto, sink)?
+            .delta;
+        let candidate = IndexCommitment {
+            device: delta.device,
+            count: delta.after.count(),
+            root: delta.after.root(crypto)?,
+        };
+        let generation = self
+            .index_author(
+                entry.author.account,
+                delta.device,
+                entry.author.roster_version,
+            )
+            .2;
+        let devices = &self.roster.tip().roster.devices;
+        let key = devices
+            .iter()
+            .find(|d| d.device == delta.device)
+            .ok_or(CoreError::AuthorUnknown)?
+            .signature_key
+            .as_slice()
+            .try_into()
+            .map_err(|_| CoreError::Codec)?;
+        self.peer_index_roots.retain(|id, prior| {
+            devices
+                .iter()
+                .any(|d| d.device == *id && d.signature_key == prior.key.as_slice())
+        });
+        // This is the listed peer's signed claim. Extension of the earlier
+        // claim is not authority for a removal: release must independently
+        // reconstruct the entire chain matching the commitment actually opened.
+        if let Some(prior) = self
+            .peer_index_roots
+            .get(&delta.device)
+            .filter(|r| r.generation == generation)
+        {
+            if prior.commitment.count > candidate.count || prior.commitment == candidate {
+                return Ok(());
+            }
+            if prior.commitment.count == candidate.count {
+                return Err(CoreError::AuthoredIndexMismatch);
+            }
+        }
+        self.peer_index_roots.insert(
+            delta.device,
+            crate::authored_index::PeerRoot {
+                key,
+                generation,
+                commitment: candidate,
+            },
+        );
+        Ok(())
+    }
+
+    /// Publish only complete manifests bound to the opened tier and its recovery edge.
+    pub fn propose_released_removals<E: std::borrow::Borrow<ArchiveEntry>>(
+        &mut self,
+        released: &ReleasedIndex,
+        entries: impl IntoIterator<Item = E>,
+        required: &[(DeviceId, [u8; 32])],
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<RecoveryManifests, CoreError> {
+        self.roster.effective_with_events(now, crypto, sink);
+        let parent = self.roster.tip();
+        if released.key.space != self.id
+            || parent.hash(crypto)? != released.recovery
+            || parent.signer_kind != SignerKind::Recovery
+            || parent.roster.removals.is_empty()
+        {
+            return Err(CoreError::RemovalSealNotEscrowed);
+        }
+        let mut next = parent.roster.clone();
+        let mut budgets: BTreeMap<_, _> = released
+            .roots
+            .iter()
+            .filter(|r| r.count != 0 && next.removals.iter().any(|seal| seal.device == r.device))
+            .map(|r| {
+                (
+                    r.device,
+                    (
+                        r.count,
+                        u128::from(r.count) + crate::MAX_HISTORY_WALK as u128,
+                    ),
+                )
+            })
+            .collect();
+        let mut candidates = BTreeMap::<DeviceId, Vec<SignedDelta>>::new();
+        for entry in entries {
+            let entry = entry.borrow();
+            if entry.space != INDEX_SPACE
+                || entry.author.account != next.account
+                || entry.space_epoch == 0
+            {
+                continue;
+            }
+            let Some((count, remaining)) = budgets.get_mut(&entry.author.device) else {
+                continue;
+            };
+            if entry.space_epoch > *count {
+                continue;
+            }
+            // Charge before signature verification or AEAD, including duplicates
+            // and entries that turn out to be invalid. Never sign a partial result.
+            *remaining = remaining
+                .checked_sub(1)
+                .ok_or(CoreError::RemovalSealNotEscrowed)?;
+            match self.verified_index_delta(entry, Some(released), now, crypto, &mut NoopSink) {
+                Ok(delta) => candidates
+                    .entry(delta.delta.device)
+                    .or_default()
+                    .push(delta),
+                Err(
+                    CoreError::Codec
+                    | CoreError::HistoryWrapInvalid
+                    | CoreError::AuthorUnknown
+                    | CoreError::AuthorSignatureInvalid
+                    | CoreError::RemovalSealNotEscrowed
+                    | CoreError::HistoryGap { .. }
+                    | CoreError::UnsupportedVersion(_)
+                    | CoreError::LimitExceeded { .. },
+                ) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        let mut manifests = Vec::new();
+        for seal in &mut next.removals {
+            let manifest = match released
+                .roots
+                .iter()
+                .find(|root| root.device == seal.device)
+            {
+                Some(commitment) if commitment.count > 0 => rebuild(
+                    commitment,
+                    candidates
+                        .get(&seal.device)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
+                    crypto,
+                )?,
+                _ => crate::frontier::build(&[], crypto)?,
+            };
+            seal.authored_count = manifest.count();
+            seal.authored_root = Some(manifest.root());
+            manifests.push((seal.device, manifest));
+        }
+        // Caller requests do not contribute values to a seal. Every requested
+        // hash must already occur in the authenticated, completely rebuilt manifest.
+        if !required.is_empty() {
+            let mut missing: BTreeSet<_> = required.iter().copied().collect();
+            for (device, manifest) in &manifests {
+                for page in manifest.pages(next.account, *device) {
+                    for hash in page.hashes {
+                        missing.remove(&(*device, hash));
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                return Err(CoreError::RemovalSealNotEscrowed);
+            }
+        }
+        next.version = next
+            .version
+            .checked_add(1)
+            .ok_or(CoreError::RosterChainMissing)?;
+        next.prev = released.recovery;
+        let roster = next.sign(&self.signer, SignerKind::Device)?;
+        self.roster
+            .apply_with_events(roster.clone(), now, crypto, sink)?;
+        Ok(RecoveryManifests { roster, manifests })
+    }
+}
+
+/// All author status decisions come from the account's locally observed roster.
+/// The delivery service supplies only untrusted Merkle inclusion proofs.
+struct LocalArchiveDirectory<'a, D> {
+    roster: &'a mut RosterView,
+    source: &'a mut D,
+}
+
+impl<D: AuthorDirectory> AuthorDirectory for LocalArchiveDirectory<'_, D> {
+    fn status(
+        &mut self,
+        account: AccountId,
+        device: DeviceId,
+        version: u64,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> crate::authorship::AuthorStatus {
+        self.roster
+            .status(account, device, version, now, crypto, sink)
+    }
+
+    fn fetch_removal_proof(
+        &mut self,
+        author: &crate::authorship::VerifiedAuthor,
+        seal: &crate::authorship::RemovalSealRef,
+    ) -> Option<crate::frontier::AccumulatorProof> {
+        self.source.fetch_removal_proof(author, seal)
+    }
+}
+
+impl Account {
+    pub fn open_archived_space_with_proof_source(
+        &mut self,
+        entry: &ArchiveEntry,
+        source: &mut impl AuthorDirectory,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<(HistoryKey, Vec<u8>), CoreError> {
+        let account = self.author_ref().account;
+        let (key, info, receipt) = open_archive_from_chain(
+            crypto,
+            account,
+            self.id,
+            &self.history,
+            entry,
+            &mut LocalArchiveDirectory {
+                roster: &mut self.roster,
+                source,
+            },
+            now,
+            sink,
+        )?;
+        self.record_accepted(receipt, crypto)?;
+        Ok((key, info))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frontier::RemovalManifestPage;
+
+    #[test]
+    fn rotated_key_keeps_a_separate_index_across_a_snapshot() {
+        let p = openmls_libcrux_crypto::Provider::default();
+        let account = AccountId([5; 32]);
+        let device = Device::generate(&p, account).unwrap();
+        let (code, public) = crate::generate_recovery_key(&p).unwrap();
+        let now = TimeSample {
+            wall_secs: 100,
+            mono_secs: 100,
+            boot_id: [1; 16],
+        };
+        let (mut acct, _) = Account::create(
+            &p,
+            &device,
+            public,
+            code.seal_keypair(account, p.crypto()).unwrap().public,
+            None,
+            now,
+        )
+        .unwrap();
+        let replacement = Device::generate(&p, account).unwrap();
+        let receipt = |version, byte| {
+            crate::authorship::AcceptedObject(crate::authorship::VerifiedAuthor {
+                account,
+                device: device.id,
+                roster_version: version,
+                object_hash: [byte; 32],
+            })
+        };
+        acct.record_accepted(receipt(0, 1), p.crypto()).unwrap();
+        let (proposal, old) = acct
+            .propose_key_rotation(replacement.public_key(), now, p.crypto(), &mut NoopSink)
+            .unwrap();
+        assert_eq!(old.count(), 1);
+        let mature = TimeSample {
+            wall_secs: now.wall_secs + crate::roster::RECOVERY_DELAY_SECS,
+            mono_secs: now.mono_secs + crate::roster::RECOVERY_DELAY_SECS,
+            ..now
+        };
+        assert_eq!(
+            acct.roster.effective(mature).version,
+            proposal.roster.version
+        );
+        acct.record_accepted(receipt(proposal.roster.version, 2), p.crypto())
+            .unwrap();
+        acct.record_accepted(receipt(0, 1), p.crypto()).unwrap();
+        let current = acct
+            .removal_manifest(account, device.id, p.crypto())
+            .unwrap();
+        assert_eq!(
+            current.pages(account, device.id).next().unwrap().hashes,
+            [[2; 32]]
+        );
+        let snapshot = acct.snapshot(vec![]).unwrap();
+        let (frontiers, peers) =
+            crate::authored_index::decode_checkpoints(&snapshot.sections[5].1).unwrap();
+        assert!(peers.is_empty());
+        assert_eq!(
+            frontiers[&(account, device.id, 0)]
+                .root(p.crypto())
+                .unwrap(),
+            old.root()
+        );
+        assert_eq!(
+            frontiers[&(account, device.id, proposal.roster.version)]
+                .root(p.crypto())
+                .unwrap(),
+            current.root()
+        );
+    }
+
+    /// All five envelopes have genuine signatures from the same device at the
+    /// same account epoch. The checkpoint root and count distinguish the paths.
+    #[test]
+    fn conflicting_injected_index_entry_does_not_wipe_honest_pre_loss_index() {
+        let p = openmls_libcrux_crypto::Provider::default();
+        let id = AccountId([4; 32]);
+        let device = Device::generate(&p, id).unwrap();
+        let (code, public) = crate::generate_recovery_key(&p).unwrap();
+        let now = TimeSample {
+            wall_secs: 100,
+            mono_secs: 100,
+            boot_id: [1; 16],
+        };
+        let (mut acct, _) = Account::create(
+            &p,
+            &device,
+            public,
+            code.seal_keypair(id, p.crypto()).unwrap().public,
+            None,
+            now,
+        )
+        .unwrap();
+        let honest = [[1; 32], [2; 32], [3; 32], [4; 32], [5; 32]];
+        let state = |values: &[[u8; 32]]| {
+            let mut result = FrontierAccumulator::default();
+            for v in values {
+                result.append(*v, p.crypto()).unwrap();
+            }
+            result
+        };
+        let committed = IndexCommitment {
+            device: device.id,
+            count: 5,
+            root: state(&honest).root(p.crypto()).unwrap(),
+        };
+        let mut delta = |prefix: &[[u8; 32]], batch: &[[u8; 32]]| {
+            let before = state(prefix);
+            let after = state(&[prefix, batch].concat());
+            let body = AuthoredIndexArchive {
+                device: device.id,
+                pages: vec![RemovalManifestPage {
+                    account: id,
+                    device: device.id,
+                    first_index: before.count(),
+                    hashes: batch.to_vec(),
+                }],
+                before,
+                after,
+            };
+            let (entry, _) = seal_archive_payload(
+                &p,
+                id,
+                acct.current_history_key().unwrap(),
+                INDEX_SPACE,
+                body.after.count(),
+                &encode(&body).unwrap(),
+                device.signer(),
+                acct.author_ref(),
+            )
+            .unwrap();
+            acct.verified_index_delta(&entry, None, now, p.crypto(), &mut NoopSink)
+                .unwrap()
+        };
+        let alternate_prefix = delta(&[], &[[8; 32], [9; 32]]);
+        let alternate_tail = delta(&honest[..2], &[[6; 32], [7; 32], [8; 32]]);
+        let too_late = delta(&honest, &[[6; 32], [7; 32]]);
+        let first = delta(&[], &honest[..2]);
+        let tail = delta(&honest[..2], &honest[2..]);
+        let mut entries = vec![alternate_prefix, alternate_tail, too_late, tail];
+        assert!(matches!(
+            rebuild(&committed, &entries, p.crypto()),
+            Err(CoreError::RemovalSealNotEscrowed)
+        ));
+        entries.push(first);
+        for _ in 0..2 {
+            let manifest = rebuild(&committed, &entries, p.crypto()).unwrap();
+            assert_eq!(manifest.pages(id, device.id).next().unwrap().hashes, honest);
+            entries.reverse();
+        }
+    }
+}
