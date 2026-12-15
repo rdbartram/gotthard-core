@@ -106,7 +106,7 @@ impl<'a> CheckedLineage<'a> {
         extension: Option<&'a [u8]>,
     ) -> Result<Self, CoreError> {
         if [old.rule, start.rule, rule].contains(&HistoryAccess::Deny) {
-            return Err(CoreError::PermissionDenied);
+            return Err(CoreError::MigrationNotPermitted);
         }
         let bytes = extension.ok_or(CoreError::HistoryWrapInvalid)?;
         if start.epoch != 1
@@ -211,7 +211,7 @@ impl<'a> CheckedLineage<'a> {
         // Native ReInit builds a single-creator group. Its epoch-one Welcome
         // authenticates the continuity of the creator (leaf zero) with the old committer.
         if matches!(purpose, Publication::Initial) && index != LeafNodeIndex::new(0) {
-            return Err(CoreError::PermissionDenied);
+            return Err(CoreError::MigrationNotPermitted);
         }
         self.check_old(old, p.crypto())?;
         let aad = [new.space.0.as_slice(), self.bytes].concat();

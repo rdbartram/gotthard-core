@@ -33,7 +33,7 @@ impl MigrateAuthority for Grant {
         {
             Ok(())
         } else {
-            Err(CoreError::PermissionDenied)
+            Err(CoreError::MigrationNotPermitted)
         }
     }
 }
@@ -208,11 +208,11 @@ fn repair_requires_old_permission_and_both_epochs() {
     let deny = Grant(AccountId([88; 32]));
     assert_eq!(
         f.seal(Publication::Repair, &deny).err(),
-        Some(CoreError::PermissionDenied)
+        Some(CoreError::MigrationNotPermitted)
     );
     assert_eq!(
         f.open(&original, &f.new, &deny, f.p.crypto()).err(),
-        Some(CoreError::PermissionDenied)
+        Some(CoreError::MigrationNotPermitted)
     );
     let member = f.predecessor.members.pop().unwrap();
     assert_eq!(
@@ -229,7 +229,7 @@ fn repair_requires_old_permission_and_both_epochs() {
     f.start.members.push(member);
     assert_eq!(
         f.seal(Publication::Initial, &GRANT).err(),
-        Some(CoreError::PermissionDenied)
+        Some(CoreError::MigrationNotPermitted)
     );
     let repair = f.seal(Publication::Repair, &GRANT).unwrap();
     assert_ne!(original, repair);
@@ -257,11 +257,11 @@ fn bridge_under_deny_or_wrong_successor_epoch_rejected() {
     f.start.rule = HistoryAccess::Deny;
     assert_eq!(
         f.seal(Publication::Initial, &GRANT).err(),
-        Some(CoreError::PermissionDenied)
+        Some(CoreError::MigrationNotPermitted)
     );
     assert_eq!(
         f.open(&wire, &f.new, &GRANT, f.p.crypto()).err(),
-        Some(CoreError::PermissionDenied)
+        Some(CoreError::MigrationNotPermitted)
     );
 }
 

@@ -57,8 +57,8 @@ pub enum CoreError {
     StatePendingCommit,
     #[error("lineage restore requires an authenticated MLS inventory")]
     StateInventoryRequired,
-    #[error("migration permission denied")]
-    PermissionDenied,
+    #[error("migration not permitted")]
+    MigrationNotPermitted,
     #[error("migration admission failed")]
     MigrationRejected,
     #[error("conflicting migration successor")]
