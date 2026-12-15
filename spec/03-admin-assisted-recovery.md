@@ -61,6 +61,7 @@ The tenant sets a `TenantRecoveryPolicy` ([02](02-device-group.md#tenant-signed-
   - The policy and the tenant key are read from the **parent** roster, never from the proposal.
   - A verified device-signed cancel, or a verified veto of any recovery-signed proposal under the parent, blocks both paths. It is checked before any approval is counted.
   - Approvals count only under `two_admins_immediate`. Under `after_delay` they are ignored.
+  - The admin set must verify under the parent's `tenant_recovery` key before any approval is checked against it. If it does not verify, no approval counts and only the 72-hour rule applies.
   - Count distinct admin **accounts**, not devices or approvals. An approval by a device whose key is the tenant recovery key never counts. A set that is empty, has more than 64 entries, lists a device twice, or lists one signature key twice (under one account or two) counts nothing.
   - The tenant release request names no epoch. The server releases its latest tenant share, so a first asker cannot bind the release to a wrong epoch.
   - **History veto after an immediate install.** Under `account_access = immediate` the person's previous devices leave the roster at once, but each can still sign a `PendingVeto` for the installed tenant roster under the parent's key list. The veto does not undo account access. The server then refuses the tenant history share on both paths.
@@ -81,7 +82,24 @@ The tenant sets a `TenantRecoveryPolicy` ([02](02-device-group.md#tenant-signed-
   - The key must be the device signature key listed for `admin_account` in the tenant-signed admin set at `admin_set_version`. That set must be the current one, or the release is refused.
   - The tenant recovery key is never an approver.
   - An approval is not a roster signature under any label, and no roster `SignerKind` value is added. An `AdminApproval` can therefore never verify as a roster.
-- **The admin set.** A tenant-signed list of admin accounts and device keys, held in the tenant admins' MLS group (Q3.5). Its transport and its key-transparency entry belong to S0b. Until then the server holds it as configuration, so the two-admin path is a server policy control like the 72-hour release; the client does not check approvals.
+- **The admin set.** A list of admin accounts and device keys, signed by the tenant recovery key and held in the tenant admins' MLS group (Q3.5). The server keeps the signed set and cannot add an admin to it:
+  ```
+  struct {
+      opaque account_id[32];
+      opaque device_id[16];
+      opaque signature_key<V>;
+  } TenantAdmin;
+  struct {
+      opaque label<V> = "gotthard/v1/admin-approval";
+      uint8 tag = 1;               /* admin set; an AdminApprovalTBS starts with uint16 version, first byte 0 */
+      uint16 version = PROTOCOL_VERSION;
+      uint64 admin_set_version;
+      TenantAdmin admins<V>;       /* 1 to 64 entries */
+  } TenantAdminSetTBS;
+  ```
+  - `signature = Sign(tenant_recovery_sk, tls(TenantAdminSetTBS))`.
+  - The tag keeps the set and approval signatures apart under the one new label.
+  - Its transport, rotation and key-transparency entry belong to S0b. Until then the server chooses which validly signed set is "current", so it can present an older set the tenant signed earlier, one that still lists a removed admin. The client does not check approvals; it stores none ([07](07-state-store.md)).
 
 ## Security goals (malicious server)
 

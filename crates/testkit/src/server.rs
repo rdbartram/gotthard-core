@@ -3,7 +3,8 @@ use gotthard_core::{
     decode_exact,
     roster::{
         escrow_release_allowed, tenant_escrow_release_allowed, AdminApproval, EscrowApprovals,
-        PendingVetoMessage, ReleaseDecision, ServerTime, SignedRoster, SignerKind, TenantAdminSet,
+        PendingVetoMessage, ReleaseDecision, ServerTime, SignedRoster, SignedTenantAdminSet,
+        SignerKind,
     },
     AccountId, DeviceId,
 };
@@ -71,8 +72,8 @@ pub struct HonestServer {
     released_epoch: BTreeMap<[u8; 32], u64>,
     // The tenant seal's escrow shares, separate from the user seal's (spec/03, GOT-42 T11).
     tenant_escrow: BTreeMap<(AccountId, u64), Vec<u8>>,
-    // The tenant's current admin set. S0 holds it as typed input; its transport is S0b.
-    admin_set: Option<TenantAdminSet>,
+    // The tenant's admin set, signed by the tenant recovery key. Its transport is S0b.
+    admin_set: Option<SignedTenantAdminSet>,
     admin_approvals: Vec<AdminApproval>,
     now: ServerTime,
 }
@@ -110,8 +111,9 @@ impl HonestServer {
             .or_insert(share);
     }
 
-    /// Replace the tenant's admin set (S0: typed input; S0b: tenant-signed and logged).
-    pub fn set_tenant_admin_set(&mut self, set: TenantAdminSet) {
+    /// Replace the tenant's admin set. The release rule verifies its tenant signature, so a set
+    /// this server edits counts no approvals.
+    pub fn set_tenant_admin_set(&mut self, set: SignedTenantAdminSet) {
         self.admin_set = Some(set);
     }
 

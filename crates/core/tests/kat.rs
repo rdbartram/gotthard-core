@@ -976,7 +976,9 @@ macro_rules! fixtures {
 }
 /// GOT-42 T11: business admin approvals (spec/03, `gotthard/v1/admin-approval`).
 fn admin_approval_cases(v: &mut Vectors) {
-    use gotthard_core::roster::{AdminApproval, TenantAdmin, TenantAdminSet};
+    use gotthard_core::roster::{
+        AdminApproval, SignedTenantAdminSet, TenantAdmin, TenantAdminSet, ADMIN_SET_TAG,
+    };
 
     let p = SeededProvider::new("admin_approval");
     let id = Identity::new();
@@ -1014,6 +1016,33 @@ fn admin_approval_cases(v: &mut Vectors) {
             },
         ],
     };
+
+    // The admin set, signed by the tenant recovery key (here the reference recovery signer).
+    let tenant = id.code.bind(&unhex(RECOVERY_PUBLIC), p.crypto()).unwrap();
+    let signed_set = SignedTenantAdminSet::sign(set.clone(), &tenant).unwrap();
+    let mut set_input = Vec::new();
+    tls_codec::VLByteSlice(labels::ADMIN_APPROVAL.as_bytes())
+        .tls_serialize(&mut set_input)
+        .unwrap();
+    set_input.push(ADMIN_SET_TAG);
+    set_input.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+    set.tls_serialize(&mut set_input).unwrap();
+    let case = "admin_set";
+    v.text(case, "expect", "ok");
+    v.bytes(case, "tenant_public_key", tenant.public());
+    v.bytes(case, "signed_input", &set_input);
+    v.bytes(case, "signature", &signed_set.signature);
+    assert_eq!(
+        signed_set.verify(&unhex(RECOVERY_PUBLIC), p.crypto()),
+        Ok(&set)
+    );
+    let mut forged = signed_set.clone();
+    forged.set.version += 1;
+    v.error(
+        "admin_set_edited",
+        forged.verify(&unhex(RECOVERY_PUBLIC), p.crypto()),
+        CoreError::RosterBadSignature,
+    );
 
     let approval =
         AdminApproval::sign(account, roster_hash, 7, admin_1, device_1, &id.signer).unwrap();

@@ -11,8 +11,8 @@ use crate::events::{NoopSink, SecurityEvent, SecurityEventSink, VecSink};
 use crate::limits;
 use crate::{check_version, labels, AccountId, CoreError, DeviceId, PROTOCOL_VERSION};
 pub use admin::{
-    AdminApproval, AdminApprovalTbs, EscrowApprovals, TenantAdmin, TenantAdminSet,
-    MAX_TENANT_ADMINS,
+    AdminApproval, AdminApprovalTbs, EscrowApprovals, SignedTenantAdminSet, TenantAdmin,
+    TenantAdminSet, ADMIN_SET_TAG, MAX_TENANT_ADMINS,
 };
 pub use escrow::{
     escrow_release_allowed, tenant_escrow_release_allowed, ReleaseDecision, ServerTime,

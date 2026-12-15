@@ -40,7 +40,8 @@ struct Setup {
     adm1b: Device,
     adm2: Device,
     outsider: Device,
-    set: TenantAdminSet,
+    /// The admin set signed by the tenant recovery key.
+    set: SignedTenantAdminSet,
     g: SignedRoster,
 }
 
@@ -60,10 +61,14 @@ impl Setup {
         let admin2 = AccountId::random(p.rand()).unwrap();
         let other = AccountId::random(p.rand()).unwrap();
         let (adm1, adm1b, adm2, outsider) = (make(admin1), make(admin1), make(admin2), make(other));
-        let set = TenantAdminSet {
-            version: SET_VERSION,
-            admins: vec![admin(&adm1), admin(&adm1b), admin(&adm2)],
-        };
+        let set = SignedTenantAdminSet::sign(
+            TenantAdminSet {
+                version: SET_VERSION,
+                admins: vec![admin(&adm1), admin(&adm1b), admin(&adm2)],
+            },
+            tenant.signer(),
+        )
+        .unwrap();
         let g = DeviceRoster {
             version_tag: PROTOCOL_VERSION,
             account,
@@ -150,7 +155,7 @@ impl Setup {
         recovery: &SignedRoster,
         vetoes: &[PendingVetoMessage],
         approvals: &[AdminApproval],
-        set: &TenantAdminSet,
+        set: &SignedTenantAdminSet,
         now: u64,
     ) -> ReleaseDecision {
         let chain = vec![self.g.clone(), recovery.clone()];
@@ -315,8 +320,9 @@ fn tenant_key_never_approves() {
     let f = two_admins();
     let r = f.tenant_signed();
     let h = f.hash(&r);
-    let mut set = f.set.clone();
+    let mut set = f.set.set.clone();
     set.admins.push(admin(&f.tenant));
+    let set = SignedTenantAdminSet::sign(set, f.tenant.signer()).unwrap();
     let by_tenant = f.approve(&f.tenant, h);
     let approvals = [f.approve(&f.adm1, h), by_tenant];
     assert_eq!(f.decide(&r, &[], &approvals, &set, T + 1), waiting());
@@ -328,15 +334,90 @@ fn malformed_admin_set_counts_no_approvals() {
     let r = f.tenant_signed();
     let h = f.hash(&r);
     let approvals = [f.approve(&f.adm1, h), f.approve(&f.adm2, h)];
-    // adm2's key also listed under adm1's account.
-    let mut set = f.set.clone();
+    // adm2's key also listed under adm1's account: the tenant cannot sign it, and the same
+    // list carried with a valid signature of another set counts nothing.
+    let mut set = f.set.set.clone();
     set.admins.push(TenantAdmin {
         account: f.adm1.account,
         device: f.outsider.id,
         signature_key: f.adm2.public_key().to_vec(),
     });
     assert_eq!(set.validate(), Err(CoreError::Codec));
-    assert_eq!(f.decide(&r, &[], &approvals, &set, T + 1), waiting());
+    assert_eq!(
+        SignedTenantAdminSet::sign(set.clone(), f.tenant.signer()),
+        Err(CoreError::Codec)
+    );
+    let carried = SignedTenantAdminSet {
+        set,
+        signature: f.set.signature.clone(),
+    };
+    assert_eq!(f.decide(&r, &[], &approvals, &carried, T + 1), waiting());
+}
+
+#[test]
+fn server_forged_second_admin_refused() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let h = f.hash(&r);
+    // The tenant signed a set with one admin account.
+    let only_adm1 = SignedTenantAdminSet::sign(
+        TenantAdminSet {
+            version: SET_VERSION,
+            admins: vec![admin(&f.adm1)],
+        },
+        f.tenant.signer(),
+    )
+    .unwrap();
+    let approvals = [f.approve(&f.adm1, h), f.approve(&f.outsider, h)];
+    assert_eq!(f.decide(&r, &[], &approvals, &only_adm1, T + 1), waiting());
+    // The server adds a sock-puppet second admin, keeping the tenant's signature.
+    let mut forged = only_adm1.clone();
+    forged.set.admins.push(admin(&f.outsider));
+    assert_eq!(f.decide(&r, &[], &approvals, &forged, T + 1), waiting());
+    // Or signs the list itself, or with another admin's key.
+    for key in [&f.outsider, &f.adm1] {
+        let self_signed = SignedTenantAdminSet::sign(forged.set.clone(), key.signer()).unwrap();
+        assert_eq!(
+            f.decide(&r, &[], &approvals, &self_signed, T + 1),
+            waiting()
+        );
+    }
+    // The same two approvals do release once the tenant lists the second admin.
+    let listed = SignedTenantAdminSet::sign(forged.set.clone(), f.tenant.signer()).unwrap();
+    assert_eq!(
+        f.decide(&r, &[], &approvals, &listed, T + 1),
+        ReleaseDecision::Release
+    );
+    // A truncated signature is refused, not a panic.
+    let mut short = listed.clone();
+    short.signature.pop();
+    assert_eq!(
+        short.verify(f.tenant.public_key(), f.p.crypto()),
+        Err(CoreError::RosterBadSignature)
+    );
+}
+
+#[test]
+fn deny_tenant_history_refuses_device_not_in_parent() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let mut view = RosterView::genesis(f.g.clone(), f.p.crypto()).unwrap();
+    view.effective(sample(T));
+    let mut sink = VecSink::default();
+    assert_eq!(
+        view.apply_with_events(r.clone(), sample(T + 1), f.p.crypto(), &mut sink),
+        Ok(RosterChange::Applied)
+    );
+    // D' is in the new roster but not in its parent.
+    assert_eq!(
+        view.deny_tenant_history(f.hash(&r), f.fresh.id, f.fresh.signer(), f.p.crypto()),
+        Err(CoreError::RosterUnauthorisedSigner)
+    );
+    // A parent device ID with another device's key is refused too.
+    assert_eq!(
+        view.deny_tenant_history(f.hash(&r), f.a.id, f.fresh.signer(), f.p.crypto()),
+        Err(CoreError::RosterUnauthorisedSigner)
+    );
 }
 
 #[test]
@@ -434,11 +515,11 @@ fn admin_approval_wire_is_strict() {
     bad[last] ^= 1;
     let bad: AdminApproval = decode_exact(&bad).unwrap();
     assert_eq!(
-        bad.verify(f.account, h, &f.set, f.p.crypto()),
+        bad.verify(f.account, h, &f.set.set, f.p.crypto()),
         Err(CoreError::RosterBadSignature)
     );
     assert_eq!(
-        approval.verify(f.account, h, &f.set, f.p.crypto()),
+        approval.verify(f.account, h, &f.set.set, f.p.crypto()),
         Ok(f.adm1.account)
     );
 }

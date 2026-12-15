@@ -3,9 +3,9 @@
 //!
 //! An `AdminApproval` is signed by an admin **device** key under its own label,
 //! `gotthard/v1/admin-approval`, so it never shares the roster signing domain and can never
-//! verify as a roster. It is checked against a `TenantAdminSet`: in S0 the server (testkit)
-//! holds that set as typed input; its tenant signature, transport and key-transparency entry
-//! belong to S0b.
+//! verify as a roster. It is checked against a `SignedTenantAdminSet`: the admin list signed by
+//! the tenant recovery key under the same label with a distinct struct tag, so the server cannot
+//! add an admin. Its transport, rotation and key-transparency entry belong to S0b.
 use super::*;
 use crate::wire::bounded_length;
 use std::io::Read;
@@ -17,8 +17,12 @@ pub const MAX_TENANT_ADMINS: usize = 64;
 const KEY_LEN: usize = 32;
 const SIG_LEN: usize = 64;
 
+/// Struct tag of a signed admin set, right after the label. An `AdminApprovalTBS` starts with
+/// its `uint16 version`, whose first byte is 0, so the two signed inputs never coincide.
+pub const ADMIN_SET_TAG: u8 = 1;
+
 /// One admin device: the admin's account, the device and its signature key.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsSize)]
 pub struct TenantAdmin {
     pub account: AccountId,
     pub device: DeviceId,
@@ -26,7 +30,7 @@ pub struct TenantAdmin {
 }
 
 /// The tenant's admin accounts and their device keys at one version.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsSize)]
 pub struct TenantAdminSet {
     pub version: u64,
     pub admins: Vec<TenantAdmin>,
@@ -54,11 +58,66 @@ impl TenantAdminSet {
         Ok(())
     }
 
+    fn signed_bytes(&self) -> Result<Vec<u8>, CoreError> {
+        let mut bytes = Vec::new();
+        append(
+            &mut bytes,
+            &tls_codec::VLByteSlice(labels::ADMIN_APPROVAL.as_bytes()),
+        )?;
+        append(&mut bytes, &ADMIN_SET_TAG)?;
+        append(&mut bytes, &PROTOCOL_VERSION)?;
+        append(&mut bytes, self)?;
+        Ok(bytes)
+    }
+
     fn key_of(&self, account: AccountId, device: DeviceId) -> Option<&[u8]> {
         self.admins
             .iter()
             .find(|a| a.account == account && a.device == device)
             .map(|a| a.signature_key.as_slice())
+    }
+}
+
+/// An admin set signed by the tenant recovery key (spec/03 "The admin set").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedTenantAdminSet {
+    pub set: TenantAdminSet,
+    pub signature: Vec<u8>,
+}
+
+impl SignedTenantAdminSet {
+    /// Sign `set` with the tenant recovery key. The set must be valid.
+    pub fn sign(set: TenantAdminSet, tenant_key: &SignatureKeyPair) -> Result<Self, CoreError> {
+        if tenant_key.signature_scheme() != SignatureScheme::ED25519 {
+            return Err(CoreError::UnsupportedSuite);
+        }
+        set.validate()?;
+        let signature = tenant_key
+            .sign(&set.signed_bytes()?)
+            .map_err(|_| CoreError::RosterBadSignature)?;
+        Ok(Self { set, signature })
+    }
+
+    /// Verify the set's shape and its signature under `tenant_key`, the parent roster's
+    /// `tenant_recovery` signer key, and return the set.
+    pub fn verify(
+        &self,
+        tenant_key: &[u8],
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<&TenantAdminSet, CoreError> {
+        self.set.validate()?;
+        if self.signature.len() != SIG_LEN {
+            return Err(CoreError::RosterBadSignature);
+        }
+        crypto
+            .verify_signature(
+                SignatureScheme::ED25519,
+                &self.set.signed_bytes()?,
+                tenant_key,
+                &self.signature,
+            )
+            .map_err(|_| CoreError::RosterBadSignature)?;
+        Ok(&self.set)
     }
 }
 
@@ -173,17 +232,19 @@ impl AdminApproval {
     }
 }
 
-/// The approvals a release may use: the server's current admin set and the approvals it holds.
+/// The approvals a release may use: the tenant-signed admin set and the approvals the server
+/// holds.
 #[derive(Clone, Copy, Debug)]
 pub struct EscrowApprovals<'a> {
-    pub admin_set: &'a TenantAdminSet,
+    pub admin_set: &'a SignedTenantAdminSet,
     pub approvals: &'a [AdminApproval],
 }
 
 /// Count the distinct admin **accounts** with a valid approval of `roster_hash`.
 ///
-/// A malformed set counts nothing. An approval by a device whose key is `tenant_key` never
-/// counts. Invalid approvals are skipped, not treated as blocking.
+/// The set must verify under `tenant_key` (the parent's tenant recovery key) first; a set that
+/// does not, or is malformed, counts nothing. An approval by a device whose key is `tenant_key`
+/// never counts. Invalid approvals are skipped, not treated as blocking.
 pub(crate) fn distinct_admin_approvals(
     account: AccountId,
     roster_hash: [u8; 32],
@@ -192,16 +253,16 @@ pub(crate) fn distinct_admin_approvals(
     crypto: &impl OpenMlsCrypto,
 ) -> Result<usize, CoreError> {
     limits::history_walk(given.approvals.len())?;
-    if given.admin_set.validate().is_err() {
+    let Ok(set) = given.admin_set.verify(tenant_key, crypto) else {
         return Ok(0);
-    }
+    };
     let mut approvers = BTreeSet::new();
     for approval in given.approvals {
         let tbs = &approval.tbs;
-        if given.admin_set.key_of(tbs.admin_account, tbs.admin_device) == Some(tenant_key) {
+        if set.key_of(tbs.admin_account, tbs.admin_device) == Some(tenant_key) {
             continue;
         }
-        if let Ok(admin) = approval.verify(account, roster_hash, given.admin_set, crypto) {
+        if let Ok(admin) = approval.verify(account, roster_hash, set, crypto) {
             approvers.insert(admin);
         }
     }
