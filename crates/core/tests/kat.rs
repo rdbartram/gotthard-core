@@ -693,6 +693,70 @@ fn roster_cases(v: &mut Vectors) {
             .unwrap(),
         RosterChange::PendingRecovery { .. }
     ));
+
+    // GOT-42 G4: a tenant signer with its policy, and a tenant-signed n+1 applied at once.
+    use gotthard_core::roster::{
+        RecoverySigner, RecoverySignerKind, TenantAccountAccess, TenantHistoryRelease,
+        TenantRecoveryPolicy,
+    };
+    // RFC 8032 test SHA(abc): a public seed, so the vector is reproducible.
+    let tenant_seed: [u8; 32] =
+        unhex("833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42")
+            .try_into()
+            .unwrap();
+    let tenant_pk = unhex("ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf");
+    let tenant_code = gotthard_core::RecoveryCode::parse(
+        &kat_support::identity::reference_printable(&tenant_seed, p.crypto()),
+        p.crypto(),
+    )
+    .unwrap();
+    let tenant = tenant_code.bind(&tenant_pk, p.crypto()).unwrap();
+    let mut base = signed.roster.clone();
+    base.recovery_signers.push(RecoverySigner {
+        kind: RecoverySignerKind::TenantRecovery,
+        signature_key: tenant_pk,
+        threshold: 1,
+        tenant_policy: Some(TenantRecoveryPolicy {
+            account_access: TenantAccountAccess::Immediate,
+            history: TenantHistoryRelease::TwoAdminsImmediate,
+        }),
+    });
+    base.tenant_seal_key = Some(
+        tenant_code
+            .seal_keypair(base.account, p.crypto())
+            .unwrap()
+            .public,
+    );
+    let parent = base.clone().sign(&id.signer, SignerKind::Device).unwrap();
+    let mut next = base;
+    next.version = 1;
+    next.prev = parent.hash(p.crypto()).unwrap();
+    next.devices = vec![RosterEntry {
+        device: DeviceId(p.draw()),
+        signature_key: unhex("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"),
+        added_at: 1700000000,
+    }];
+    // T6: each dropped parent device carries an unsealed removal seal, sorted by device.
+    let mut seals: Vec<_> = parent
+        .roster
+        .devices
+        .iter()
+        .map(gotthard_core::roster::RemovalSeal::unsealed)
+        .collect();
+    seals.sort_by_key(|s| s.device);
+    next.removals = seals;
+    let recovery = next.sign(&tenant, SignerKind::Recovery).unwrap();
+    let case = "tenant_immediate";
+    v.text(case, "expect", "ok");
+    v.bytes(case, "parent", &wire(&parent));
+    v.bytes(case, "signed_input", &roster_input(&recovery));
+    v.bytes(case, "signature", &recovery.signature);
+    let child = decode_exact(&v.sealed(case, &wire(&recovery))).unwrap();
+    let mut peer = RosterView::genesis(parent, p.crypto()).unwrap();
+    assert_eq!(
+        peer.apply(child, gotthard_testkit::sample(1700000000), p.crypto()),
+        Ok(RosterChange::Applied)
+    );
 }
 
 fn removal_manifest_cases(v: &mut Vectors) {

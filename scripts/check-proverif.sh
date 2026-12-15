@@ -10,6 +10,9 @@
 #     defect for G0) carries `(* expect-false: G0-<n> *)` on that first line.
 #     It must report `is false`, like a sanity query, but is labelled
 #     KNOWN-FALSE so it is never mistaken for a passing check.
+#   - a negative control (the goal query with one check removed by a scenario
+#     flag) carries `(* control: <id> *)` on that first line. It must report
+#     `is false`: the mutation must produce a counterexample.
 #
 # ProVerif prints one main `RESULT ... is true|false.` line per query, in
 # source order. The i-th RESULT line is paired with the i-th query statement.
@@ -120,6 +123,7 @@ for run in "${models[@]}" item_authorship:A{1..8}; do
     case "$line" in
       *'(* sanity *)'*) echo S ;;
       *'(* expect-false: G0-'*) echo K ;;
+      *'(* control: '*) echo C ;;
       *) echo Q ;;
     esac
   done > "$tmp/kinds"
@@ -153,6 +157,11 @@ for run in "${models[@]}" item_authorship:A{1..8}; do
       case "$res" in
         *' is false.') echo "  ok ($control counterexample)  $res" ;;
         *) bad "$control: expected a counterexample: $res" ;;
+      esac
+    elif [ "$kind" = C ]; then
+      case "$res" in
+        *' is false.') echo "  ok (control, is false)  $res" ;;
+        *) bad "$f: negative control found no counterexample: $res" ;;
       esac
     elif [ "$kind" = S ]; then
       case "$res" in
