@@ -110,6 +110,8 @@ EscrowSection =
 
 The account of the request is the restored roster's account. A body of any other length gives `Codec`. A share is stored only for the request's `account_epoch`; another epoch gives `RecoveryKeyMismatch`. The section is cleared (`present = 0`) once the history tier has been opened and the keys installed. A restored device re-checks local effectiveness before it uses a stored share ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)).
 
+The client stores no `AdminApproval`s and no tenant admin set: approvals are checked by the server's release rule only ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)).
+
 **Section 6 until the authored index is implemented.** The only valid body is the empty index, a uint32 count of 0 (`00 00 00 00`). Any other body gives `Codec`. The encoding above then applies unchanged.
 
 ### Lineage

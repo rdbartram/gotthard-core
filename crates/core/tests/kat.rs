@@ -1251,6 +1251,133 @@ macro_rules! fixtures {
         }
     };
 }
+/// GOT-42 T11: business admin approvals (spec/03, `gotthard/v1/admin-approval`).
+fn admin_approval_cases(v: &mut Vectors) {
+    use gotthard_core::roster::{
+        AdminApproval, SignedTenantAdminSet, TenantAdmin, TenantAdminSet, ADMIN_SET_TAG,
+    };
+
+    let p = SeededProvider::new("admin_approval");
+    let id = Identity::new();
+    let account = AccountId(p.draw());
+    let roster_hash: [u8; 32] = p.draw();
+    let admin_1 = AccountId(p.draw());
+    let admin_2 = AccountId(p.draw());
+    let device_1 = DeviceId(p.draw());
+    let device_2 = DeviceId(p.draw());
+    // Admin 2 signs with the RFC 8032 test SHA(abc) key: a public seed, so it reproduces.
+    let seed_2: [u8; 32] =
+        unhex("833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42")
+            .try_into()
+            .unwrap();
+    let pk_2 = unhex("ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf");
+    let key_2 = gotthard_core::RecoveryCode::parse(
+        &kat_support::identity::reference_printable(&seed_2, p.crypto()),
+        p.crypto(),
+    )
+    .unwrap()
+    .bind(&pk_2, p.crypto())
+    .unwrap();
+    let set = TenantAdminSet {
+        version: 7,
+        admins: vec![
+            TenantAdmin {
+                account: admin_1,
+                device: device_1,
+                signature_key: id.signer.public().to_vec(),
+            },
+            TenantAdmin {
+                account: admin_2,
+                device: device_2,
+                signature_key: pk_2.clone(),
+            },
+        ],
+    };
+
+    // The admin set, signed by the tenant recovery key (here the reference recovery signer).
+    let tenant = id.code.bind(&unhex(RECOVERY_PUBLIC), p.crypto()).unwrap();
+    let signed_set = SignedTenantAdminSet::sign(set.clone(), &tenant).unwrap();
+    let mut set_input = Vec::new();
+    tls_codec::VLByteSlice(labels::ADMIN_APPROVAL.as_bytes())
+        .tls_serialize(&mut set_input)
+        .unwrap();
+    set_input.push(ADMIN_SET_TAG);
+    set_input.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+    set.tls_serialize(&mut set_input).unwrap();
+    let case = "admin_set";
+    v.text(case, "expect", "ok");
+    v.bytes(case, "tenant_public_key", tenant.public());
+    v.bytes(case, "signed_input", &set_input);
+    v.bytes(case, "signature", &signed_set.signature);
+    assert_eq!(
+        signed_set.verify(&unhex(RECOVERY_PUBLIC), p.crypto()),
+        Ok(&set)
+    );
+    let mut forged = signed_set.clone();
+    forged.set.version += 1;
+    v.error(
+        "admin_set_edited",
+        forged.verify(&unhex(RECOVERY_PUBLIC), p.crypto()),
+        CoreError::RosterBadSignature,
+    );
+
+    let approval =
+        AdminApproval::sign(account, roster_hash, 7, admin_1, device_1, &id.signer).unwrap();
+    let mut signed_input = Vec::new();
+    tls_codec::VLByteSlice(labels::ADMIN_APPROVAL.as_bytes())
+        .tls_serialize(&mut signed_input)
+        .unwrap();
+    approval.tbs.tls_serialize(&mut signed_input).unwrap();
+    let case = "approval";
+    v.text(case, "expect", "ok");
+    v.bytes(case, "signing_seed", id.signing_seed.as_slice());
+    v.bytes(case, "public_key", id.signer.public());
+    v.bytes(case, "account_id", &account.0);
+    v.bytes(case, "roster_hash", &roster_hash);
+    v.text(case, "admin_set_version", "7");
+    v.bytes(case, "admin_account", &admin_1.0);
+    v.bytes(case, "admin_device", &device_1.0);
+    v.bytes(case, "signed_input", &signed_input);
+    v.bytes(case, "signature", &approval.signature);
+    let frozen: AdminApproval = decode_exact(&v.sealed(case, &wire(&approval))).unwrap();
+    assert_eq!(
+        frozen.verify(account, roster_hash, &set, p.crypto()),
+        Ok(admin_1)
+    );
+
+    let second = AdminApproval::sign(account, roster_hash, 7, admin_2, device_2, &key_2).unwrap();
+    let case = "second_admin";
+    v.text(case, "expect", "ok");
+    v.bytes(case, "signing_seed", &seed_2);
+    v.bytes(case, "public_key", &pk_2);
+    let frozen_2: AdminApproval = decode_exact(&v.sealed(case, &wire(&second))).unwrap();
+    assert_eq!(
+        frozen_2.verify(account, roster_hash, &set, p.crypto()),
+        Ok(admin_2)
+    );
+
+    v.error(
+        "wrong_roster_hash",
+        frozen.verify(account, [0; 32], &set, p.crypto()),
+        CoreError::RecoveryKeyMismatch,
+    );
+    let mut stale = set.clone();
+    stale.version = 8;
+    v.error(
+        "stale_admin_set",
+        frozen.verify(account, roster_hash, &stale, p.crypto()),
+        CoreError::RosterUnauthorisedSigner,
+    );
+    // Admin 1's device entry claimed with admin 2's signature.
+    let mut swapped = frozen.clone();
+    swapped.signature = frozen_2.signature.clone();
+    v.error(
+        "wrong_signer",
+        swapped.verify(account, roster_hash, &set, p.crypto()),
+        CoreError::RosterBadSignature,
+    );
+}
+
 #[cfg(feature = "kat-gen")]
 #[test]
 #[ignore = "explicitly replaces the reviewed history wrap vectors"]
@@ -1262,7 +1389,7 @@ fixtures! {
     item_seal => item_cases, history_wrap => history_cases,
     removal_manifest => removal_manifest_cases, roster_sign => roster_cases, pending_veto => pending_veto_cases, labels => label_cases,
     chunked_item => chunked::cases, heartbeat => heartbeat_frame::cases,
-    author_sig => author_cases
+    author_sig => author_cases, admin_approval => admin_approval_cases
 }
 
 #[test]

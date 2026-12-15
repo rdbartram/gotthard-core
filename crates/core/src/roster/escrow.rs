@@ -1,4 +1,8 @@
-//! R1 escrow release policy (spec/02 "R1: immediate and history tiers", GOT-42 T9).
+//! R1 escrow release policy (spec/02 "R1: immediate and history tiers", GOT-42 T9), and the
+//! tenant seal's release with admin approvals (spec/03, GOT-42 T11).
+//!
+//! The user seal and the tenant seal each have their own escrow share. A user-code recovery
+//! roster can only release the user share, and a tenant-signed one only the tenant share.
 //!
 //! Pure and server-usable: the decision depends only on public signed data and the server's
 //! own clock. It reuses the roster chain and pending-veto verification, so every signature is
@@ -21,8 +25,8 @@ pub enum ReleaseDecision {
     Vetoed,
     /// A verified device-signed successor under the same parent cancels the recovery.
     Cancelled,
-    /// The named roster is missing, is not recovery-signed, or does not verify against the
-    /// public chain.
+    /// The named roster is missing, is not recovery-signed, does not verify against the
+    /// public chain, or was signed by the other seal's recovery signer.
     Unverified,
 }
 
@@ -43,6 +47,9 @@ pub enum ReleaseDecision {
 /// - `now - pending_since >= RECOVERY_DELAY_SECS`.
 ///
 /// Invalid vetoes and unverifiable successors are ignored rather than treated as blocking.
+///
+/// This is the **user** seal's rule: the roster must be signed by the parent's
+/// `user_recovery` signer. Use [`tenant_escrow_release_allowed`] for the tenant seal.
 pub fn escrow_release_allowed(
     account: AccountId,
     chain: &[SignedRoster],
@@ -59,6 +66,8 @@ pub fn escrow_release_allowed(
         recovery_hash,
         pending_since,
         now,
+        RecoverySignerKind::UserRecovery,
+        None,
         crypto,
     ) {
         Ok(decision) => decision,
@@ -66,6 +75,41 @@ pub fn escrow_release_allowed(
     }
 }
 
+/// Decide whether the server may release the **tenant** seal's escrow share for the
+/// tenant-signed recovery roster named by `recovery_hash` (spec/03 "Business recovery policy").
+///
+/// The same checks as [`escrow_release_allowed`], with the parent's `tenant_recovery` signer.
+/// A verified cancel or veto blocks first. Then, only if the parent's tenant policy has
+/// `history = two_admins_immediate`, valid approvals from two distinct admin accounts of the
+/// current `admin_set` release at once. Otherwise the 72-hour rule applies.
+#[allow(clippy::too_many_arguments)]
+pub fn tenant_escrow_release_allowed(
+    account: AccountId,
+    chain: &[SignedRoster],
+    vetoes: &[PendingVetoMessage],
+    recovery_hash: [u8; 32],
+    pending_since: ServerTime,
+    now: ServerTime,
+    approvals: Option<EscrowApprovals<'_>>,
+    crypto: &impl OpenMlsCrypto,
+) -> ReleaseDecision {
+    match decide(
+        account,
+        chain,
+        vetoes,
+        recovery_hash,
+        pending_since,
+        now,
+        RecoverySignerKind::TenantRecovery,
+        approvals,
+        crypto,
+    ) {
+        Ok(decision) => decision,
+        Err(_) => ReleaseDecision::Unverified,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn decide(
     account: AccountId,
     chain: &[SignedRoster],
@@ -73,6 +117,8 @@ fn decide(
     recovery_hash: [u8; 32],
     pending_since: ServerTime,
     now: ServerTime,
+    seal: RecoverySignerKind,
+    approvals: Option<EscrowApprovals<'_>>,
     crypto: &impl OpenMlsCrypto,
 ) -> Result<ReleaseDecision, CoreError> {
     limits::history_walk(chain.len())?;
@@ -116,6 +162,16 @@ fn decide(
     }
     let ancestors = path[..path.len() - 1].iter().copied();
     recovery.verify_child(parent, ancestors.clone(), crypto)?;
+    // The roster's signer must be the parent's recovery signer for this seal (T11).
+    let signer = parent
+        .roster
+        .recovery_signers
+        .iter()
+        .find(|r| r.signature_key == recovery.signer_key)
+        .ok_or(CoreError::RosterUnauthorisedSigner)?;
+    if signer.kind != seal {
+        return Err(CoreError::RecoveryKeyMismatch);
+    }
 
     let parent_hash = recovery.roster.prev;
     let cancelled = chain.iter().any(|c| {
@@ -134,6 +190,22 @@ fn decide(
     });
     if vetoed {
         return Ok(ReleaseDecision::Vetoed);
+    }
+
+    // Two distinct admins release the tenant share at once, but only under the parent's policy.
+    let two_admins =
+        signer.tenant_policy.map(|p| p.history) == Some(TenantHistoryRelease::TwoAdminsImmediate);
+    if let (true, Some(given)) = (two_admins, approvals) {
+        let count = admin::distinct_admin_approvals(
+            account,
+            recovery_hash,
+            &signer.signature_key,
+            given,
+            crypto,
+        )?;
+        if count >= 2 {
+            return Ok(ReleaseDecision::Release);
+        }
     }
 
     let release_at =

@@ -20,6 +20,8 @@ pub const SHARE_LINK: &str = "gotthard/v1/share-link";
 pub const INDEX_MANIFEST: &str = "gotthard/v1/index-manifest";
 /// Author signatures on items; adopted at G0 (spec/01, Q1.7).
 pub const ITEM_SIG: &str = "gotthard/v1/item-sig";
+/// Business admin approvals of a tenant recovery; version 2 only (spec/03, GOT-42 G4).
+pub const ADMIN_APPROVAL: &str = "gotthard/v1/admin-approval";
 
 /// Every label, for uniqueness and prefix checks.
 pub const ALL: &[&str] = &[
@@ -39,4 +41,5 @@ pub const ALL: &[&str] = &[
     SHARE_LINK,
     INDEX_MANIFEST,
     ITEM_SIG,
+    ADMIN_APPROVAL,
 ];
