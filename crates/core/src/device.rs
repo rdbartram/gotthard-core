@@ -6,29 +6,41 @@ use openmls::prelude::{
 use openmls_libcrux_crypto::CryptoProvider;
 use openmls_traits::signatures::{Signer, SignerError};
 use openmls_traits::{crypto::OpenMlsCrypto, types::SignatureScheme, OpenMlsProvider};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use zeroize::Zeroizing;
 
 /// Ed25519 identity used by both MLS and Gotthard roster signatures.
 pub struct SignatureKeyPair {
     secret: Zeroizing<[u8; 32]>,
     public: [u8; 32],
-    crypto: CryptoProvider,
+    crypto: &'static CryptoProvider,
 }
 
 impl SignatureKeyPair {
-    /// Import the existing 32-byte Ed25519 seed and public key encodings.
-    pub fn from_raw(seed: &[u8], public: &[u8]) -> Result<Self, CoreError> {
-        if seed.len() != 32 {
-            return Err(CoreError::Codec);
-        }
+    pub(crate) fn from_raw(
+        seed: &[u8],
+        public: &[u8],
+        verifier: &impl OpenMlsCrypto,
+    ) -> Result<Self, CoreError> {
+        let seed: &[u8; 32] = seed.try_into().map_err(|_| CoreError::SigningKeyMismatch)?;
+        crate::account::check_ed25519_key(public).map_err(|_| CoreError::SigningKeyMismatch)?;
+        let public: [u8; 32] = public
+            .try_into()
+            .map_err(|_| CoreError::SigningKeyMismatch)?;
+        let crypto = signing_provider()?;
+        let message = crate::labels::RECOVERY_BIND.as_bytes();
+        let proof = crypto
+            .sign(SignatureScheme::ED25519, message, seed)
+            .map_err(|_| CoreError::Mls("signer binding failed"))?;
+        verifier
+            .verify_signature(SignatureScheme::ED25519, message, &public, &proof)
+            .map_err(|_| CoreError::SigningKeyMismatch)?;
         let mut secret = Zeroizing::new([0; 32]);
         secret.copy_from_slice(seed);
         Ok(Self {
             secret,
-            public: public.try_into().map_err(|_| CoreError::Codec)?,
-            crypto: CryptoProvider::new()
-                .map_err(|_| CoreError::Mls("signing provider initialization failed"))?,
+            public,
+            crypto,
         })
     }
 
@@ -39,6 +51,19 @@ impl SignatureKeyPair {
     pub fn to_public_vec(&self) -> Vec<u8> {
         self.public.to_vec()
     }
+}
+
+// MLS passes no provider to Signer::sign. All identities use the same libcrux
+// signing provider, including for the proof checked at import.
+fn signing_provider() -> Result<&'static CryptoProvider, CoreError> {
+    static PROVIDER: OnceLock<CryptoProvider> = OnceLock::new();
+    if let Some(provider) = PROVIDER.get() {
+        return Ok(provider);
+    }
+    // A failed entropy read leaves the cell available for a later retry.
+    let provider = CryptoProvider::new()
+        .map_err(|_| CoreError::Mls("signing provider initialization failed"))?;
+    Ok(PROVIDER.get_or_init(|| provider))
 }
 
 impl Signer for SignatureKeyPair {
@@ -67,7 +92,7 @@ impl Device {
             .signature_key_gen(SignatureScheme::ED25519)
             .map_err(|_| CoreError::Mls("device key generation failed"))?;
         let secret = Zeroizing::new(secret);
-        let signer = SignatureKeyPair::from_raw(&secret, &public)?;
+        let signer = SignatureKeyPair::from_raw(&secret, &public, p.crypto())?;
         Ok(Self {
             id,
             account,
@@ -131,4 +156,69 @@ pub fn identity_of(c: &Credential) -> Result<(AccountId, DeviceId), CoreError> {
         AccountId(account.try_into().map_err(|_| CoreError::Codec)?),
         DeviceId(device.try_into().map_err(|_| CoreError::Codec)?),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openmls_libcrux_crypto::Provider;
+
+    #[test]
+    fn signer_import_rejects_an_unrelated_public_key() {
+        let p = Provider::new().unwrap();
+        let (seed, public) = p
+            .crypto()
+            .signature_key_gen(SignatureScheme::ED25519)
+            .unwrap();
+        let seed = Zeroizing::new(seed);
+        let (other_seed, other_public) = p
+            .crypto()
+            .signature_key_gen(SignatureScheme::ED25519)
+            .unwrap();
+        let other_seed = Zeroizing::new(other_seed);
+        assert!(matches!(
+            SignatureKeyPair::from_raw(&seed, &other_public, p.crypto()),
+            Err(CoreError::SigningKeyMismatch)
+        ));
+        let first = SignatureKeyPair::from_raw(&seed, &public, p.crypto()).unwrap();
+        let other = SignatureKeyPair::from_raw(&other_seed, &other_public, p.crypto()).unwrap();
+        assert!(std::ptr::eq(first.crypto, other.crypto));
+    }
+
+    #[test]
+    fn owner_veto_must_verify_before_it_cancels_locally() {
+        use crate::kat_support::{identity::Identity, unhex, Vectors};
+        use crate::roster::{RosterView, SignedRoster};
+        use crate::{decode_exact, TimeSample, VecSink};
+
+        let p = Provider::new().unwrap();
+        let fields = Vectors::read("roster_sign", true);
+        let roster = |field: &str| -> SignedRoster {
+            decode_exact(&unhex(&fields[&("expiry_proposal".into(), field.into())])).unwrap()
+        };
+        let mut view = RosterView::genesis(roster("parent"), p.crypto()).unwrap();
+        let proposal = roster("wire");
+        let now = TimeSample {
+            wall_secs: 1_700_000_000,
+            mono_secs: 0,
+            boot_id: [1; 16],
+        };
+        view.apply(proposal.clone(), now, p.crypto()).unwrap();
+
+        // Simulate a corrupted owner signer only inside this unit test.
+        let mut signer = Identity::new().signer;
+        signer.secret[0] ^= 1;
+        assert_eq!(
+            view.deny_pending(
+                proposal.hash(p.crypto()).unwrap(),
+                &signer,
+                now,
+                p.crypto(),
+                &mut VecSink::default()
+            ),
+            Err(CoreError::RosterBadSignature)
+        );
+        assert_eq!(view.pending().unwrap().0, &proposal);
+        assert_eq!(view.pending_vetoes().count(), 0);
+    }
 }

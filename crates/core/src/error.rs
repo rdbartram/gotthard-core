@@ -62,6 +62,8 @@ pub enum CoreError {
     RecoveryCodeFormat,
     #[error("recovery code checksum invalid")]
     RecoveryCodeChecksum,
+    #[error("signing seed and public key do not match")]
+    SigningKeyMismatch,
     #[error("recovery key mismatch")]
     RecoveryKeyMismatch,
     #[error("recovery not yet effective until {at}")]
