@@ -1036,3 +1036,56 @@ fn authored_index_must_be_empty_and_escrow_section_is_strict() {
         ));
     }
 }
+
+#[test]
+fn snapshot_round_trip_with_authored_index() {
+    use gotthard_core::account::Account;
+    let mut server = HonestServer::default();
+    let (mut client, _) = TestClient::first_device(&mut server, at(0, 0, 1));
+    client.create_space(&mut server, Default::default());
+    let snapshot = client.account.snapshot(Vec::new()).unwrap();
+    let body = &snapshot
+        .sections
+        .iter()
+        .find(|s| s.0 == AUTHORED_INDEX)
+        .unwrap()
+        .1;
+    assert_eq!(&body[..4], &1u32.to_be_bytes());
+
+    let mut keys = InMemoryKeyStore::new().unwrap();
+    let device = client.device.id;
+    let mut store = StateStore::new(&mut keys, device);
+    let sealed = store.seal(None, &snapshot, &client.p).unwrap();
+    let state = store
+        .open(&sealed, client.p.crypto(), &mut VecSink::default())
+        .unwrap();
+    let restored =
+        Account::from_restored(&client.p, &client.device, client.account.id(), state).unwrap();
+    let manifest = restored
+        .removal_manifest(client.device.account, device, client.p.crypto())
+        .unwrap();
+    assert_eq!(manifest.count(), 1);
+    let fresh = restored.snapshot(Vec::new()).unwrap();
+    assert_eq!(
+        &fresh
+            .sections
+            .iter()
+            .find(|s| s.0 == AUTHORED_INDEX)
+            .unwrap()
+            .1,
+        body
+    );
+
+    // Same fixture wrapping key, but the backend has lost all its authenticated pages.
+    let mut missing = InMemoryKeyStore::new().unwrap();
+    let mut events = VecSink::default();
+    assert!(matches!(
+        StateStore::new(&mut missing, device).open(&sealed, client.p.crypto(), &mut events),
+        Err(CoreError::AuthoredIndexMismatch)
+    ));
+    assert!(matches!(
+        events.0.as_slice(),
+        [SecurityEvent::StateRollbackRefused { .. }]
+    ));
+    assert_eq!(missing.counter().unwrap(), 0);
+}

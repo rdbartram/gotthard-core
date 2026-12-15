@@ -1259,7 +1259,8 @@ fn history_tier_opens_with_code_and_share() {
         (key.space, key.epoch),
         (history.account_group, history.account_epoch)
     );
-    assert!(roots.is_empty()); // filled once the authored index lands (T6b)
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].count, 0);
 }
 
 #[test]
@@ -1564,4 +1565,41 @@ fn index_roots_over_cap_unsorted_or_duplicate_rejected_on_open() {
             "bad set {i}"
         );
     }
+}
+
+#[test]
+fn history_seal_commits_one_root_per_roster_device() {
+    let mut server = HonestServer::default();
+    let (mut first, code) = TestClient::first_device(&mut server, sample(10));
+    let second = first.add_own_device(&mut server, sample(11));
+    let seals = first.account.seal_recovery(&first.p).unwrap();
+    let immediate = open_immediate_seal(
+        &code,
+        &seals.immediate,
+        first.device.account,
+        first.p.crypto(),
+    )
+    .unwrap();
+    let (_, roots) = open_history_seal(
+        &code,
+        &seals.escrow.share,
+        &seals.history,
+        &immediate,
+        first.device.account,
+        first.p.crypto(),
+    )
+    .unwrap();
+    let mut devices = [first.device.id, second.device.id];
+    devices.sort();
+    assert_eq!(
+        roots.iter().map(|root| root.device).collect::<Vec<_>>(),
+        devices
+    );
+    let empty = gotthard_core::frontier::FrontierAccumulator::default()
+        .root(first.p.crypto())
+        .unwrap();
+    assert!(roots
+        .iter()
+        .filter(|entry| entry.count == 0)
+        .all(|entry| entry.root == empty));
 }

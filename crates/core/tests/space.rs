@@ -784,21 +784,14 @@ fn shared_space_target_commit_cancels_its_pending_roster_expiry() {
     let stale = x.stale_devices(now);
     assert_eq!(stale.len(), 1);
     let mut events = VecSink::default();
-    x.propose_expiry(
-        &a.p,
-        &a.device,
-        stale[0],
-        dir.get_mut(&a.device.account).unwrap(),
-        &Default::default(),
-        now,
-        &mut events,
-    )
-    .unwrap();
+    x.propose_expiry(&a.p, &a.device, stale[0], &mut a.account, now, &mut events)
+        .unwrap();
     assert!(events.0.contains(&SecurityEvent::DeviceExpiryProposed {
         group: x.id(),
         device: b.device.id,
         last_seen: T
     }));
+    dir.insert(a.device.account, a.account.roster().clone());
     let update = y.self_update(&b.p, &b.device, &mut dir, now).unwrap();
     let delivered = x
         .process_with_events(&a.p, &update.commit, &mut dir, now, &mut events)

@@ -6,11 +6,11 @@ use crate::DeliveryServer;
 use gotthard_core::{
     account::{seal_key_package, Account, AccountEvent, PairingOffer},
     authorship::{
-        AuthorDirectory, AuthorRef, AuthorSig, AuthorStatus, RemovalProofs, SpaceAuthorDirectory,
+        AuthorDirectory, AuthorSig, AuthorStatus, RemovalProofs, SpaceAuthorDirectory,
         SpaceMembershipInterval,
     },
     chunked::{
-        open_object, seal_object, validate_descriptor, ChunkDescriptor, ChunkLeaves, ItemFormat,
+        open_object_with_receipt, validate_descriptor, ChunkDescriptor, ChunkLeaves, ItemFormat,
         TrustedItemRef, DESCRIPTOR_WIRE_LEN,
     },
     decode_exact,
@@ -20,7 +20,7 @@ use gotthard_core::{
         wrap, ArchiveEntry, HistoryKey, HistoryWalker, WalkStep, WrapVerification,
         WrappedHistoryKey,
     },
-    item::{open_item_with_ref, seal_item, ContentType, SealedItem},
+    item::{open_item_with_receipt, ContentType, SealedItem},
     policy::RosterDirectory,
     recovery::{
         complete_recovery, is_single_account_group_info, observe_recovery, open_immediate_seal,
@@ -337,6 +337,23 @@ impl TestClient {
         };
         client.publish_account_recovery_state(s)?;
         Ok((client, code))
+    }
+
+    pub fn revoke_device(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        target: DeviceId,
+        now: TimeSample,
+    ) -> Result<SignedRoster, CoreError> {
+        let mut events = VecSink::default();
+        let result = self
+            .account
+            .propose_revoke(target, now, self.p.crypto(), &mut events);
+        self.last_security_events.extend(events.0);
+        let (proposal, manifest) = result?;
+        crate::server::publish_removal_manifest(s, self.device.account, target, &manifest)?;
+        s.publish_roster(self.device.account, bytes(&proposal)?);
+        Ok(proposal)
     }
 
     /// Convenience for an honest test fixture. Use `try_add_own_device`
@@ -1156,13 +1173,8 @@ impl TestClient {
         let sp = self.spaces.get(&space).ok_or(CoreError::NotInRoster)?;
         let key = sp.current_history_key().ok_or(CoreError::ItemOpenFailed)?;
         let item = ItemId::random(self.p.rand())?;
-        let roster_version = self.account.roster().effective(self.now).version;
-        let author = AuthorRef {
-            account: self.device.account,
-            device: self.device.id,
-            roster_version,
-        };
-        let sealed = seal_item(key, item, 1, ct, pt, self.device.signer(), author, &self.p)?;
+        self.account.roster().effective(self.now);
+        let sealed = self.account.seal_item(key, item, 1, ct, pt, &self.p)?;
         s.put_blob(item_blob_key(space, item), bytes(&sealed)?);
         Ok(item)
     }
@@ -1196,7 +1208,7 @@ impl TestClient {
     }
 
     /// Fetch `item/<space>/<item>`, require the authenticated `expected_item_version`, unwrap
-    /// earlier history keys if needed, and open the item through [`open_item_with_ref`].
+    /// earlier history keys if needed, and open the item through [`gotthard_core::item::open_item_with_ref`].
     pub fn read_item_version(
         &mut self,
         s: &mut dyn DeliveryServer,
@@ -1217,7 +1229,7 @@ impl TestClient {
 
     /// Fetch `item/<space>/<item>`, validate the header against an authenticated single-shot
     /// [`TrustedItemRef`] before touching history wraps, unwrap earlier history keys if needed,
-    /// and open the item through [`open_item_with_ref`].
+    /// and open the item through [`gotthard_core::item::open_item_with_ref`].
     pub fn read_item_with_ref(
         &mut self,
         s: &mut dyn DeliveryServer,
@@ -1279,7 +1291,7 @@ impl TestClient {
 
     /// Fetch `item/<space>/<item>`, validate the header against an authenticated single-shot
     /// [`TrustedItemRef`] before touching history wraps, unwrap earlier history keys if needed,
-    /// and open the item through [`open_item_with_ref`] with explicit membership intervals.
+    /// and open the item through [`gotthard_core::item::open_item_with_ref`] with explicit membership intervals.
     pub fn read_item_with_membership(
         &mut self,
         s: &mut dyn DeliveryServer,
@@ -1366,7 +1378,7 @@ impl TestClient {
             membership,
         };
         let mut sink = VecSink::default();
-        let opened = open_item_with_ref(
+        let opened = open_item_with_receipt(
             sealed,
             expected,
             sp.history(),
@@ -1374,12 +1386,13 @@ impl TestClient {
             self.now,
             self.p.crypto(),
             &mut sink,
-        )
-        .map(|pt| pt.to_vec());
+        );
         if !sink.0.is_empty() {
             self.last_security_events.extend(sink.0);
         }
-        opened
+        let (plaintext, receipt) = opened?;
+        self.account.record_accepted(receipt, self.p.crypto())?;
+        Ok(plaintext.to_vec())
     }
 
     /// Seal `pt` as a chunked object under the space's current history key and store it at `chunked/<space>/<item>`.
@@ -1395,29 +1408,13 @@ impl TestClient {
         let item = ItemId::random(self.p.rand())?;
         let mut wire = Vec::new();
         let mut sink = VecSink::default();
-        let roster_version = self
-            .account
+        self.account
             .roster()
-            .effective_with_events(self.now, self.p.crypto(), &mut sink)
-            .version;
+            .effective_with_events(self.now, self.p.crypto(), &mut sink);
         self.last_security_events.extend(sink.0);
-        let author = AuthorRef {
-            account: self.device.account,
-            device: self.device.id,
-            roster_version,
-        };
-        let sealed = seal_object(
-            key,
-            item,
-            1,
-            ct,
-            pt.len() as u64,
-            pt,
-            &mut wire,
-            self.device.signer(),
-            author,
-            &self.p,
-        )?;
+        let sealed =
+            self.account
+                .seal_chunks(key, item, 1, ct, pt.len() as u64, pt, &mut wire, &self.p)?;
         let desc = sealed.commitment.descriptor;
         let side = format!("chunked-auth/{}", hex(&desc.header.object_id.0));
         let signature = sealed
@@ -1488,16 +1485,11 @@ impl TestClient {
             .spaces
             .get(&expected.space)
             .ok_or(CoreError::ItemOpenFailed)?;
-        let mut remote;
-        let dir = if sig.account == self.device.account {
-            self.account.roster()
-        } else {
-            remote = load_roster(s, &self.p, sig.account, self.device.id, self.now)?;
-            &mut remote
-        };
+        let mut dir = Directory::new(s, &self.p, self.device.id, self.now);
+        dir.own = Some((self.device.account, self.account.roster()));
         let mut out = Vec::new();
         let mut sink = VecSink::default();
-        let opened = open_object(
+        let opened = open_object_with_receipt(
             expected,
             &raw[..],
             &mut out,
@@ -1513,7 +1505,8 @@ impl TestClient {
             self.p.crypto(),
         );
         self.last_security_events.extend(sink.0);
-        opened?;
+        let (_, receipt) = opened?;
+        self.account.record_accepted(receipt, self.p.crypto())?;
         Ok(out)
     }
 
@@ -2040,6 +2033,20 @@ impl RosterDirectory for Directory<'_> {
 }
 
 impl AuthorDirectory for Directory<'_> {
+    fn fetch_removal_proof(
+        &mut self,
+        author: &gotthard_core::authorship::VerifiedAuthor,
+        seal: &gotthard_core::authorship::RemovalSealRef,
+    ) -> Option<gotthard_core::frontier::AccumulatorProof> {
+        crate::server::fetch_removal_proof(
+            self.server,
+            self.recipient,
+            author,
+            seal,
+            self.p.crypto(),
+        )
+    }
+
     fn status(
         &mut self,
         account: AccountId,
@@ -2139,8 +2146,7 @@ mod tests {
                 &a.p,
                 &a.device,
                 stale[0],
-                a.account.roster(),
-                &Default::default(),
+                &mut a.account,
                 later,
                 &mut VecSink::default(),
             )

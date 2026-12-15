@@ -148,6 +148,15 @@ pub trait AuthorDirectory {
         None
     }
 
+    /// Fetch a detached proof after authenticating both the author and the removal commitment.
+    fn fetch_removal_proof(
+        &mut self,
+        author: &VerifiedAuthor,
+        _seal: &RemovalSealRef,
+    ) -> Option<crate::frontier::AccumulatorProof> {
+        self.removal_proof(&author.object_hash).cloned()
+    }
+
     fn with_proofs<'a>(&'a mut self, proofs: &'a RemovalProofs) -> ProofDirectory<'a, Self>
     where
         Self: Sized,
@@ -179,6 +188,16 @@ impl<D: AuthorDirectory> AuthorDirectory for ProofDirectory<'_, D> {
     ) -> AuthorStatus {
         self.directory
             .status(account, device, version, now, crypto, sink)
+    }
+    fn fetch_removal_proof(
+        &mut self,
+        author: &VerifiedAuthor,
+        seal: &RemovalSealRef,
+    ) -> Option<crate::frontier::AccumulatorProof> {
+        self.proofs
+            .get(&author.object_hash)
+            .cloned()
+            .or_else(|| self.directory.fetch_removal_proof(author, seal))
     }
     fn removal_proof(&self, object: &[u8; 32]) -> Option<&crate::frontier::AccumulatorProof> {
         self.proofs.get(object)
@@ -244,6 +263,13 @@ struct EpochLookup<'a, D> {
     epoch: u64,
 }
 impl<D: AuthorDirectory> AuthorDirectory for EpochLookup<'_, D> {
+    fn fetch_removal_proof(
+        &mut self,
+        author: &VerifiedAuthor,
+        seal: &RemovalSealRef,
+    ) -> Option<crate::frontier::AccumulatorProof> {
+        self.rosters.fetch_removal_proof(author, seal)
+    }
     fn removal_proof(&self, object: &[u8; 32]) -> Option<&crate::frontier::AccumulatorProof> {
         self.rosters.removal_proof(object)
     }
@@ -281,6 +307,10 @@ pub struct VerifiedAuthor {
     /// `ObjectHash = Hash(AuthorSigInput)` used in removal seals (GOT-42 T6).
     pub object_hash: [u8; 32],
 }
+
+/// A receipt issued after a complete, authenticated read. Its fields are private so a
+/// caller cannot substitute the identity or transcript hash before indexing it.
+pub struct AcceptedObject(pub(crate) VerifiedAuthor);
 
 /// Explicit verification outcome returned by [`verify_object_or_hold`].
 ///
@@ -519,9 +549,16 @@ pub fn verify_object_with_proof(
         AuthorVerification::Accepted(verified) => Ok(verified),
         AuthorVerification::Held(_) => Err(CoreError::AuthorRemovedUnsealed),
         AuthorVerification::NeedsCoverage { author, seal } => {
-            let proof = proof
-                .or_else(|| dir.removal_proof(&author.object_hash))
-                .ok_or(CoreError::AuthorNotCovered)?;
+            let fetched;
+            let proof = match proof {
+                Some(proof) => proof,
+                None => {
+                    fetched = dir
+                        .fetch_removal_proof(&author, &seal)
+                        .ok_or(CoreError::AuthorNotCovered)?;
+                    &fetched
+                }
+            };
             crate::frontier::verify(
                 &author.object_hash,
                 seal.authored_root,

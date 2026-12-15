@@ -829,13 +829,7 @@ fn honest_self_update_across_expiry_maturity() {
     let start = T + 2 + DEVICE_EXPIRY_SECS;
     let expiry = a
         .account
-        .propose_expiry(
-            &a.p,
-            c.device.id,
-            &Default::default(),
-            sample(start),
-            &mut VecSink::default(),
-        )
+        .propose_expiry(&a.p, c.device.id, sample(start), &mut VecSink::default())
         .unwrap();
     b.account
         .roster()

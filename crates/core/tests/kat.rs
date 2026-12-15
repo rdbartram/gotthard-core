@@ -943,7 +943,21 @@ fn state_store() {
                 .unwrap(),
         );
         let sections = Vec::<(u16, Vec<u8>)>::tls_deserialize_exact(&plaintext).unwrap();
-        state::envelope(v, device, &DeviceSnapshot { sections });
+        state::envelope(v, device, &DeviceSnapshot::from_sections(sections));
+        let p = SeededProvider::new("section_six");
+        let account = unhex(&v.field("authored_index", "account", ""));
+        let hash: [u8; 32] = unhex(&v.field("authored_index", "object_hash", ""))
+            .try_into()
+            .unwrap();
+        let mut frontier = gotthard_core::frontier::FrontierAccumulator::default();
+        frontier.append(hash, p.crypto()).unwrap();
+        let mut bytes = 1u32.to_be_bytes().to_vec();
+        bytes.extend(account);
+        bytes.extend(device.0);
+        bytes.extend(1u64.to_be_bytes());
+        bytes.push(32);
+        bytes.extend(frontier.root(p.crypto()).unwrap());
+        v.bytes("authored_index", "section", &bytes);
     });
 }
 

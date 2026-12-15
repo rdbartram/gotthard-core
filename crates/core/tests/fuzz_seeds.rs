@@ -223,13 +223,7 @@ fn generate_fuzz_seeds() {
     let mut sink = VecSink::default();
     let expiry_proposal = multi
         .account
-        .propose_expiry(
-            &multi.p,
-            second.device.id,
-            &Default::default(),
-            at,
-            &mut sink,
-        )
+        .propose_expiry(&multi.p, second.device.id, at, &mut sink)
         .unwrap();
     let expiry_hash = expiry_proposal.hash(multi.p.crypto()).unwrap();
     multi
@@ -386,9 +380,8 @@ fn committed_fuzz_seeds_are_valid() {
 
     // snapshot_sections
     let sections_wire = std::fs::read(base.join("snapshot_sections/valid_snapshot.bin")).unwrap();
-    let snapshot = DeviceSnapshot {
-        sections: gotthard_core::decode_exact(&sections_wire).unwrap(),
-    };
+    let snapshot =
+        DeviceSnapshot::from_sections(gotthard_core::decode_exact(&sections_wire).unwrap());
     let envelope = store.seal(None, &snapshot, &p).unwrap();
     let restored = store
         .open(&envelope, crypto, &mut VecSink::default())

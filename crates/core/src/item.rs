@@ -309,6 +309,7 @@ pub fn open_item(
         crypto,
         sink,
     )
+    .map(|(plaintext, _)| plaintext)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -321,7 +322,7 @@ fn open_single_shot(
     now: TimeSample,
     crypto: &impl OpenMlsCrypto,
     sink: &mut dyn SecurityEventSink,
-) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+) -> Result<(Zeroizing<Vec<u8>>, crate::authorship::AcceptedObject), CoreError> {
     check_version(s.header.version_tag)?;
     let suite = Ciphersuite::try_from(s.header.suite).map_err(|_| CoreError::UnsupportedSuite)?;
     check_suite(suite)?;
@@ -331,7 +332,7 @@ fn open_single_shot(
 
     // Verify space membership at `(header.space, header.epoch)` and author signature
     // BEFORE history key lookup, HKDF, or AEAD (spec/01).
-    let aad = s.verify_author(dir, now, crypto, sink)?;
+    let (aad, verified) = s.verify_author_and_hash(dir, now, crypto, sink)?;
     let key = chain
         .get(s.header.space, s.header.epoch)
         .ok_or(CoreError::ItemOpenFailed)?;
@@ -354,7 +355,7 @@ fn open_single_shot(
             .map_err(|_| CoreError::ItemOpenFailed)?,
     );
 
-    unpad(padded)
+    Ok((unpad(padded)?, crate::authorship::AcceptedObject(verified)))
 }
 
 impl SealedItem {
@@ -367,13 +368,24 @@ impl SealedItem {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<Vec<u8>, CoreError> {
+        self.verify_author_and_hash(dir, now, crypto, sink)
+            .map(|(aad, _)| aad)
+    }
+
+    fn verify_author_and_hash(
+        &self,
+        dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<(Vec<u8>, crate::authorship::VerifiedAuthor), CoreError> {
         check_version(self.header.version_tag)?;
         let suite =
             Ciphersuite::try_from(self.header.suite).map_err(|_| CoreError::UnsupportedSuite)?;
         check_suite(suite)?;
         let aad = encode(&self.header).map_err(|_| CoreError::ItemOpenFailed)?;
         let ct_hash = ciphertext_hash(&self.nonce, &self.ct, crypto)?;
-        verify_object(
+        let verified = verify_object(
             SignedKind::Item,
             &aad,
             ct_hash,
@@ -384,7 +396,7 @@ impl SealedItem {
             sink,
         )?;
 
-        Ok(aad)
+        Ok((aad, verified))
     }
 }
 
@@ -433,6 +445,7 @@ pub fn open_item_version(
         crypto,
         sink,
     )
+    .map(|(plaintext, _)| plaintext)
 }
 
 /// Primary entry point to open a single-shot sealed item against an authenticated
@@ -467,6 +480,21 @@ pub fn open_item_with_ref(
     crypto: &impl OpenMlsCrypto,
     sink: &mut dyn SecurityEventSink,
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    open_item_with_receipt(s, expected, chain, dir, now, crypto, sink)
+        .map(|(plaintext, _)| plaintext)
+}
+
+/// Verify the expected reference and decrypt before issuing a removal-index receipt.
+#[allow(clippy::too_many_arguments)]
+pub fn open_item_with_receipt(
+    s: &SealedItem,
+    expected: &TrustedItemRef,
+    chain: &HistoryChain,
+    dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+    now: TimeSample,
+    crypto: &impl OpenMlsCrypto,
+    sink: &mut dyn SecurityEventSink,
+) -> Result<(Zeroizing<Vec<u8>>, crate::authorship::AcceptedObject), CoreError> {
     if expected.format != ItemFormat::SingleShot {
         return Err(CoreError::ItemOpenFailed);
     }

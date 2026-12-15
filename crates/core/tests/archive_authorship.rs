@@ -1116,3 +1116,55 @@ fn archive_entry_decode_bounds_and_tamper_before_aead() {
         assert_eq!(counting.aead_decrypts(), 0);
     }
 }
+
+#[test]
+fn revoke_builds_manifest_from_accepted_objects() {
+    let mut server = HonestServer::default();
+    let (mut alice, _) = TestClient::first_device(&mut server, sample(10));
+    let peer = alice.add_own_device(&mut server, sample(11));
+    let space = alice.create_space(&mut server, Default::default());
+    let group = &alice.spaces[&space];
+    let key = group.current_history_key().unwrap();
+    let info = group.export_group_info(&alice.p, &alice.device).unwrap();
+    let (entry, hash) = peer
+        .account
+        .seal_archive_with_hash(&peer.p, key, &info)
+        .unwrap();
+    let account = alice.device.account;
+    let now = sample(200_000);
+    for _ in 0..2 {
+        alice
+            .account
+            .open_archive(
+                &entry,
+                account,
+                entry.account_epoch,
+                space,
+                key.epoch,
+                now,
+                alice.p.crypto(),
+                &mut VecSink::default(),
+            )
+            .unwrap();
+    }
+    let (roster, manifest) = alice
+        .account
+        .propose_revoke(
+            peer.device.id,
+            now,
+            alice.p.crypto(),
+            &mut VecSink::default(),
+        )
+        .unwrap();
+    assert_eq!(manifest.count(), 1);
+    let seal = &roster.roster.removals[0];
+    let proof = gotthard_core::frontier::prove(&manifest, 0, alice.p.crypto()).unwrap();
+    gotthard_core::frontier::verify(
+        &hash,
+        seal.authored_root.unwrap(),
+        seal.authored_count,
+        &proof,
+        alice.p.crypto(),
+    )
+    .unwrap();
+}

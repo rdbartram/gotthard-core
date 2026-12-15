@@ -274,8 +274,7 @@ impl Space {
         p: &impl OpenMlsProvider,
         device: &Device,
         target: LeafNodeIndex,
-        owner: &mut RosterView,
-        index: &crate::frontier::FrontierAccumulator,
+        owner: &mut crate::account::Account,
         now: TimeSample,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<crate::roster::SignedRoster, CoreError> {
@@ -286,6 +285,8 @@ impl Space {
         let own = self.group.own_leaf().ok_or(CoreError::NotInRoster)?;
         let member = self.group.member_at(target).ok_or(CoreError::NotInRoster)?;
         let (account, id) = identity_of(&member.credential)?;
+        let index = owner.authored_frontier(account, id)?;
+        let owner = owner.roster();
         let roster = owner.effective(now);
         if device.account != account
             || roster.account != account
@@ -299,7 +300,7 @@ impl Space {
             id,
             device.signer(),
             (self.id, seen),
-            index,
+            &index,
             now,
             p.crypto(),
             sink,

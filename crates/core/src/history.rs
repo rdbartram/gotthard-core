@@ -1,5 +1,6 @@
 //! Epoch history keys, backward wrap chains, and account archive entries (spec 01 and 02).
 
+pub use crate::authored_index::AuthoredIndexArchive;
 use crate::authorship::{
     ciphertext_hash, sign_object, verify_object, AuthorDirectory, AuthorRef, AuthorSig, SignedKind,
     SpaceAuthorDirectory,
@@ -841,7 +842,7 @@ fn verify_archive_author(
     roster: &mut impl AuthorDirectory,
     now: crate::TimeSample,
     sink: &mut dyn crate::SecurityEventSink,
-) -> Result<(), CoreError> {
+) -> Result<crate::authorship::VerifiedAuthor, CoreError> {
     use crate::authorship::{ciphertext_hash, verify_object, SignedKind};
 
     if entry.author.account != account_id {
@@ -857,8 +858,7 @@ fn verify_archive_author(
         now,
         crypto,
         sink,
-    )?;
-    Ok(())
+    )
 }
 
 fn decrypt_archive_with_key(
@@ -930,7 +930,7 @@ pub(crate) fn open_archive_from_chain(
     roster: &mut impl AuthorDirectory,
     now: crate::TimeSample,
     sink: &mut dyn crate::SecurityEventSink,
-) -> Result<(HistoryKey, Vec<u8>), CoreError> {
+) -> Result<(HistoryKey, Vec<u8>, crate::authorship::AcceptedObject), CoreError> {
     check_version(entry.version_tag)?;
     crate::limits::wire(entry.ct.len())?;
     let (info, aad) = archive_info_and_aad(
@@ -940,14 +940,15 @@ pub(crate) fn open_archive_from_chain(
         entry.space_epoch,
     )?;
     // Verify authorship BEFORE history key lookup, HKDF, or AEAD (spec/01, spec/02).
-    verify_archive_author(crypto, account_id, entry, &aad, roster, now, sink)?;
+    let verified = verify_archive_author(crypto, account_id, entry, &aad, roster, now, sink)?;
     let account_key =
         history
             .get(account_group_id, entry.account_epoch)
             .ok_or(CoreError::HistoryGap {
                 epoch: entry.account_epoch,
             })?;
-    decrypt_archive_with_key(crypto, &info, &aad, account_key, entry)
+    let (key, group_info) = decrypt_archive_with_key(crypto, &info, &aad, account_key, entry)?;
+    Ok((key, group_info, crate::authorship::AcceptedObject(verified)))
 }
 
 #[cfg(test)]
