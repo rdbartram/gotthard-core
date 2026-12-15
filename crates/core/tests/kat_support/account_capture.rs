@@ -224,6 +224,31 @@ fn archive_cases(v: &mut Vectors) {
         open(&auth_corrupt),
         CoreError::HistoryWrapInvalid,
     );
+
+    // Same device and archive payload, now at epoch one of a successor.
+    let p = SeededProvider::new("successor_archive");
+    let group = SpaceId(p.draw());
+    let successor_key = HistoryKey::from_bytes(group, 1, p.draw());
+    let (entry, _) = crate::history::seal_archive_with_key(
+        &p,
+        id,
+        Some(group),
+        &successor_key,
+        &space_key,
+        group_info,
+        device.signer(),
+        account.author_ref(),
+    )
+    .unwrap();
+    let (info, aad) =
+        crate::history::archive_info_and_aad(id, Some(group), 1, space, space_key.epoch).unwrap();
+    let case = "successor";
+    v.text(case, "expect", "ok");
+    v.bytes(case, "account_group", &group.0);
+    v.bytes(case, "account_key", successor_key.as_bytes());
+    v.bytes(case, "info", &info);
+    v.bytes(case, "aad", &aad);
+    v.sealed(case, &entry.tls_serialize_detached().unwrap());
 }
 
 #[test]

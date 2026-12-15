@@ -1402,3 +1402,69 @@ fn removal_wire_rejects_invalid_key_lengths_optional_tags_and_excess_entries() {
         vec![RemovalSeal::unsealed(entry); gotthard_core::MAX_DEVICES_PER_ACCOUNT + 1];
     assert!(decode_exact::<DeviceRoster>(&oversized.tls_serialize_detached().unwrap()).is_err());
 }
+
+#[test]
+fn recovery_backfill_stops_when_the_same_key_is_readded() {
+    check_second_lifetime_seal(true);
+}
+
+#[test]
+fn recovery_backfill_ignores_seal_for_a_replacement_key() {
+    check_second_lifetime_seal(false);
+}
+
+fn check_second_lifetime_seal(same_key: bool) {
+    use gotthard_core::authorship::{AuthorDirectory, AuthorStatus};
+    let f = Setup::new();
+    let c = f.p.crypto();
+    let mut view = f.view();
+    let mut drop = f.next();
+    drop.devices.retain(|d| d.device != f.b.id);
+    drop.removals.push(RemovalSeal {
+        device: f.b.id,
+        signature_key: f.b.public_key().to_vec(),
+        authored_root: None,
+        authored_count: 0,
+    });
+    let recovery = drop.sign(f.r.signer(), SignerKind::Recovery).unwrap();
+    assert!(matches!(
+        view.apply(recovery.clone(), sample(T), c),
+        Ok(RosterChange::PendingRecovery { .. })
+    ));
+    let t = T + RECOVERY_DELAY_SECS;
+    assert_eq!(view.effective(sample(t)).version, 1);
+    let mut add = successor(&f, &recovery);
+    let mut returning = entry(if same_key { &f.b } else { &f.c });
+    returning.device = f.b.id;
+    returning.added_at = t;
+    add.devices.push(returning);
+    let add = device(add, &f.a);
+    assert_eq!(
+        view.apply(add.clone(), sample(t), c),
+        Ok(RosterChange::Applied)
+    );
+    let mut remove = successor(&f, &add);
+    remove.removals = removal_fixture::empty_index_drops(&remove, |e| e.device == f.b.id, c);
+    remove.devices.retain(|d| d.device != f.b.id);
+    view.apply(device(remove, &f.a), sample(t), c).unwrap();
+    let now = sample(t + RECOVERY_DELAY_SECS);
+    assert_eq!(view.effective(now).version, 3);
+    let mut status = |version| {
+        view.status(
+            f.a.account,
+            f.b.id,
+            version,
+            now,
+            c,
+            &mut gotthard_core::VecSink::default(),
+        )
+    };
+    assert!(matches!(
+        status(2),
+        AuthorStatus::Removed { seal: Some(_), .. }
+    ));
+    assert!(matches!(
+        status(0),
+        AuthorStatus::Removed { seal: None, .. }
+    ));
+}
