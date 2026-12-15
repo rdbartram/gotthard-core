@@ -96,7 +96,8 @@ Every GOT-42 wire and snapshot change exists **only at `PROTOCOL_VERSION = 2`**.
 5. `AdminApproval` under `gotthard/v1/admin-approval` ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4));
 6. mandatory snapshot sections 6 and 7 ([07](07-state-store.md#authored-object-index-got-42));
 7. the openmls 0.10 switch, suite code point `0x0010` (§4) and signing through the provider signer;
-8. the C3 ReInit Lineage extension, history bridge, kind 5, bridge label and mandatory snapshot section 8 ([01](01-history-keys.md#reinit-and-cross-group-history-q16), [07](07-state-store.md#lineage)).
+8. the C3 ReInit Lineage extension, history bridge, kind 5, bridge label and mandatory snapshot section 8 ([01](01-history-keys.md#reinit-and-cross-group-history-q16), [07](07-state-store.md#lineage));
+9. **draft for Ryan (space permissions):** capability-based `0xF0A2 SpacePolicy`, durable P2 `OwnerRemovalRecord`, P3 tenant appointment and P4 auto-promotion (`PendingTakeover`), P5 `DemotionFrontier`, epoch policy binding (Q-P3) and snapshot section 9 ([01](01-history-keys.md#space-permissions-roles-and-group-change-authority-0xf0a2-draft-for-ryan), [03](03-admin-assisted-recovery.md#space-admin-appointment-p3-draft-for-ryan), [05](05-share-links.md), [07](07-state-store.md#space-permissions-state-draft-for-ryan)).
 
 **Migration.** Version-1 encodings, signatures and KATs stay frozen, and a version-2 client rejects them (`UnsupportedVersion`); there is no dual-version reader. No persistent version-1 data exists, because the openmls 0.10 code-point change already forces a flag day (design-got41 C1). Groups, rosters and snapshots are therefore created afresh at version 2, and a version-1 snapshot is refused rather than upgraded.
 
@@ -127,7 +128,12 @@ Limits are inclusive. Reject excess input with `LimitExceeded` before allocating
 | `MAX_PENDING_VETOES` | 1,032 | Fail-closed resource bound on distinct vetoed proposal hashes retained per effective roster parent (not a protocol maximum; one signer may author multiple distinct proposals). Reserve one slot for an active pending proposal and never evict a guard. When saturated, new delayed proposals fail closed with `LimitExceeded` until an ordinary successor signed by any current device (or a promoted pending proposal) installs version `n+1` and clears the set. |
 | `MAX_RECOVERY_SIGNERS` | 8 | Encoded signer entries. The stricter signer roles and thresholds in spec/02 still apply. |
 | `MAX_SPACE_ACCOUNTS` | 1,024 | Distinct accounts in a space roster or rule set. |
-| `MAX_GROUP_LEAVES` | 4,096 | MLS leaves in a Welcome, commit or external join, including the joining leaf. |
+| `MAX_GROUP_LEAVES` | 4,096 | MLS leaves in a Welcome, commit or external join, including the joining leaf. Also caps `SpacePolicy.assignments.len()` (draft for Ryan, space permissions). |
+| `MAX_ROLES` | 32 | **Draft for Ryan (space permissions):** maximum `RoleDef` entries in one `SpacePolicy` (`0xF0A2`). |
+| `MAX_CONTENT_RULES_PER_ROLE` | 32 | **Draft for Ryan (space permissions):** maximum `ContentRule` entries in one `RoleDef`. |
+| `MAX_ROLE_NAME_BYTES` | 64 | **Draft for Ryan (space permissions):** maximum UTF-8 bytes in `RoleDef.name`. |
+| `MAX_CONTENT_KIND_BYTES` | 64 | **Draft for Ryan (space permissions):** maximum bytes in a `ContentRule.kind` selector (`0` bytes = `"*"`, `1` byte = built-in `ContentType`, other non-empty bytes up to 64 = future/unrecognised selector). |
+| `MAX_DEMOTION_FRONTIERS` | 4,096 | **Draft for Ryan (space permissions, I3):** maximum `DemotionFrontierRecord` entries retained per space in snapshot section 9 (covering current demoted members and removed accounts). |
 | `MAX_BRIDGE_DEPTH` | 8 | Maximum migrations on a history path and Lineage records on one path (counting the outer record plus nested `prev_lineage` records; a ninth hop is rejected). Excess Lineage gives `Codec`. |
 | `MAX_LINEAGE_BYTES` | 4,096 | Complete encoded Lineage including nested values. Excess gives `Codec`. |
 | `MAX_HISTORY_WALK` | 4,096 | Edges per history open or roster replay or verification call. A genesis plus 4,096 successors fits one batch. Each roster message is bounded separately. An authenticated snapshot can persist at most 4,096 roster successors after genesis. |
@@ -198,12 +204,15 @@ Every implemented label is a constant in `crates/core/src/labels.rs`. This regis
 | `gotthard/v1/index-manifest` | Manifest signatures (search index) |
 | `gotthard/v1/item-sig` | Author signatures on items |
 | `gotthard/v1/admin-approval` | Business admin approvals of a tenant recovery ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
+| `gotthard/v1/space-authority` | **Draft for Ryan (space permissions, Q-P2):** tenant-anchor-signed `Appointment` (`tag = 1`) and `TenantAnchorRotation` (`tag = 2`) ([03](03-admin-assisted-recovery.md#space-admin-appointment-p3-draft-for-ryan)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
 
 G0 (2026-12-12, see spec/README.md, G0 decisions 4) adopted two labels, `gotthard/v1/index-manifest` (manifest signatures, 04 Q4.2) and `gotthard/v1/item-sig` (author signatures on items, 01 Q1.7), bringing the G0 registry to 12 labels. The local state store adds `gotthard/v1/state`. D-024 adds the two chunked-sealing labels (`gotthard/v1/item-chunk` for the chunk root and `gotthard/v1/item-chunk-key` for the per-object chunk key) under `PROTOCOL_VERSION = 1` (see [06](06-chunked-sealing.md) Q6.3: stays v1 pre-G0; registry frozen at G0; any later change bumps the version).
 
 The recovery seal of 02 Q2.1(A) reuses `recovery-bind`.
 
 `gotthard/v1/item-sig` signs every authored object: items, chunked-object commitments, history wraps, account archive entries and history bridges. The kind is a `SignedKind` field inside the signed bytes ([01](01-history-keys.md#authorship-signatures-q17-resolved)), so the registry stays at the G0 set (GOT-42 G1). The R1 escrow key uses `gotthard/v1/recovery-bind` with an `"escrow"` context ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)). Business admin approvals have their own label, `gotthard/v1/admin-approval` (version 2), so they never share the roster signing domain.
+
+**Draft for Ryan (space permissions, Q-P2):** `OwnerRemovalRecord` is device-signed and reuses `gotthard/v1/item-sig` with `SignedKind::OwnerRemoval = 6` (`owner_removal(6)`). `Appointment` and `TenantAnchorRotation` are signed by `TenantAnchor.signature_key` (never a device key) and therefore use the dedicated draft label `gotthard/v1/space-authority` above with distinct tag bytes (`1` = appointment, `2` = anchor rotation), parallel to `gotthard/v1/admin-approval`. Both choices need Ryan's approval ([01](01-history-keys.md#open-questions) Q1.8 / Q-P2).
 
 ## 7. Common rules for every construction
 
@@ -238,6 +247,11 @@ The recovery seal of 02 Q2.1(A) reuses `recovery-bind`.
 | `DevicesRemoved { space, account, devices, by }` | A space commit removes devices. Report one event per affected account after merge, with sorted device IDs and the committing device ID. |
 | `FreshnessWarning { group, last_commit_at }` | A space or account group reaches `FRESHNESS_WARN_SECS` without authenticated inbound progress. Report the local wall time of the last progress or initial observation once per silence period. |
 | `PairingFailed { account }` | A pairing attempt fails (not yet emitted). |
+| `OwnerRemoved { space, account, by }` | **Draft for Ryan (space permissions, P2):** an authenticated space commit removed an account holding `owner` and verified its `OwnerRemovalRecord` commitment ([01](01-history-keys.md#space-permissions-roles-and-group-change-authority-0xf0a2-draft-for-ryan)). Emitted to current members and to the removed owner when processing the removal commit. |
+| `TakeoverPending { space, kind, target, effective_at }` | **Draft for Ryan (space permissions, P3/P4):** a `PendingTakeover` (`tenant_appointment` or `auto_promote`) entered `SpacePolicy` ([01](01-history-keys.md#space-permissions-roles-and-group-change-authority-0xf0a2-draft-for-ryan), [03](03-admin-assisted-recovery.md#space-admin-appointment-p3-draft-for-ryan)). `effective_at` is the earliest local wall time. |
+| `TakeoverCancelled { space }` | **Draft for Ryan (space permissions, P3/P4):** an active `PendingTakeover` was cancelled by a returning manager or because its trigger ceased to hold. |
+| `TakeoverActivated { space, kind, target }` | **Draft for Ryan (space permissions, P3/P4):** a matured `PendingTakeover` activated and installed `target`'s role in `SpacePolicy`. |
+| `RoleChanged { space, subject, role_id, by }` | **Draft for Ryan (space permissions):** an authenticated space commit changed a subject's role assignment (`AccountId` or agent `DeviceId`) in `SpacePolicy`. |
 
 The wall times `effective_at` and `until` are earliest bounds. Consult the local roster view for actual maturity under [Two clocks](02-device-group.md#two-clocks).
 
@@ -250,6 +264,22 @@ Rules:
 - `from_chain_with_events` and `from_history_with_events` report events only if the whole chain is accepted. `from_history_with_events` reports every device of the joined chain as added and in cool-off from the join.
 - A view suppresses repeat fork alerts and replays of cancelled proposals while their hashes remain in the FIFO window. Replays do not refresh a slot. Eviction can cause another alert, without changing fork rejection.
 - Events are informational. Every decision stays in the verifying code; an app that drops events loses alerts, not security checks.
+
+### Space-permissions errors (draft for Ryan)
+
+> **Draft for Ryan (space permissions, m3).** All space-permission refusals map to a single typed error `PermissionDenied(PermissionReason)` so callers never branch on ambiguous codec errors or split error names (`CapabilityDenied` is removed in favour of `PermissionDenied(MissingCapability)`).
+
+| Error (`PermissionDenied(...)`) | Returned when |
+|---|---|
+| `MissingCapability` | Actor lacks the required `GroupCaps` or `ContentOps` bit (including content-layer checks and held-op release re-checks under n2). |
+| `CeilingExceeded` | Target or edited role's `(group_caps, content)` is not a subset of the actor's pre-commit capabilities (full raw bitmasks, including unknown bits). |
+| `LastOwnerProtected` | Post-commit `SpacePolicy` would have zero account assignments holding `owner(1)`. |
+| `ImmutableOwnerRole` | A policy diff attempts to modify or delete built-in `owner(1)`, or `owner(1)` is missing/corrupted. |
+| `InvalidPolicyDiff` | `policy_seq != old.policy_seq + 1`, no-op diff, ordinary diff modifying `tenant` or `pending`, `since_policy_seq` tampering/omission under `auto_promote`, or ReInit while `pending` is set. |
+| `TakeoverNotEligible` | P3/P4 proposal violates deterministic admission rules (e.g., P3 in family space, P3 targeting non-`admin`, P4 with `auto_promote == 0`, active `pending` already present, or wrong P4 candidate). |
+| `TakeoverNotMatured` | Local two-clock `matured(first_seen, RECOVERY_DELAY_SECS)` has not elapsed on this receiver at activation. |
+| `AgentExpiryRequired` | An `agent_device(2)` assignment omits `expires_at`. |
+| `OwnerRemovalRecordInvalid` | Removal commit's `SpaceCommitAad.owner_removals` is missing, spurious, out-of-order, or malformed pre-merge. A missing or invalid sealed record discovered post-merge is surfaced as a client warning (the MLS merge cannot be rolled back). |
 
 ## Open questions
 
