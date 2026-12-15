@@ -136,6 +136,79 @@ impl RosterView {
             .any(|v| v.proposal.signer_kind == SignerKind::Recovery)
     }
 
+    /// Refuse account-group ReInit while this device's own effective view is unsettled
+    /// Precondition check for staging an account-group ReInit (spec/02, Account-group
+    /// migration): refuses a pending user or tenant recovery, a recovery veto retained
+    /// under the effective parent, or the local device's ordinary new-device cool-off.
+    ///
+    /// Ordinary new-device cool-off is enforced only by the staging committer. Confirmation
+    /// and receipt instead call [`Self::check_account_reinit_unsettled`] together with
+    /// [`Self::in_post_recovery_cool_off`] so an ordinarily paired device (< 24 h old) can
+    /// still accept another device's winning ReInit.
+    /// A refusal is retryable: nothing but the local clock advances here.
+    pub fn check_account_reinit(
+        &mut self,
+        local_device: DeviceId,
+        now: TimeSample,
+    ) -> Result<(), CoreError> {
+        // Advance first: a proposal that has matured is the effective parent, not pending.
+        let cooling = self.in_cool_off(local_device, now);
+        if cooling {
+            return Err(CoreError::MigrationRejected);
+        }
+        self.check_account_reinit_unsettled()
+    }
+
+    /// Refuses a pending user or tenant recovery or a retained recovery veto on a view
+    /// already advanced to the current time. Shared by staging, confirmation and receipt.
+    pub(crate) fn check_account_reinit_unsettled(&self) -> Result<(), CoreError> {
+        let recovering = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.signed.signer_kind == SignerKind::Recovery);
+        if recovering || self.has_recovery_veto() {
+            return Err(CoreError::MigrationRejected);
+        }
+        Ok(())
+    }
+
+    /// True while a device that became effective through a recovery, user or tenant, is
+    /// still in its cool-off in this view (spec/02, Account-group migration). An ordinarily
+    /// paired device gives false: only its own client enforces that cool-off, because
+    /// receivers' clocks differ. Call on a view already advanced to the current time.
+    ///
+    /// A view rebuilt from a settled chain restarts every cool-off, so it can answer true
+    /// for an old recovery for up to 24 hours.
+    pub(crate) fn in_post_recovery_cool_off(&self, device: DeviceId, key: &[u8]) -> bool {
+        // The roster that introduced the device's current, uninterrupted listing.
+        let mut introduced_by = None;
+        let mut listed = false;
+        for signed in self.history() {
+            let now_listed = crate::policy::listed(&signed.roster, device, key);
+            if now_listed && !listed {
+                introduced_by = Some(signed.signer_kind);
+            }
+            listed = now_listed;
+        }
+        let cooling = || {
+            let start = self.starts.get(&device).filter(|(k, _)| k == key);
+            match (&self.clock, start) {
+                (Some(clock), Some((_, start))) => {
+                    !clock.current().matured(*start, NEW_DEVICE_COOL_OFF_SECS)
+                }
+                // Never observed: no time has provably passed.
+                _ => true,
+            }
+        };
+        listed && introduced_by == Some(SignerKind::Recovery) && cooling()
+    }
+
+    /// True iff any roster in the authenticated chain, past or current, lists this pair.
+    pub(crate) fn was_listed(&self, device: DeviceId, key: &[u8]) -> bool {
+        self.history()
+            .any(|signed| crate::policy::listed(&signed.roster, device, key))
+    }
+
     fn record_veto(&mut self, message: &PendingVetoMessage) -> Result<bool, CoreError> {
         let cancels_pending = self.pending.as_ref().is_some_and(|p| {
             p.signed == message.proposal
