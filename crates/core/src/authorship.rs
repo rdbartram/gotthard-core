@@ -678,37 +678,8 @@ pub(crate) fn resolve_coverage(
     }
 }
 
-/// This wrapper is internal. Only a typed caller can bind the signed AAD to its
-/// actual space and epoch when recording a Q2.16 hold.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn verify_scoped_object(
-    kind: SignedKind,
-    aad: &[u8],
-    digest: [u8; 32],
-    sig: &AuthorSig,
-    space: crate::SpaceId,
-    epochs: std::ops::RangeInclusive<u64>,
-    dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
-    now: TimeSample,
-    crypto: &impl OpenMlsCrypto,
-    sink: &mut dyn SecurityEventSink,
-) -> Result<VerifiedAuthor, CoreError> {
-    let mut lookup = dir.at(space, *epochs.end());
-    let result = verify_object_or_hold(kind, aad, digest, sig, &mut lookup, now, crypto, sink)?;
-    if let AuthorVerification::Held(author) = &result {
-        crate::history::lineage_index::observe(
-            sink,
-            space,
-            epochs,
-            author.object_hash,
-            crate::history::lineage_index::Observation::Held,
-        )?;
-    }
-    resolve_coverage(result, &mut lookup, None, crypto)
-}
-
 mod coverage;
 pub use coverage::{
-    ContentAuthorDirectory, ContentReadAuthority, LocalAcceptance, ObjectCoverage,
-    RetiredReadEvidence, VerifiedHeldManifest,
+    ContentAuthorDirectory, ContentReadAuthority, LocalAcceptance, LocalHold, ObjectCoverage,
+    RetiredReadEvidence, RetiredReadProofs, VerifiedHeldManifest,
 };

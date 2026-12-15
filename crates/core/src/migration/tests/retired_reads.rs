@@ -448,6 +448,7 @@ fn check_held(backdated: bool) {
         roster::RosterView,
     };
     let mut pair = Pair::new(true);
+    let sources = history_sources::HistorySources::capture(&pair);
     let author = pair.receiver_account.author_ref();
     let key = pair.receiver_space.current_history_key().unwrap();
     let post = |id, text: &[u8]| {
@@ -599,6 +600,7 @@ fn check_held(backdated: bool) {
     );
     assert!(output.is_empty());
     let (page, body) = retire(&mut pair);
+    let histories = sources.open(&mut pair);
     let update = recovered
         .propose_released_removals(
             &released,
@@ -656,6 +658,25 @@ fn check_held(backdated: bool) {
     indirect.apply(sign(descendant), done, crypto).unwrap();
     indirect.effective(mature);
     let indirect_key = lookup(&mut indirect, author);
+    // Keep the trusted indirect tip and every other honest roster page. Substitute
+    // the signed direct filler for the equal-version intermediate it actually links to.
+    let mut forged_pages: Vec<_> = indirect
+        .history()
+        .map(|row| {
+            if row.roster.version == update.roster.roster.version {
+                update.roster.tls_serialize_detached().unwrap()
+            } else {
+                row.tls_serialize_detached().unwrap()
+            }
+        })
+        .collect();
+    forged_pages.reverse();
+    assert_eq!(
+        indirect
+            .historical_author_key(author, forged_pages, mature, crypto, &mut sink)
+            .err(),
+        Some(CoreError::RosterFork)
+    );
     // A remote reader verifies the public proof against the signed commitment,
     // even when the substituted root/count are themselves signed correctly.
     let substituted_key = |change_count: bool| {
@@ -715,6 +736,69 @@ fn check_held(backdated: bool) {
         .receiver_account
         .content_read_authority([&pair.receiver_space])
         .unwrap();
+    let local_authority = pair
+        .account
+        .content_read_authority([&pair.sender_space])
+        .unwrap();
+    let local_hold = pair
+        .account
+        .local_hold(early.header.space, early_hash)
+        .unwrap();
+    for (reader, historical, proof, expected) in [
+        (
+            &authority,
+            &key,
+            &release_proof,
+            Err(CoreError::AuthorNotCovered),
+        ),
+        (
+            &local_authority,
+            &pending_key,
+            &release_proof,
+            Err(CoreError::AuthorRemovedUnsealed),
+        ),
+        (
+            &local_authority,
+            &key,
+            &chunk_release,
+            Err(CoreError::AuthorNotCovered),
+        ),
+        (
+            &local_authority,
+            &key,
+            &release_proof,
+            Ok(b"before loss".to_vec()),
+        ),
+    ] {
+        let mut directory = SpaceAuthorDirectory {
+            rosters: &mut remote,
+            membership: &[],
+        }
+        .for_content(reader.clone());
+        directory.retired = Some(RetiredReadEvidence {
+            membership: &table,
+            key: historical,
+            coverage: ObjectCoverage::LocallyHeld {
+                receipt: &local_hold,
+                release: Some(proof),
+            },
+        });
+        for history in &histories {
+            assert_eq!(
+                item::open_item_with_ref(
+                    &early,
+                    &early.trusted_ref(),
+                    history,
+                    &mut directory,
+                    mature,
+                    crypto,
+                    &mut sink
+                )
+                .map(|pt| pt.to_vec()),
+                expected
+            );
+        }
+    }
     let history = pair.receiver_space.history();
     let crypto = CountingCrypto::new(crypto);
     let privileged = std::cell::Cell::new(false);
@@ -940,3 +1024,5 @@ fn release_attestation_checks_recovery_parent_and_same_account_signer() {
     );
     apply(backfill, &recovering.device).unwrap();
 }
+
+mod history_sources;

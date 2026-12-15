@@ -63,11 +63,13 @@ fuzz_target!(|data: &[u8]| {
             first_epoch: 1,
             last_epoch: 1,
         }];
+        let mut seed_author = SeedAuthor;
         let mut verification = WrapVerification {
             authors: SpaceAuthorDirectory {
-                rosters: &mut SeedAuthor,
+                rosters: &mut seed_author,
                 membership: &membership,
-            },
+            }
+            .into_unmigrated_fixture(),
             now: gotthard_testkit::sample(1),
             sink: &mut VecSink::default(),
         };

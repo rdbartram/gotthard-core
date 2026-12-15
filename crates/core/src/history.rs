@@ -5,8 +5,8 @@ pub mod bridge;
 pub mod lineage_index;
 pub use crate::authored_index::AuthoredIndexArchive;
 use crate::authorship::{
-    ciphertext_hash, sign_object, AuthorDirectory, AuthorRef, AuthorSig, SignedKind,
-    SpaceAuthorDirectory,
+    ciphertext_hash, sign_object, AuthorDirectory, AuthorRef, AuthorSig, ContentAuthorDirectory,
+    SignedKind,
 };
 use crate::{
     check_suite, check_version, decode_exact, labels, AccountId, CoreError, SpaceId,
@@ -367,10 +367,11 @@ pub fn wrap_with_hash(
 
 /// Trusted roster and space membership evidence, verification time, and event destination
 /// for a history walk. Membership is checked separately at each edge's destination epoch.
-/// For retirement coverage, attach [`Account::lineage_sink`](crate::account::Account::lineage_sink)
-/// to the wrap verification context. A plain event sink leaves the lineage index untouched.
+/// Supply the reader's lineage authority and evidence for the exact retired wraps. Use
+/// [`Account::lineage_sink`](crate::account::Account::lineage_sink) to record live observations
+/// for the reader's next retirement checkpoint.
 pub struct WrapVerification<'a, D> {
-    pub authors: SpaceAuthorDirectory<'a, D>,
+    pub authors: ContentAuthorDirectory<'a, D>,
     pub now: crate::TimeSample,
     pub sink: &'a mut dyn crate::SecurityEventSink,
 }
@@ -392,18 +393,29 @@ fn unwrap_one(
     }
 
     let (info, aad) = wrap_info_and_aad(w.space, w.from_epoch, w.to_epoch)?;
-    let verified = crate::authorship::verify_scoped_object(
+    let status = verification.authors.classify(
         SignedKind::HistoryWrap,
         &aad,
         ciphertext_hash(&w.nonce, &w.ct, crypto)?,
         &w.author,
         w.space,
-        w.from_epoch..=w.to_epoch,
-        &mut verification.authors,
+        w.to_epoch,
+        w.version_tag,
+        u16::from(GOTTHARD_SUITE),
         verification.now,
         crypto,
         verification.sink,
     )?;
+    if let crate::authorship::AuthorVerification::Held(author) = &status {
+        lineage_index::observe(
+            verification.sink,
+            w.space,
+            w.from_epoch..=w.to_epoch,
+            author.object_hash,
+            lineage_index::Observation::Held,
+        )?;
+    }
+    let verified = status.accepted_content()?;
     let k_wrap = crypto
         .hkdf_expand(
             GOTTHARD_SUITE.hash_algorithm(),
@@ -521,8 +533,9 @@ fn unwrap_edge(
 /// commit branch) are skipped; if two candidates both open to different keys (a fork), returns
 /// [`CoreError::HistoryWrapInvalid`]. If an edge has matching candidates and none open, returns
 /// the last failure; if no candidate matches the edge, returns [`CoreError::HistoryGap`].
-/// For retirement coverage, attach [`Account::lineage_sink`](crate::account::Account::lineage_sink)
-/// to the wrap verification context. A plain event sink leaves the lineage index untouched.
+/// Supply the reader's lineage authority and evidence for the exact retired wraps. Use
+/// [`Account::lineage_sink`](crate::account::Account::lineage_sink) to record live observations
+/// for the reader's next retirement checkpoint.
 pub fn unwrap_chain(
     newest: &HistoryKey,
     wraps: &[WrappedHistoryKey],
@@ -910,7 +923,7 @@ pub(crate) fn seal_archive_payload(
 /// Verify same-account authorship for an account archive entry before any history key lookup,
 /// HKDF, or AEAD decryption (`spec/02` "Account archive entries").
 ///
-/// Archive entries intentionally do **not** use [`crate::authorship::SpaceAuthorDirectory`]:
+/// Archive entries intentionally do **not** use [`crate::authorship::ContentAuthorDirectory`]:
 /// `spec/02` requires a stricter rule than space membership — the signer must be an effective
 /// device of the **same account** (`entry.author.account == account_id`).
 ///
@@ -1020,7 +1033,7 @@ fn decrypt_archive_with_key(
 /// account_id`, returning `AuthorUnknown` without consulting `roster`), detached signature and
 /// effective-device verification via `verify_object` (failing closed with
 /// `AuthorRemovedUnsealed` / `AuthorNotCovered`), and only then `H_acct` lookup, HKDF, and AEAD.
-/// Archive entries intentionally do not use `SpaceAuthorDirectory` (see `verify_archive_author`).
+/// Archive entries intentionally do not use `ContentAuthorDirectory` (see `verify_archive_author`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_archive_from_chain(
     crypto: &impl OpenMlsCrypto,

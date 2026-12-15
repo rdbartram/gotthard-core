@@ -204,16 +204,18 @@ fn history_cases(v: &mut Vectors) {
         p.crypto(),
     )
     .unwrap();
+    let membership = [SpaceMembershipInterval {
+        space,
+        account: author.account,
+        first_epoch: 7,
+        last_epoch: 9,
+    }];
     let mut verification = WrapVerification {
         authors: SpaceAuthorDirectory {
             rosters: &mut roster,
-            membership: &[SpaceMembershipInterval {
-                space,
-                account: author.account,
-                first_epoch: 7,
-                last_epoch: 9,
-            }],
-        },
+            membership: &membership,
+        }
+        .into_unmigrated_fixture(),
         now: gotthard_testkit::sample(1700000000),
         sink: &mut gotthard_core::VecSink::default(),
     };
