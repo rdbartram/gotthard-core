@@ -171,3 +171,79 @@ pub fn author_table_prefix(entry_count: u64) -> Result<Vec<u8>, CoreError> {
         .map_err(|_| CoreError::Codec)?;
     Ok(prefix)
 }
+
+// The permissions implementation and platform history store join these entry
+// points in T8. Until then the authority seam and bridge operations are private.
+#[cfg_attr(not(test), allow(dead_code, reason = "C3 T8 platform integration"))]
+pub(crate) mod signed;
+
+/// Canonical transport bytes of a signed history bridge. Decoding validates
+/// framing only. The reader still needs the independent successor Lineage.
+pub struct HistoryBridge(Vec<u8>);
+
+impl HistoryBridge {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl tls_codec::Size for HistoryBridge {
+    fn tls_serialized_len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl Serialize for HistoryBridge {
+    fn tls_serialize<W: std::io::Write>(&self, out: &mut W) -> Result<usize, tls_codec::Error> {
+        out.write_all(self.as_bytes())?;
+        Ok(self.0.len())
+    }
+}
+
+impl Deserialize for HistoryBridge {
+    fn tls_deserialize<R: std::io::Read>(r: &mut R) -> Result<Self, tls_codec::Error> {
+        use crate::authorship::AuthorSig;
+        use tls_codec::{Error, Size};
+        let new_space = SpaceId::tls_deserialize(r)?;
+        let fields = LineageFields::tls_deserialize(r)?;
+        let mut bytes = new_space.0.to_vec();
+        fields.tls_serialize(&mut bytes)?;
+        let flag = u8::tls_deserialize(r)?;
+        bytes.push(flag);
+        match flag {
+            0 => {}
+            1 => {
+                let len = wire::bounded_length(r, MAX_LINEAGE_BYTES)?;
+                let length = TlsVarInt::try_from(len as u64)?;
+                if fields.tls_serialized_len() + 1 + length.tls_serialized_len() + len
+                    > MAX_LINEAGE_BYTES
+                {
+                    return Err(Error::InvalidInput);
+                }
+                length.tls_serialize(&mut bytes)?;
+                let start = bytes.len();
+                bytes.resize(start + len, 0);
+                r.read_exact(&mut bytes[start..])?;
+            }
+            _ => return Err(Error::InvalidInput),
+        }
+        Lineage::decode_for(&bytes[new_space.0.len()..], Some(new_space))
+            .map_err(|_| Error::InvalidInput)?;
+        bytes.extend(<[u8; 12]>::tls_deserialize(r)?);
+        // Fixed by the registered v2 suite. Restrict the vector before reading its body.
+        let len = wire::bounded_length(r, crate::MAX_WIRE_MESSAGE_BYTES)?;
+        if len != super::HISTORY_KEY_LEN + GOTTHARD_SUITE.aead_algorithm().tag_size() {
+            return Err(Error::InvalidInput);
+        }
+        TlsVarInt::try_from(len as u64)?.tls_serialize(&mut bytes)?;
+        let start = bytes.len();
+        bytes.resize(start + len, 0);
+        r.read_exact(&mut bytes[start..])?;
+        AuthorSig::tls_deserialize(r)?.tls_serialize(&mut bytes)?;
+        Ok(Self(bytes))
+    }
+}
