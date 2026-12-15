@@ -1106,10 +1106,13 @@ fn check_role_ceiling(
 /// `actor`, given the pre-commit (`pre_live_accounts`) and post-commit (`post_live_accounts`)
 /// sets of accounts holding MLS leaves in the space.
 ///
-/// **Caller contract (M4):** callers (T2a `policy::admit` and T2b agent expiry checks) MUST
+/// **Caller contract (M4, R1):** callers (T2a `policy::admit` and T2b agent expiry checks) MUST
 /// authenticate `actor` as an active space member (an unknown account would otherwise resolve
 /// to `default_role`) and MUST reject expired `Subject::AgentDevice` actors against trusted
-/// local time before invoking this diff check.
+/// local time before invoking this diff check. In addition, while `auto_promote == true`, T2a
+/// admission MUST refuse any commit that gives an account outside `pre_live_accounts` its first
+/// MLS leaf unless that same commit carries a `0xF0A2` diff stamping
+/// `since_policy_seq == Some(new.policy_seq)` (`PermissionDenied(InvalidPolicyDiff)`).
 ///
 /// Enforces:
 /// - full validation of `old` and `new` (including last-owner invariant, agent expiry, and
@@ -1417,14 +1420,12 @@ pub fn check_policy_diff(
         return Err(deny(PermissionReason::InvalidPolicyDiff));
     }
 
-    // Compute demoted or removed accounts (I1: includes pre_live - post_live default-role
-    // removals) and demoted or removed subjects (M5: includes removed/expired-out/demoted
-    // agent devices) for P5 frontier coverage (T5).
-    let mut candidate_accounts: BTreeSet<AccountId> = pre_live_accounts
-        .iter()
-        .chain(post_live_accounts.iter())
-        .copied()
-        .collect();
+    // Compute demoted or removed accounts (I1, R2: ONLY accounts that left the live set in
+    // this commit, lost their explicit assignment while not live, or lost capabilities;
+    // untouched dormant accounts and newly joining accounts are never reported) and demoted or
+    // removed subjects (M5: includes removed/expired-out/demoted agent devices) for P5 frontier
+    // coverage (T5).
+    let mut candidate_accounts: BTreeSet<AccountId> = pre_live_accounts.iter().copied().collect();
     for subject in old_assignments.keys() {
         if let Subject::Account(acct) = subject {
             candidate_accounts.insert(*acct);
@@ -1435,14 +1436,12 @@ pub fn check_policy_diff(
         let subj = Subject::Account(acct);
         let removed_from_live =
             pre_live_accounts.contains(&acct) && !post_live_accounts.contains(&acct);
-        let removed_dormant =
-            !post_live_accounts.contains(&acct) && old_assignments.contains_key(&subj);
-        if removed_from_live || removed_dormant {
+        let removed_dormant_entry = !post_live_accounts.contains(&acct)
+            && old_assignments.contains_key(&subj)
+            && !new_assignments.contains_key(&subj);
+        if removed_from_live || removed_dormant_entry {
             diff.demoted_or_removed_accounts.insert(acct);
             diff.demoted_or_removed_subjects.insert(subj);
-            continue;
-        }
-        if !post_live_accounts.contains(&acct) {
             continue;
         }
         let old_caps = old.effective_caps(&subj);
