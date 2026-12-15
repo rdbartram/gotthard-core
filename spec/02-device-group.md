@@ -166,11 +166,12 @@ A tenant-signed roster with `account_access = immediate` **is a recovery under i
 |---|---|---|
 | No recovery pending, no recovery veto | Valid | Install at once, emit `TenantRecoveryApplied` and notify the user. It counts as the parent's one recovery: any later different recovery under this parent gives `RecoveryRateLimited`. |
 | A user recovery pending | Valid | It supersedes the pending recovery, which is discarded and reported as cancelled. Install it at once. |
+| Any other proposal pending (a device-signed change that leaves the tenant, switches the policy to `delayed`, or anything else, including an expiry) | Valid | **Not installed at once** (S2, Ryan 2026-12-15). It takes the delayed recovery path, which a pending proposal refuses (`RosterFork`), so the person's own proposal stands. The tenant can sign a new roster under whatever parent results. |
 | A verified device veto of any recovery under this parent | Valid | **Blocked:** `RecoveryRateLimited`, as for any other recovery. This is the protection against a rogue admin, and a device must advance the parent first. |
 | Any | `account_access = delayed` | As a recovery signer today: `PendingRecovery`. |
 
 - The policy is read from the effective parent's `tenant_recovery` entry, never from the proposal. A tenant-signed roster that changes `recovery_signers`, the policy or either seal key is a delayed recovery whatever the policy, so the immediate path cannot also carry a sensitive change. This check compares `recovery_signers` as an **ordered** list, unlike the set comparison of the sensitivity rule: a tenant-signed roster that only reorders them also falls back to the delayed path.
-- It supersedes any pending proposal under the parent (a sensitive device change or an expiry as well as a user recovery), each reported as cancelled.
+- It supersedes only a pending **user** recovery (signed by the parent's `user_recovery` key), reported as cancelled. It never wipes a pending device-signed proposal: with one pending it is refused as above (S2).
 - After installation, a device-signed ordinary update can still replace it. A device-signed sibling `n+1` is a fork and cannot undo it.
 - Retained MLS leaves of the devices it removed are tolerated as after a matured recovery.
 - The R1 client gate refuses a tenant-installed roster as evidence for the user history share: it was not delayed on this device. Its history release is the tenant rule ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)).

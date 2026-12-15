@@ -533,3 +533,76 @@ fn tenant_roster_needs_sorted_unsealed_removal_seals() {
     sealed.removals[0].authored_count = 1;
     assert!(apply(sealed).is_err());
 }
+
+// --- S2 (Ryan ruled NO, 2026-12-15): tenant-immediate supersedes only a pending user recovery.
+
+fn pending_then_tenant(
+    f: &Setup,
+    pending: SignedRoster,
+) -> (RosterView, Result<RosterChange, CoreError>) {
+    let mut view = f.view();
+    let mut sink = VecSink::default();
+    let first = view.apply_with_events(pending, sample(T + 1), f.p.crypto(), &mut sink);
+    assert!(
+        matches!(first, Ok(RosterChange::PendingRecovery { .. })),
+        "fixture must be pending: {first:?}"
+    );
+    let tenant = f.tenant_signed(&f.g);
+    let got = view.apply_with_events(tenant, sample(T + 2), f.p.crypto(), &mut sink);
+    (view, got)
+}
+
+/// Device-signed n+1 that drops the tenant recovery signer (leaves the tenant).
+fn leave_tenant(f: &Setup) -> SignedRoster {
+    let mut n = f.g.roster.clone();
+    n.version += 1;
+    n.prev = f.g.hash(f.p.crypto()).unwrap();
+    n.recovery_signers
+        .retain(|r| r.kind != RecoverySignerKind::TenantRecovery);
+    n.tenant_seal_key = None;
+    n.sign(f.a.signer(), SignerKind::Device).unwrap()
+}
+
+#[test]
+fn s2_pending_leave_tenant_blocks_tenant_immediate() {
+    let f = Setup::new(TenantAccountAccess::Immediate);
+    let leave = leave_tenant(&f);
+    let (view, got) = pending_then_tenant(&f, leave.clone());
+    // Not installed at once: it takes the delayed path, which a pending proposal refuses.
+    assert_eq!(got, Err(CoreError::RosterFork));
+    assert_eq!(view.pending().map(|(p, _)| p.clone()), Some(leave));
+    assert_eq!(view.history().last(), Some(&f.g));
+}
+
+#[test]
+fn s2_pending_switch_to_delayed_blocks_tenant_immediate() {
+    let f = Setup::new(TenantAccountAccess::Immediate);
+    let flip = f.flip(&f.g, TenantAccountAccess::Delayed);
+    let (view, got) = pending_then_tenant(&f, flip.clone());
+    assert_eq!(got, Err(CoreError::RosterFork));
+    assert_eq!(view.pending().map(|(p, _)| p.clone()), Some(flip));
+}
+
+#[test]
+fn s2_pending_user_recovery_is_still_superseded() {
+    let f = Setup::new(TenantAccountAccess::Immediate);
+    let code = f.code_signed(&f.g);
+    let (view, got) = pending_then_tenant(&f, code);
+    assert_eq!(got, Ok(RosterChange::Applied));
+    assert!(view.pending().is_none());
+    assert_eq!(view.history().last(), Some(&f.tenant_signed(&f.g)));
+}
+
+#[test]
+fn s2_unrelated_pending_proposal_also_blocks_tenant_immediate() {
+    // Decision (fail-safe default): any pending proposal other than a user recovery blocks the
+    // immediate path, here a device-signed rotation of the user's recovery seal key.
+    let f = Setup::new(TenantAccountAccess::Immediate);
+    let mut n = f.g.roster.clone();
+    n.version += 1;
+    n.prev = f.g.hash(f.p.crypto()).unwrap();
+    n.recovery_seal_key[0] ^= 1;
+    let rotation = n.sign(f.a.signer(), SignerKind::Device).unwrap();
+    let (_, got) = pending_then_tenant(&f, rotation);
+    assert_eq!(got, Err(CoreError::RosterFork));
+}
