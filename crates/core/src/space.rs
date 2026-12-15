@@ -257,7 +257,7 @@ impl Space {
             return Err(PermissionDenied(PermissionReason::MissingCapability));
         }
         // C1: genesis policies may list ONLY the creator's account assignment (no
-        // non-member accounts or agent devices that have never joined).
+        // non-member accounts that have never joined).
         if policy
             .assignments
             .iter()
@@ -501,12 +501,7 @@ impl Space {
     }
 
     fn actor_subject(&self, device: &Device) -> Subject {
-        let agent = Subject::AgentDevice(device.id);
-        if self.policy.assignment(&agent).is_some() {
-            agent
-        } else {
-            Subject::Account(device.account)
-        }
+        Subject::Account(device.account)
     }
 
     fn current_accounts(&self) -> Result<BTreeSet<AccountId>, CoreError> {
@@ -1277,7 +1272,6 @@ impl Space {
                 candidate.assignments.push(Assignment {
                     subject: subj,
                     role_id,
-                    expires_at: None,
                     since_policy_seq: since,
                 });
             }
@@ -1615,7 +1609,6 @@ impl Space {
         roster_version: u64,
         subject: Subject,
         role_id: u16,
-        expires_at: Option<u64>,
         dir: &mut dyn RosterDirectory,
         now: TimeSample,
         sink: &mut dyn SecurityEventSink,
@@ -1626,10 +1619,7 @@ impl Space {
             .policy_seq
             .checked_add(1)
             .ok_or(PermissionDenied(PermissionReason::InvalidPolicyDiff))?;
-        let omit_default = matches!(subject, Subject::Account(_))
-            && role_id == candidate.default_role
-            && !candidate.auto_promote
-            && expires_at.is_none();
+        let omit_default = role_id == candidate.default_role && !candidate.auto_promote;
         if omit_default {
             candidate.assignments.retain(|a| a.subject != subject);
         } else if let Some(a) = candidate
@@ -1638,14 +1628,11 @@ impl Space {
             .find(|a| a.subject == subject)
         {
             a.role_id = role_id;
-            a.expires_at = expires_at;
         } else {
-            let since = (candidate.auto_promote && matches!(subject, Subject::Account(_)))
-                .then_some(candidate.policy_seq);
+            let since = candidate.auto_promote.then_some(candidate.policy_seq);
             candidate.assignments.push(Assignment {
                 subject,
                 role_id,
-                expires_at,
                 since_policy_seq: since,
             });
         }

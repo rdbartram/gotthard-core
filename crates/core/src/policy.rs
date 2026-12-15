@@ -6,8 +6,8 @@ use crate::{
     decode_exact,
     device::identity_of,
     permissions::{
-        check_policy_diff_with_hygiene, GroupCaps, OwnerRemovalCause, SpaceCommitAad, SpacePolicy,
-        Subject, ROLE_OWNER,
+        check_policy_diff_with_hygiene, GroupCaps, OwnerRemovalCause, SpaceCommitAad, Subject,
+        ROLE_OWNER,
     },
     roster::{DeviceRoster, RosterView},
     space::{read_space_extensions, read_space_extensions_ordinary},
@@ -191,13 +191,8 @@ pub(crate) fn check_cover(
     Ok(())
 }
 
-fn resolve_subject(policy: &SpacePolicy, account: AccountId, device: DeviceId) -> Subject {
-    let agent = Subject::AgentDevice(device);
-    if policy.assignment(&agent).is_some() {
-        agent
-    } else {
-        Subject::Account(account)
-    }
+fn resolve_subject(account: AccountId) -> Subject {
+    Subject::Account(account)
 }
 
 fn check_removals(
@@ -385,8 +380,7 @@ pub(crate) fn admit_with_context(
         {
             return Err(PermissionDenied(PermissionReason::InvalidPolicyDiff));
         }
-        let committer_subject =
-            external_committer.map(|(acct, dev)| resolve_subject(&old_policy, acct, dev));
+        let committer_subject = external_committer.map(|(acct, _)| resolve_subject(acct));
         return Ok(AdmitOutcome {
             owner_removals: Vec::new(),
             role_changes: Vec::new(),
@@ -408,7 +402,7 @@ pub(crate) fn admit_with_context(
             }
         }
     };
-    let committer_subject = resolve_subject(&old_policy, committer.0, committer.1);
+    let committer_subject = resolve_subject(committer.0);
     let actor_caps = old_policy.effective_caps(&committer_subject);
 
     // 1. 0xF0A1 SpaceRule change requires rule.history.
@@ -471,7 +465,7 @@ pub(crate) fn admit_with_context(
             if !actor_caps.has(GroupCaps::MEMBER_REMOVE) {
                 return Err(PermissionDenied(PermissionReason::MissingCapability));
             }
-            let target_subject = resolve_subject(&old_policy, target_acct, target_dev);
+            let target_subject = resolve_subject(target_acct);
             let target_role_id = old_policy
                 .role_for(&target_subject)
                 .map(|r| r.role_id)

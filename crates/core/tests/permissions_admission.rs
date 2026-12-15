@@ -328,7 +328,6 @@ fn admin_can_manage_members_and_rules_but_not_owners_or_role_defs() {
             admin.account.author_ref().roster_version,
             Subject::Account(member.device.account),
             ROLE_GUEST,
-            None,
             &mut dir,
             sample(T),
             &mut sink,
@@ -376,7 +375,6 @@ fn admin_can_manage_members_and_rules_but_not_owners_or_role_defs() {
                 admin.account.author_ref().roster_version,
                 Subject::Account(owner.device.account),
                 ROLE_ADMIN,
-                None,
                 &mut dir,
                 sample(T),
                 &mut VecSink::default(),
@@ -394,7 +392,6 @@ fn admin_can_manage_members_and_rules_but_not_owners_or_role_defs() {
                 admin.account.author_ref().roster_version,
                 Subject::Account(member.device.account),
                 ROLE_OWNER,
-                None,
                 &mut dir,
                 sample(T),
                 &mut VecSink::default(),
@@ -888,7 +885,8 @@ fn p2_owner_removal_record_visible_to_late_joiner_walking_history() {
         authors: SpaceAuthorDirectory {
             rosters: &mut dir,
             membership: &membership,
-        },
+        }
+        .into_unmigrated_fixture(),
         now: sample(T),
         sink: &mut wrap_sink,
     };
@@ -984,7 +982,6 @@ fn removing_or_demoting_last_owner_rejected_keeps_epoch() {
                 owner.account.author_ref().roster_version,
                 Subject::Account(owner.device.account),
                 ROLE_ADMIN,
-                None,
                 &mut dir,
                 sample(T),
                 &mut VecSink::default(),
@@ -1357,7 +1354,6 @@ fn owner_demotion_via_assign_role_emits_role_changed_and_passes_receiver() {
             owner1.account.author_ref().roster_version,
             Subject::Account(owner2.device.account),
             ROLE_ADMIN,
-            None,
             &mut dir,
             sample(T),
             &mut s1_sink,
@@ -1841,7 +1837,6 @@ fn c1_role_assign_without_member_add_cannot_bootstrap_outsider() {
                 assigner.account.author_ref().roster_version,
                 Subject::Account(outsider.device.account),
                 ROLE_GUEST,
-                None,
                 &mut dir,
                 sample(T),
                 &mut VecSink::default(),
@@ -1860,7 +1855,6 @@ fn c1_role_assign_without_member_add_cannot_bootstrap_outsider() {
     forged_policy.assignments.push(Assignment {
         subject: Subject::Account(outsider.device.account),
         role_id: ROLE_GUEST,
-        expires_at: None,
         since_policy_seq: None,
     });
     let mut raw_a = MlsGroup::load(assigner.p.storage(), &GroupId::from_slice(&s_owner.id().0))
@@ -1903,7 +1897,6 @@ fn c1_genesis_policy_rejects_non_creator_account_assignment() {
     bad_genesis.assignments.push(Assignment {
         subject: Subject::Account(outsider.device.account),
         role_id: ROLE_GUEST,
-        expires_at: None,
         since_policy_seq: None,
     });
     bad_genesis.validate().unwrap();
@@ -2479,10 +2472,11 @@ fn i4_duplicate_leave_proposals_deduplicated_in_both_delivery_orders() {
 
 #[test]
 fn i5_local_commit_runs_admission_and_clears_pending_on_error() {
-    // I5 reproduced scenario: owner gives an AgentDevice role of ROLE_OWNER to member M's
-    // device; admin calls remove_person(M). commit() MUST run admit_with_context before
-    // merging, reject with CeilingExceeded, clear the pending commit, and keep admin at the
-    // same epoch as owner (no fork, subsequent valid commit works).
+    // I5 scenario: admin calls remove_person(member) when member's roster is absent from
+    // admin's local directory (so pre-commit policy diff succeeds, then commit()'s
+    // admit_with_context fails UnknownAccount). commit() MUST reject before merging, clear
+    // the pending commit, and keep admin at the same epoch as owner (no fork, subsequent
+    // valid commit works).
     let mut owner = new_client();
     let mut admin = new_client();
     let mut member = new_client();
@@ -2522,29 +2516,13 @@ fn i5_local_commit_runs_admission_and_clears_pending_on_error() {
         .process(&admin.p, &c2.commit, &mut dir, sample(T))
         .unwrap();
 
-    // Owner assigns ROLE_OWNER to member's device as an AgentDevice with expiry.
-    let c3 = s_owner
-        .assign_role(
-            &owner.p,
-            &owner.device,
-            owner.account.author_ref().roster_version,
-            Subject::AgentDevice(member.device.id),
-            ROLE_OWNER,
-            Some(T + 10_000),
-            &mut dir,
-            sample(T),
-            &mut VecSink::default(),
-        )
-        .unwrap();
-    s_admin
-        .process(&admin.p, &c3.commit, &mut dir, sample(T))
-        .unwrap();
-
     let epoch_before = s_admin.epoch();
     assert_eq!(s_owner.epoch(), epoch_before);
 
-    // Admin tries to remove member -> MUST fail CeilingExceeded via commit()'s admission check
-    // without merging or leaving a stale pending commit.
+    // Drop member's roster from a local directory copy so remove_person stages the Remove
+    // and then fails inside commit()'s admit_with_context without merging or leaving a stale
+    // pending commit.
+    let mut incomplete_dir = dir_of(&mut [&mut owner, &mut admin]);
     assert_eq!(
         s_admin
             .remove_person(
@@ -2552,12 +2530,12 @@ fn i5_local_commit_runs_admission_and_clears_pending_on_error() {
                 &admin.device,
                 admin.account.author_ref().roster_version,
                 member.device.account,
-                &mut dir,
+                &mut incomplete_dir,
                 sample(T),
             )
             .err(),
-        Some(CoreError::PermissionDenied(
-            PermissionReason::CeilingExceeded
+        Some(CoreError::AdmissionDenied(
+            gotthard_core::AdmissionReason::UnknownAccount
         ))
     );
     assert_eq!(s_admin.epoch(), epoch_before);
@@ -3845,7 +3823,6 @@ fn r1_m1_demoting_owner_to_default_role_requires_p2_record_and_emits_owner_demot
             owner1.account.author_ref().roster_version,
             Subject::Account(owner2.device.account),
             ROLE_MEMBER,
-            None,
             &mut dir,
             sample(T),
             &mut s1_sink,
@@ -4039,4 +4016,352 @@ fn r1_m4_revoked_local_committer_refused_by_commit_keeps_epoch() {
         ))
     );
     assert_eq!(s_d2.epoch(), epoch_before);
+}
+
+/// Build raw MLS commit bytes carrying arbitrary `0xF0A2` extension bytes (bypassing sender
+/// checks) to test receiver admission against malformed / legacy wire policies.
+fn raw_policy_bytes_commit(
+    client: &TestClient,
+    space: &Space,
+    rule_byte: u8,
+    raw_policy_bytes: Vec<u8>,
+) -> Vec<u8> {
+    let exts = Extensions::from_vec(vec![
+        Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
+            &[
+                openmls::prelude::ExtensionType::Unknown(0xF0A1),
+                openmls::prelude::ExtensionType::Unknown(SPACE_POLICY_EXT),
+            ],
+            &[],
+            &[],
+        )),
+        Extension::Unknown(0xF0A1, UnknownExtension(vec![rule_byte])),
+        Extension::Unknown(SPACE_POLICY_EXT, UnknownExtension(raw_policy_bytes)),
+    ])
+    .unwrap();
+    let mut raw = MlsGroup::load(client.p.storage(), &GroupId::from_slice(&space.id().0))
+        .unwrap()
+        .unwrap();
+    let commit = raw
+        .commit_builder()
+        .propose_group_context_extensions(exts)
+        .unwrap()
+        .force_self_update(true)
+        .load_psks(client.p.storage())
+        .unwrap()
+        .build(
+            client.p.rand(),
+            client.p.crypto(),
+            client.device.signer(),
+            |_| true,
+        )
+        .unwrap()
+        .stage_commit(&client.p)
+        .unwrap()
+        .commit()
+        .tls_serialize_detached()
+        .unwrap();
+    raw.clear_pending_commit(client.p.storage()).unwrap();
+    commit
+}
+
+/// Serialize a pre-r4 legacy `SpacePolicy` wire payload that includes `expires_at` on each
+/// assignment and optionally appends a `subject_kind = 2` (`AgentDevice`) entry.
+fn encode_legacy_policy_wire(
+    base: &SpacePolicy,
+    include_expires_at: bool,
+    extra_agent: Option<(gotthard_core::DeviceId, u16, u64)>,
+) -> Vec<u8> {
+    use tls_codec::{VLByteSlice, VLBytes};
+    let mut out = Vec::new();
+    base.policy_version.tls_serialize(&mut out).unwrap();
+    base.policy_seq.tls_serialize(&mut out).unwrap();
+    let mut roles_buf = Vec::new();
+    for r in &base.roles {
+        r.tls_serialize(&mut roles_buf).unwrap();
+    }
+    VLBytes::new(roles_buf).tls_serialize(&mut out).unwrap();
+    base.default_role.tls_serialize(&mut out).unwrap();
+
+    let mut assign_buf = Vec::new();
+    for a in &base.assignments {
+        a.subject.tls_serialize(&mut assign_buf).unwrap();
+        a.role_id.tls_serialize(&mut assign_buf).unwrap();
+        if include_expires_at {
+            0u8.tls_serialize(&mut assign_buf).unwrap(); // legacy expires_at = None
+        }
+        match a.since_policy_seq {
+            None => {
+                0u8.tls_serialize(&mut assign_buf).unwrap();
+            }
+            Some(seq) => {
+                1u8.tls_serialize(&mut assign_buf).unwrap();
+                seq.tls_serialize(&mut assign_buf).unwrap();
+            }
+        }
+    }
+    if let Some((dev_id, role_id, exp)) = extra_agent {
+        2u8.tls_serialize(&mut assign_buf).unwrap(); // legacy subject_kind = agent_device(2)
+        VLByteSlice(&dev_id.0)
+            .tls_serialize(&mut assign_buf)
+            .unwrap();
+        role_id.tls_serialize(&mut assign_buf).unwrap();
+        if include_expires_at {
+            1u8.tls_serialize(&mut assign_buf).unwrap();
+            exp.tls_serialize(&mut assign_buf).unwrap();
+        }
+        0u8.tls_serialize(&mut assign_buf).unwrap(); // since_policy_seq = None
+    }
+    VLBytes::new(assign_buf).tls_serialize(&mut out).unwrap();
+
+    u8::from(base.members_manage)
+        .tls_serialize(&mut out)
+        .unwrap();
+    u8::from(base.auto_promote).tls_serialize(&mut out).unwrap();
+    // tenant = None, pending = None (test base policies have neither)
+    assert!(base.tenant.is_none() && base.pending.is_none());
+    0u8.tls_serialize(&mut out).unwrap();
+    0u8.tls_serialize(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn attack_a_every_device_of_account_shares_role_and_per_device_override_refused() {
+    // Adapted from D/core-scope-review.md Attack A:
+    // No policy can give one device of an account different rights from the rest.
+    // An admin attempting to attach a per-device guest entry (`subject_kind = 2`) to one of
+    // the owner's two devices is refused by both owner devices, and both keep full owner rights.
+    let mut server = HonestServer::default();
+    let (mut owner_d1, _) = TestClient::first_device(&mut server, sample(T));
+    let owner_d2 = owner_d1.add_own_device(&mut server, sample(T));
+    let mut admin = new_client();
+
+    let mut s_d1 = Space::create(&owner_d1.p, &owner_d1.device, ALLOW, sample(T)).unwrap();
+    let mut dir = dir_of(&mut [&mut owner_d1, &mut admin]);
+
+    // Sync owner's second device into the space.
+    let sync = s_d1
+        .sync_person(
+            &owner_d1.p,
+            &owner_d1.device,
+            owner_d1.account.author_ref().roster_version,
+            owner_d1.account.roster(),
+            vec![owner_d2.device.key_package(&owner_d2.p).unwrap()],
+            sample(T),
+        )
+        .unwrap()
+        .expect("owner_d2 synced");
+    let mut s_d2 = Space::join(
+        &owner_d2.p,
+        &owner_d2.device,
+        sync.welcome.as_ref().unwrap(),
+        &mut dir,
+        sample(T),
+    )
+    .unwrap();
+
+    // Add admin with ROLE_ADMIN.
+    let add_admin = s_d1
+        .add_person_with_role(
+            &owner_d1.p,
+            &owner_d1.device,
+            owner_d1.account.author_ref().roster_version,
+            admin.account.roster(),
+            vec![admin.device.key_package(&admin.p).unwrap()],
+            ROLE_ADMIN,
+            sample(T),
+        )
+        .unwrap();
+    s_d2.process(&owner_d2.p, &add_admin.commit, &mut dir, sample(T))
+        .unwrap();
+    let mut s_admin = Space::join(
+        &admin.p,
+        &admin.device,
+        add_admin.welcome.as_ref().unwrap(),
+        &mut dir,
+        sample(T),
+    )
+    .unwrap();
+
+    // Admin tries to inject a per-device ROLE_GUEST entry targeting owner_d1 via raw commit
+    // (both in current assignment layout with subject_kind=2 and in legacy expires_at layout).
+    let mut next = s_admin.policy().clone();
+    next.policy_seq += 1;
+    let raw_kind2 = encode_legacy_policy_wire(
+        &next,
+        false,
+        Some((owner_d1.device.id, ROLE_GUEST, T + 10_000)),
+    );
+    let raw_legacy = encode_legacy_policy_wire(
+        &next,
+        true,
+        Some((owner_d1.device.id, ROLE_GUEST, T + 10_000)),
+    );
+    assert_eq!(SpacePolicy::decode(&raw_kind2), Err(CoreError::Codec));
+    assert_eq!(SpacePolicy::decode(&raw_legacy), Err(CoreError::Codec));
+
+    let epoch_before = s_d1.epoch();
+    for bad_policy_bytes in [raw_kind2, raw_legacy] {
+        let forged = raw_policy_bytes_commit(&admin, &s_admin, 0, bad_policy_bytes);
+        assert_eq!(
+            s_d1.process(&owner_d1.p, &forged, &mut dir, sample(T))
+                .err(),
+            Some(CoreError::Codec)
+        );
+        assert_eq!(
+            s_d2.process(&owner_d2.p, &forged, &mut dir, sample(T))
+                .err(),
+            Some(CoreError::Codec)
+        );
+        assert_eq!(s_d1.epoch(), epoch_before);
+        assert_eq!(s_d2.epoch(), epoch_before);
+    }
+
+    // Admin also cannot demote owner's account via assign_role.
+    assert_eq!(
+        s_admin
+            .assign_role(
+                &admin.p,
+                &admin.device,
+                admin.account.author_ref().roster_version,
+                Subject::Account(owner_d1.device.account),
+                ROLE_GUEST,
+                &mut dir,
+                sample(T),
+                &mut VecSink::default(),
+            )
+            .err(),
+        Some(CoreError::PermissionDenied(
+            PermissionReason::LastOwnerProtected
+        ))
+    );
+
+    // Both owner devices retain identical ROLE_OWNER rights: d1 changes rule, d2 defines a role.
+    let c1 = s_d1
+        .change_rule(
+            &owner_d1.p,
+            &owner_d1.device,
+            owner_d1.account.author_ref().roster_version,
+            DENY,
+            &mut dir,
+            sample(T),
+        )
+        .unwrap();
+    s_d2.process(&owner_d2.p, &c1.commit, &mut dir, sample(T))
+        .unwrap();
+    s_admin
+        .process(&admin.p, &c1.commit, &mut dir, sample(T))
+        .unwrap();
+
+    let custom_role = RoleDef {
+        role_id: 20,
+        name: b"reviewer".to_vec(),
+        group_caps: GroupCaps::EMPTY,
+        content: vec![ContentRule {
+            kind: Vec::new(),
+            ops: ContentOps::ANNOTATE,
+        }],
+    };
+    let c2 = s_d2
+        .define_role(
+            &owner_d2.p,
+            &owner_d2.device,
+            owner_d2.account.author_ref().roster_version,
+            custom_role,
+            &mut dir,
+            sample(T),
+        )
+        .unwrap();
+    s_d1.process(&owner_d1.p, &c2.commit, &mut dir, sample(T))
+        .unwrap();
+    s_admin
+        .process(&admin.p, &c2.commit, &mut dir, sample(T))
+        .unwrap();
+    assert_eq!(s_d1.policy(), s_d2.policy());
+    assert!(s_d1.policy().role(20).is_some());
+}
+
+#[test]
+fn attack_b_old_agent_wire_bytes_refused_and_account_cannot_drop_own_limit() {
+    // Adapted from D/core-scope-review.md Attack B:
+    // 1. Old SpacePolicy bytes with expires_at or an agent entry (subject_kind = 2) are refused.
+    // 2. An AI agent has its own ordinary account with a restricted role (ROLE_GUEST); a raw
+    //    commit attempting to drop its own explicit assignment while staying in the group is
+    //    refused (cannot escalate back to default_role = ROLE_MEMBER via self-leave hygiene).
+    let mut owner = new_client();
+    let mut bot = new_client();
+    let mut dir = dir_of(&mut [&mut owner, &mut bot]);
+
+    let mut s_owner = Space::create(&owner.p, &owner.device, ALLOW, sample(T)).unwrap();
+    let add_bot = s_owner
+        .add_person_with_role(
+            &owner.p,
+            &owner.device,
+            owner.account.author_ref().roster_version,
+            bot.account.roster(),
+            vec![bot.device.key_package(&bot.p).unwrap()],
+            ROLE_GUEST,
+            sample(T),
+        )
+        .unwrap();
+    let s_bot = Space::join(
+        &bot.p,
+        &bot.device,
+        add_bot.welcome.as_ref().unwrap(),
+        &mut dir,
+        sample(T),
+    )
+    .unwrap();
+
+    let epoch_before = s_owner.epoch();
+    let policy_before = s_owner.policy().clone();
+
+    // 1. Legacy wire bytes (expires_at present, with or without subject_kind=2) are refused.
+    let mut legacy_next = s_bot.policy().clone();
+    legacy_next.policy_seq += 1;
+    let legacy_expires_only = encode_legacy_policy_wire(&legacy_next, true, None);
+    let legacy_with_agent = encode_legacy_policy_wire(
+        &legacy_next,
+        true,
+        Some((bot.device.id, ROLE_GUEST, T + 10_000)),
+    );
+    for bad_wire in [legacy_expires_only, legacy_with_agent] {
+        assert_eq!(SpacePolicy::decode(&bad_wire), Err(CoreError::Codec));
+        let commit = raw_policy_bytes_commit(&bot, &s_bot, 0, bad_wire);
+        assert_eq!(
+            s_owner
+                .process(&owner.p, &commit, &mut dir, sample(T))
+                .err(),
+            Some(CoreError::Codec)
+        );
+        assert_eq!(s_owner.epoch(), epoch_before);
+        assert_eq!(s_owner.policy(), &policy_before);
+    }
+
+    // 2. Bot tries Attack B: craft a raw commit dropping its own ROLE_GUEST assignment while
+    //    keeping its MLS leaf in the group (attempting to revert to default_role = ROLE_MEMBER).
+    let mut escalated = s_bot.policy().clone();
+    escalated.policy_seq += 1;
+    escalated
+        .assignments
+        .retain(|a| a.subject != Subject::Account(bot.device.account));
+    let drop_self_limit =
+        raw_policy_bytes_commit(&bot, &s_bot, 0, escalated.tls_serialize_detached().unwrap());
+    assert_eq!(
+        s_owner
+            .process(&owner.p, &drop_self_limit, &mut dir, sample(T))
+            .err(),
+        Some(CoreError::PermissionDenied(
+            PermissionReason::MissingCapability
+        ))
+    );
+    assert_eq!(s_owner.epoch(), epoch_before);
+    assert_eq!(
+        s_owner
+            .policy()
+            .role_for(&Subject::Account(bot.device.account))
+            .unwrap()
+            .role_id,
+        ROLE_GUEST
+    );
 }

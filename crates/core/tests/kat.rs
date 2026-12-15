@@ -1579,13 +1579,13 @@ fn space_policy_cases(v: &mut Vectors) {
     let id = Identity::new();
     let owner = AccountId(p.draw());
     let admin = AccountId(p.draw());
-    let agent = DeviceId(p.draw());
+    let bot_account = AccountId(p.draw());
     let tenant_id: [u8; 32] = p.draw();
     let tenant_pub = id.signer.public().to_vec();
 
     v.bytes("inputs", "owner", &owner.0);
     v.bytes("inputs", "admin", &admin.0);
-    v.bytes("inputs", "agent", &agent.0);
+    v.bytes("inputs", "bot_account", &bot_account.0);
     v.bytes("inputs", "tenant_id", &tenant_id);
     v.bytes("inputs", "tenant_public_key", &tenant_pub);
 
@@ -1617,7 +1617,7 @@ fn space_policy_cases(v: &mut Vectors) {
     assert_eq!(frozen_biz, business);
     assert_eq!(frozen_biz.hash(p.crypto()).unwrap(), biz_hash);
 
-    // 3. Custom role + agent assignment + unknown GroupCaps/ContentOps bits and unknown kind.
+    // 3. Custom role + ordinary bot account + unknown GroupCaps/ContentOps bits and unknown kind.
     let mut custom = business.clone();
     custom.policy_seq = 1;
     custom.roles.push(RoleDef {
@@ -1638,13 +1638,11 @@ fn space_policy_cases(v: &mut Vectors) {
     custom.assignments.push(Assignment {
         subject: Subject::Account(admin),
         role_id: ROLE_ADMIN,
-        expires_at: None,
         since_policy_seq: None,
     });
     custom.assignments.push(Assignment {
-        subject: Subject::AgentDevice(agent),
+        subject: Subject::Account(bot_account),
         role_id: 10,
-        expires_at: Some(1_800_000_000),
         since_policy_seq: None,
     });
     custom.validate().unwrap();
@@ -1657,16 +1655,16 @@ fn space_policy_cases(v: &mut Vectors) {
     assert_eq!(frozen_custom, custom);
     assert_eq!(wire(&frozen_custom), custom_wire);
     assert!(!frozen_custom
-        .effective_caps(&Subject::AgentDevice(agent))
+        .effective_caps(&Subject::Account(bot_account))
         .has(GroupCaps::from_bits(1 << 40)));
     assert!(frozen_custom.allows_content(
-        &Subject::AgentDevice(agent),
+        &Subject::Account(bot_account),
         &content_kind(ContentType::Mail),
         ContentOp::Annotate,
         false
     ));
     assert!(!frozen_custom.allows_content(
-        &Subject::AgentDevice(agent),
+        &Subject::Account(bot_account),
         b"x-future-kind",
         ContentOp::Create,
         true
@@ -1708,6 +1706,22 @@ fn space_policy_cases(v: &mut Vectors) {
         "too_many_roles",
         decode_exact::<SpacePolicy>(&over_roles_wire),
         CoreError::LimitExceeded { what: "TLS vector" },
+    );
+
+    // 7. Negative: legacy subject_kind = 2 (deleted AgentDevice) rejected as Codec.
+    let mut needle = vec![1u8, 32u8];
+    needle.extend_from_slice(&owner.0);
+    let pos = family_wire
+        .windows(needle.len())
+        .position(|w| w == needle.as_slice())
+        .unwrap();
+    let mut agent_kind = family_wire.clone();
+    agent_kind[pos] = 2;
+    let agent_kind_wire = v.sealed("agent_subject_kind", &agent_kind);
+    v.error(
+        "agent_subject_kind",
+        decode_exact::<SpacePolicy>(&agent_kind_wire),
+        CoreError::Codec,
     );
 }
 
@@ -1758,7 +1772,6 @@ fn owner_removal_record_cases(v: &mut Vectors) {
     pre_policy.assignments.push(Assignment {
         subject: Subject::Account(removed_owner),
         role_id: ROLE_OWNER,
-        expires_at: None,
         since_policy_seq: None,
     });
     pre_policy.validate().unwrap();
@@ -1842,7 +1855,6 @@ fn owner_removal_record_cases(v: &mut Vectors) {
     non_owner_policy.assignments.push(Assignment {
         subject: Subject::Account(removed_by),
         role_id: ROLE_ADMIN,
-        expires_at: None,
         since_policy_seq: None,
     });
     let (vol_record, vol_hash) = OwnerRemovalRecord::sign(

@@ -13,7 +13,7 @@ use crate::{
         MAX_ROLE_NAME_BYTES, MAX_SPACE_ACCOUNTS, MAX_WIRE_MESSAGE_BYTES,
     },
     wire::{bounded_length, over_limit},
-    AccountId, CoreError, DeviceId, PermissionReason, SecurityEventSink, SpaceId, TimeSample,
+    AccountId, CoreError, PermissionReason, SecurityEventSink, SpaceId, TimeSample,
     PROTOCOL_VERSION,
 };
 use openmls_traits::{
@@ -465,20 +465,20 @@ impl Deserialize for RoleDef {
 }
 
 /// Subject of a role [`Assignment`] (`spec/01`).
+///
+/// The `subject_kind` wire byte is preserved and only `account(1)` (32-byte `AccountId`)
+/// is accepted; every device of an account shares the account's role. An AI agent is an
+/// ordinary account with its own role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Subject {
-    /// Person account (`subject_kind = 1`, 32-byte `AccountId`).
+    /// Account (`subject_kind = 1`, 32-byte `AccountId`).
     Account(AccountId),
-    /// Standalone agent device (`subject_kind = 2`, 16-byte `DeviceId`); never inherits
-    /// its person's account role and requires an explicit `expires_at`.
-    AgentDevice(DeviceId),
 }
 
 impl Size for Subject {
     fn tls_serialized_len(&self) -> usize {
         match self {
             Self::Account(id) => 1 + VLByteSlice(&id.0).tls_serialized_len(),
-            Self::AgentDevice(id) => 1 + VLByteSlice(&id.0).tls_serialized_len(),
         }
     }
 }
@@ -488,11 +488,6 @@ impl Serialize for Subject {
         match self {
             Self::Account(id) => {
                 let mut written = 1u8.tls_serialize(writer)?;
-                written += VLByteSlice(&id.0).tls_serialize(writer)?;
-                Ok(written)
-            }
-            Self::AgentDevice(id) => {
-                let mut written = 2u8.tls_serialize(writer)?;
                 written += VLByteSlice(&id.0).tls_serialize(writer)?;
                 Ok(written)
             }
@@ -509,11 +504,6 @@ impl Deserialize for Subject {
                 let arr: [u8; 32] = raw.try_into().map_err(|_| TlsError::InvalidInput)?;
                 Ok(Self::Account(AccountId(arr)))
             }
-            2 => {
-                let raw = read_bounded_bytes(bytes, 16)?;
-                let arr: [u8; 16] = raw.try_into().map_err(|_| TlsError::InvalidInput)?;
-                Ok(Self::AgentDevice(DeviceId(arr)))
-            }
             _ => Err(TlsError::InvalidInput),
         }
     }
@@ -524,7 +514,6 @@ impl Deserialize for Subject {
 pub struct Assignment {
     pub subject: Subject,
     pub role_id: u16,
-    pub expires_at: Option<u64>,
     /// `SpacePolicy.policy_seq` at join (survives ReInit monotonically, `spec/01` I4).
     /// Required for every live member account when `auto_promote` is enabled.
     pub since_policy_seq: Option<u64>,
@@ -534,7 +523,6 @@ impl Size for Assignment {
     fn tls_serialized_len(&self) -> usize {
         self.subject.tls_serialized_len()
             + self.role_id.tls_serialized_len()
-            + option_len(&self.expires_at)
             + option_len(&self.since_policy_seq)
     }
 }
@@ -543,7 +531,6 @@ impl Serialize for Assignment {
     fn tls_serialize<W: Write>(&self, writer: &mut W) -> Result<usize, TlsError> {
         let mut written = self.subject.tls_serialize(writer)?;
         written += self.role_id.tls_serialize(writer)?;
-        written += write_option(&self.expires_at, writer)?;
         written += write_option(&self.since_policy_seq, writer)?;
         Ok(written)
     }
@@ -553,12 +540,10 @@ impl Deserialize for Assignment {
     fn tls_deserialize<R: Read>(bytes: &mut R) -> Result<Self, TlsError> {
         let subject = Subject::tls_deserialize(bytes)?;
         let role_id = u16::tls_deserialize(bytes)?;
-        let expires_at = read_option(bytes)?;
         let since_policy_seq = read_option(bytes)?;
         Ok(Self {
             subject,
             role_id,
-            expires_at,
             since_policy_seq,
         })
     }
@@ -767,7 +752,6 @@ impl SpacePolicy {
             assignments: vec![Assignment {
                 subject: Subject::Account(creator),
                 role_id: ROLE_OWNER,
-                expires_at: None,
                 since_policy_seq: None,
             }],
             members_manage,
@@ -807,25 +791,18 @@ impl SpacePolicy {
 
     /// Resolve the effective role definition for `subject`.
     ///
-    /// - `Subject::Account` uses its explicit assignment if present, otherwise `default_role`.
-    /// - `Subject::AgentDevice` uses ONLY its explicit assignment and never inherits
-    ///   `default_role` or any person's account role.
+    /// Every device of an account shares the account's role: explicit assignment if present,
+    /// otherwise `default_role`.
     ///
-    /// **Caller contract (M4):** `SpacePolicy` carries no clock and no MLS leaf list.
-    /// Callers MUST verify MLS membership (T2a) before querying `Subject::Account`, and
-    /// MUST check [`Assignment::expires_at`] against trusted local time (T2b) before
-    /// granting capabilities to a `Subject::AgentDevice`.
+    /// **Caller contract (M4):** `SpacePolicy` carries no MLS leaf list. Callers MUST verify
+    /// MLS membership before querying `Subject::Account`.
     pub fn role_for(&self, subject: &Subject) -> Option<&RoleDef> {
-        match subject {
-            Subject::Account(_) => {
-                let role_id = self
-                    .assignment(subject)
-                    .map(|a| a.role_id)
-                    .unwrap_or(self.default_role);
-                self.role(role_id)
-            }
-            Subject::AgentDevice(_) => self.assignment(subject).and_then(|a| self.role(a.role_id)),
-        }
+        let Subject::Account(_) = subject;
+        let role_id = self
+            .assignment(subject)
+            .map(|a| a.role_id)
+            .unwrap_or(self.default_role);
+        self.role(role_id)
     }
 
     /// Effective group-change capabilities of `role` under `members_manage`.
@@ -919,7 +896,7 @@ impl SpacePolicy {
         self.check_ceiling_for_role(actor, target_role, self.members_manage)
     }
 
-    /// Validate structural bounds, uniqueness, built-in owner immutability, agent expiry,
+    /// Validate structural bounds, uniqueness, built-in owner immutability,
     /// Ed25519 tenant key validity, pending-takeover consistency, and the last-owner
     /// invariant.
     pub fn validate(&self) -> Result<(), CoreError> {
@@ -983,25 +960,14 @@ impl SpacePolicy {
             if !role_map.contains_key(&assignment.role_id) {
                 return Err(CoreError::Codec);
             }
-            match assignment.subject {
-                Subject::AgentDevice(_) => {
-                    if assignment.expires_at.is_none() {
-                        return Err(deny(PermissionReason::AgentExpiryRequired));
-                    }
-                    if assignment.since_policy_seq.is_some() {
-                        return Err(deny(PermissionReason::InvalidPolicyDiff));
-                    }
+            let Subject::Account(_) = assignment.subject;
+            if let Some(since) = assignment.since_policy_seq {
+                if !self.auto_promote || since > self.policy_seq {
+                    return Err(deny(PermissionReason::InvalidPolicyDiff));
                 }
-                Subject::Account(_) => {
-                    if let Some(since) = assignment.since_policy_seq {
-                        if !self.auto_promote || since > self.policy_seq {
-                            return Err(deny(PermissionReason::InvalidPolicyDiff));
-                        }
-                    }
-                    if assignment.role_id == ROLE_OWNER {
-                        owner_accounts += 1;
-                    }
-                }
+            }
+            if assignment.role_id == ROLE_OWNER {
+                owner_accounts += 1;
             }
         }
 
@@ -1058,8 +1024,7 @@ pub struct PolicyDiff {
     /// or dropped from explicit assignments) or lost any group or content capability in
     /// this diff (T5 P5 frontiers).
     pub demoted_or_removed_accounts: BTreeSet<AccountId>,
-    /// All subjects (both `Account`s and `AgentDevice`s, M5) that were removed/expired-out
-    /// or lost any group or content capability in this diff.
+    /// All subjects that were removed or lost any group or content capability in this diff.
     pub demoted_or_removed_subjects: BTreeSet<Subject>,
     /// `(subject, new_role_id)` for every explicit assignment role change in this diff.
     pub role_changes: Vec<(Subject, u16)>,
@@ -1114,17 +1079,16 @@ fn check_role_ceiling(
 /// `actor`, given the pre-commit (`pre_live_accounts`) and post-commit (`post_live_accounts`)
 /// sets of accounts holding MLS leaves in the space.
 ///
-/// **Caller contract (M4, R1):** callers (T2a `policy::admit` and T2b agent expiry checks) MUST
-/// authenticate `actor` as an active space member (an unknown account would otherwise resolve
-/// to `default_role`) and MUST reject expired `Subject::AgentDevice` actors against trusted
-/// local time before invoking this diff check. In addition, while `auto_promote == true`, T2a
-/// admission MUST refuse any commit that gives an account outside `pre_live_accounts` its first
-/// MLS leaf unless that same commit carries a `0xF0A2` diff stamping
-/// `since_policy_seq == Some(new.policy_seq)` (`PermissionDenied(InvalidPolicyDiff)`).
+/// **Caller contract (M4, R1):** callers (T2a `policy::admit`) MUST authenticate `actor` as an
+/// active space member (an unknown account would otherwise resolve to `default_role`) before
+/// invoking this diff check. In addition, while `auto_promote == true`, T2a admission MUST
+/// refuse any commit that gives an account outside `pre_live_accounts` its first MLS leaf unless
+/// that same commit carries a `0xF0A2` diff stamping `since_policy_seq == Some(new.policy_seq)`
+/// (`PermissionDenied(InvalidPolicyDiff)`).
 ///
 /// Enforces:
-/// - full validation of `old` and `new` (including last-owner invariant, agent expiry, and
-///   `since_policy_seq` validity);
+/// - full validation of `old` and `new` (including last-owner invariant and `since_policy_seq`
+///   validity);
 /// - `new.policy_seq == old.policy_seq + 1`;
 /// - immutability of `ROLE_OWNER` (`ImmutableOwnerRole`);
 /// - no `tenant` addition/modification/removal (`InvalidPolicyDiff`, I3) and no `pending`
@@ -1137,7 +1101,7 @@ fn check_role_ceiling(
 ///   values for continuously live accounts;
 /// - complete P5 demotion/removal reporting in `demoted_or_removed_accounts` (including
 ///   removed default-role members via `pre_live_accounts - post_live_accounts`, I1) and
-///   `demoted_or_removed_subjects` (including removed/expired-out/demoted agent devices, M5).
+///   `demoted_or_removed_subjects`.
 pub fn check_policy_diff(
     old: &SpacePolicy,
     new: &SpacePolicy,
@@ -1340,7 +1304,7 @@ pub(crate) fn check_policy_diff_with_hygiene(
                             return Err(deny(PermissionReason::InvalidPolicyDiff));
                         }
                     }
-                    if old_a.role_id != new_a.role_id || old_a.expires_at != new_a.expires_at {
+                    if old_a.role_id != new_a.role_id {
                         if !actor_caps.has(GroupCaps::ROLE_ASSIGN) {
                             return Err(deny(PermissionReason::MissingCapability));
                         }
@@ -1348,15 +1312,12 @@ pub(crate) fn check_policy_diff_with_hygiene(
                         let new_r = new_roles[&new_a.role_id];
                         check_role_ceiling(old_r, old.members_manage, actor_caps, actor_content)?;
                         check_role_ceiling(new_r, new.members_manage, actor_caps, actor_content)?;
-                        if old_a.role_id != new_a.role_id {
-                            diff.role_changes.push((subject, new_a.role_id));
-                            // Demoting an owner produces the same P2 record as removing one (T2a r1).
-                            if let Subject::Account(acct) = subject {
-                                if old_a.role_id == ROLE_OWNER && new_a.role_id != ROLE_OWNER {
-                                    diff.removed_owners.push(acct);
-                                    diff.demoted_owners.insert(acct);
-                                }
-                            }
+                        diff.role_changes.push((subject, new_a.role_id));
+                        // Demoting an owner produces the same P2 record as removing one (T2a r1).
+                        let Subject::Account(acct) = subject;
+                        if old_a.role_id == ROLE_OWNER && new_a.role_id != ROLE_OWNER {
+                            diff.removed_owners.push(acct);
+                            diff.demoted_owners.insert(acct);
                         }
                     }
                 }
@@ -1367,57 +1328,26 @@ pub(crate) fn check_policy_diff_with_hygiene(
                 // C1: an ordinary policy diff may add a Subject::Account assignment ONLY
                 // if that account is live after the commit (never creating a bogus dormant
                 // entry for an outsider who has never joined).
-                if let Subject::Account(acct) = subject {
-                    if !post_live_accounts.contains(&acct) {
-                        return Err(deny(PermissionReason::InvalidPolicyDiff));
-                    }
+                let Subject::Account(acct) = subject;
+                if !post_live_accounts.contains(&acct) {
+                    return Err(deny(PermissionReason::InvalidPolicyDiff));
                 }
                 let materialized_for_auto_promote = auto_promote_enabled_now
-                    && matches!(subject, Subject::Account(_))
                     && new_a.role_id == old.default_role
-                    && new_a.expires_at.is_none()
                     && new_a.since_policy_seq == Some(new.policy_seq);
-                if new.auto_promote
-                    && matches!(subject, Subject::Account(_))
-                    && new_a.since_policy_seq != Some(new.policy_seq)
-                {
+                if new.auto_promote && new_a.since_policy_seq != Some(new.policy_seq) {
                     return Err(deny(PermissionReason::InvalidPolicyDiff));
                 }
                 if !materialized_for_auto_promote {
-                    match subject {
-                        Subject::AgentDevice(_) => {
-                            if !actor_caps.has(GroupCaps::MEMBER_ADD) {
-                                return Err(deny(PermissionReason::MissingCapability));
-                            }
-                            check_role_ceiling(
-                                new_r,
-                                new.members_manage,
-                                actor_caps,
-                                actor_content,
-                            )?;
-                        }
-                        Subject::Account(_) => {
-                            let has_add = actor_caps.has(GroupCaps::MEMBER_ADD);
-                            let has_assign = actor_caps.has(GroupCaps::ROLE_ASSIGN);
-                            if !has_add && !has_assign {
-                                return Err(deny(PermissionReason::MissingCapability));
-                            }
-                            check_role_ceiling(
-                                new_r,
-                                new.members_manage,
-                                actor_caps,
-                                actor_content,
-                            )?;
-                            if !has_add {
-                                let old_def = old_roles[&old.default_role];
-                                check_role_ceiling(
-                                    old_def,
-                                    old.members_manage,
-                                    actor_caps,
-                                    actor_content,
-                                )?;
-                            }
-                        }
+                    let has_add = actor_caps.has(GroupCaps::MEMBER_ADD);
+                    let has_assign = actor_caps.has(GroupCaps::ROLE_ASSIGN);
+                    if !has_add && !has_assign {
+                        return Err(deny(PermissionReason::MissingCapability));
+                    }
+                    check_role_ceiling(new_r, new.members_manage, actor_caps, actor_content)?;
+                    if !has_add {
+                        let old_def = old_roles[&old.default_role];
+                        check_role_ceiling(old_def, old.members_manage, actor_caps, actor_content)?;
                     }
                     diff.added_subjects.push(subject);
                     diff.role_changes.push((subject, new_a.role_id));
@@ -1440,27 +1370,24 @@ pub(crate) fn check_policy_diff_with_hygiene(
                     check_role_ceiling(new_def, new.members_manage, actor_caps, actor_content)?;
                     diff.role_changes.push((subject, new.default_role));
                     // Reverting an owner to a non-owner default role is a demotion (T2a r1).
-                    if let Subject::Account(acct) = subject {
-                        if old_a.role_id == ROLE_OWNER && new.default_role != ROLE_OWNER {
-                            diff.removed_owners.push(acct);
-                            diff.demoted_owners.insert(acct);
-                        }
+                    let Subject::Account(acct) = subject;
+                    if old_a.role_id == ROLE_OWNER && new.default_role != ROLE_OWNER {
+                        diff.removed_owners.push(acct);
+                        diff.demoted_owners.insert(acct);
                     }
                 } else {
-                    // Removed from the space (or AgentDevice removed).
+                    // Removed from the space.
                     // Self-leave hygiene requires no capability (last-owner invariant already enforced).
-                    let is_self_leave = subject == *actor
-                        || matches!(subject, Subject::Account(acct) if self_left_accounts.contains(&acct));
+                    let Subject::Account(acct) = subject;
+                    let is_self_leave = subject == *actor || self_left_accounts.contains(&acct);
                     if !is_self_leave {
                         if !actor_caps.has(GroupCaps::MEMBER_REMOVE) {
                             return Err(deny(PermissionReason::MissingCapability));
                         }
                         check_role_ceiling(old_r, old.members_manage, actor_caps, actor_content)?;
                     }
-                    if let Subject::Account(acct) = subject {
-                        if old_a.role_id == ROLE_OWNER {
-                            diff.removed_owners.push(acct);
-                        }
+                    if old_a.role_id == ROLE_OWNER {
+                        diff.removed_owners.push(acct);
                     }
                     diff.removed_subjects.push(subject);
                 }
@@ -1475,14 +1402,11 @@ pub(crate) fn check_policy_diff_with_hygiene(
 
     // Compute demoted or removed accounts (I1, R2: ONLY accounts that left the live set in
     // this commit, lost their explicit assignment while not live, or lost capabilities;
-    // untouched dormant accounts and newly joining accounts are never reported) and demoted or
-    // removed subjects (M5: includes removed/expired-out/demoted agent devices) for P5 frontier
+    // untouched dormant accounts and newly joining accounts are never reported) for P5 frontier
     // coverage (T5).
     let mut candidate_accounts: BTreeSet<AccountId> = pre_live_accounts.iter().copied().collect();
-    for subject in old_assignments.keys() {
-        if let Subject::Account(acct) = subject {
-            candidate_accounts.insert(*acct);
-        }
+    for &Subject::Account(acct) in old_assignments.keys() {
+        candidate_accounts.insert(acct);
     }
 
     for acct in candidate_accounts {
@@ -1509,30 +1433,6 @@ pub(crate) fn check_policy_diff_with_hygiene(
             .unwrap_or(&[]);
         if !old_caps.is_subset_of(new_caps) || !content_rules_subset_of(old_content, new_content) {
             diff.demoted_or_removed_accounts.insert(acct);
-            diff.demoted_or_removed_subjects.insert(subj);
-        }
-    }
-
-    // M5: include removed/expired-out or demoted agent devices in demoted_or_removed_subjects.
-    for &subj in old_assignments.keys() {
-        if !matches!(subj, Subject::AgentDevice(_)) {
-            continue;
-        }
-        if !new_assignments.contains_key(&subj) {
-            diff.demoted_or_removed_subjects.insert(subj);
-            continue;
-        }
-        let old_caps = old.effective_caps(&subj);
-        let new_caps = new.effective_caps(&subj);
-        let old_content = old
-            .role_for(&subj)
-            .map(|r| r.content.as_slice())
-            .unwrap_or(&[]);
-        let new_content = new
-            .role_for(&subj)
-            .map(|r| r.content.as_slice())
-            .unwrap_or(&[]);
-        if !old_caps.is_subset_of(new_caps) || !content_rules_subset_of(old_content, new_content) {
             diff.demoted_or_removed_subjects.insert(subj);
         }
     }
@@ -1731,14 +1631,7 @@ impl OwnerRemovalRecord {
                 return Err(deny(PermissionReason::OwnerRemovalRecordInvalid));
             }
             if self.tbs.cause == OwnerRemovalCause::RemovedByOwner {
-                let actor = {
-                    let agent = Subject::AgentDevice(self.author.device);
-                    if policy.assignment(&agent).is_some() {
-                        agent
-                    } else {
-                        Subject::Account(self.tbs.removed_by)
-                    }
-                };
+                let actor = Subject::Account(self.tbs.removed_by);
                 let caps = policy.effective_caps(&actor);
                 let has_cap =
                     caps.has(GroupCaps::MEMBER_REMOVE) || caps.has(GroupCaps::ROLE_ASSIGN);

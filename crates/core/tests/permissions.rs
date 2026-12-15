@@ -8,8 +8,8 @@ use gotthard_core::{
         PendingTakeover, RoleDef, SpacePolicy, Subject, TakeoverKind, TenantAnchor, ROLE_ADMIN,
         ROLE_GUEST, ROLE_MEMBER, ROLE_OWNER, SPACE_POLICY_EXT, SPACE_POLICY_VERSION,
     },
-    AccountId, CoreError, DeviceId, PermissionReason, MAX_CONTENT_KIND_BYTES,
-    MAX_CONTENT_RULES_PER_ROLE, MAX_ROLES, MAX_ROLE_NAME_BYTES,
+    AccountId, CoreError, PermissionReason, MAX_CONTENT_KIND_BYTES, MAX_CONTENT_RULES_PER_ROLE,
+    MAX_ROLES, MAX_ROLE_NAME_BYTES,
 };
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::OpenMlsProvider;
@@ -32,10 +32,6 @@ fn acct(byte: u8) -> AccountId {
     AccountId([byte; 32])
 }
 
-fn dev(byte: u8) -> DeviceId {
-    DeviceId([byte; 16])
-}
-
 fn sample_tenant() -> TenantAnchor {
     TenantAnchor {
         tenant_id: [0x77; 32],
@@ -50,7 +46,7 @@ fn space_policy_tls_round_trip_and_limits() {
 
     let owner = acct(1);
     let admin = acct(2);
-    let agent = dev(9);
+    let bot = acct(9);
 
     // Family genesis round-trip.
     let family = SpacePolicy::genesis(owner, true, None).unwrap();
@@ -71,13 +67,11 @@ fn space_policy_tls_round_trip_and_limits() {
     business.assignments.push(Assignment {
         subject: Subject::Account(admin),
         role_id: ROLE_ADMIN,
-        expires_at: None,
         since_policy_seq: None,
     });
     business.assignments.push(Assignment {
-        subject: Subject::AgentDevice(agent),
+        subject: Subject::Account(bot),
         role_id: ROLE_GUEST,
-        expires_at: Some(1_800_000_000),
         since_policy_seq: None,
     });
     business.pending = Some(PendingTakeover {
@@ -248,7 +242,6 @@ fn space_policy_tls_round_trip_and_limits() {
     dup_subj.assignments.push(Assignment {
         subject: Subject::Account(owner),
         role_id: ROLE_ADMIN,
-        expires_at: None,
         since_policy_seq: None,
     });
     assert_eq!(dup_subj.validate(), Err(CoreError::Codec));
@@ -325,7 +318,6 @@ fn unknown_capability_bits_and_kinds_preserved_and_not_granted() {
     policy.assignments.push(Assignment {
         subject: Subject::Account(user),
         role_id: 50,
-        expires_at: None,
         since_policy_seq: None,
     });
     policy.validate().unwrap();
@@ -401,13 +393,11 @@ fn default_roles_match_spec_table() {
         p.assignments.push(Assignment {
             subject: Subject::Account(admin),
             role_id: ROLE_ADMIN,
-            expires_at: None,
             since_policy_seq: None,
         });
         p.assignments.push(Assignment {
             subject: Subject::Account(guest),
             role_id: ROLE_GUEST,
-            expires_at: None,
             since_policy_seq: None,
         });
         p.validate().unwrap();
@@ -543,19 +533,16 @@ fn diff_enforces_ceilings_and_owner_immutability() {
     base.assignments.push(Assignment {
         subject: Subject::Account(owner2),
         role_id: ROLE_OWNER,
-        expires_at: None,
         since_policy_seq: None,
     });
     base.assignments.push(Assignment {
         subject: Subject::Account(admin),
         role_id: ROLE_ADMIN,
-        expires_at: None,
         since_policy_seq: None,
     });
     base.assignments.push(Assignment {
         subject: Subject::Account(guest),
         role_id: ROLE_GUEST,
-        expires_at: None,
         since_policy_seq: None,
     });
     base.validate().unwrap();
@@ -661,7 +648,6 @@ fn diff_enforces_ceilings_and_owner_immutability() {
     admin_promotes_owner.assignments.push(Assignment {
         subject: Subject::Account(member),
         role_id: ROLE_OWNER,
-        expires_at: None,
         since_policy_seq: None,
     });
     assert_eq!(
@@ -731,7 +717,6 @@ fn diff_enforces_ceilings_and_owner_immutability() {
     admin_demotes_member.assignments.push(Assignment {
         subject: Subject::Account(member),
         role_id: ROLE_GUEST,
-        expires_at: None,
         since_policy_seq: None,
     });
     let demote_diff = check_policy_diff(
@@ -832,13 +817,11 @@ fn diff_rejects_adding_tenant_anchor_by_non_owner_or_without_settings() {
     family.assignments.push(Assignment {
         subject: Subject::Account(admin),
         role_id: ROLE_ADMIN,
-        expires_at: None,
         since_policy_seq: None,
     });
     family.assignments.push(Assignment {
         subject: Subject::Account(custom_no_settings),
         role_id: 10,
-        expires_at: None,
         since_policy_seq: None,
     });
     family.validate().unwrap();
@@ -907,21 +890,11 @@ fn diff_rejects_adding_tenant_anchor_by_non_owner_or_without_settings() {
 fn last_owner_invariant_blocks_zero_owner_state() {
     let owner = acct(1);
     let admin = acct(2);
-    let agent = dev(7);
 
     let mut base = SpacePolicy::genesis(owner, false, None).unwrap();
     base.assignments.push(Assignment {
         subject: Subject::Account(admin),
         role_id: ROLE_ADMIN,
-        expires_at: None,
-        since_policy_seq: None,
-    });
-    // Even if an agent device is assigned ROLE_OWNER with expiry, it does NOT satisfy the
-    // account-based last-owner invariant.
-    base.assignments.push(Assignment {
-        subject: Subject::AgentDevice(agent),
-        role_id: ROLE_OWNER,
-        expires_at: Some(2_000_000_000),
         since_policy_seq: None,
     });
     base.validate().unwrap();
@@ -988,91 +961,54 @@ fn last_owner_invariant_blocks_zero_owner_state() {
 }
 
 #[test]
-fn agent_device_requires_expiry_and_does_not_inherit_account_role() {
+fn old_agent_subject_kind_and_expires_at_wire_bytes_rejected() {
     let owner = acct(1);
-    let agent = dev(0xA1);
-    let unassigned_agent = dev(0xA2);
+    let family = SpacePolicy::genesis(owner, true, None).unwrap();
+    let family_wire = family.tls_serialize_detached().unwrap();
 
-    let mut policy = SpacePolicy::genesis(owner, true, None).unwrap();
-    policy.roles.push(RoleDef {
-        role_id: 20,
-        name: b"mail-annotator".to_vec(),
-        group_caps: GroupCaps::EMPTY,
-        content: vec![ContentRule {
-            kind: content_kind(ContentType::Mail).to_vec(),
-            ops: ContentOps::ANNOTATE,
-        }],
-    });
-
-    // Missing expires_at on AgentDevice rejected with AgentExpiryRequired.
-    let mut no_expiry = policy.clone();
-    no_expiry.assignments.push(Assignment {
-        subject: Subject::AgentDevice(agent),
-        role_id: 20,
-        expires_at: None,
-        since_policy_seq: None,
-    });
+    // 1. Standalone Subject decode accepts only subject_kind = 1 (Account);
+    //    old subject_kind = 2 (AgentDevice, 16-byte DeviceId) is rejected with Codec.
+    let mut agent_subject_bytes = vec![2u8, 16u8];
+    agent_subject_bytes.extend_from_slice(&[0xA1; 16]);
     assert_eq!(
-        no_expiry.validate(),
-        Err(CoreError::PermissionDenied(
-            PermissionReason::AgentExpiryRequired
-        ))
+        decode_exact::<Subject>(&agent_subject_bytes),
+        Err(CoreError::Codec)
     );
 
-    // Adding an AgentDevice with expiry succeeds and is strictly scoped to its own role.
-    let mut with_agent = policy.clone();
-    with_agent.policy_seq = 1;
-    with_agent.assignments.push(Assignment {
-        subject: Subject::AgentDevice(agent),
-        role_id: 20,
-        expires_at: Some(1_800_000_000),
-        since_policy_seq: None,
-    });
-    let owner_live = BTreeSet::from([owner]);
-    check_policy_diff(
-        &policy,
-        &with_agent,
-        &Subject::Account(owner),
-        &owner_live,
-        &owner_live,
-    )
-    .unwrap();
+    // 2. Old SpacePolicy bytes containing an Assignment with subject_kind = 2 are rejected.
+    //    Replace the single owner assignment's subject_kind byte (1 followed by length 32 and
+    //    owner's 32 bytes) with subject_kind = 2.
+    let mut needle = vec![1u8, 32u8];
+    needle.extend_from_slice(&owner.0);
+    let pos = family_wire
+        .windows(needle.len())
+        .position(|w| w == needle.as_slice())
+        .expect("owner subject bytes present");
+    let mut bad_kind_wire = family_wire.clone();
+    bad_kind_wire[pos] = 2;
+    assert_eq!(SpacePolicy::decode(&bad_kind_wire), Err(CoreError::Codec));
 
-    // Agent does NOT inherit owner's capabilities or default_role (ROLE_MEMBER).
+    // 3. Old Assignment wire layout carrying an extra optional<uint64> expires_at byte (0x00)
+    //    before since_policy_seq is rejected with Codec.
+    let mut old_assignment = vec![1u8, 32u8];
+    old_assignment.extend_from_slice(&owner.0);
+    old_assignment.extend_from_slice(&ROLE_OWNER.to_be_bytes());
+    old_assignment.push(0x00); // old expires_at = None
+    old_assignment.push(0x00); // since_policy_seq = None
     assert_eq!(
-        with_agent.effective_caps(&Subject::AgentDevice(agent)),
-        GroupCaps::EMPTY
+        decode_exact::<Assignment>(&old_assignment),
+        Err(CoreError::Codec)
     );
-    assert!(with_agent.allows_content(
-        &Subject::AgentDevice(agent),
-        &content_kind(ContentType::Mail),
-        ContentOp::Annotate,
-        false
-    ));
-    assert!(!with_agent.allows_content(
-        &Subject::AgentDevice(agent),
-        &content_kind(ContentType::Mail),
-        ContentOp::Create,
-        true
-    ));
-    assert!(!with_agent.allows_content(
-        &Subject::AgentDevice(agent),
-        &content_kind(ContentType::Chat),
-        ContentOp::Annotate,
-        false
-    ));
-
-    // An unassigned AgentDevice gets ZERO capabilities (does not fall back to default_role).
+    let mut old_assignment_with_expiry = vec![1u8, 32u8];
+    old_assignment_with_expiry.extend_from_slice(&owner.0);
+    old_assignment_with_expiry.extend_from_slice(&ROLE_OWNER.to_be_bytes());
+    old_assignment_with_expiry.push(0x01); // old expires_at = Some(...)
+    old_assignment_with_expiry.extend_from_slice(&1_800_000_000u64.to_be_bytes());
+    old_assignment_with_expiry.push(0x00); // since_policy_seq = None
     assert_eq!(
-        with_agent.effective_caps(&Subject::AgentDevice(unassigned_agent)),
-        GroupCaps::EMPTY
+        decode_exact::<Assignment>(&old_assignment_with_expiry),
+        Err(CoreError::Codec)
     );
-    assert!(!with_agent.allows_content(
-        &Subject::AgentDevice(unassigned_agent),
-        &content_kind(ContentType::Mail),
-        ContentOp::Create,
-        true
-    ));
 }
 
 #[test]
@@ -1100,7 +1036,6 @@ fn auto_promote_completeness_and_since_policy_seq_immutability() {
     backdated_enable.assignments.push(Assignment {
         subject: Subject::Account(member),
         role_id: ROLE_MEMBER,
-        expires_at: None,
         since_policy_seq: Some(0),
     });
     assert_eq!(
@@ -1121,7 +1056,6 @@ fn auto_promote_completeness_and_since_policy_seq_immutability() {
     complete.assignments.push(Assignment {
         subject: Subject::Account(member),
         role_id: ROLE_MEMBER,
-        expires_at: None,
         since_policy_seq: Some(1),
     });
     check_policy_diff(&base, &complete, &Subject::Account(owner), &live, &live).unwrap();
@@ -1150,7 +1084,6 @@ fn auto_promote_completeness_and_since_policy_seq_immutability() {
     backdated_join.assignments.push(Assignment {
         subject: Subject::Account(joiner),
         role_id: ROLE_MEMBER,
-        expires_at: None,
         since_policy_seq: Some(0),
     });
     assert_eq!(
@@ -1222,7 +1155,6 @@ fn dormant_account_rejoin_under_auto_promote_stamps_counter_and_unblocks_edits()
     base.assignments.push(Assignment {
         subject: Subject::Account(dormant_admin),
         role_id: ROLE_ADMIN,
-        expires_at: None,
         since_policy_seq: None,
     });
     base.validate().unwrap();
@@ -1306,9 +1238,8 @@ fn dormant_account_rejoin_under_auto_promote_stamps_counter_and_unblocks_edits()
 
 #[test]
 fn validate_rejects_invalid_since_policy_seq() {
-    // M1: reject since_policy_seq when auto_promote == false, on AgentDevice, or > policy_seq.
+    // M1: reject since_policy_seq when auto_promote == false or > policy_seq.
     let owner = acct(1);
-    let agent = dev(9);
 
     // 1. since_policy_seq set while auto_promote == false -> InvalidPolicyDiff.
     let mut off_with_since = SpacePolicy::genesis(owner, false, None).unwrap();
@@ -1328,25 +1259,7 @@ fn validate_rejects_invalid_since_policy_seq() {
         ))
     );
 
-    // 2. since_policy_seq set on AgentDevice even when auto_promote == true -> InvalidPolicyDiff.
-    let mut agent_with_since = SpacePolicy::genesis(owner, false, None).unwrap();
-    agent_with_since.policy_seq = 2;
-    agent_with_since.auto_promote = true;
-    agent_with_since.assignments[0].since_policy_seq = Some(1);
-    agent_with_since.assignments.push(Assignment {
-        subject: Subject::AgentDevice(agent),
-        role_id: ROLE_GUEST,
-        expires_at: Some(2_000_000_000),
-        since_policy_seq: Some(2),
-    });
-    assert_eq!(
-        agent_with_since.validate(),
-        Err(CoreError::PermissionDenied(
-            PermissionReason::InvalidPolicyDiff
-        ))
-    );
-
-    // 3. since_policy_seq > policy_seq -> InvalidPolicyDiff.
+    // 2. since_policy_seq > policy_seq -> InvalidPolicyDiff.
     let mut future_since = SpacePolicy::genesis(owner, false, None).unwrap();
     future_since.policy_seq = 2;
     future_since.auto_promote = true;
@@ -1356,54 +1269,6 @@ fn validate_rejects_invalid_since_policy_seq() {
         Err(CoreError::PermissionDenied(
             PermissionReason::InvalidPolicyDiff
         ))
-    );
-}
-
-#[test]
-fn diff_reports_removed_and_demoted_agent_devices() {
-    // M5: agent devices removed/expired-out or demoted appear in demoted_or_removed_subjects.
-    let owner = acct(1);
-    let agent1 = dev(0xA1);
-    let agent2 = dev(0xA2);
-    let owner_live = BTreeSet::from([owner]);
-
-    let mut base = SpacePolicy::genesis(owner, false, None).unwrap();
-    base.assignments.push(Assignment {
-        subject: Subject::AgentDevice(agent1),
-        role_id: ROLE_ADMIN,
-        expires_at: Some(1_800_000_000),
-        since_policy_seq: None,
-    });
-    base.assignments.push(Assignment {
-        subject: Subject::AgentDevice(agent2),
-        role_id: ROLE_ADMIN,
-        expires_at: Some(1_800_000_000),
-        since_policy_seq: None,
-    });
-    base.validate().unwrap();
-
-    // Remove/expire-out agent1 and demote agent2 to guest.
-    let mut next = base.clone();
-    next.policy_seq = 1;
-    next.assignments
-        .retain(|a| a.subject != Subject::AgentDevice(agent1));
-    next.assignments
-        .iter_mut()
-        .find(|a| a.subject == Subject::AgentDevice(agent2))
-        .unwrap()
-        .role_id = ROLE_GUEST;
-    let diff = check_policy_diff(
-        &base,
-        &next,
-        &Subject::Account(owner),
-        &owner_live,
-        &owner_live,
-    )
-    .unwrap();
-    assert_eq!(diff.demoted_or_removed_accounts, BTreeSet::new());
-    assert_eq!(
-        diff.demoted_or_removed_subjects,
-        BTreeSet::from([Subject::AgentDevice(agent1), Subject::AgentDevice(agent2)])
     );
 }
 
@@ -1421,7 +1286,6 @@ fn dormant_untouched_account_not_reported_on_unrelated_policy_change() {
     base.assignments.push(Assignment {
         subject: Subject::Account(dormant_admin),
         role_id: ROLE_ADMIN,
-        expires_at: None,
         since_policy_seq: None,
     });
     base.validate().unwrap();
@@ -1449,7 +1313,6 @@ fn dormant_untouched_account_not_reported_on_unrelated_policy_change() {
     with_guest.assignments.push(Assignment {
         subject: Subject::Account(new_guest),
         role_id: ROLE_GUEST,
-        expires_at: None,
         since_policy_seq: Some(2),
     });
     let live_with_guest = BTreeSet::from([owner, new_guest]);
@@ -1505,13 +1368,11 @@ fn dormant_admin_demoted_to_guest_and_dormant_member_removed_report_exact_sets()
     base.assignments.push(Assignment {
         subject: Subject::Account(dormant_admin),
         role_id: ROLE_ADMIN,
-        expires_at: None,
         since_policy_seq: None,
     });
     base.assignments.push(Assignment {
         subject: Subject::Account(dormant_member),
         role_id: ROLE_MEMBER,
-        expires_at: None,
         since_policy_seq: None,
     });
     base.validate().unwrap();

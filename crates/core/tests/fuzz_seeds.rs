@@ -100,7 +100,7 @@ fn signed_wrap_seed() -> WrappedHistoryKey {
 fn space_policy_seed() -> SpacePolicy {
     let owner = AccountId([0x11; 32]);
     let admin = AccountId([0x22; 32]);
-    let agent = FIXED_DEVICE;
+    let bot_account = AccountId([0x44; 32]);
     // RFC 8032 test vector 1 public key (valid canonical point).
     let tenant_key = [
         0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07,
@@ -129,13 +129,11 @@ fn space_policy_seed() -> SpacePolicy {
     policy.assignments.push(Assignment {
         subject: Subject::Account(admin),
         role_id: ROLE_ADMIN,
-        expires_at: None,
         since_policy_seq: None,
     });
     policy.assignments.push(Assignment {
-        subject: Subject::AgentDevice(agent),
+        subject: Subject::Account(bot_account),
         role_id: 10,
-        expires_at: Some(1_800_000_000),
         since_policy_seq: None,
     });
     policy.pending = Some(PendingTakeover {

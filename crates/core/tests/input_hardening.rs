@@ -2548,16 +2548,22 @@ fn space_policy_input_hardening() {
         decode_exact::<Subject>(&wrong_acct_len),
         Err(CoreError::Codec)
     );
-    let mut wrong_dev_len = vec![2u8, 32u8];
-    wrong_dev_len.extend_from_slice(&[0xBB; 32]);
+    let mut over_acct_len = vec![1u8, 33u8];
+    over_acct_len.extend_from_slice(&[0xAA; 33]);
     assert_eq!(
-        decode_exact::<Subject>(&wrong_dev_len),
+        decode_exact::<Subject>(&over_acct_len),
         Err(CoreError::LimitExceeded { what: "TLS vector" })
     );
-    let mut short_dev_len = vec![2u8, 15u8];
-    short_dev_len.extend_from_slice(&[0xBB; 15]);
+    let mut legacy_agent_kind = vec![2u8, 16u8];
+    legacy_agent_kind.extend_from_slice(&[0xBB; 16]);
     assert_eq!(
-        decode_exact::<Subject>(&short_dev_len),
+        decode_exact::<Subject>(&legacy_agent_kind),
+        Err(CoreError::Codec)
+    );
+    let mut legacy_agent_long = vec![2u8, 32u8];
+    legacy_agent_long.extend_from_slice(&[0xBB; 32]);
+    assert_eq!(
+        decode_exact::<Subject>(&legacy_agent_long),
         Err(CoreError::Codec)
     );
 
@@ -2609,7 +2615,6 @@ fn space_policy_input_hardening() {
         too_many_assignments.assignments.push(Assignment {
             subject: Subject::Account(AccountId(id)),
             role_id: if i == 0 { ROLE_OWNER } else { ROLE_ADMIN },
-            expires_at: None,
             since_policy_seq: None,
         });
     }

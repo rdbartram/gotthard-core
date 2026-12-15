@@ -36,8 +36,6 @@ pub enum PermissionReason {
     TakeoverNotEligible,
     #[error("takeover notice period not matured")]
     TakeoverNotMatured,
-    #[error("agent device assignment requires expiry")]
-    AgentExpiryRequired,
     #[error("owner removal record invalid")]
     OwnerRemovalRecordInvalid,
 }

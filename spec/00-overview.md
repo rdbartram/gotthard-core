@@ -249,10 +249,10 @@ The recovery seal of 02 Q2.1(A) reuses `recovery-bind`.
 | `PairingFailed { account }` | A pairing attempt fails (not yet emitted). |
 | `OwnerRemoved { space, account, by }` | **Draft for Ryan (space permissions, P2):** an authenticated space commit removed an account holding `owner` (forced removal or voluntary self-leave) and checked its `OwnerRemovalRecord` commitment ([01](01-history-keys.md#space-permissions-roles-and-group-change-authority-0xf0a2-draft-for-ryan)). Emitted to current members and to the removed owner when processing the removal commit. |
 | `OwnerDemoted { space, account, by }` | **Draft for Ryan (space permissions, P2, T2a r2):** an authenticated space commit demoted an account from `owner` to a non-owner role without removing it from the space and checked its `OwnerRemovalRecord` commitment ([01](01-history-keys.md#space-permissions-roles-and-group-change-authority-0xf0a2-draft-for-ryan)). Emitted instead of `OwnerRemoved` on owner demotions. |
-| `TakeoverPending { space, kind, target, effective_at }` | **Draft for Ryan (space permissions, P3/P4):** a `PendingTakeover` (`tenant_appointment` or `auto_promote`) entered `SpacePolicy` ([01](01-history-keys.md#space-permissions-roles-and-group-change-authority-0xf0a2-draft-for-ryan), [03](03-admin-assisted-recovery.md#space-admin-appointment-p3-draft-for-ryan)). `effective_at` is the earliest local wall time. |
-| `TakeoverCancelled { space }` | **Draft for Ryan (space permissions, P3/P4):** an active `PendingTakeover` was cancelled by a returning manager or because its trigger ceased to hold. |
+| `TakeoverPending { space, kind, target, effective_at }` | **Draft for Ryan (space permissions, P3/P4):** a `PendingTakeover` (`tenant_appointment` or `auto_promote`) entered `SpacePolicy` ([01](01-history-keys.md#space-permissions-roles-and-group-change-authority-0xf0a2-draft-for-ryan), [03](03-admin-assisted-recovery.md#space-owner-appointment-p3-draft-for-ryan-t2a-r4)). `effective_at` is the earliest local wall time. |
+| `TakeoverCancelled { space }` | **Draft for Ryan (space permissions, P3/P4, T2a r4):** an active `PendingTakeover` was cancelled by a current `owner` or because its trigger ceased to hold. |
 | `TakeoverActivated { space, kind, target }` | **Draft for Ryan (space permissions, P3/P4):** a matured `PendingTakeover` activated and installed `target`'s role in `SpacePolicy`. |
-| `RoleChanged { space, subject, role_id, by }` | **Draft for Ryan (space permissions):** an authenticated space commit changed a subject's role assignment (`AccountId` or agent `DeviceId`) in `SpacePolicy`. |
+| `RoleChanged { space, subject, role_id, by }` | **Draft for Ryan (space permissions, T2a r4):** an authenticated space commit changed a subject's role assignment (`AccountId`) in `SpacePolicy`. |
 
 The wall times `effective_at` and `until` are earliest bounds. Consult the local roster view for actual maturity under [Two clocks](02-device-group.md#two-clocks).
 
@@ -277,9 +277,8 @@ Rules:
 | `LastOwnerProtected` | Post-commit `SpacePolicy` would have zero account assignments holding `owner(1)`. |
 | `ImmutableOwnerRole` | A policy diff attempts to modify or delete built-in `owner(1)`, or `owner(1)` is missing/corrupted. |
 | `InvalidPolicyDiff` | `policy_seq != old.policy_seq + 1`, no-op diff, ordinary diff modifying `tenant` or `pending`, `since_policy_seq` tampering/omission under `auto_promote`, or ReInit while `pending` is set. |
-| `TakeoverNotEligible` | P3/P4 proposal violates deterministic admission rules (e.g., P3 in family space, P3 targeting non-`admin`, P4 with `auto_promote == 0`, active `pending` already present, or wrong P4 candidate). |
+| `TakeoverNotEligible` | P3/P4 proposal or activation violates deterministic admission rules (e.g., P3 in family space, P3 targeting non-`owner`, P4 with `auto_promote == 0`, P4 while an `owner` account still holds an MLS leaf in the group, active `pending` already present, or wrong P4 candidate). |
 | `TakeoverNotMatured` | Local two-clock `matured(first_seen, RECOVERY_DELAY_SECS)` has not elapsed on this receiver at activation. |
-| `AgentExpiryRequired` | An `agent_device(2)` assignment omits `expires_at`. |
 | `OwnerRemovalRecordInvalid` | Removal or demotion commit's `SpaceCommitAad.owner_removal_hashes` is missing, spurious, duplicate, wrong count, or malformed pre-merge, or the fetched `OwnerRemovalRecord` fails post-merge verification against `(space, epoch, account, by, cause, record_hash)`. A dishonest committer can still commit an unmatchable hash pre-merge; the removal or demotion stands and members see a post-merge audit warning (the MLS merge cannot be rolled back). |
 
 ## Open questions
