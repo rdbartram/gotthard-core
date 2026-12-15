@@ -119,6 +119,7 @@ pub struct Space {
     rule: SpaceRule,
     history: HistoryChain,
     pending_history_key: Option<HistoryKey>,
+    lineage_floor: Option<u64>,
 }
 
 fn mls<E>(_: E) -> CoreError {
@@ -157,6 +158,7 @@ impl Space {
         history.insert(h0);
         Ok(Self {
             freshness: Freshness::new(now),
+            lineage_floor: Some(0),
             own_account: device.account,
             signer: device.shared_signer(),
             activity: GroupActivity::new(&group, now),
@@ -166,6 +168,24 @@ impl Space {
             history,
             pending_history_key: None,
         })
+    }
+
+    pub(crate) fn lineage_floor(
+        &self,
+        account: AccountId,
+        device: DeviceId,
+        key: &[u8],
+    ) -> Result<u64, CoreError> {
+        Self::check_local_member(&self.group, account, device, key)?;
+        self.lineage_floor.ok_or(CoreError::AuthoredIndexMismatch)
+    }
+
+    fn lineage_break(&self, rule: SpaceRule, events: &[SpaceEvent]) -> bool {
+        (self.rule.history_for_new_people == HistoryAccess::Deny
+            || rule.history_for_new_people == HistoryAccess::Deny)
+            && events
+                .iter()
+                .any(|e| matches!(e, SpaceEvent::PersonAdded(_)))
     }
 
     pub(crate) fn encode_freshness(
@@ -201,6 +221,7 @@ impl Space {
         history.insert(HistoryKey::current(&group, id, p.crypto())?);
         Ok(Self {
             activity: timers.bind(&group)?,
+            lineage_floor: None,
             own_account: device.account,
             group,
             id,
@@ -568,6 +589,7 @@ impl Space {
             Self {
                 freshness: Freshness::new(now),
                 activity: GroupActivity::new(&group, now),
+                lineage_floor: Some(group.epoch().as_u64()),
                 own_account: device.account,
                 signer: device.shared_signer(),
                 group,
@@ -627,6 +649,7 @@ impl Space {
         history.insert(h);
         Ok(Self {
             freshness: Freshness::new(now),
+            lineage_floor: Some(group.epoch().as_u64()),
             own_account: device.account,
             signer: device.shared_signer(),
             activity: GroupActivity::new(&group, now),
@@ -847,10 +870,6 @@ impl Space {
             Some(k) => k.clone(),
             None => HistoryKey::current(&self.group, self.id, p.crypto())?,
         };
-        let mut existing_accounts = BTreeSet::new();
-        for m in self.group.members() {
-            existing_accounts.insert(identity_of(&m.credential)?.0);
-        }
         let mut builder = self
             .group
             .commit_builder()
@@ -874,21 +893,8 @@ impl Space {
             let staged = self.group.pending_commit().ok_or_else(|| mls(()))?;
             let next_epoch = staged.group_context().epoch().as_u64();
             let h_next = HistoryKey::from_staged(staged, self.id, next_epoch, p.crypto())?;
-            let mut adds_new_person = false;
-            for q in staged.add_proposals() {
-                let owner = identity_of(q.add_proposal().key_package().leaf_node().credential())?.0;
-                if !existing_accounts.contains(&owner) {
-                    adds_new_person = true;
-                    break;
-                }
-            }
             let staged_rule = SpaceRule::read(staged.group_context().extensions())?;
-            // TODO(m1): receivers do not yet record Deny break epochs; before any Q1.2
-            // wrap-repair path is added, compute and persist break epochs in process_with_events
-            // so repair refuses to bridge a Deny join edge.
-            let deny_join = adds_new_person
-                && (self.rule.history_for_new_people == HistoryAccess::Deny
-                    || staged_rule.history_for_new_people == HistoryAccess::Deny);
+            let deny_join = self.lineage_break(staged_rule, &self.events(staged, staged_rule)?);
             let history_wrap = if deny_join {
                 None
             } else {
@@ -932,7 +938,12 @@ impl Space {
                 return Err(CoreError::HistoryWrapInvalid);
             }
         }
+        let rule = SpaceRule::read(pending.group_context().extensions())?;
+        let deny_break = self.lineage_break(rule, &self.events(pending, rule)?);
         self.group.merge_pending_commit(p).map_err(mls)?;
+        if deny_break {
+            self.lineage_floor = Some(pending_epoch);
+        }
         self.activity.reconcile(&self.group, &removed, refreshed);
         self.freshness.forget_removed(removed);
         self.rule = SpaceRule::read(self.group.extensions())?;
@@ -1032,6 +1043,7 @@ impl Space {
                 admit(&commit, &self.group, dir, now)?;
                 let rule = SpaceRule::read(commit.group_context().extensions())?;
                 let mut events = self.events(&commit, rule)?;
+                let deny_break = self.lineage_break(rule, &events);
                 let removals = if let Some(path) = commit.update_path_leaf_node() {
                     let (_, by) = identity_of(path.credential())?;
                     self.removal_events(
@@ -1064,6 +1076,9 @@ impl Space {
                 self.activity.reconcile(&trial, &removed, refreshed);
                 self.freshness.forget_removed(removed);
                 self.group = trial;
+                if deny_break {
+                    self.lineage_floor = Some(self.epoch());
+                }
                 self.freshness.progress(now);
                 self.rule = rule;
                 self.pending_history_key = None;

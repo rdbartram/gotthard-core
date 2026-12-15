@@ -504,13 +504,14 @@ impl TestClient {
                     newest.epoch,
                 )];
                 let mut events = VecSink::default();
+                let mut tracked = account.lineage_sink(&mut events);
                 let mut verification = WrapVerification {
                     authors: SpaceAuthorDirectory {
                         rosters: account.roster(),
                         membership: &membership,
                     },
                     now,
-                    sink: &mut events,
+                    sink: &mut tracked,
                 };
                 let mut receipts = Vec::new();
                 match unwrap_chain_paginated(
@@ -1172,6 +1173,7 @@ impl TestClient {
             self.device.account,
             self.account.epoch(),
         )];
+        let mut tracked = self.account.lineage_sink(sink);
         let mut directory = Directory::new(s, &self.p, self.device.id, now);
         directory.own = Some((self.device.account, self.account.roster()));
         let mut receipts = Vec::new();
@@ -1186,7 +1188,7 @@ impl TestClient {
                     membership: &membership,
                 },
                 now,
-                sink,
+                sink: &mut tracked,
             },
             &mut receipts,
         )?;
@@ -1604,9 +1606,10 @@ impl TestClient {
         let mut membership = sp.membership_at_current_epoch()?;
         membership.extend_from_slice(&self.historical_membership);
         membership.extend_from_slice(supplied_membership);
+        let mut events = VecSink::default();
+        let mut tracked = self.account.lineage_sink(&mut events);
         let mut dir = Directory::new(s, &self.p, self.device.id, self.now);
         dir.own = Some((self.device.account, self.account.roster()));
-        let mut events = VecSink::default();
         let mut receipts = Vec::new();
         let result = unwrap_space_history(
             sp,
@@ -1620,7 +1623,7 @@ impl TestClient {
                     membership: &membership,
                 },
                 now: self.now,
-                sink: &mut events,
+                sink: &mut tracked,
             },
             &mut receipts,
         );
@@ -1698,9 +1701,10 @@ impl TestClient {
         {
             return Err(CoreError::ItemOpenFailed);
         }
+        let mut events = VecSink::default();
+        let mut tracked = self.account.lineage_sink(&mut events);
         let mut lookup = Directory::new(s, &self.p, self.device.id, self.now);
         lookup.own = Some((self.device.account, self.account.roster()));
-        let mut events = VecSink::default();
         let verified = sealed.verify_author(
             &mut SpaceAuthorDirectory {
                 rosters: &mut lookup.with_proofs(&self.removal_proofs),
@@ -1708,7 +1712,7 @@ impl TestClient {
             },
             self.now,
             self.p.crypto(),
-            &mut events,
+            &mut tracked,
         );
         self.last_security_events.extend(events.0);
         verified?;
@@ -1735,13 +1739,14 @@ impl TestClient {
             .spaces
             .get(&expected.space)
             .map_or(&archived, Space::history);
+        let mut sink = VecSink::default();
+        let mut tracked = self.account.lineage_sink(&mut sink);
         let mut dir = Directory::new(s, &self.p, self.device.id, self.now);
         dir.own = Some((self.device.account, self.account.roster()));
         let mut author_dir = SpaceAuthorDirectory {
             rosters: &mut dir.with_proofs(&self.removal_proofs),
             membership,
         };
-        let mut sink = VecSink::default();
         let opened = open_item_with_receipt(
             sealed,
             expected,
@@ -1749,7 +1754,7 @@ impl TestClient {
             &mut author_dir,
             self.now,
             self.p.crypto(),
-            &mut sink,
+            &mut tracked,
         );
         if !sink.0.is_empty() {
             self.last_security_events.extend(sink.0);
@@ -1829,9 +1834,10 @@ impl TestClient {
             .collect::<Result<Vec<_>, _>>()?;
         let leaves =
             ChunkLeaves::from_pages(desc.header.total_chunks, pages.iter().map(Vec::as_slice))?;
+        let mut events = VecSink::default();
+        let mut tracked = self.account.lineage_sink(&mut events);
         let mut lookup = Directory::new(s, &self.p, self.device.id, self.now);
         lookup.own = Some((self.device.account, self.account.roster()));
-        let mut events = VecSink::default();
         let verified = leaves.verify_author(
             &desc,
             &sig,
@@ -1841,19 +1847,23 @@ impl TestClient {
             },
             self.now,
             self.p.crypto(),
-            &mut events,
+            &mut tracked,
         );
         self.last_security_events.extend(events.0);
-        verified?;
-        self.fetch_item_history(s, expected.space, expected.epoch, membership)?;
+        match verified {
+            Ok(_) => self.fetch_item_history(s, expected.space, expected.epoch, membership)?,
+            Err(CoreError::AuthorRemovedUnsealed) => (),
+            Err(err) => return Err(err),
+        }
         let sp = self
             .spaces
             .get(&expected.space)
             .ok_or(CoreError::ItemOpenFailed)?;
+        let mut sink = VecSink::default();
+        let mut tracked = self.account.lineage_sink(&mut sink);
         let mut dir = Directory::new(s, &self.p, self.device.id, self.now);
         dir.own = Some((self.device.account, self.account.roster()));
         let mut out = Vec::new();
-        let mut sink = VecSink::default();
         let opened = open_object_with_receipt(
             expected,
             &raw[..],
@@ -1865,7 +1875,7 @@ impl TestClient {
                 membership,
             },
             self.now,
-            &mut sink,
+            &mut tracked,
             sp.history(),
             self.p.crypto(),
         );
@@ -2049,13 +2059,14 @@ impl TestClient {
             account,
             account_grp.epoch(),
         )];
+        let mut tracked = account_grp.lineage_sink(&mut sink);
         let mut verification = WrapVerification {
             authors: SpaceAuthorDirectory {
                 rosters: account_grp.roster(),
                 membership: &membership,
             },
             now: complete,
-            sink: &mut sink,
+            sink: &mut tracked,
         };
         let mut receipts = Vec::new();
         let recovered_acct = match unwrap_chain_paginated(
@@ -2201,6 +2212,7 @@ impl TestClient {
                 {
                     let membership = space.membership_at_current_epoch()?;
                     let mut receipts = Vec::new();
+                    let mut tracked = client.account.lineage_sink(&mut sink);
                     unwrap_space_history(
                         &mut space,
                         &wraps,
@@ -2213,7 +2225,7 @@ impl TestClient {
                                 membership: &membership,
                             },
                             now: complete,
-                            sink: &mut sink,
+                            sink: &mut tracked,
                         },
                         &mut receipts,
                     )?;

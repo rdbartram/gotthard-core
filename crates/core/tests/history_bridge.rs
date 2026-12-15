@@ -135,3 +135,484 @@ fn history_bridge_domains_do_not_alias() {
     );
     assert!(author_table_prefix(u64::MAX).is_err());
 }
+
+mod seals {
+    use super::*;
+    use gotthard_core::{
+        authorship::{ciphertext_hash, object_hash, AuthorRef, SignedKind},
+        frontier,
+        item::SealedItem,
+        space::{HistoryAccess, SpaceRule},
+    };
+    use gotthard_testkit::{item_blob_key, sample, DeliveryServer, HonestServer, TestClient};
+
+    const DENY: SpaceRule = SpaceRule {
+        history_for_new_people: HistoryAccess::Deny,
+    };
+
+    fn post(client: &mut TestClient, server: &mut HonestServer, space: SpaceId) -> [u8; 32] {
+        let id = client.post_item(server, space, b"lineage fixture");
+        let item: SealedItem =
+            gotthard_core::decode_exact(&server.get_blob(&item_blob_key(space, id)).unwrap())
+                .unwrap();
+        client.read_item(server, space, id).unwrap(); // duplicate acceptance
+        object_hash(
+            SignedKind::Item,
+            &item.header.tls_serialize_detached().unwrap(),
+            ciphertext_hash(&item.nonce, &item.ct, client.p.crypto()).unwrap(),
+            AuthorRef {
+                account: item.author.account,
+                device: item.author.device,
+                roster_version: item.author.roster_version,
+            },
+            client.p.crypto(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn lineage_roots_are_canonical() {
+        let mut server = HonestServer::default();
+        let (mut alice, _) = TestClient::first_device(&mut server, sample(10));
+        let space = alice.create_space(&mut server, DENY);
+        let empty = alice
+            .account
+            .build_lineage_seals(&alice.spaces[&space], alice.p.crypto())
+            .unwrap();
+        assert_eq!(empty.ordinary().count(), 0);
+        assert_eq!(
+            empty.ordinary().root(),
+            frontier::build(&[], alice.p.crypto()).unwrap().root()
+        );
+        assert_eq!(empty.ordinary().root(), empty.held().root());
+        let mut values = Vec::new();
+        for _ in 0..65 {
+            values.push(post(&mut alice, &mut server, space));
+        }
+        values.sort_unstable();
+        let frozen = alice
+            .account
+            .build_lineage_seals(&alice.spaces[&space], alice.p.crypto())
+            .unwrap();
+        let ordinary = frozen.ordinary();
+        assert_eq!(ordinary.count(), 65);
+        assert_eq!(
+            ordinary.root(),
+            frontier::build(&values, alice.p.crypto()).unwrap().root()
+        );
+        assert!(ordinary.pages().count() > 1);
+        assert_eq!(
+            ordinary
+                .pages()
+                .flat_map(|(_, p)| p.iter().copied())
+                .collect::<Vec<_>>(),
+            values
+        );
+        let proof = ordinary.prove(64, alice.p.crypto()).unwrap();
+        frontier::verify(&values[64], ordinary.root(), 65, &proof, alice.p.crypto()).unwrap();
+    }
+
+    #[test]
+    fn seal_scope_stops_at_deny_and_cutoff() {
+        let mut server = HonestServer::default();
+        let (mut alice, _) = TestClient::first_device(&mut server, sample(10));
+        let (mut bob, _) = TestClient::first_device(&mut server, sample(10));
+        let space = alice.create_space(&mut server, DENY);
+        let other = alice.create_space(&mut server, DENY);
+        post(&mut alice, &mut server, other);
+        post(&mut alice, &mut server, space);
+        alice
+            .add_person(&mut server, space, bob.device.account)
+            .unwrap();
+        bob.sync(&mut server, sample(20)).unwrap();
+        post(&mut bob, &mut server, space);
+        let before = alice.spaces[&space].current_history_key().unwrap().clone();
+        let (charlie, _) = TestClient::first_device(&mut server, sample(20));
+        alice
+            .add_person(&mut server, space, charlie.device.account)
+            .unwrap();
+        bob.sync(&mut server, sample(30)).unwrap();
+        let after = alice.spaces[&space].current_history_key().unwrap();
+        let crossing = gotthard_core::history::wrap(
+            &before,
+            after,
+            &alice.p,
+            alice.device.signer(),
+            alice.account.author_ref(),
+        )
+        .unwrap();
+        alice
+            .account
+            .record_published_wrap(&crossing, alice.p.crypto())
+            .unwrap();
+        let receiver = bob
+            .account
+            .build_lineage_seals(&bob.spaces[&space], bob.p.crypto())
+            .unwrap();
+        assert_eq!(receiver.ordinary().count(), 0);
+        let allowed = post(&mut alice, &mut server, space);
+        let frozen = alice
+            .account
+            .build_lineage_seals(&alice.spaces[&space], alice.p.crypto())
+            .unwrap();
+        post(&mut alice, &mut server, space);
+        assert_eq!(frozen.ordinary().count(), 1);
+        assert_eq!(
+            frozen.ordinary().root(),
+            frontier::build(&[allowed], alice.p.crypto())
+                .unwrap()
+                .root()
+        );
+        assert!(bob
+            .account
+            .build_lineage_seals(&alice.spaces[&space], bob.p.crypto())
+            .is_err());
+    }
+
+    #[test]
+    fn multi_epoch_walk_records_each_wrap_at_its_signed_endpoints() {
+        use gotthard_core::{
+            authorship::SpaceAuthorDirectory,
+            history::{unwrap_chain, wrap_with_hash, WrapVerification},
+            VecSink,
+        };
+        let mut server = HonestServer::default();
+        let (mut alice, _) = TestClient::first_device(&mut server, sample(10));
+        let (mut bob, _) = TestClient::first_device(&mut server, sample(10));
+        let space = alice.create_space(&mut server, DENY);
+        let zero = alice.spaces[&space].current_history_key().unwrap().clone();
+        alice
+            .add_person(&mut server, space, bob.device.account)
+            .unwrap();
+        bob.sync(&mut server, sample(20)).unwrap();
+        let one = alice.spaces[&space].current_history_key().unwrap().clone();
+        alice.update_space(&mut server, space).unwrap();
+        bob.sync(&mut server, sample(30)).unwrap();
+        let two = alice.spaces[&space].current_history_key().unwrap().clone();
+        let sign = |older, newer| {
+            wrap_with_hash(
+                older,
+                newer,
+                &alice.p,
+                alice.device.signer(),
+                alice.account.author_ref(),
+            )
+            .unwrap()
+        };
+        let (crosses_join, excluded) = sign(&zero, &one);
+        let (reachable, included) = sign(&one, &two);
+        let membership = bob.space_membership(space);
+        let mut roster = alice.account.roster().clone();
+        let keys = unwrap_chain(
+            &two,
+            &[crosses_join, reachable],
+            0,
+            bob.p.crypto(),
+            &mut WrapVerification {
+                authors: SpaceAuthorDirectory {
+                    rosters: &mut roster,
+                    membership: &membership,
+                },
+                now: sample(30),
+                sink: &mut bob.account.lineage_sink(&mut VecSink::default()),
+            },
+        )
+        .unwrap();
+        assert_eq!(keys.len(), 3);
+        let seals = bob
+            .account
+            .build_lineage_seals(&bob.spaces[&space], bob.p.crypto())
+            .unwrap();
+        let contains = |hash| seals.ordinary().pages().any(|(_, p)| p.contains(&hash));
+        assert!(contains(included));
+        assert!(!contains(excluded));
+    }
+
+    #[test]
+    fn held_object_is_excluded_from_ordinary_seal() {
+        exercise_unsealed_redelivery(false);
+    }
+
+    #[test]
+    fn accepted_item_stays_ordinary_on_unsealed_redelivery() {
+        exercise_unsealed_redelivery(true);
+    }
+
+    fn exercise_unsealed_redelivery(accepted_before_removal: bool) {
+        use gotthard_core::{
+            authorship::{AuthorDirectory, SpaceAuthorDirectory},
+            item::open_item_with_ref,
+            roster::{RosterView, SignedRoster, SignerKind, RECOVERY_DELAY_SECS},
+            VecSink,
+        };
+        let mut server = HonestServer::default();
+        let (mut alice, code) = TestClient::first_device(&mut server, sample(10));
+        let (mut bob, _) = TestClient::first_device(&mut server, sample(10));
+        let account = alice.device.account;
+        let space = bob.create_space(&mut server, DENY);
+        bob.add_person(&mut server, space, account).unwrap();
+        alice.sync(&mut server, sample(20)).unwrap();
+        let item = alice.post_item(&mut server, space, b"held at migration");
+        let sealed: SealedItem =
+            gotthard_core::decode_exact(&server.get_blob(&item_blob_key(space, item)).unwrap())
+                .unwrap();
+        let hash = object_hash(
+            SignedKind::Item,
+            &sealed.header.tls_serialize_detached().unwrap(),
+            ciphertext_hash(&sealed.nonce, &sealed.ct, bob.p.crypto()).unwrap(),
+            AuthorRef {
+                account,
+                device: alice.device.id,
+                roster_version: sealed.author.roster_version,
+            },
+            bob.p.crypto(),
+        )
+        .unwrap();
+        if accepted_before_removal {
+            assert_eq!(
+                bob.read_item(&mut server, space, item).unwrap().as_slice(),
+                b"held at migration"
+            );
+        }
+        alice.checkpoint_history(&mut server, sample(30)).unwrap();
+        let manifest = alice
+            .account
+            .removal_manifest(account, alice.device.id, alice.p.crypto())
+            .unwrap();
+        let index = manifest
+            .pages(account, alice.device.id)
+            .flat_map(|p| p.hashes)
+            .position(|h| h == hash)
+            .unwrap() as u64;
+        let proof = frontier::prove(&manifest, index, bob.p.crypto()).unwrap();
+        let proofs = [(hash, proof)].into_iter().collect();
+        let chain: Vec<SignedRoster> = server
+            .rosters(account)
+            .into_iter()
+            .map(|r| gotthard_core::decode_exact(&r).unwrap())
+            .collect();
+        let mut view = RosterView::from_chain(&chain, sample(30), bob.p.crypto()).unwrap();
+        let start = sample(50_000);
+        let done = sample(start.wall_secs + RECOVERY_DELAY_SECS);
+        TestClient::recover(&mut server, &code, account, start, done).unwrap();
+        let updates: Vec<SignedRoster> = server
+            .rosters(account)
+            .into_iter()
+            .skip(chain.len())
+            .map(|r| gotthard_core::decode_exact(&r).unwrap())
+            .collect();
+        assert_eq!(updates[0].signer_kind, SignerKind::Recovery);
+        view.apply(updates[0].clone(), start, bob.p.crypto())
+            .unwrap();
+        let membership = bob.space_membership(space);
+        let mut events = VecSink::default();
+        let mut read = |msg: &SealedItem, v: &mut RosterView, now| {
+            open_item_with_ref(
+                msg,
+                &msg.trusted_ref(),
+                bob.spaces[&space].history(),
+                &mut SpaceAuthorDirectory {
+                    rosters: &mut v.with_proofs(&proofs),
+                    membership: &membership,
+                },
+                now,
+                bob.p.crypto(),
+                &mut bob.account.lineage_sink(&mut events),
+            )
+        };
+        let mut bad = sealed.clone();
+        bad.author.sig[0] ^= 1;
+        assert_eq!(
+            read(&bad, &mut view, done).unwrap_err(),
+            CoreError::AuthorSignatureInvalid
+        );
+        assert_eq!(
+            read(&sealed, &mut view, done).unwrap_err(),
+            CoreError::AuthorRemovedUnsealed
+        );
+        let frozen = bob
+            .account
+            .build_lineage_seals(&bob.spaces[&space], bob.p.crypto())
+            .unwrap();
+        if accepted_before_removal {
+            assert_eq!(frozen.ordinary().count(), 1);
+            assert_eq!(frozen.held().count(), 0);
+            assert_eq!(
+                frozen.ordinary().root(),
+                frontier::build(&[hash], bob.p.crypto()).unwrap().root()
+            );
+            return;
+        }
+        assert_eq!(frozen.ordinary().count(), 0);
+        assert_eq!(frozen.held().count(), 1);
+        let held = frozen.held().prove(0, bob.p.crypto()).unwrap();
+        frontier::verify(&hash, frozen.held().root(), 1, &held, bob.p.crypto()).unwrap();
+        assert!(
+            frontier::verify(&hash, frozen.ordinary().root(), 0, &held, bob.p.crypto()).is_err()
+        );
+        view.apply(updates[1].clone(), done, bob.p.crypto())
+            .unwrap();
+        let mature = sample(done.wall_secs + RECOVERY_DELAY_SECS);
+        assert_eq!(
+            read(&sealed, &mut view, mature).unwrap().as_slice(),
+            b"held at migration"
+        );
+        let resolved = bob
+            .account
+            .build_lineage_seals(&bob.spaces[&space], bob.p.crypto())
+            .unwrap();
+        assert_eq!(resolved.held().count(), 0);
+        assert_eq!(resolved.ordinary().root(), frozen.held().root());
+        assert_eq!(frozen.ordinary().count(), 0);
+    }
+
+    #[test]
+    fn held_chunks_require_all_authenticated_ciphertext_and_eof() {
+        use gotthard_core::{
+            authorship::{AuthorDirectory, AuthorStatus, SpaceAuthorDirectory},
+            chunked::open_object_with_receipt,
+            history::HistoryChain,
+            item::ContentType,
+            AccountId, DeviceId, ItemId, SecurityEventSink, TimeSample, VecSink,
+        };
+        struct Removed {
+            account: AccountId,
+            device: DeviceId,
+            key: Vec<u8>,
+        }
+        impl AuthorDirectory for Removed {
+            fn status(
+                &mut self,
+                a: AccountId,
+                d: DeviceId,
+                _: u64,
+                _: TimeSample,
+                _: &impl openmls_traits::crypto::OpenMlsCrypto,
+                _: &mut dyn SecurityEventSink,
+            ) -> AuthorStatus {
+                if (a, d) == (self.account, self.device) {
+                    AuthorStatus::Removed {
+                        pk: self.key.clone(),
+                        seal: None,
+                    }
+                } else {
+                    AuthorStatus::Unknown
+                }
+            }
+        }
+        let mut s = HonestServer::default();
+        let (mut alice, _) = TestClient::first_device(&mut s, sample(10));
+        let (mut bob, _) = TestClient::first_device(&mut s, sample(10));
+        let space = bob.create_space(&mut s, DENY);
+        bob.add_person(&mut s, space, alice.device.account).unwrap();
+        alice.sync(&mut s, sample(20)).unwrap();
+        let mut wire = Vec::new();
+        let key = alice.spaces[&space].current_history_key().unwrap();
+        let ct = ContentType::Mail;
+        let sealed = alice
+            .account
+            .seal_chunks(
+                key,
+                ItemId([7; 16]),
+                1,
+                ct,
+                4,
+                &b"data"[..],
+                &mut wire,
+                &alice.p,
+            )
+            .unwrap();
+        let expected = sealed.commitment.descriptor.trusted_ref(ct);
+        let membership = bob.space_membership(space);
+        let mut removed = Removed {
+            account: alice.device.account,
+            device: alice.device.id,
+            key: alice.device.public_key().to_vec(),
+        };
+        let mut open = |bytes: &[u8]| {
+            let mut output = Vec::new();
+            let result = open_object_with_receipt(
+                &expected,
+                bytes,
+                &mut output,
+                &sealed.leaves,
+                &sealed.author,
+                &mut SpaceAuthorDirectory {
+                    rosters: &mut removed,
+                    membership: &membership,
+                },
+                sample(20),
+                &mut bob.account.lineage_sink(&mut VecSink::default()),
+                &HistoryChain::new(),
+                bob.p.crypto(),
+            );
+            assert!(output.is_empty());
+            result.err()
+        };
+        assert_eq!(
+            open(&wire[..wire.len() - 1]),
+            Some(CoreError::ItemOpenFailed)
+        );
+        let mut trailing = wire.clone();
+        trailing.push(0);
+        assert_eq!(open(&trailing), Some(CoreError::ItemOpenFailed));
+        assert_eq!(
+            bob.account
+                .build_lineage_seals(&bob.spaces[&space], bob.p.crypto())
+                .unwrap()
+                .held()
+                .count(),
+            0
+        );
+        assert_eq!(open(&wire), Some(CoreError::AuthorRemovedUnsealed));
+        let frozen = bob
+            .account
+            .build_lineage_seals(&bob.spaces[&space], bob.p.crypto())
+            .unwrap();
+        assert_eq!(frozen.held().count(), 1);
+        assert_eq!(frozen.ordinary().count(), 0);
+        assert_eq!(
+            frozen.held().root(),
+            frontier::build(&[sealed.object_hash], bob.p.crypto())
+                .unwrap()
+                .root()
+        );
+    }
+
+    #[test]
+    fn restored_unscoped_index_cannot_authorize_a_lineage_seal() {
+        use gotthard_core::{account::Account, store::StateStore, VecSink};
+        use gotthard_testkit::InMemoryKeyStore;
+        let mut server = HonestServer::default();
+        let (mut alice, _) = TestClient::first_device(&mut server, sample(10));
+        let id = alice.create_space(&mut server, DENY);
+        post(&mut alice, &mut server, id);
+        let live = &alice.spaces[&id];
+        let snapshot = alice.account.snapshot_with_spaces(vec![], &[live]).unwrap();
+        let mut ks = InMemoryKeyStore::new().unwrap();
+        let mut store = StateStore::new(&mut ks, alice.device.id);
+        let sealed = store.seal(None, &snapshot, &alice.p).unwrap();
+        store.commit(1).unwrap();
+        let state = store
+            .open(&sealed, alice.p.crypto(), &mut VecSink::default())
+            .unwrap();
+        let (restored, spaces) = Account::from_restored_with_spaces(
+            &alice.p,
+            &alice.device,
+            alice.account.id(),
+            state,
+            &[id],
+        )
+        .unwrap();
+        assert_eq!(
+            restored.build_lineage_seals(live, alice.p.crypto()).err(),
+            Some(CoreError::AuthoredIndexMismatch)
+        );
+        assert_eq!(
+            restored
+                .build_lineage_seals(&spaces[&id], alice.p.crypto())
+                .err(),
+            Some(CoreError::AuthoredIndexMismatch)
+        );
+    }
+}

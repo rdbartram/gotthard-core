@@ -7,8 +7,8 @@
 
 use crate::{
     authorship::{
-        ciphertext_hash, sign_object, verify_object, AuthorDirectory, AuthorRef, AuthorSig,
-        SignedKind, SpaceAuthorDirectory,
+        ciphertext_hash, sign_object, AuthorDirectory, AuthorRef, AuthorSig, SignedKind,
+        SpaceAuthorDirectory,
     },
     check_suite, check_version,
     history::{HistoryChain, HistoryKey, HISTORY_KEY_LEN},
@@ -287,6 +287,8 @@ pub fn seal_item(
 /// 3. History key lookup, HKDF, AEAD decryption, and A4 unpadding.
 ///
 /// Use [`open_item_with_ref`] to open a published item.
+/// For retirement coverage, pass [`Account::lineage_sink`](crate::account::Account::lineage_sink).
+/// A plain event sink leaves the device’s lineage index untouched.
 #[cfg(feature = "testkit")]
 #[allow(clippy::too_many_arguments)]
 pub fn open_item(
@@ -355,12 +357,22 @@ fn open_single_shot(
             .map_err(|_| CoreError::ItemOpenFailed)?,
     );
 
-    Ok((unpad(padded)?, crate::authorship::AcceptedObject(verified)))
+    let plaintext = unpad(padded)?;
+    crate::history::lineage_index::observe(
+        sink,
+        s.header.space,
+        s.header.epoch..=s.header.epoch,
+        verified.object_hash,
+        crate::history::lineage_index::Observation::Accepted,
+    )?;
+    Ok((plaintext, crate::authorship::AcceptedObject(verified)))
 }
 
 impl SealedItem {
     /// Authenticate the signed header and ciphertext before requesting historical keys.
     /// Returns the authenticated TLS header used as AEAD associated data.
+    /// For retirement coverage, pass [`Account::lineage_sink`](crate::account::Account::lineage_sink).
+    /// A plain event sink leaves the device’s lineage index untouched.
     pub fn verify_author(
         &self,
         dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
@@ -385,12 +397,14 @@ impl SealedItem {
         check_suite(suite)?;
         let aad = encode(&self.header).map_err(|_| CoreError::ItemOpenFailed)?;
         let ct_hash = ciphertext_hash(&self.nonce, &self.ct, crypto)?;
-        let verified = verify_object(
+        let verified = crate::authorship::verify_scoped_object(
             SignedKind::Item,
             &aad,
             ct_hash,
             &self.author,
-            &mut dir.at(self.header.space, self.header.epoch),
+            self.header.space,
+            self.header.epoch..=self.header.epoch,
+            dir,
             now,
             crypto,
             sink,
@@ -416,6 +430,8 @@ impl SealedItem {
 /// 3. History key lookup, HKDF, AEAD decryption, and A4 unpadding.
 ///
 /// Use [`open_item_with_ref`] when the caller also has an authenticated epoch and content type.
+/// For retirement coverage, pass [`Account::lineage_sink`](crate::account::Account::lineage_sink).
+/// A plain event sink leaves the device’s lineage index untouched.
 #[allow(clippy::too_many_arguments)]
 pub fn open_item_version(
     s: &SealedItem,
@@ -470,6 +486,8 @@ pub fn open_item_version(
 /// The sealing primitives provide cryptographic domain separation (`gotthard/v1/item` vs
 /// `gotthard/v1/item-chunk` / `gotthard/v1/item-chunk-key`); the publication layer (S1 item
 /// store) owns the "one object per revision" invariant.
+/// For retirement coverage, pass [`Account::lineage_sink`](crate::account::Account::lineage_sink).
+/// A plain event sink leaves the device’s lineage index untouched.
 #[allow(clippy::too_many_arguments)]
 pub fn open_item_with_ref(
     s: &SealedItem,
@@ -485,6 +503,8 @@ pub fn open_item_with_ref(
 }
 
 /// Verify the expected reference and decrypt before issuing a removal-index receipt.
+/// For retirement coverage, pass [`Account::lineage_sink`](crate::account::Account::lineage_sink).
+/// A plain event sink leaves the device’s lineage index untouched.
 #[allow(clippy::too_many_arguments)]
 pub fn open_item_with_receipt(
     s: &SealedItem,

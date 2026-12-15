@@ -321,6 +321,39 @@ pub fn prove(
         peaks,
     })
 }
+
+/// Build an inclusion proof against any accumulator whose values are available through
+/// `value_at` (C3 lineage index). Recomputes the sibling subtrees, so it costs `O(n)` hashing;
+/// removal manifests use [`prove`], which keeps the retained levels.
+pub(crate) fn prove_at(
+    accumulator: &FrontierAccumulator,
+    index: u64,
+    value_at: impl Fn(u64) -> Option<Hash>,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<AccumulatorProof, CoreError> {
+    let count = accumulator.count();
+    let loc = locate(count, index)?;
+    let mut path = Vec::with_capacity(loc.height as usize);
+    let offset = index - loc.start;
+    for height in 0..loc.height {
+        let size = 1u64 << height;
+        let start = loc.start + (((offset >> height) ^ 1) << height);
+        let mut subtree = FrontierAccumulator::default();
+        for i in start..start.checked_add(size).ok_or(CoreError::Codec)? {
+            subtree.append(value_at(i).ok_or(CoreError::Codec)?, crypto)?;
+        }
+        path.push(subtree.root(crypto)?);
+    }
+    let mut peaks = accumulator.peaks.clone();
+    peaks.remove(loc.position);
+    Ok(AccumulatorProof {
+        index,
+        count,
+        path,
+        peaks,
+    })
+}
+
 pub fn verify(
     value: &Hash,
     root: Hash,

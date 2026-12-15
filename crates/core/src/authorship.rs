@@ -546,7 +546,17 @@ pub fn verify_object_with_proof(
     crypto: &impl OpenMlsCrypto,
     sink: &mut dyn SecurityEventSink,
 ) -> Result<VerifiedAuthor, CoreError> {
-    match verify_object_or_hold(kind, object_aad, ct_hash, sig, dir, now, crypto, sink)? {
+    let result = verify_object_or_hold(kind, object_aad, ct_hash, sig, dir, now, crypto, sink)?;
+    resolve_coverage(result, dir, proof, crypto)
+}
+
+pub(crate) fn resolve_coverage(
+    result: AuthorVerification,
+    dir: &mut impl AuthorDirectory,
+    proof: Option<&crate::frontier::AccumulatorProof>,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<VerifiedAuthor, CoreError> {
+    match result {
         AuthorVerification::Accepted(verified) => Ok(verified),
         AuthorVerification::Held(_) => Err(CoreError::AuthorRemovedUnsealed),
         AuthorVerification::NeedsCoverage { author, seal } => {
@@ -570,4 +580,33 @@ pub fn verify_object_with_proof(
             Ok(author)
         }
     }
+}
+
+/// This wrapper is internal. Only a typed caller can bind the signed AAD to its
+/// actual space and epoch when recording a Q2.16 hold.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_scoped_object(
+    kind: SignedKind,
+    aad: &[u8],
+    digest: [u8; 32],
+    sig: &AuthorSig,
+    space: crate::SpaceId,
+    epochs: std::ops::RangeInclusive<u64>,
+    dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+    now: TimeSample,
+    crypto: &impl OpenMlsCrypto,
+    sink: &mut dyn SecurityEventSink,
+) -> Result<VerifiedAuthor, CoreError> {
+    let mut lookup = dir.at(space, *epochs.end());
+    let result = verify_object_or_hold(kind, aad, digest, sig, &mut lookup, now, crypto, sink)?;
+    if let AuthorVerification::Held(author) = &result {
+        crate::history::lineage_index::observe(
+            sink,
+            space,
+            epochs,
+            author.object_hash,
+            crate::history::lineage_index::Observation::Held,
+        )?;
+    }
+    resolve_coverage(result, &mut lookup, None, crypto)
 }
