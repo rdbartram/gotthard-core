@@ -128,7 +128,7 @@ Limits are inclusive. Reject excess input with `LimitExceeded` before allocating
 | `MAX_RECOVERY_SIGNERS` | 8 | Encoded signer entries. The stricter signer roles and thresholds in spec/02 still apply. |
 | `MAX_SPACE_ACCOUNTS` | 1,024 | Distinct accounts in a space roster or rule set. |
 | `MAX_GROUP_LEAVES` | 4,096 | MLS leaves in a Welcome, commit or external join, including the joining leaf. |
-| `MAX_BRIDGE_DEPTH` | 8 | Maximum migrations on a history path and nested Lineage records. Excess Lineage gives `Codec`. |
+| `MAX_BRIDGE_DEPTH` | 8 | Maximum migrations on a history path and Lineage records on one path (counting the outer record plus nested `prev_lineage` records; a ninth hop is rejected). Excess Lineage gives `Codec`. |
 | `MAX_LINEAGE_BYTES` | 4,096 | Complete encoded Lineage including nested values. Excess gives `Codec`. |
 | `MAX_HISTORY_WALK` | 4,096 | Edges per history open or roster replay or verification call. A genesis plus 4,096 successors fits one batch. Each roster message is bounded separately. An authenticated snapshot can persist at most 4,096 roster successors after genesis. |
 | `MAX_WRAP_CANDIDATES_PER_EDGE` | 16 | Wrap candidates fetched for one epoch transition. |
@@ -182,7 +182,7 @@ Every implemented label is a constant in `crates/core/src/labels.rs`. This regis
 |---|---|
 | `gotthard/v1/state` | Platform key-wrapping context for [sealed device state](07-state-store.md) |
 | `gotthard/v1/history` | MLS exporter label for history keys |
-| `gotthard/v1/history-bridge` | Version 2 migration commitment, wrap derivation and author-table digest with separate TLS contexts ([01](01-history-keys.md#encoding-and-opening)). |
+| `gotthard/v1/history-bridge` | Version 2 migration commitment, wrap derivation and author-table digest with separate TLS contexts ([01](01-history-keys.md#encoding-and-opening)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
 | `gotthard/v1/history-wrap` | Wrapping a history key under the next epoch's |
 | `gotthard/v1/item` | Single-shot item keys |
 | `gotthard/v1/item-chunk` | Chunked item root key (D-024) |

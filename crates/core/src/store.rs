@@ -775,4 +775,16 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn tenant_install_seed_reencodes() {
+        // T11b r1 (review m3): section 2 with a tenant-immediate install is canonical too.
+        use openmls_traits::OpenMlsProvider;
+        let seed = include_bytes!("../../../fuzz/seeds/snapshot_sections/tenant_install.bin");
+        let p = openmls_libcrux_crypto::Provider::default();
+        assert_eq!(
+            super::fuzz_snapshot_sections_roundtrip(seed, p.crypto()).unwrap(),
+            seed.as_slice()
+        );
+    }
 }

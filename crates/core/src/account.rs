@@ -239,6 +239,7 @@ impl Account {
             kind: RecoverySignerKind::UserRecovery,
             signature_key: recovery_public,
             threshold: 1,
+            tenant_policy: None,
         }];
         let tenant_seal_key = tenant.map(|(signer, key)| {
             recovery_signers.push(signer);
@@ -1063,6 +1064,14 @@ impl Account {
         &self,
         p: &impl OpenMlsProvider,
     ) -> Result<crate::recovery::RecoverySeals, CoreError> {
+        self.seal_recovery_to(p, &self.roster.tip().roster.recovery_seal_key)
+    }
+
+    fn seal_recovery_to(
+        &self,
+        p: &impl OpenMlsProvider,
+        seal_key: &[u8],
+    ) -> Result<crate::recovery::RecoverySeals, CoreError> {
         let account_epoch = self.epoch();
         let account_key =
             self.history
@@ -1098,12 +1107,25 @@ impl Account {
         crate::recovery::seal_account_for_recovery(
             p,
             tip.account,
-            &tip.recovery_seal_key,
+            seal_key,
             account_key,
             &group_info,
             &[],
             &roots,
         )
+    }
+
+    /// Seal both R1 tiers to the roster's `tenant_seal_key` (GOT-42 T11 m3), with its own
+    /// fresh escrow share for the tenant share slot. `None` when tenant recovery is off.
+    pub fn seal_tenant_recovery(
+        &self,
+        p: &impl OpenMlsProvider,
+    ) -> Result<Option<crate::recovery::RecoverySeals>, CoreError> {
+        let tip = &self.roster.tip().roster;
+        let Some(tenant_seal_key) = tip.tenant_seal_key.as_deref() else {
+            return Ok(None);
+        };
+        self.seal_recovery_to(p, tenant_seal_key).map(Some)
     }
 
     /// Open every archive entry in `entries` under this account's recovered `HistoryChain`.
