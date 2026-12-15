@@ -1,5 +1,6 @@
 //! Epoch history keys, backward wrap chains, and account archive entries (spec 01 and 02).
 
+pub mod bridge;
 pub use crate::authored_index::AuthoredIndexArchive;
 use crate::authorship::{
     ciphertext_hash, sign_object, verify_object, AuthorDirectory, AuthorRef, AuthorSig, SignedKind,

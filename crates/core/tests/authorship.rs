@@ -24,11 +24,12 @@ use openmls_traits::{crypto::OpenMlsCrypto, types::SignatureScheme, OpenMlsProvi
 use std::collections::BTreeMap;
 use tls_codec::Serialize;
 
-const ALL_KINDS: [SignedKind; 4] = [
+const ALL_KINDS: [SignedKind; 5] = [
     SignedKind::Item,
     SignedKind::ChunkedObject,
     SignedKind::HistoryWrap,
     SignedKind::ArchiveEntry,
+    SignedKind::HistoryBridge,
 ];
 
 #[test]
@@ -146,6 +147,12 @@ fn recovery_or_tenant_key_rejected_as_author() {
                 kind: RecoverySignerKind::TenantRecovery,
                 signature_key: tenant_pk.clone(),
                 threshold: 1,
+                tenant_policy: Some(gotthard_core::roster::TenantRecoveryPolicy {
+                    admin_set_version: 0,
+                    admin_set_hash: [0; 32],
+                    account_access: gotthard_core::roster::TenantAccountAccess::Delayed,
+                    history: gotthard_core::roster::TenantHistoryRelease::AfterDelay,
+                }),
             },
             tenant_seal_pk.clone(),
         )),
@@ -222,11 +229,18 @@ fn recovery_or_tenant_key_rejected_as_author() {
                 kind: RecoverySignerKind::UserRecovery,
                 signature_key: rec_pk,
                 threshold: 1,
+                tenant_policy: None,
             },
             RecoverySigner {
                 kind: RecoverySignerKind::TenantRecovery,
                 signature_key: tenant_pk,
                 threshold: 1,
+                tenant_policy: Some(gotthard_core::roster::TenantRecoveryPolicy {
+                    admin_set_version: 0,
+                    admin_set_hash: [0; 32],
+                    account_access: gotthard_core::roster::TenantAccountAccess::Delayed,
+                    history: gotthard_core::roster::TenantHistoryRelease::AfterDelay,
+                }),
             },
         ],
         recovery_seal_key: rec_seal_pk,
@@ -925,6 +939,7 @@ fn wrong_kind_or_aad_or_ct_hash_fails() {
         SignedKind::ChunkedObject,
         SignedKind::HistoryWrap,
         SignedKind::ArchiveEntry,
+        SignedKind::HistoryBridge,
     ] {
         assert_eq!(
             verify_object(

@@ -47,6 +47,7 @@ pub enum SignedKind {
     ChunkedObject = 2,
     HistoryWrap = 3,
     ArchiveEntry = 4,
+    HistoryBridge = 5,
 }
 
 /// Identifies the signing device and the roster version that authorizes its key.

@@ -42,6 +42,9 @@ use std::{
 };
 
 const T: u64 = 100_000;
+// AGY-01 / RUSTSEC-2026-0331, two layers (GOT-41 T1 r1, I1): the end-to-end tests below send
+// real signed messages with a 1-byte parent key through the public paths; the unit tests in
+// wire::parent_key_tests check each call site of check_parent_node.
 const HYBRID_LEN: usize = 1184 + 32;
 
 fn allow() -> SpaceRule {
@@ -388,24 +391,30 @@ fn build_short_parent_commit_and_group_info(
     sender_device: &Device,
     group_id: SpaceId,
 ) -> (Vec<u8>, Vec<u8>) {
-    // OpenMLS derives UpdatePath parent keys via rayon par_iter, so target_call
-    // 1 or 2 may land on Parent 1 or Parent 3 depending on thread scheduling.
-    // Retry on a cloned provider until Parent 1 is the 1-byte node and Parent 3
-    // is the 1216-byte node (usually succeeds on attempt 0).
-    for attempt in 0..32 {
-        let target_call = if attempt % 2 == 0 { 1 } else { 2 };
+    // OpenMLS derives UpdatePath parent keys with a rayon par_iter. On a one-thread pool
+    // the derivations run in path order, so the substituted call always lands on the same
+    // node (GOT-41 T1 r1, I1): the first derivation is Parent 1, below leaf 4's LCA, and it
+    // gets the 1-byte key. No retry: if OpenMLS changes the order the test fails loudly.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    {
+        const PARENT_1_DERIVATION: usize = 0;
         let cloned = clone_provider(sender_provider);
         let mut group = MlsGroup::load(cloned.storage(), &GroupId::from_slice(&group_id.0))
             .unwrap()
             .unwrap();
-        let poison = PoisonProvider::new(&cloned, target_call);
-        let Ok(bundle) = group.self_update(
-            &poison,
-            sender_device.signer(),
-            LeafNodeParameters::default(),
-        ) else {
-            continue;
-        };
+        let poison = PoisonProvider::new(&cloned, PARENT_1_DERIVATION);
+        let bundle = pool
+            .install(|| {
+                group.self_update(
+                    &poison,
+                    sender_device.signer(),
+                    LeafNodeParameters::default(),
+                )
+            })
+            .unwrap();
         let commit_bytes = bundle.into_commit().tls_serialize_detached().unwrap();
         group.merge_pending_commit(&cloned).unwrap();
         let tree = group.export_ratchet_tree();
@@ -420,7 +429,7 @@ fn build_short_parent_commit_and_group_info(
             return (commit_bytes, gi);
         }
     }
-    panic!("failed to position 1-byte key on Parent 1 within 32 attempts");
+    panic!("the one-thread derivation order no longer puts the 1-byte key on Parent 1");
 }
 
 // ---------------------------------------------------------------------------
@@ -600,29 +609,34 @@ fn agy01_short_parent_node_in_ratchet_tree_rejected_without_panic() {
     // Also test a 3+ leaf Welcome whose encrypted ratchet tree carries a 1-byte ParentNode key.
     let (mut dave, _) = TestClient::first_device(&mut server, sample(T));
     let dave_kp = dave.device.key_package(&dave.p).unwrap();
-    let mut poisoned_welcome = None;
-    for attempt in 0..32 {
-        let target_call = if attempt % 2 == 0 { 1 } else { 2 };
-        let cloned = clone_provider(&alice.p);
-        let mut group = MlsGroup::load(cloned.storage(), &GroupId::from_slice(&space_id.0))
-            .unwrap()
-            .unwrap();
-        let poison = PoisonProvider::new(&cloned, target_call);
-        let Ok((_, welcome, _)) = group.add_members(
-            &poison,
-            alice.device.signer(),
-            std::slice::from_ref(&dave_kp),
-        ) else {
-            continue;
-        };
-        group.merge_pending_commit(&cloned).unwrap();
-        let tree = group.export_ratchet_tree();
-        if tree.parents().any(|p| parent_key_len(p) == 1) {
-            poisoned_welcome = Some(welcome.tls_serialize_detached().unwrap());
-            break;
-        }
-    }
-    let poisoned_welcome = poisoned_welcome.expect("must build Welcome with 1-byte ParentNode key");
+    // Deterministic (GOT-41 T1 r1, I1): one-thread pool, first parent derivation poisoned.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let cloned = clone_provider(&alice.p);
+    let mut group = MlsGroup::load(cloned.storage(), &GroupId::from_slice(&space_id.0))
+        .unwrap()
+        .unwrap();
+    let poison = PoisonProvider::new(&cloned, 0);
+    let (_, welcome, _) = pool
+        .install(|| {
+            group.add_members(
+                &poison,
+                alice.device.signer(),
+                std::slice::from_ref(&dave_kp),
+            )
+        })
+        .unwrap();
+    group.merge_pending_commit(&cloned).unwrap();
+    assert!(
+        group
+            .export_ratchet_tree()
+            .parents()
+            .any(|p| parent_key_len(p) == 1),
+        "the Welcome's tree must carry a 1-byte ParentNode key"
+    );
+    let poisoned_welcome = welcome.tls_serialize_detached().unwrap();
     let mut dave_dir = BTreeMap::from([
         (alice.device.account, alice.account.roster().clone()),
         (bob.device.account, bob.account.roster().clone()),
@@ -1100,6 +1114,7 @@ fn agy12_small_order_ed25519_keys_rejected() {
                 kind: RecoverySignerKind::UserRecovery,
                 signature_key: rec_pk.clone(),
                 threshold: 1,
+                tenant_policy: None,
             }],
             recovery_seal_key: seal_pk.clone(),
             tenant_seal_key: None,
@@ -1135,6 +1150,7 @@ fn agy12_small_order_ed25519_keys_rejected() {
                 kind: RecoverySignerKind::UserRecovery,
                 signature_key: weak.to_vec(),
                 threshold: 1,
+                tenant_policy: None,
             }],
             recovery_seal_key: seal_pk.clone(),
             tenant_seal_key: None,

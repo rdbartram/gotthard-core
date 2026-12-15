@@ -1,0 +1,161 @@
+//! Canonical version-2 Lineage extension and history bridge derivation domains.
+use super::HistoryKey;
+use crate::limits::{MAX_BRIDGE_DEPTH, MAX_LINEAGE_BYTES};
+use crate::{labels, wire, CoreError, SpaceId, GOTTHARD_SUITE, PROTOCOL_VERSION};
+use openmls_traits::crypto::OpenMlsCrypto;
+use tls_codec::{
+    Deserialize, Serialize, TlsDeserialize, TlsSerialize, TlsSize, TlsVarInt, VLByteSlice,
+};
+
+/// Fixed fields of the successor GroupContext extension, in spec/01 wire order.
+#[derive(PartialEq, Eq, TlsDeserialize, TlsSerialize, TlsSize)]
+pub struct LineageFields {
+    pub old_space: SpaceId,
+    pub old_last_epoch: u64,
+    pub old_suite: u16,
+    pub old_protocol_version: u16,
+    pub old_epoch_authenticator: [u8; 32],
+    pub old_key_commitment: [u8; 32],
+    pub lineage_root: [u8; 32],
+    pub lineage_count: u64,
+    pub held_root: [u8; 32],
+    pub author_table_hash: [u8; 32],
+}
+
+/// The nested value borrows the predecessor's exact extension body.
+pub struct Lineage<'a> {
+    pub fields: LineageFields,
+    pub prev_lineage: Option<&'a [u8]>,
+}
+
+impl<'a> Lineage<'a> {
+    fn decode_one(bytes: &'a [u8]) -> Result<Self, CoreError> {
+        let mut tail = bytes;
+        let fields = LineageFields::tls_deserialize(&mut tail).map_err(|_| CoreError::Codec)?;
+        let prev_lineage = match tail {
+            [0] => None,
+            [1, bytes @ ..] => {
+                let mut payload = bytes;
+                let len = wire::bounded_length(&mut payload, MAX_LINEAGE_BYTES)
+                    .map_err(|_| CoreError::Codec)?;
+                if len != payload.len() {
+                    return Err(CoreError::Codec);
+                }
+                Some(payload)
+            }
+            _ => return Err(CoreError::Codec),
+        };
+        Ok(Self {
+            fields,
+            prev_lineage,
+        })
+    }
+
+    fn validate(&self) -> Result<(), CoreError> {
+        let mut spaces = [self.fields.old_space; MAX_BRIDGE_DEPTH];
+        let mut depth = 1;
+        let mut next = self.prev_lineage;
+        while let Some(bytes) = next {
+            if depth == MAX_BRIDGE_DEPTH || bytes.len() > MAX_LINEAGE_BYTES {
+                return Err(CoreError::Codec);
+            }
+            let entry = Self::decode_one(bytes)?;
+            if spaces[..depth].contains(&entry.fields.old_space) {
+                return Err(CoreError::Codec);
+            }
+            spaces[depth] = entry.fields.old_space;
+            depth += 1;
+            next = entry.prev_lineage;
+        }
+        Ok(())
+    }
+
+    /// Structural decoding only. The migration admission layer compares each
+    /// predecessor field with local authenticated state before accepting it.
+    pub fn decode_exact(bytes: &'a [u8]) -> Result<Self, CoreError> {
+        if bytes.len() > MAX_LINEAGE_BYTES {
+            return Err(CoreError::Codec);
+        }
+        let record = Self::decode_one(bytes)?;
+        record.validate()?;
+        Ok(record)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, CoreError> {
+        self.validate()?;
+        let mut out = self
+            .fields
+            .tls_serialize_detached()
+            .map_err(|_| CoreError::Codec)?;
+        out.push(u8::from(self.prev_lineage.is_some()));
+        if let Some(prev) = self.prev_lineage {
+            let value = VLByteSlice(prev);
+            if out.len() + tls_codec::Size::tls_serialized_len(&value) > MAX_LINEAGE_BYTES {
+                return Err(CoreError::Codec);
+            }
+            value
+                .tls_serialize(&mut out)
+                .map_err(|_| CoreError::Codec)?;
+        }
+        Ok(out)
+    }
+}
+
+fn domain(context: &[u8]) -> Result<Vec<u8>, CoreError> {
+    let mut out = VLByteSlice(labels::HISTORY_BRIDGE.as_bytes())
+        .tls_serialize_detached()
+        .map_err(|_| CoreError::Codec)?;
+    out.extend(PROTOCOL_VERSION.to_be_bytes());
+    VLByteSlice(context)
+        .tls_serialize(&mut out)
+        .map_err(|_| CoreError::Codec)?;
+    Ok(out)
+}
+
+pub fn commitment_info(old_space: SpaceId, old_last_epoch: u64) -> Result<Vec<u8>, CoreError> {
+    let mut info = domain(b"commit")?;
+    info.extend(old_space.0);
+    info.extend(old_last_epoch.to_be_bytes());
+    Ok(info)
+}
+
+pub fn old_key_commitment(
+    old: &HistoryKey,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<[u8; 32], CoreError> {
+    let info = commitment_info(old.space, old.epoch)?;
+    let commitment = crypto
+        .hkdf_expand(GOTTHARD_SUITE.hash_algorithm(), old.as_bytes(), &info, 32)
+        .map_err(|_| CoreError::Mls("history key commitment failed"))?;
+    commitment
+        .as_slice()
+        .try_into()
+        .map_err(|_| CoreError::Codec)
+}
+
+pub fn wrap_info(
+    new_space: SpaceId,
+    old_space: SpaceId,
+    old_last_epoch: u64,
+) -> Result<Vec<u8>, CoreError> {
+    let mut info = domain(b"wrap")?;
+    info.extend(new_space.0);
+    info.extend(old_space.0);
+    info.extend(old_last_epoch.to_be_bytes());
+    Ok(info)
+}
+
+/// Hash this prefix followed by every canonical 48-byte entry across all pages.
+pub fn author_table_prefix(entry_count: u64) -> Result<Vec<u8>, CoreError> {
+    let len = entry_count.checked_mul(48).ok_or(CoreError::Codec)?;
+    // MLS vectors admit one-, two- and four-byte length encodings.
+    if len >= 1 << 30 {
+        return Err(CoreError::Codec);
+    }
+    let mut prefix = domain(b"authors")?;
+    TlsVarInt::try_from(len)
+        .map_err(|_| CoreError::Codec)?
+        .tls_serialize(&mut prefix)
+        .map_err(|_| CoreError::Codec)?;
+    Ok(prefix)
+}

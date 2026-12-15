@@ -514,7 +514,7 @@ pub fn seal_object(
         .map_err(|_| CoreError::Codec)?;
 
     let mut read_buf = Zeroizing::new(vec![0u8; CHUNK_BYTES]);
-    let mut leaves = ChunkLeaves(Vec::with_capacity(total_chunks as usize));
+    let mut leaves = ChunkLeaves::with_capacity(total_chunks as usize);
     let mut sealed_bytes: u64 = 0;
 
     for i in 0..total_chunks {
@@ -568,7 +568,9 @@ pub fn seal_object(
                 .map_err(|_| CoreError::Mls("chunk encryption failed"))?
         };
 
-        leaves.0.push(ciphertext_hash(&nonce, &ct, p.crypto())?);
+        leaves
+            .values
+            .push(ciphertext_hash(&nonce, &ct, p.crypto())?);
         let record = ChunkRecord { ct };
         record
             .tls_serialize(&mut output)
@@ -655,12 +657,12 @@ pub fn open_object_with_receipt(
     let (chunk_key, aad) = prepare_read_key(&desc, expected, chain, crypto)?;
     let mut i = 0;
     let actual_root = commitment::fold_tree(
-        leaves.0.len(),
+        leaves.values.len(),
         &mut || {
             let is_last = i + 1 == desc.header.total_chunks;
             let ct = read_bounded_record_ct(&mut input, is_last)?;
             let hash = ciphertext_hash(&make_nonce(&desc.prefix, i, is_last), &ct, crypto)?;
-            if hash != leaves.0[i as usize] {
+            if hash != leaves.values[i as usize] {
                 return Err(CoreError::ItemOpenFailed);
             }
             let plaintext = decrypt_chunk_ct(&chunk_key, &desc, &aad, i, &ct, crypto)?;
@@ -706,7 +708,7 @@ impl ChunkLeaves {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<([u8; 32], crate::authorship::VerifiedAuthor), CoreError> {
-        if self.0.len() != desc.header.total_chunks as usize {
+        if self.values.len() != desc.header.total_chunks as usize {
             return Err(CoreError::ItemOpenFailed);
         }
         let root = self.root(crypto)?;

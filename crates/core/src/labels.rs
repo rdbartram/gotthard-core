@@ -2,6 +2,7 @@
 
 pub const STATE: &str = "gotthard/v1/state";
 pub const HISTORY: &str = "gotthard/v1/history";
+pub const HISTORY_BRIDGE: &str = "gotthard/v1/history-bridge";
 pub const HISTORY_WRAP: &str = "gotthard/v1/history-wrap";
 pub const ITEM: &str = "gotthard/v1/item";
 /// Chunked item root key (D-024, spec/06).
@@ -20,12 +21,15 @@ pub const SHARE_LINK: &str = "gotthard/v1/share-link";
 pub const INDEX_MANIFEST: &str = "gotthard/v1/index-manifest";
 /// Author signatures on items; adopted at G0 (spec/01, Q1.7).
 pub const ITEM_SIG: &str = "gotthard/v1/item-sig";
+/// Business admin approvals of a tenant recovery; version 2 only (spec/03, GOT-42 G4).
+pub const ADMIN_APPROVAL: &str = "gotthard/v1/admin-approval";
 
 /// Every label, for uniqueness and prefix checks.
 pub const ALL: &[&str] = &[
     STATE,
     HISTORY,
     HISTORY_WRAP,
+    HISTORY_BRIDGE,
     ITEM,
     ITEM_CHUNK,
     ITEM_CHUNK_KEY,
@@ -39,4 +43,5 @@ pub const ALL: &[&str] = &[
     SHARE_LINK,
     INDEX_MANIFEST,
     ITEM_SIG,
+    ADMIN_APPROVAL,
 ];

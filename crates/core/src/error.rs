@@ -32,6 +32,10 @@ pub enum CoreError {
     RemovalSealNotEscrowed,
     #[error("persisted state awaits counter commit: reopen it before sealing")]
     StatePendingCommit,
+    #[error("migration admission failed")]
+    MigrationRejected,
+    #[error("conflicting migration successor")]
+    SuccessorForkDetected,
     #[error("unsupported ciphersuite")]
     UnsupportedSuite,
     #[error("unsupported protocol version {0}")]
