@@ -652,7 +652,7 @@ fn b_item_relabelled_to_other_space_fails_to_open() {
             space_b,
             item,
             b.spaces[&space_b].history(),
-            &mut a_dir,
+            &mut a_dir.unmigrated_fixture(),
             sample(T),
             b.p.crypto(),
             &mut sink,
@@ -800,7 +800,7 @@ fn c_item_with_old_version_is_refused() {
             2,
             ItemFormat::SingleShot,
             b.spaces[&id].history(),
-            &mut a_dir,
+            &mut a_dir.unmigrated_fixture(),
             sample(T),
             b.p.crypto(),
             &mut sink,
@@ -911,7 +911,7 @@ fn f_history_wrap_key_never_opens_item() {
             id,
             item_e2,
             b.spaces[&id].history(),
-            &mut a_dir,
+            &mut a_dir.unmigrated_fixture(),
             sample(T),
             b.p.crypto(),
             &mut sink,
@@ -941,7 +941,7 @@ fn f_history_wrap_key_never_opens_item() {
             id,
             item_e2,
             b.spaces[&id].history(),
-            &mut a_dir,
+            &mut a_dir.unmigrated_fixture(),
             sample(T),
             b.p.crypto(),
             &mut sink,
@@ -967,7 +967,7 @@ fn f_history_wrap_key_never_opens_item() {
             id,
             item_e2,
             &only_h1,
-            &mut a_dir,
+            &mut a_dir.unmigrated_fixture(),
             sample(T),
             b.p.crypto(),
             &mut sink,
@@ -998,7 +998,7 @@ fn f_history_wrap_key_never_opens_item() {
             id,
             item_e1,
             &foreign_chain,
-            &mut a_dir,
+            &mut a_dir.unmigrated_fixture(),
             sample(T),
             b.p.crypto(),
             &mut sink,
@@ -1461,10 +1461,12 @@ mod got42_sweep {
         ) {
             let account = a.device.account;
             let mut sink = VecSink::default();
+            let authority = b.account.content_read_authority(b.spaces.values()).unwrap();
             let mut space_dir = SpaceAuthorDirectory {
                 rosters: pending_view,
                 membership,
-            };
+            }
+            .for_content(authority);
 
             // 1) Forged single-shot item
             let forged_item_id = ItemId::random(p_rec.rand()).unwrap();
@@ -1855,10 +1857,12 @@ mod got42_sweep {
         {
             let mut sink = VecSink::default();
             let mut b_with_proofs = b_roster_of_a.with_proofs(&proofs);
+            let authority = b.account.content_read_authority(b.spaces.values()).unwrap();
             let mut b_dir = SpaceAuthorDirectory {
                 rosters: &mut b_with_proofs,
                 membership: &membership,
-            };
+            }
+            .for_content(authority);
             let pt = open_item_with_ref(
                 &legit_item,
                 &legit_item.trusted_ref(),
@@ -1915,7 +1919,7 @@ mod got42_sweep {
                 h0.epoch,
                 b.p.crypto(),
                 &mut WrapVerification {
-                    authors: b_dir,
+                    authors: b_dir.live,
                     now: after_removal,
                     sink: &mut sink,
                 },
@@ -1997,10 +2001,12 @@ mod got42_sweep {
         for supplied_proofs in [&RemovalProofs::new(), &recycled_proofs] {
             let mut sink = VecSink::default();
             let mut b_with_proofs = b_roster_of_a.with_proofs(supplied_proofs);
+            let authority = b.account.content_read_authority(b.spaces.values()).unwrap();
             let mut b_dir = SpaceAuthorDirectory {
                 rosters: &mut b_with_proofs,
                 membership: &membership,
-            };
+            }
+            .for_content(authority);
 
             counting.reset();
             assert_eq!(
@@ -2073,7 +2079,7 @@ mod got42_sweep {
                     h0.epoch,
                     &counting,
                     &mut WrapVerification {
-                        authors: b_dir,
+                        authors: b_dir.live,
                         now: after_removal,
                         sink: &mut sink,
                     },
@@ -2187,10 +2193,15 @@ mod got42_sweep {
         let counting = CountingCrypto::new(counting_p.crypto());
         let mut sink = VecSink::default();
         {
+            let authority = recovered
+                .account
+                .content_read_authority(recovered.spaces.values())
+                .unwrap();
             let mut dir = SpaceAuthorDirectory {
                 rosters: recovered.account.roster(),
                 membership: &membership,
-            };
+            }
+            .for_content(authority);
             assert_eq!(
                 open_item_with_ref(
                     &pre_item,
@@ -2250,10 +2261,16 @@ mod got42_sweep {
         assert_eq!(matures_at, t_rec_done + RECOVERY_DELAY_SECS);
         let t_before_seal = sample(matures_at - 1);
         {
+            let authority = recovered
+                .account
+                .content_read_authority(recovered.spaces.values())
+                .unwrap();
+            let mut roster = recovered.account.roster().with_proofs(&proofs);
             let mut dir = SpaceAuthorDirectory {
-                rosters: &mut recovered.account.roster().with_proofs(&proofs),
+                rosters: &mut roster,
                 membership: &membership,
-            };
+            }
+            .for_content(authority);
             assert_eq!(
                 open_item_with_ref(
                     &pre_item,
@@ -2284,10 +2301,16 @@ mod got42_sweep {
         )
         .unwrap();
         {
+            let authority = recovered
+                .account
+                .content_read_authority(recovered.spaces.values())
+                .unwrap();
+            let mut roster = recovered.account.roster().with_proofs(&proofs);
             let mut dir = SpaceAuthorDirectory {
-                rosters: &mut recovered.account.roster().with_proofs(&proofs),
+                rosters: &mut roster,
                 membership: &membership,
-            };
+            }
+            .for_content(authority);
             let pt = open_item_with_ref(
                 &pre_item,
                 &pre_item.trusted_ref(),
@@ -2583,10 +2606,12 @@ mod got42_sweep {
         // 2) Peer b still rejects items authored by rec_dev (AuthorUnknown) and items forged
         // with the recovery key claiming a's honest device (AuthorSignatureInvalid).
         let membership = a.space_membership(space);
+        let authority = b.account.content_read_authority(b.spaces.values()).unwrap();
         let mut space_dir = SpaceAuthorDirectory {
             rosters: &mut b_view_of_a,
             membership: &membership,
-        };
+        }
+        .for_content(authority);
         let (rec_item, _) = seal_item_with_hash(
             &h1,
             ItemId::random(p_att.rand()).unwrap(),
@@ -2776,10 +2801,12 @@ mod got42_sweep {
 
         // Positive control: honest streaming open_object + random-access open_chunk succeed.
         {
+            let authority = b.account.content_read_authority(b.spaces.values()).unwrap();
             let mut dir = SpaceAuthorDirectory {
                 rosters: &mut a_roster,
                 membership: &membership,
-            };
+            }
+            .for_content(authority);
             let mut out = Vec::new();
             open_object(
                 &expected,
@@ -2839,10 +2866,12 @@ mod got42_sweep {
 
         let counting_p = Provider::new().unwrap();
         let counting = CountingCrypto::new(counting_p.crypto());
+        let authority = b.account.content_read_authority(b.spaces.values()).unwrap();
         let mut dir = SpaceAuthorDirectory {
             rosters: &mut a_roster,
             membership: &membership,
-        };
+        }
+        .for_content(authority);
 
         // 1) Tampered leaf in ChunkLeaves fails signature verification before HKDF/AEAD.
         let mut bad_page = sealed.leaves.pages().next().unwrap().to_vec();

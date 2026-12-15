@@ -7,8 +7,8 @@
 
 use crate::{
     authorship::{
-        ciphertext_hash, sign_object, AuthorDirectory, AuthorRef, AuthorSig, SignedKind,
-        SpaceAuthorDirectory,
+        ciphertext_hash, sign_object, AuthorDirectory, AuthorRef, AuthorSig,
+        ContentAuthorDirectory, SignedKind,
     },
     check_suite, check_version,
     history::{HistoryChain, HistoryKey, HISTORY_KEY_LEN},
@@ -281,9 +281,8 @@ pub fn seal_item(
 /// 1. Protocol version, suite, and `(expected_space, expected_item)` checks (returning
 ///    [`CoreError::UnsupportedVersion`], [`CoreError::UnsupportedSuite`], or
 ///    [`CoreError::ItemOpenFailed`]) run before authorship verification.
-/// 2. Authorship verification through `dir.at(header.space, header.epoch)` checks both
-///    authenticated space membership at `(header.space, header.epoch)` and the author's
-///    detached signature, failing closed before history key lookup, HKDF, or AEAD decryption.
+/// 2. Authenticate the author, roster version and epoch membership. Check the
+///    applicable live removal seal or retired-object coverage before key lookup.
 /// 3. History key lookup, HKDF, AEAD decryption, and A4 unpadding.
 ///
 /// Use [`open_item_with_ref`] to open a published item.
@@ -296,7 +295,7 @@ pub fn open_item(
     expected_space: SpaceId,
     expected_item: ItemId,
     chain: &HistoryChain,
-    dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+    dir: &mut ContentAuthorDirectory<'_, impl AuthorDirectory>,
     now: TimeSample,
     crypto: &impl OpenMlsCrypto,
     sink: &mut dyn SecurityEventSink,
@@ -320,7 +319,7 @@ fn open_single_shot(
     expected_space: SpaceId,
     expected_item: ItemId,
     chain: &HistoryChain,
-    dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+    dir: &mut ContentAuthorDirectory<'_, impl AuthorDirectory>,
     now: TimeSample,
     crypto: &impl OpenMlsCrypto,
     sink: &mut dyn SecurityEventSink,
@@ -375,7 +374,7 @@ impl SealedItem {
     /// A plain event sink leaves the device’s lineage index untouched.
     pub fn verify_author(
         &self,
-        dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+        dir: &mut ContentAuthorDirectory<'_, impl AuthorDirectory>,
         now: TimeSample,
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
@@ -386,7 +385,7 @@ impl SealedItem {
 
     fn verify_author_and_hash(
         &self,
-        dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+        dir: &mut ContentAuthorDirectory<'_, impl AuthorDirectory>,
         now: TimeSample,
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
@@ -397,19 +396,29 @@ impl SealedItem {
         check_suite(suite)?;
         let aad = encode(&self.header).map_err(|_| CoreError::ItemOpenFailed)?;
         let ct_hash = ciphertext_hash(&self.nonce, &self.ct, crypto)?;
-        let verified = crate::authorship::verify_scoped_object(
+        let status = dir.classify(
             SignedKind::Item,
             &aad,
             ct_hash,
             &self.author,
             self.header.space,
-            self.header.epoch..=self.header.epoch,
-            dir,
+            self.header.epoch,
+            self.header.version_tag,
+            self.header.suite,
             now,
             crypto,
             sink,
         )?;
-
+        if let crate::authorship::AuthorVerification::Held(author) = &status {
+            crate::history::lineage_index::observe(
+                sink,
+                self.header.space,
+                self.header.epoch..=self.header.epoch,
+                author.object_hash,
+                crate::history::lineage_index::Observation::Held,
+            )?;
+        }
+        let verified = status.accepted_content()?;
         Ok((aad, verified))
     }
 }
@@ -423,10 +432,8 @@ impl SealedItem {
 /// 1. Protocol version, suite, format, revision, and `(expected_space, expected_item)` checks
 ///    run before authorship verification, so a wrong format, revision, or target ID returns
 ///    [`CoreError::ItemOpenFailed`] rather than an authorship error.
-/// 2. Authorship verification through `dir.at(header.space, header.epoch)` checks space
-///    membership at `(header.space, header.epoch)` and the detached [`AuthorSig`] before
-///    history key lookup, HKDF, and AEAD decryption, failing closed for non-members, unknown
-///    devices, invalid signatures, or removed-unsealed authors.
+/// 2. Authenticate the author, roster version and epoch membership. Check the
+///    applicable live removal seal or retired-object coverage before key lookup.
 /// 3. History key lookup, HKDF, AEAD decryption, and A4 unpadding.
 ///
 /// Use [`open_item_with_ref`] when the caller also has an authenticated epoch and content type.
@@ -440,7 +447,7 @@ pub fn open_item_version(
     expected_item_version: u32,
     expected_format: ItemFormat,
     chain: &HistoryChain,
-    dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+    dir: &mut ContentAuthorDirectory<'_, impl AuthorDirectory>,
     now: TimeSample,
     crypto: &impl OpenMlsCrypto,
     sink: &mut dyn SecurityEventSink,
@@ -477,10 +484,8 @@ pub fn open_item_version(
 ///    non-[`ItemFormat::SingleShot`] reference returns [`CoreError::ItemOpenFailed`], followed
 ///    by protocol version (`UnsupportedVersion`), suite (`UnsupportedSuite`), and exact
 ///    `(space, epoch, item, item_version, content_type)` equality (`ItemOpenFailed`).
-/// 2. Authorship verification via `dir.at(header.space, header.epoch)` checks authenticated
-///    space membership at `(header.space, header.epoch)` and verifies [`SealedItem::author`]
-///    (failing closed for non-members, unknown devices, invalid signatures, or
-///    removed-unsealed authors) before history key lookup, `K_item` derivation, or AEAD.
+/// 2. Authenticate the author, roster version and epoch membership. Check the
+///    applicable live removal seal or retired-object coverage before key lookup.
 /// 3. History key lookup, HKDF (`K_item`), AEAD decryption, and A4 unpadding.
 ///
 /// The sealing primitives provide cryptographic domain separation (`gotthard/v1/item` vs
@@ -493,7 +498,7 @@ pub fn open_item_with_ref(
     s: &SealedItem,
     expected: &TrustedItemRef,
     chain: &HistoryChain,
-    dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+    dir: &mut ContentAuthorDirectory<'_, impl AuthorDirectory>,
     now: TimeSample,
     crypto: &impl OpenMlsCrypto,
     sink: &mut dyn SecurityEventSink,
@@ -510,7 +515,7 @@ pub fn open_item_with_receipt(
     s: &SealedItem,
     expected: &TrustedItemRef,
     chain: &HistoryChain,
-    dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+    dir: &mut ContentAuthorDirectory<'_, impl AuthorDirectory>,
     now: TimeSample,
     crypto: &impl OpenMlsCrypto,
     sink: &mut dyn SecurityEventSink,

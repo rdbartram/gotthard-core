@@ -26,7 +26,11 @@ pub struct HistoricalContext {
 }
 
 impl HistoricalContext {
-    pub(super) fn matches_retirement(&self, bytes: &[u8]) -> bool {
+    pub(crate) fn lineage(&self) -> Result<Lineage<'_>, CoreError> {
+        Lineage::decode_exact(&self.retirement)
+    }
+
+    pub(crate) fn matches_retirement(&self, bytes: &[u8]) -> bool {
         self.retirement == bytes
     }
     pub fn check_header(&self, space: SpaceId, version: u16, suite: u16) -> Result<(), CoreError> {
@@ -79,6 +83,8 @@ fn registered(version: u16, suite: u16) -> Result<Ciphersuite, CoreError> {
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LineageTable {
     entries: BTreeMap<SpaceId, Entry>,
+    // Deny-only hints reconstructed from the authenticated MLS group inventory.
+    observed_predecessors: BTreeSet<SpaceId>,
     // A successor observed from its first content epoch starts a complete
     // local inventory. After restart the authenticated live checkpoint supplies it.
     pub(crate) fresh_scopes: BTreeSet<SpaceId>,
@@ -286,6 +292,7 @@ impl LineageTable {
         {
             return Err(CoreError::SuccessorForkDetected);
         }
+        self.observe_content_group(group)?;
         self.entries.insert(parent, old);
         self.entries.insert(id, new);
         Ok(())
@@ -321,6 +328,34 @@ impl LineageTable {
 
     pub(crate) fn successor(&self, id: SpaceId) -> Option<SpaceId> {
         self.entries.get(&id).and_then(|e| e.successor)
+    }
+
+    pub(crate) fn observe_content_group(&mut self, group: &MlsGroup) -> Result<(), CoreError> {
+        let Some(body) = group.extensions().unknown(crate::space::LINEAGE) else {
+            return Ok(());
+        };
+        let mut lineage =
+            Lineage::decode_for(&body.0, Some(SpaceId::from_group_id(group.group_id())?))?;
+        loop {
+            self.observed_predecessors.insert(lineage.fields.old_space);
+            let Some(prev) = lineage.prev_lineage else {
+                return Ok(());
+            };
+            lineage = Lineage::decode_exact(prev)?;
+        }
+    }
+
+    pub(crate) fn content_context(
+        &self,
+        id: SpaceId,
+    ) -> Result<Option<HistoricalContext>, CoreError> {
+        if self.successor(id).is_some() {
+            return self.historical_context(id).map(Some);
+        }
+        if self.observed_predecessors.contains(&id) {
+            return Err(CoreError::MigrationRejected);
+        }
+        Ok(None)
     }
 
     pub(crate) fn historical_context(&self, id: SpaceId) -> Result<HistoricalContext, CoreError> {
