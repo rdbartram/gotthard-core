@@ -35,7 +35,7 @@ A C3 version-2 snapshot has mandatory sections 1 through 8, in ascending order, 
 | 6 | Authored-object index (`AUTHORED_INDEX`), below. |
 | 7 | Escrow state (`ESCROW`), below. |
 | 8 | C3 lineage table. A zero-length entries vector is mandatory when there are no migration bindings. |
-| 9 | Reserved for permissions. Omit until the permissions format is enabled. |
+| 9 | Space permissions state (`SPACE_PERMISSIONS_STATE`, **draft for Ryan**), below. Omit until the permissions format is enabled. |
 
 OpenMLS 0.10.0-rc.2 with the libcrux provider uses `openmls_memory_storage` 0.7.0-rc.2. Its binary serialize and deserialize helpers require the test-utils feature. Its optional persistence module uses a separate file representation. Neither supplies a stable production snapshot contract for this build. The caller owns the versioning, consistent export and import of section 1. The core returns the bytes only on successful open.
 
@@ -134,6 +134,22 @@ Restore the entire table against the authenticated MLS inventory, including succ
 For the local pre-acceptance exception, freeze the accepting device's authenticated index checkpoint at retirement with that transition. Use its sealed side store and the pre-retirement checkpoint to verify acceptance of the exact (space, ObjectHash) by this device. Pin the checkpoint and the distinction between accepted and still held to the device's rollback-protected generation. Retain that provenance across restart. If the checkpoint is missing, cannot be verified, or came from another device, require ordinary retired-read evidence. A later receipt cannot establish earlier acceptance. Do not infer acceptance from cached plaintext, possession of an old key or an imported archive.
 
 **Pre-C3 version-2 snapshots.** Restore always requires all eight mandatory sections (1–8); seven-section v2 snapshots have no upgrade path and are refused, requiring a fresh authenticated bootstrap.
+
+### Space permissions state (draft for Ryan)
+
+> **Draft for Ryan (space permissions, T3b/T5).** Snapshot section `9` (`SPACE_PERMISSIONS_STATE`) follows section 8 (`LINEAGE_TABLE`) once the permissions format is enabled; until then, section 9 is omitted. When enabled, a snapshot with empty permissions state encodes an empty canonical section 9.
+
+Per space, in strictly ascending 32-byte `space_id` order, section 9 persists three rollback-protected tables:
+
+1. **Pending-takeover two-clock observations (P3/P4):** for each active `PendingTakeover`, its 32-byte digest and the local two-clock `first_seen` observation (wall seconds and accumulated elapsed credit in the section 2 observation format), so the 72-hour notice timer survives restarts without resetting or skipping.
+2. **Verified epoch-policy history (content-layer & `Allow` history walking):**
+   - a deduplicated table of `(policy_hash[32], SpacePolicy)` entries (sorted by `policy_hash`, each decoded and validated against [01](01-history-keys.md#space-permissions-roles-and-group-change-authority-0xf0a2-draft-for-ryan) bounds); and
+   - an ordered list of `(uint64 epoch, opaque policy_hash[32])` mappings (strictly ascending `epoch`) referencing entries in the deduplicated table, verified against `from_policy_hash` (Q-P3) during history walks or captured locally at each merged epoch.
+3. **P5 demotion frontiers and privileged-operation accumulator peaks:**
+   - active `DemotionFrontier` records `(account[32], cutoff_epoch, frontier_root[32], count)` in strictly ascending `(account, cutoff_epoch)` order, bounded by `MAX_SPACE_ACCOUNTS`; and
+   - per-account O3 accumulator peaks (`account[32]`, `uint64 count`, at most `64 × 32` peak bytes) for privileged content operations, backed by the same append-only sealed side store and no-cap rule as [section 6](#authored-object-index-got-42) (Q-P4). On open, recompute each account's peaks from the side store and treat any mismatch as rollback (`StateRollbackRefused`).
+
+Check all declared counts against their bounds and remaining bytes before allocation. Reject duplicate, out-of-order, or dangling references and any trailing bytes with `Codec`. Restore consumes no new time sample and pins section 9 to the same monotonic platform counter generation as sections 1–8.
 
 ## Save and open
 

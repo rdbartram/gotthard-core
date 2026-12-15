@@ -107,6 +107,44 @@ Refresh the tenant seals and shares at the successor epoch together with the acc
 
 Under delayed release the tenant waits 72 hours without a veto. Early release under `two_admins_immediate` requires two distinct current admin accounts under the policy above. A server check against a tenant-signed admin list without client-verified freshness supplies only server-policy enforcement. A client lacking authenticated tenant history authorization must keep the bridge closed. Two approvals checked only by the service cannot establish client-side authorization against a malicious service.
 
+### Space admin appointment (P3, draft for Ryan)
+
+> **Draft for Ryan (space permissions, P3, I3).** Business spaces may allow a tenant admin to appoint one space `admin` when no live manager remains, with a cancellable 72-hour two-clock notice. Family spaces (`SpacePolicy.tenant == None`) have no `TenantAnchor` and MUST reject tenant appointments.
+
+1. **Anchor pinning and rotation (Q3.6).** At creation, a business space pins `TenantAnchor { tenant_id[32], signature_key<V> }` (the tenant signing key from above) in `0xF0A2 SpacePolicy` ([01](01-history-keys.md#space-permissions-roles-and-group-change-authority-0xf0a2-draft-for-ryan)). Rotating the anchor uses a chained statement signed by `prev_key` (signing domain subject to [Q-P2](01-history-keys.md#open-questions)):
+   ```text
+   struct {
+       uint16 version_tag = PROTOCOL_VERSION;
+       opaque space[32];
+       opaque prev_key<V>;        /* must equal current TenantAnchor.signature_key */
+       opaque new_key<V>;         /* validated 32-byte Ed25519 public key */
+       opaque change_log_hash[32];/* hash of tenant Change log entry (Q3.4) */
+       opaque signature<V>;       /* signed under prev_key */
+   } TenantAnchorRotation;
+   ```
+   Any member may commit a valid `TenantAnchorRotation` when `SpacePolicy.tenant.is_some()`; a family space (`tenant == None`) rejects it.
+2. **Appointment statement.** To appoint one `admin`, a tenant admin device logs the action to the tenant Change log and signs:
+   ```text
+   struct {
+       uint16 version_tag = PROTOCOL_VERSION;
+       opaque space[32];
+       uint64 policy_seq;         /* must equal current SpacePolicy.policy_seq */
+       opaque appointee[32];      /* AccountId of the single appointee */
+       opaque change_log_hash[32];/* hash of tenant Change log entry (Q3.4) */
+       opaque signature<V>;       /* signed under TenantAnchor.signature_key (Q-P2) */
+   } Appointment;
+   ```
+3. **Proposal and receiver checks.** Any member's device may commit an `Appointment`; authority comes from `TenantAnchor.signature_key`, never from the committer. Receivers admit the proposal only if, against the agreed pre-commit `SpacePolicy`:
+   - `SpacePolicy.tenant` is `Some(anchor)` and `Appointment.signature` verifies under `anchor.signature_key`;
+   - `Appointment.space` matches the group ID and `Appointment.policy_seq == SpacePolicy.policy_seq` (preventing replay);
+   - no account holding `owner` or `admin` is **live** (per the [spec/01 authenticated-MLS two-clock activity definition](01-history-keys.md#space-permissions-roles-and-group-change-authority-0xf0a2-draft-for-ryan));
+   - no other `PendingTakeover` is already active;
+   - the appointment targets `role_id = admin(2)` only (NEVER `owner(1)`), adds at most one admin, and removes or demotes nobody.
+4. **72-hour two-clock notice and cancel flow.** The first commit does not grant the role; it records `PendingTakeover { kind = tenant_appointment(1), target = appointee, role_id = admin(2), policy_seq, log_hash = Some(change_log_hash) }` in `SpacePolicy`. Each receiver records its local two-clock `first_seen` observation in [snapshot section 9](07-state-store.md#space-permissions-state-draft-for-ryan) and emits `TakeoverPending { space, kind, target, effective_at }`.
+   - **Cancel:** during the 72-hour window, any returning `owner` or `admin` — or any member once the "no live owner or admin" trigger no longer holds — may commit clearing `pending`, emitting `TakeoverCancelled { space }`.
+   - **Activation:** once local two-clock `matured(first_seen, RECOVERY_DELAY_SECS)` holds on a receiver and the trigger still holds, any member may commit activation, which installs `role_id = admin(2)` for `appointee`, clears `pending`, removes or demotes nobody, and emits `TakeoverActivated { space, kind, target }`. Premature activation fails with `TakeoverNotMatured`.
+5. **Honest limit.** Because an appointed `admin` can add their own devices/account to the space, P3 amounts to **visible, logged tenant read access** (as in D-011's owner of last resort). A returning dormant `owner` still outranks the appointed `admin` under the capability ceiling. Because each receiver starts its 72-hour timer at local first observation, a server that times deliveries can split members' views until S0b key transparency. The operator is never a tenant admin and holds no anchor key. Spaces with zero remaining members use the recovery share rather than P3.
+
 ## Security goals (malicious server)
 
 1. **Only the tenant key or a device starts this.** A device accepts a tenant-signed roster only if the tenant recovery key is a recovery signer of the previous version. Only two kinds of update can put it there: a device-signed update, or a recovery-signed update after the full delay without a cancel ([02](02-device-group.md) acceptance rules). Whether recovery-signed updates may change `recovery_signers` at all is [02](02-device-group.md) Q2.4.
