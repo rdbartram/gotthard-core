@@ -41,6 +41,7 @@ struct SpaceSource<'a> {
 }
 
 impl<'a> MigrationHistory<'a> {
+    // Remove the two constructor dead-code allowances when the platform calls them.
     #[cfg_attr(
         not(test),
         allow(dead_code, reason = "account migration admission integration")

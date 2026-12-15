@@ -36,6 +36,8 @@ pub use pairing::{seal_key_package, PairingOffer};
 use pairing::{welcome_hash, Confirmation};
 
 pub struct Account {
+    // T6 must persist the checkpoint or a frozen marker atomically with lineage
+    // evidence so restoring that evidence cannot enable a second freeze.
     pub(crate) frozen_lineages: BTreeMap<SpaceId, crate::migration::FrozenLineage>,
     index: Arc<Mutex<Arc<crate::authored_index::AuthoredIndex>>>,
     peer_index_roots: crate::authored_index::PeerRoots,

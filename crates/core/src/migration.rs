@@ -453,6 +453,8 @@ where
         if g.pending_commit().is_some() {
             return Err(CoreError::MigrationRejected);
         }
+        // MLS authenticates the committer before the authority lookup. A denial
+        // rolls back this in-memory staging and its storage transaction.
         let msg = g.process_message(tx, msg).map_err(receive_error)?;
         let Sender::Member(index) = *msg.sender() else {
             return Err(CoreError::MigrationRejected);
