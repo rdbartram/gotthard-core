@@ -84,6 +84,39 @@ pub struct RosterEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsSize)]
+pub struct RemovalSeal {
+    pub device: DeviceId,
+    pub signature_key: Vec<u8>,
+    pub authored_root: Option<[u8; 32]>,
+    pub authored_count: u64,
+}
+
+impl RemovalSeal {
+    /// Recovery and tenant signers leave the removed device's objects on hold.
+    pub fn unsealed(entry: &RosterEntry) -> Self {
+        Self {
+            device: entry.device,
+            signature_key: entry.signature_key.clone(),
+            authored_root: None,
+            authored_count: 0,
+        }
+    }
+
+    /// Bind a device-signed removal to the locally accepted index for this device.
+    pub fn from_index(
+        entry: &RosterEntry,
+        index: &crate::frontier::FrontierAccumulator,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<Self, CoreError> {
+        Ok(Self {
+            authored_root: Some(index.root(crypto)?),
+            authored_count: index.count(),
+            ..Self::unsealed(entry)
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsSize)]
 pub struct DeviceRoster {
     pub version_tag: u16,
     pub account: AccountId,
@@ -95,6 +128,7 @@ pub struct DeviceRoster {
     pub tenant_seal_key: Option<Vec<u8>>,
     /// GOT-42 O2 (spec/02 Q2.15): reserved recovery mode; only `Escrowed` (R1) is valid.
     pub recovery_mode: RecoveryMode,
+    pub removals: Vec<RemovalSeal>,
 }
 
 /// Recovery mode reserved in `RosterTBS` (spec/02 Q2.15). Only `escrowed(1)` is valid;
@@ -167,6 +201,10 @@ const SEAL_LEN: usize = crate::account::HYBRID_LEN;
 impl DeviceRoster {
     fn check_sizes(&self) -> Result<(), CoreError> {
         limits::devices(self.devices.len())?;
+        limits::devices(self.removals.len())?;
+        for seal in &self.removals {
+            limits::check(seal.signature_key.len(), 32, "removed device key")?;
+        }
         limits::check(
             self.recovery_signers.len(),
             crate::MAX_RECOVERY_SIGNERS,
@@ -220,6 +258,22 @@ impl DeviceRoster {
 
     fn validate(&self) -> Result<(), CoreError> {
         check_version(self.version_tag)?;
+        if self.version == 0 && !self.removals.is_empty() {
+            return Err(CoreError::Codec);
+        }
+        if self
+            .removals
+            .windows(2)
+            .any(|pair| pair[0].device >= pair[1].device)
+        {
+            return Err(CoreError::Codec);
+        }
+        for seal in &self.removals {
+            crate::account::check_ed25519_key(&seal.signature_key)?;
+            if self.devices.iter().any(|d| d.device == seal.device) {
+                return Err(CoreError::Codec);
+            }
+        }
         let mut ids = BTreeSet::new();
         let mut keys = BTreeSet::new();
         if self.devices.is_empty() {
@@ -355,7 +409,12 @@ impl SignedRoster {
             .map_err(|_| CoreError::RosterBadSignature)
     }
 
-    fn verify_child(&self, parent: &Self, crypto: &impl OpenMlsCrypto) -> Result<(), CoreError> {
+    fn verify_child<'a>(
+        &self,
+        parent: &'a Self,
+        ancestors: impl DoubleEndedIterator<Item = &'a Self> + Clone,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<(), CoreError> {
         if parent.roster.version.checked_add(1) != Some(self.roster.version) {
             return Err(CoreError::RosterChainMissing);
         }
@@ -365,10 +424,80 @@ impl SignedRoster {
             return Err(CoreError::RosterFork);
         }
         self.verify(&parent.roster, crypto)?;
+        self.check_removals(parent, ancestors, crypto)?;
         if self.reason == ChangeReason::Expiry {
             self.expiry_target(&parent.roster)?;
         }
         Ok(())
+    }
+
+    fn check_removals<'a>(
+        &self,
+        parent: &'a Self,
+        ancestors: impl DoubleEndedIterator<Item = &'a Self> + Clone,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<(), CoreError> {
+        let next = &self.roster;
+        for old in &parent.roster.devices {
+            if next.devices.iter().any(|d| d.device == old.device) {
+                continue;
+            }
+            if !next
+                .removals
+                .iter()
+                .any(|s| s.device == old.device && s.signature_key == old.signature_key)
+            {
+                return Err(CoreError::Codec);
+            }
+        }
+        for seal in &next.removals {
+            if self.signer_kind == SignerKind::Recovery {
+                if seal.authored_root.is_some() || seal.authored_count != 0 {
+                    return Err(CoreError::Codec);
+                }
+            } else {
+                let root = seal.authored_root.ok_or(CoreError::Codec)?;
+                if (seal.authored_count == 0)
+                    != (root == crate::frontier::FrontierAccumulator::default().root(crypto)?)
+                {
+                    return Err(CoreError::Codec);
+                }
+            }
+            if parent
+                .roster
+                .devices
+                .iter()
+                .any(|d| d.device == seal.device && d.signature_key == seal.signature_key)
+            {
+                continue;
+            }
+            // Only a device may complete a previously unsealed removal. The
+            // latest matching transition is authoritative for this identity/key.
+            let prior = std::iter::once(parent)
+                .chain(ancestors.clone().rev())
+                .find_map(|r| {
+                    r.roster
+                        .removals
+                        .iter()
+                        .find(|s| s.device == seal.device && s.signature_key == seal.signature_key)
+                });
+            if self.signer_kind != SignerKind::Device
+                || self.reason != ChangeReason::Revoke
+                || !prior.is_some_and(|s| s.authored_root.is_none())
+            {
+                return Err(CoreError::Codec);
+            }
+        }
+        Ok(())
+    }
+
+    fn backfills_removal(&self, parent: &DeviceRoster) -> bool {
+        self.roster.removals.iter().any(|s| {
+            !parent
+                .devices
+                .iter()
+                .any(|d| d.device == s.device && d.signature_key == s.signature_key)
+        })
     }
 
     // Expiry authorizes exactly one removed device. No replacement, recovery
@@ -424,7 +553,8 @@ impl SignedRoster {
             return true;
         }
         let new = &self.roster;
-        if !new.same_recovery_signers(parent)
+        if self.backfills_removal(parent)
+            || !new.same_recovery_signers(parent)
             || new.recovery_seal_key != parent.recovery_seal_key
             || new.tenant_seal_key != parent.tenant_seal_key
         {
@@ -575,11 +705,13 @@ impl RosterView {
             .flatten()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn propose_expiry(
         &mut self,
         device: DeviceId,
         signer: &SignatureKeyPair,
         context: (crate::SpaceId, u64),
+        index: &crate::frontier::FrontierAccumulator,
         now: TimeSample,
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
@@ -603,6 +735,12 @@ impl RosterView {
         {
             return Err(CoreError::NotInRoster);
         }
+        let target = next
+            .devices
+            .iter()
+            .find(|d| d.device == device)
+            .ok_or(CoreError::NotInRoster)?;
+        next.removals = vec![RemovalSeal::from_index(target, index, crypto)?];
         next.devices.retain(|d| d.device != device);
         next.version = next
             .version
@@ -715,7 +853,7 @@ impl RosterView {
         first.check_sizes()?;
         let mut view = Self::genesis(first.clone(), crypto)?;
         for next in rest {
-            next.verify_child(&view.current, crypto)?;
+            next.verify_child(&view.current, view.history.iter(), crypto)?;
             view.history
                 .push(std::mem::replace(&mut view.current, next.clone()));
         }
@@ -904,7 +1042,8 @@ impl RosterView {
     fn sensitive(&self, next: &SignedRoster, now: Observation) -> bool {
         let old = &self.current.roster;
         let new = &next.roster;
-        if !new.same_recovery_signers(old)
+        if next.backfills_removal(old)
+            || !new.same_recovery_signers(old)
             || new.recovery_seal_key != old.recovery_seal_key
             || new.tenant_seal_key != old.tenant_seal_key
         {
@@ -1124,9 +1263,14 @@ impl RosterView {
     fn authenticated_conflict(&self, next: &SignedRoster, crypto: &impl OpenMlsCrypto) -> bool {
         let have = self.current.roster.version;
         if next.roster.version == have {
-            self.history
-                .last()
-                .is_some_and(|parent| next.verify_child(parent, crypto).is_ok())
+            self.history.last().is_some_and(|parent| {
+                next.verify_child(
+                    parent,
+                    self.history.iter().take(self.history.len() - 1),
+                    crypto,
+                )
+                .is_ok()
+            })
         } else if have.checked_add(1) == Some(next.roster.version) {
             next.verify(&self.current.roster, crypto).is_ok()
         } else {
@@ -1233,7 +1377,7 @@ impl RosterView {
         if got == have {
             return Err(CoreError::RosterFork);
         }
-        next.verify_child(&self.current, crypto)?;
+        next.verify_child(&self.current, self.history.iter(), crypto)?;
         let hash = next.hash(crypto)?;
         let delayed = self.is_delayed(&next, now);
         let vetoed = self.vetoes.denied.contains_key(&hash);
@@ -1271,7 +1415,7 @@ impl RosterView {
                     effective_at: p.effective_at,
                 });
             }
-            if next.roster.same_content(&self.current.roster) {
+            if next.roster.removals.is_empty() && next.roster.same_content(&self.current.roster) {
                 return Err(CoreError::PendingVetoRequired);
             }
             if delayed
@@ -1367,6 +1511,7 @@ mod tenant_tests {
             recovery_seal_key: vec![1; SEAL_LEN],
             tenant_seal_key: Some(vec![2; SEAL_LEN]),
             recovery_mode: RecoveryMode::Escrowed,
+            removals: Vec::new(),
         };
         for (access, tolerated) in [
             (TenantAccountAccess::Immediate, true),
@@ -1377,6 +1522,7 @@ mod tenant_tests {
             next.version = 1;
             next.prev = g.hash(p.crypto()).unwrap();
             next.devices = vec![entry(&fresh)];
+            next.removals = vec![RemovalSeal::unsealed(&entry(&a))];
             let next = next.sign(tenant.signer(), SignerKind::Recovery).unwrap();
             let mut view = RosterView::genesis(g, p.crypto()).unwrap();
             view.effective(sample(10));

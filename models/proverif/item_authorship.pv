@@ -13,6 +13,9 @@
    Ordinary removal installs the survivor's preaccepted object hash. A
    recovery removal starts with no seal and installs one only after the
    post-release builder completes. These are separate roster outcomes.
+   Read models itemKind. The O1 hold applies to every SignedKind, including
+   archive entries: an object from a dropped device stays held until a
+   verified removal manifest covers its ObjectHash.
 
    The bounded index has two successive one-hash pages. append is an
    injective commitment to (previous root, next hash); counts are checked

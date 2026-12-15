@@ -42,6 +42,7 @@ fn pair() -> (TestClient, Space, TestClient, Space, Directory) {
         .add_person(
             &a.p,
             &a.device,
+            a.account.author_ref().roster_version,
             b.account.roster(),
             vec![b.device.key_package(&b.p).unwrap()],
             sample(T),
@@ -73,7 +74,14 @@ fn add_person_adds_all_roster_devices() {
     let c = b.add_own_device(&mut s, sample(T));
     let kps = [&b, &c].map(|m| m.device.key_package(&m.p).unwrap());
     let w = x
-        .add_person(&a.p, &a.device, b.account.roster(), kps.into(), sample(T))
+        .add_person(
+            &a.p,
+            &a.device,
+            a.account.author_ref().roster_version,
+            b.account.roster(),
+            kps.into(),
+            sample(T),
+        )
         .unwrap()
         .welcome
         .unwrap();
@@ -94,7 +102,14 @@ fn add_person_missing_device_kp_rejected() {
     b.add_own_device(&mut s, sample(T));
     let kp = b.device.key_package(&b.p).unwrap();
     assert!(matches!(
-        x.add_person(&a.p, &a.device, b.account.roster(), vec![kp], sample(T)),
+        x.add_person(
+            &a.p,
+            &a.device,
+            a.account.author_ref().roster_version,
+            b.account.roster(),
+            vec![kp],
+            sample(T)
+        ),
         Err(AdmissionDenied(IncompleteDeviceSet))
     ));
     assert_eq!(x.epoch(), 0);
@@ -162,29 +177,54 @@ fn pending_recovery_device_not_admitted_before_delay() {
         d.key_package(&b.p).unwrap(),
     ];
     assert!(matches!(
-        x.add_person(&a.p, &a.device, view, kps.clone(), sample(T)),
+        x.add_person(
+            &a.p,
+            &a.device,
+            a.account.author_ref().roster_version,
+            view,
+            kps.clone(),
+            sample(T)
+        ),
         Err(AdmissionDenied(PendingDevice))
     ));
-    x.add_person(&a.p, &a.device, view, kps, sample(T + RECOVERY_DELAY_SECS))
-        .unwrap();
+    x.add_person(
+        &a.p,
+        &a.device,
+        a.account.author_ref().roster_version,
+        view,
+        kps,
+        sample(T + RECOVERY_DELAY_SECS),
+    )
+    .unwrap();
 }
 
 #[test]
 fn removed_person_cannot_process_post_removal_commit() {
     let (a, mut x, b, mut y, mut dir) = pair();
-    let r = x.remove_person(&a.p, &a.device, b.device.account).unwrap();
+    let r = x
+        .remove_person(
+            &a.p,
+            &a.device,
+            a.account.author_ref().roster_version,
+            b.device.account,
+        )
+        .unwrap();
     assert_eq!(
         y.process(&b.p, &r.commit, &mut dir, sample(T)).unwrap(),
         vec![SpaceEvent::PersonRemoved(b.device.account)]
     );
-    let m = x.change_rule(&a.p, &a.device, DENY).unwrap();
+    let m = x
+        .change_rule(&a.p, &a.device, a.account.author_ref().roster_version, DENY)
+        .unwrap();
     assert!(y.process(&b.p, &m.commit, &mut dir, sample(T)).is_err());
 }
 
 #[test]
 fn space_rule_change_is_authenticated() {
     let (a, mut x, b, mut y, mut dir) = pair();
-    let m = x.change_rule(&a.p, &a.device, DENY).unwrap();
+    let m = x
+        .change_rule(&a.p, &a.device, a.account.author_ref().roster_version, DENY)
+        .unwrap();
     let mut bad = m.commit.clone();
     *bad.last_mut().unwrap() ^= 1;
     assert!(y.process(&b.p, &bad, &mut dir, sample(T)).is_err());
@@ -199,12 +239,17 @@ fn space_rule_change_is_authenticated() {
 fn concurrent_commits_loser_clears_pending_and_retries() {
     let (a, mut x, b, mut y, mut dir) = pair();
     let e = x.epoch();
-    let first = x.stage_update(&a.p, &a.device).unwrap();
-    y.stage_update(&b.p, &b.device).unwrap();
+    let first = x
+        .stage_update(&a.p, &a.device, a.account.author_ref().roster_version)
+        .unwrap();
+    y.stage_update(&b.p, &b.device, b.account.author_ref().roster_version)
+        .unwrap();
     x.merge_pending_commit_at(&a.p, sample(T)).unwrap();
     y.clear_pending_commit(&b.p).unwrap();
     y.process(&b.p, &first.commit, &mut dir, sample(T)).unwrap();
-    let retry = y.stage_update(&b.p, &b.device).unwrap();
+    let retry = y
+        .stage_update(&b.p, &b.device, b.account.author_ref().roster_version)
+        .unwrap();
     y.merge_pending_commit_at(&b.p, sample(T)).unwrap();
     x.process(&a.p, &retry.commit, &mut dir, sample(T)).unwrap();
     assert_eq!((x.epoch(), y.epoch()), (e + 2, e + 2));
@@ -303,6 +348,7 @@ fn sync_replaces_a_dropped_device_in_one_commit() {
     let mut next = tip.roster.clone();
     next.version += 1;
     next.prev = tip.hash(b.p.crypto()).unwrap();
+    next.removals = removal_fixture::empty_index_drops(&next, |_| true, b.p.crypto());
     next.devices = vec![RosterEntry {
         device: replacement.id,
         signature_key: replacement.public_key().to_vec(),
@@ -317,11 +363,25 @@ fn sync_replaces_a_dropped_device_in_one_commit() {
     let now = T + RECOVERY_DELAY_SECS;
     let kp = replacement.key_package(&p).unwrap();
     let sync = x
-        .sync_person(&a.p, &a.device, view, vec![kp], sample(now))
+        .sync_person(
+            &a.p,
+            &a.device,
+            a.account.author_ref().roster_version,
+            view,
+            vec![kp],
+            sample(now),
+        )
         .unwrap()
         .unwrap();
     assert!(x
-        .sync_person(&a.p, &a.device, view, vec![], sample(now))
+        .sync_person(
+            &a.p,
+            &a.device,
+            a.account.author_ref().roster_version,
+            view,
+            vec![],
+            sample(now)
+        )
         .unwrap()
         .is_none());
     y.process(&b.p, &sync.commit, &mut dir, sample(now))
@@ -470,6 +530,7 @@ fn welcome_cannot_omit_an_inviters_effective_device() {
         .add_person(
             &a.p,
             &a.device,
+            a.account.author_ref().roster_version,
             b.account.roster(),
             vec![b.device.key_package(&b.p).unwrap()],
             sample(T),
@@ -492,7 +553,14 @@ fn two_devices() -> (TestClient, Space, TestClient, Space, TestClient, Directory
     let c = b.add_own_device(&mut s, sample(T));
     let kps = [&b, &c].map(|m| m.device.key_package(&m.p).unwrap());
     let w = x
-        .add_person(&a.p, &a.device, b.account.roster(), kps.into(), sample(T))
+        .add_person(
+            &a.p,
+            &a.device,
+            a.account.author_ref().roster_version,
+            b.account.roster(),
+            kps.into(),
+            sample(T),
+        )
         .unwrap()
         .welcome
         .unwrap();
@@ -534,7 +602,13 @@ fn whole_person_removal_emits_once_after_authentication() {
     let (a, mut x, b, mut y, c, mut dir) = two_devices();
     let mut local = VecSink::default();
     let msg = x
-        .remove_person_with_events(&a.p, &a.device, b.device.account, &mut local)
+        .remove_person_with_events(
+            &a.p,
+            &a.device,
+            a.account.author_ref().roster_version,
+            b.device.account,
+            &mut local,
+        )
         .unwrap()
         .commit;
     let mut sink = VecSink::default();
@@ -571,6 +645,8 @@ fn removal_of_revoked_peer_is_admitted_and_reported() {
     let mut next = prior.roster.clone();
     next.prev = prior.hash(b.p.crypto()).unwrap();
     next.version += 1;
+    next.removals =
+        removal_fixture::empty_index_drops(&next, |e| e.device == c.device.id, b.p.crypto());
     next.devices.retain(|d| d.device != c.device.id);
     view.apply(
         next.sign(b.device.signer(), SignerKind::Device).unwrap(),
@@ -587,6 +663,7 @@ fn removal_of_revoked_peer_is_admitted_and_reported() {
         .sync_person_with_events(
             &a.p,
             &a.device,
+            a.account.author_ref().roster_version,
             &mut sender_view,
             vec![],
             sample(now),
@@ -650,6 +727,8 @@ fn external_join_rejects_a_stale_retained_leaf_even_at_equal_count() {
     let mut next = tip.roster.clone();
     next.prev = tip.hash(a.p.crypto()).unwrap();
     next.version += 1;
+    next.removals =
+        removal_fixture::empty_index_drops(&next, |e| e.device == a.device.id, c.p.crypto());
     next.devices.retain(|d| d.device != a.device.id);
     view.apply(
         next.sign(c.device.signer(), SignerKind::Device).unwrap(),
@@ -689,7 +768,14 @@ fn shared_space_target_commit_cancels_its_pending_roster_expiry() {
     let b = a.add_own_device(&mut server, sample(T));
     let kp = b.device.key_package(&b.p).unwrap();
     let add = x
-        .sync_person(&a.p, &a.device, a.account.roster(), vec![kp], sample(T))
+        .sync_person(
+            &a.p,
+            &a.device,
+            a.account.author_ref().roster_version,
+            a.account.roster(),
+            vec![kp],
+            sample(T),
+        )
         .unwrap()
         .unwrap();
     let mut dir = Directory::from([(a.device.account, a.account.roster().clone())]);
@@ -703,6 +789,7 @@ fn shared_space_target_commit_cancels_its_pending_roster_expiry() {
         &a.device,
         stale[0],
         dir.get_mut(&a.device.account).unwrap(),
+        &Default::default(),
         now,
         &mut events,
     )
@@ -724,3 +811,6 @@ fn shared_space_target_commit_cancels_its_pending_roster_expiry() {
     assert!(dir.get(&a.device.account).unwrap().pending().is_none());
     assert!(x.stale_devices(now).is_empty());
 }
+
+#[path = "support/removals.rs"]
+mod removal_fixture;

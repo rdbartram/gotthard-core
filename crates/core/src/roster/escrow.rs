@@ -140,8 +140,29 @@ fn decide(
     let parent = *by_hash
         .get(&recovery.roster.prev)
         .ok_or(CoreError::RosterChainMissing)?;
-    recovery.verify_child(parent, crypto)?;
-    // The roster's signer must be the parent's recovery signer for this seal.
+    // Follow the authenticated hashes, then verify forward so late removal
+    // seals are checked against this branch's own previous transitions.
+    let mut path = vec![parent];
+    let mut cur = parent;
+    while cur.roster.version > 0 {
+        limits::history_walk(path.len())?;
+        let up = *by_hash
+            .get(&cur.roster.prev)
+            .ok_or(CoreError::RosterChainMissing)?;
+        if up.roster.version.checked_add(1) != Some(cur.roster.version) {
+            return Err(CoreError::RosterChainMissing);
+        }
+        path.push(up);
+        cur = up;
+    }
+    RosterView::genesis(cur.clone(), crypto)?;
+    path.reverse();
+    for (i, pair) in path.windows(2).enumerate() {
+        pair[1].verify_child(pair[0], path[..i].iter().copied(), crypto)?;
+    }
+    let ancestors = path[..path.len() - 1].iter().copied();
+    recovery.verify_child(parent, ancestors.clone(), crypto)?;
+    // The roster's signer must be the parent's recovery signer for this seal (T11).
     let signer = parent
         .roster
         .recovery_signers
@@ -152,26 +173,12 @@ fn decide(
         return Err(CoreError::RecoveryKeyMismatch);
     }
 
-    // The parent must chain back to a valid genesis through verified links.
-    let mut cur = parent;
-    let mut steps = 0usize;
-    while cur.roster.version > 0 {
-        steps = steps.saturating_add(1);
-        limits::history_walk(steps)?;
-        let up = *by_hash
-            .get(&cur.roster.prev)
-            .ok_or(CoreError::RosterChainMissing)?;
-        cur.verify_child(up, crypto)?;
-        cur = up;
-    }
-    RosterView::genesis(cur.clone(), crypto)?;
-
     let parent_hash = recovery.roster.prev;
     let cancelled = chain.iter().any(|c| {
         c.signer_kind == SignerKind::Device
             && c.roster.prev == parent_hash
             && c.roster.version == recovery.roster.version
-            && c.verify_child(parent, crypto).is_ok()
+            && c.verify_child(parent, ancestors.clone(), crypto).is_ok()
     });
     if cancelled {
         return Ok(ReleaseDecision::Cancelled);
@@ -179,7 +186,7 @@ fn decide(
     let vetoed = vetoes.iter().any(|m| {
         m.proposal.signer_kind == SignerKind::Recovery
             && m.proposal.roster.prev == parent_hash
-            && m.verify(parent, crypto).is_ok()
+            && m.verify(parent, ancestors.clone(), crypto).is_ok()
     });
     if vetoed {
         return Ok(ReleaseDecision::Vetoed);

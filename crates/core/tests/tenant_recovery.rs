@@ -69,6 +69,7 @@ impl Setup {
             recovery_seal_key: vec![1; 1216],
             tenant_seal_key: Some(vec![2; 1216]),
             recovery_mode: Default::default(),
+            removals: Vec::new(),
         }
         .sign(a.signer(), SignerKind::Device)
         .unwrap();
@@ -95,6 +96,7 @@ impl Setup {
         n.version += 1;
         n.prev = parent.hash(self.p.crypto()).unwrap();
         n.devices = vec![entry(&self.fresh)];
+        n.removals = unsealed_removals(&parent.roster, &n);
         n
     }
 
@@ -159,6 +161,7 @@ fn tenant_signed_roster_applies_immediately_when_policy_immediate() {
     later.version = 2;
     later.prev = next.hash(f.p.crypto()).unwrap();
     later.devices.push(entry(&f.b));
+    later.removals = Vec::new();
     let later = later.sign(f.fresh.signer(), SignerKind::Device).unwrap();
     assert_eq!(
         view.apply(later, sample(T + 3), f.p.crypto()),
@@ -390,6 +393,12 @@ fn admin_flow_builds_and_observes_tenant_recovery() {
                 added_at: T + 1,
             }]
         );
+        // T6: the builder seals each dropped device, unsealed and sorted.
+        assert_eq!(
+            proposal.roster.removals,
+            unsealed_removals(&f.g.roster, &proposal.roster)
+        );
+        assert!(!proposal.roster.removals.is_empty());
         let mut sink = VecSink::default();
         let view = observe_tenant_recovery(
             &chain,
@@ -485,4 +494,42 @@ fn tenant_policy_wire_is_strict() {
     // The whole roster round-trips with mixed signer widths.
     let wire = f.g.tls_serialize_detached().unwrap();
     assert_eq!(decode_exact::<SignedRoster>(&wire).unwrap(), f.g);
+}
+
+/// T6: every parent device a recovery-signed roster drops needs an unsealed removal seal,
+/// sorted by device.
+fn unsealed_removals(parent: &DeviceRoster, next: &DeviceRoster) -> Vec<RemovalSeal> {
+    let mut seals: Vec<_> = parent
+        .devices
+        .iter()
+        .filter(|d| !next.devices.iter().any(|n| n.device == d.device))
+        .map(RemovalSeal::unsealed)
+        .collect();
+    seals.sort_by_key(|s| s.device);
+    seals
+}
+
+#[test]
+fn tenant_roster_needs_sorted_unsealed_removal_seals() {
+    // T6 x T11: a tenant-signed roster drops a and b, so it must carry an unsealed removal
+    // seal for each, sorted by device; anything else is refused before it applies.
+    let f = Setup::new(TenantAccountAccess::Immediate);
+    let good = f.replacement(&f.g);
+    assert_eq!(good.removals.len(), 2);
+    let apply = |r: DeviceRoster| {
+        let signed = r.sign(f.tenant.signer(), SignerKind::Recovery).unwrap();
+        let mut view = f.view();
+        let mut sink = VecSink::default();
+        view.apply_with_events(signed, sample(T + 1), f.p.crypto(), &mut sink)
+    };
+    assert_eq!(apply(good.clone()), Ok(RosterChange::Applied));
+    let mut missing = good.clone();
+    missing.removals.pop();
+    assert!(apply(missing).is_err());
+    let mut unsorted = good.clone();
+    unsorted.removals.reverse();
+    assert!(apply(unsorted).is_err());
+    let mut sealed = good.clone();
+    sealed.removals[0].authored_count = 1;
+    assert!(apply(sealed).is_err());
 }

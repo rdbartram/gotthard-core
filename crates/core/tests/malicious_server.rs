@@ -1,5 +1,11 @@
 //! Delivery attacks against real signed rosters, MLS Welcomes and private commits.
+#[path = "support/wraps.rs"]
+mod wrap_fixture;
 use gotthard_core::{
+    authorship::{
+        ciphertext_hash, sign_object, AuthorRef, SignedKind, SpaceAuthorDirectory,
+        SpaceMembershipInterval,
+    },
     chunked::ItemFormat,
     decode_exact,
     device::Device,
@@ -9,7 +15,7 @@ use gotthard_core::{
     roster::{RosterChange, RosterEntry, RosterView, SignedRoster, SignerKind},
     space::SpaceRule,
     AdmissionReason::{KeyNotInRoster, PendingDevice},
-    CoreError, ItemId, RecoveryCode, SpaceId, GOTTHARD_SUITE, PROTOCOL_VERSION,
+    CoreError, ItemId, RecoveryCode, SpaceId, VecSink, GOTTHARD_SUITE, PROTOCOL_VERSION,
 };
 use gotthard_testkit::{
     item_blob_key, sample, wrap_edge_prefix, Attack, DeliveryServer, MaliciousServer, TestClient,
@@ -18,6 +24,7 @@ use openmls::prelude::{
     tls_codec::{Serialize, TlsSerialize, TlsSize, VLByteSlice},
     GroupId, MlsGroup, MlsMessageBodyIn, MlsMessageIn, OpenMlsCrypto, OpenMlsProvider, WireFormat,
 };
+use wrap_fixture::WrapFixture;
 
 const T: u64 = 100_000;
 
@@ -76,7 +83,9 @@ fn pair() -> (MaliciousServer, TestClient, TestClient, SpaceId) {
 }
 fn update(s: &mut MaliciousServer, a: &mut TestClient, id: SpaceId) -> u64 {
     let space = a.spaces.get_mut(&id).unwrap();
-    let commit = space.stage_update(&a.p, &a.device).unwrap();
+    let commit = space
+        .stage_update(&a.p, &a.device, a.account.author_ref().roster_version)
+        .unwrap();
     space.merge_pending_commit_at(&a.p, sample(T)).unwrap();
     s.post(id.0, commit.commit)
 }
@@ -573,17 +582,25 @@ fn a_swapped_history_wrap_is_rejected() {
     assert_eq!(b.spaces[&to].epoch(), 1);
     assert!(b.spaces[&to].history().get(to, 0).is_none());
 
+    let item_sealed: SealedItem =
+        decode_exact(&s.get_blob(&item_blob_key(to, item)).unwrap()).unwrap();
+    let item_ref = item_sealed.trusted_ref();
+
     s.attack(Attack::SwapHistoryWrap { from, to });
     let before = state(&mut b);
     assert_eq!(
-        b.read_item(&mut s, to, item),
-        Err(CoreError::HistoryWrapInvalid)
+        b.read_item_with_membership(&mut s, &item_ref, &a.space_membership(to)),
+        Err(CoreError::AuthorSignatureInvalid)
     );
     assert!(state(&mut b) == before);
     assert!(b.spaces[&to].history().get(to, 0).is_none());
 
     s.clear_attacks();
-    assert_eq!(b.read_item(&mut s, to, item).unwrap(), b"epoch-0 secret");
+    assert_eq!(
+        b.read_item_with_membership(&mut s, &item_ref, &a.space_membership(to))
+            .unwrap(),
+        b"epoch-0 secret"
+    );
 }
 
 #[test]
@@ -612,20 +629,36 @@ fn b_item_relabelled_to_other_space_fails_to_open() {
     );
     assert!(state(&mut b) == before);
 
-    // Even when opened under space_b (where b holds a valid epoch-1 key), HKDF + AEAD reject it.
+    // Even when opened under space_b (where b holds a valid epoch-1 key), authorship rejects the
+    // tampered header before HKDF + AEAD.
     let raw = s.get_blob(&item_blob_key(space_a, item)).unwrap();
     let relabelled: SealedItem = decode_exact(&raw).unwrap();
     assert_eq!(relabelled.header.space, space_b);
+    let mut a_roster = a.account.roster().clone();
+    let membership = [SpaceMembershipInterval {
+        space: space_b,
+        account: a.device.account,
+        first_epoch: 0,
+        last_epoch: b.spaces[&space_b].epoch(),
+    }];
+    let mut a_dir = SpaceAuthorDirectory {
+        rosters: &mut a_roster,
+        membership: &membership,
+    };
+    let mut sink = VecSink::default();
     assert_eq!(
         open_item(
             &relabelled,
             space_b,
             item,
             b.spaces[&space_b].history(),
-            b.p.crypto()
+            &mut a_dir,
+            sample(T),
+            b.p.crypto(),
+            &mut sink,
         )
         .unwrap_err(),
-        CoreError::ItemOpenFailed
+        CoreError::AuthorSignatureInvalid
     );
     assert!(state(&mut b) == before);
 
@@ -654,7 +687,7 @@ fn b_item_epoch_rewritten_fails_to_open() {
     let before = state(&mut b);
     assert_eq!(
         b.read_item(&mut s, id, item),
-        Err(CoreError::ItemOpenFailed)
+        Err(CoreError::AuthorSignatureInvalid)
     );
     assert!(state(&mut b) == before);
 
@@ -664,16 +697,41 @@ fn b_item_epoch_rewritten_fails_to_open() {
 
 #[test]
 fn c_item_with_old_version_is_refused() {
-    let (mut s, a, mut b, id) = pair();
+    let (mut s, mut a, mut b, id) = pair();
     let item = ItemId::random(a.p.rand()).unwrap();
-    let key = a.spaces[&id].current_history_key().unwrap();
+    let key = a.spaces[&id].current_history_key().unwrap().clone();
+    let author_ref = AuthorRef {
+        account: a.device.account,
+        device: a.device.id,
+        roster_version: a.account.roster().effective(sample(T)).version,
+    };
 
-    let v1 = seal_item(key, item, 1, ContentType::Mail, b"draft v1", &a.p).unwrap();
+    let v1 = seal_item(
+        &key,
+        item,
+        1,
+        ContentType::Mail,
+        b"draft v1",
+        a.device.signer(),
+        author_ref,
+        &a.p,
+    )
+    .unwrap();
     s.put_blob(
         item_blob_key(id, item),
         v1.tls_serialize_detached().unwrap(),
     );
-    let v2 = seal_item(key, item, 2, ContentType::Mail, b"final v2", &a.p).unwrap();
+    let v2 = seal_item(
+        &key,
+        item,
+        2,
+        ContentType::Mail,
+        b"final v2",
+        a.device.signer(),
+        author_ref,
+        &a.p,
+    )
+    .unwrap();
     let v2_ref = v2.trusted_ref();
     s.put_blob(
         item_blob_key(id, item),
@@ -703,22 +761,37 @@ fn c_item_with_old_version_is_refused() {
         b.read_item_with_ref(&mut s, &v2_ref),
         Err(CoreError::ItemOpenFailed)
     );
-    // Rewriting the unencrypted header version from 1 to 2 also fails AEAD authentication on the client read path.
+    // Rewriting the unencrypted header version from 1 to 2 fails authorship verification before AEAD.
     let mut forged = served;
     forged.header.item_version = 2;
     let mut forged_server = MaliciousServer::default();
+    for roster in s.rosters(a.device.account) {
+        forged_server.publish_roster(a.device.account, roster);
+    }
     forged_server.put_blob(
         item_blob_key(id, item),
         forged.tls_serialize_detached().unwrap(),
     );
     assert_eq!(
         b.read_item_version(&mut forged_server, id, item, 2),
-        Err(CoreError::ItemOpenFailed)
+        Err(CoreError::AuthorSignatureInvalid)
     );
     assert_eq!(
         b.read_item_with_ref(&mut forged_server, &v2_ref),
-        Err(CoreError::ItemOpenFailed)
+        Err(CoreError::AuthorSignatureInvalid)
     );
+    let mut a_roster = a.account.roster().clone();
+    let membership = [SpaceMembershipInterval {
+        space: id,
+        account: a.device.account,
+        first_epoch: 0,
+        last_epoch: b.spaces[&id].epoch(),
+    }];
+    let mut a_dir = SpaceAuthorDirectory {
+        rosters: &mut a_roster,
+        membership: &membership,
+    };
+    let mut sink = VecSink::default();
     assert_eq!(
         open_item_version(
             &forged,
@@ -727,10 +800,13 @@ fn c_item_with_old_version_is_refused() {
             2,
             ItemFormat::SingleShot,
             b.spaces[&id].history(),
-            b.p.crypto()
+            &mut a_dir,
+            sample(T),
+            b.p.crypto(),
+            &mut sink,
         )
         .unwrap_err(),
-        CoreError::ItemOpenFailed
+        CoreError::AuthorSignatureInvalid
     );
     assert!(state(&mut b) == before);
 
@@ -806,26 +882,97 @@ fn f_history_wrap_key_never_opens_item() {
         assert!(res.is_err());
     }
 
-    // A history wrap's ciphertext and nonce spliced into a SealedItem must fail open_item.
+    // A history wrap's ciphertext and nonce spliced into a SealedItem fails authorship before AEAD,
+    // and even if re-signed by the author fails HKDF + AEAD with ItemOpenFailed.
     let wrap_keys = s.list_blobs(&wrap_edge_prefix(id, 2));
     assert_eq!(wrap_keys.len(), 1);
     let wrap_12: WrappedHistoryKey = decode_exact(&s.get_blob(&wrap_keys[0]).unwrap()).unwrap();
-    let spliced = SealedItem {
+    let mut a_roster = a.account.roster().clone();
+    let membership = [SpaceMembershipInterval {
+        space: id,
+        account: a.device.account,
+        first_epoch: 0,
+        last_epoch: b.spaces[&id].epoch(),
+    }];
+    let mut a_dir = SpaceAuthorDirectory {
+        rosters: &mut a_roster,
+        membership: &membership,
+    };
+    let mut sink = VecSink::default();
+    let mut spliced = SealedItem {
         header: sealed_e2.header,
         nonce: wrap_12.nonce,
         ct: wrap_12.ct.clone(),
+        author: sealed_e2.author.clone(),
     };
     assert_eq!(
-        open_item(&spliced, id, item_e2, b.spaces[&id].history(), b.p.crypto()).unwrap_err(),
+        open_item(
+            &spliced,
+            id,
+            item_e2,
+            b.spaces[&id].history(),
+            &mut a_dir,
+            sample(T),
+            b.p.crypto(),
+            &mut sink,
+        )
+        .unwrap_err(),
+        CoreError::AuthorSignatureInvalid
+    );
+    let spliced_aad = spliced.header.tls_serialize_detached().unwrap();
+    let spliced_ct_hash = ciphertext_hash(&spliced.nonce, &spliced.ct, a.p.crypto()).unwrap();
+    spliced.author = sign_object(
+        SignedKind::Item,
+        &spliced_aad,
+        spliced_ct_hash,
+        a.device.signer(),
+        AuthorRef {
+            account: a.device.account,
+            device: a.device.id,
+            roster_version: 0,
+        },
+        a.p.crypto(),
+    )
+    .unwrap()
+    .0;
+    assert_eq!(
+        open_item(
+            &spliced,
+            id,
+            item_e2,
+            b.spaces[&id].history(),
+            &mut a_dir,
+            sample(T),
+            b.p.crypto(),
+            &mut sink,
+        )
+        .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
     // The HistoryKey unwrapped from W(1 -> 2) (i.e. H(id, 1)) must not open an epoch-2 item.
-    let unwrapped = unwrap_chain(h2, &[wrap_12], 1, b.p.crypto()).unwrap();
+    let unwrapped = unwrap_chain(
+        h2,
+        &[wrap_12],
+        1,
+        b.p.crypto(),
+        &mut WrapFixture::new(&a.device, h2.space).verification(),
+    )
+    .unwrap();
     let mut only_h1 = gotthard_core::history::HistoryChain::new();
     only_h1.insert(unwrapped[1].clone());
     assert_eq!(
-        open_item(&sealed_e2, id, item_e2, &only_h1, b.p.crypto()).unwrap_err(),
+        open_item(
+            &sealed_e2,
+            id,
+            item_e2,
+            &only_h1,
+            &mut a_dir,
+            sample(T),
+            b.p.crypto(),
+            &mut sink,
+        )
+        .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
@@ -835,11 +982,28 @@ fn f_history_wrap_key_never_opens_item() {
     let other_wrap: WrappedHistoryKey =
         decode_exact(&s.get_blob(&other_wrap_keys[0]).unwrap()).unwrap();
     let other_h1 = a.spaces[&other_space].current_history_key().unwrap();
-    let other_unwrapped = unwrap_chain(other_h1, &[other_wrap], 0, a.p.crypto()).unwrap();
+    let other_unwrapped = unwrap_chain(
+        other_h1,
+        &[other_wrap],
+        0,
+        a.p.crypto(),
+        &mut WrapFixture::new(&a.device, other_h1.space).verification(),
+    )
+    .unwrap();
     let mut foreign_chain = gotthard_core::history::HistoryChain::new();
     foreign_chain.extend(other_unwrapped);
     assert_eq!(
-        open_item(&sealed_e1, id, item_e1, &foreign_chain, b.p.crypto()).unwrap_err(),
+        open_item(
+            &sealed_e1,
+            id,
+            item_e1,
+            &foreign_chain,
+            &mut a_dir,
+            sample(T),
+            b.p.crypto(),
+            &mut sink,
+        )
+        .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 

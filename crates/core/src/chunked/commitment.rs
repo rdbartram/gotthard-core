@@ -1,6 +1,6 @@
 //! Chunk commitments and their bounded spec/02 accumulator proofs.
 use super::*;
-use crate::authorship::{hash_32, AuthorSig};
+use crate::authorship::AuthorSig;
 
 type Hash = [u8; 32];
 const MAX_DEPTH: usize = 16;
@@ -21,18 +21,7 @@ pub struct SealedChunks {
     pub leaves: ChunkLeaves,
 }
 
-fn leaf(value: &Hash, crypto: &impl OpenMlsCrypto) -> Result<Hash, CoreError> {
-    let mut input = [0; 33];
-    input[1..].copy_from_slice(value);
-    hash_32(&input, crypto)
-}
-
-fn node(left: &Hash, right: &Hash, crypto: &impl OpenMlsCrypto) -> Result<Hash, CoreError> {
-    let mut input = [1; 65];
-    input[1..33].copy_from_slice(left);
-    input[33..].copy_from_slice(right);
-    hash_32(&input, crypto)
-}
+use crate::frontier::{leaf, node};
 
 // Split off the leftmost peak (half the tree for a perfect subtree). This
 // computes the spec/02 right-bagged root, including for non-power-of-two counts.

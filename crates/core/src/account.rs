@@ -1,14 +1,16 @@
 //! Per-person MLS account group and in-person device approval (spec 02).
+use crate::authorship::{AuthorDirectory, RemovalProofs};
 use crate::device::SignatureKeyPair;
 use crate::freshness::Freshness;
 pub use crate::trial::AccountReceiveStorage;
 use crate::trial::ReceiveProvider;
 use crate::{
+    authorship::AuthorRef,
     check_suite,
     device::{identity_of, Device},
     history::{
-        open_archive_with_key, seal_archive_with_key, wrap, ArchiveEntry, HistoryChain, HistoryKey,
-        WrappedHistoryKey,
+        open_archive_from_chain, seal_archive_with_key, wrap, ArchiveEntry, HistoryChain,
+        HistoryKey, WrappedHistoryKey,
     },
     roster::{
         DeviceRoster, RecoverySigner, RecoverySignerKind, RosterChange, RosterEntry, RosterView,
@@ -251,6 +253,7 @@ impl Account {
             recovery_seal_key,
             tenant_seal_key,
             recovery_mode: Default::default(),
+            removals: Vec::new(),
         }
         .sign(device.signer(), SignerKind::Device)?;
         let mut roster = RosterView::genesis(first.clone(), p.crypto())?;
@@ -470,6 +473,16 @@ impl Account {
         ))
     }
 
+    /// Reference the local signer at the installed roster version.
+    pub fn author_ref(&self) -> crate::authorship::AuthorRef {
+        let roster = &self.roster.tip().roster;
+        crate::authorship::AuthorRef {
+            account: roster.account,
+            device: self.own_device,
+            roster_version: roster.version,
+        }
+    }
+
     pub fn roster(&mut self) -> &mut RosterView {
         &mut self.roster
     }
@@ -494,10 +507,12 @@ impl Account {
             .collect()
     }
 
+    /// Supply the complete locally accepted authored index for the target device.
     pub fn propose_expiry(
         &mut self,
         p: &impl OpenMlsProvider,
         device: DeviceId,
+        index: &crate::frontier::FrontierAccumulator,
         now: TimeSample,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<SignedRoster, CoreError> {
@@ -512,8 +527,15 @@ impl Account {
             .activity
             .stale_since(member.index, now)
             .ok_or(CoreError::NotInRoster)?;
-        self.roster
-            .propose_expiry(device, &self.signer, (self.id, seen), now, p.crypto(), sink)
+        self.roster.propose_expiry(
+            device,
+            &self.signer,
+            (self.id, seen),
+            index,
+            now,
+            p.crypto(),
+            sink,
+        )
     }
 
     /// An optional MLS Update for a peer to commit. Sending does not reset the timer.
@@ -551,7 +573,7 @@ impl Account {
             )?;
             let message = AccountUpdate {
                 commit: encode(bundle.commit())?,
-                history_wrap: wrap(&prev, &next, p)?,
+                history_wrap: wrap(&prev, &next, p, self.signer.as_ref(), self.author_ref())?,
             };
             let (removed, refreshed) = changes(&self.group, staged, true);
             self.group.merge_pending_commit(p).map_err(mls)?;
@@ -678,23 +700,49 @@ impl Account {
 
     /// Open every archive entry in `entries` under this account's recovered `HistoryChain`.
     ///
-    /// Bounds `entries.len()` by `MAX_HISTORY_WALK` before allocating.
+    /// Bounds `entries.len()` by `MAX_HISTORY_WALK` before allocating. Verifies same-account
+    /// authorship before `H_acct` lookup, HKDF, or AEAD decryption, failing closed with
+    /// [`CoreError::AuthorRemovedUnsealed`] for any entry signed by a removed device without a
+    /// removal seal (including a device dropped by recovery, until T6b escrowed-index coverage
+    /// exists).
+    ///
+    /// Archive entries intentionally do **not** use [`crate::authorship::SpaceAuthorDirectory`]:
+    /// `spec/02` ("Account archive entries") requires the stricter rule that the author be a
+    /// device of the same account (`entry.author.account == self.account`). That same-account
+    /// check runs before roster lookup, so a wrong-account entry returns
+    /// [`CoreError::AuthorUnknown`] without consulting `self.roster` or emitting roster events.
     pub fn open_all_archives(
-        &self,
+        &mut self,
         entries: &[ArchiveEntry],
+        now: TimeSample,
         crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<Vec<(SpaceId, HistoryKey, Vec<u8>)>, CoreError> {
+        self.open_all_archives_with_proofs(entries, &RemovalProofs::new(), now, crypto, sink)
+    }
+
+    /// Supply untrusted coverage proofs for entries signed by removed devices.
+    pub fn open_all_archives_with_proofs(
+        &mut self,
+        entries: &[ArchiveEntry],
+        proofs: &RemovalProofs,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
     ) -> Result<Vec<(SpaceId, HistoryKey, Vec<u8>)>, CoreError> {
         limits::history_walk(entries.len())?;
         let account_id = self.roster.tip().roster.account;
         let mut out = Vec::with_capacity(entries.len());
         for entry in entries {
-            let (key, group_info) = self.open_archive(
-                entry,
-                account_id,
-                entry.account_epoch,
-                entry.space,
-                entry.space_epoch,
+            let (key, group_info) = open_archive_from_chain(
                 crypto,
+                account_id,
+                self.id,
+                &self.history,
+                entry,
+                &mut self.roster.with_proofs(proofs),
+                now,
+                sink,
             )?;
             out.push((entry.space, key, group_info));
         }
@@ -703,13 +751,30 @@ impl Account {
 
     /// Return the latest verified archive entry per space for rejoining after recovery.
     ///
-    /// Rejects conflicting entries for the same `(space, epoch)` with [`CoreError::HistoryWrapInvalid`].
+    /// Delegates authorship verification to [`Self::open_all_archives`] (failing closed with
+    /// [`CoreError::AuthorRemovedUnsealed`] for unsealed entries from removed/dropped devices
+    /// until T6b coverage exists) and rejects conflicting entries for the same `(space, epoch)`
+    /// with [`CoreError::HistoryWrapInvalid`].
     pub fn archives_to_rejoin(
-        &self,
+        &mut self,
         entries: &[ArchiveEntry],
+        now: TimeSample,
         crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
     ) -> Result<Vec<(SpaceId, HistoryKey, Vec<u8>)>, CoreError> {
-        let opened = self.open_all_archives(entries, crypto)?;
+        self.archives_to_rejoin_with_proofs(entries, &RemovalProofs::new(), now, crypto, sink)
+    }
+
+    /// Supply untrusted coverage proofs for entries signed by removed devices.
+    pub fn archives_to_rejoin_with_proofs(
+        &mut self,
+        entries: &[ArchiveEntry],
+        proofs: &RemovalProofs,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<Vec<(SpaceId, HistoryKey, Vec<u8>)>, CoreError> {
+        let opened = self.open_all_archives_with_proofs(entries, proofs, now, crypto, sink)?;
         let mut latest: std::collections::BTreeMap<SpaceId, (HistoryKey, Vec<u8>)> =
             std::collections::BTreeMap::new();
         for (space, key, group_info) in opened {
@@ -738,14 +803,15 @@ impl Account {
         self.history.get(self.id, self.epoch())
     }
 
-    /// Seal a space `HistoryKey` and its `GroupInfo` into an account archive entry
-    /// under this account group's current history key (`H_acct(a)`).
-    pub fn seal_archive(
+    /// Seal a space `HistoryKey` and its `GroupInfo` into a signed account archive entry
+    /// under this account group's current history key (`H_acct(a)`), returning both the
+    /// [`ArchiveEntry`] and its `ObjectHash` for authored-index recording.
+    pub fn seal_archive_with_hash(
         &self,
         p: &impl OpenMlsProvider,
         key: &HistoryKey,
         group_info: &[u8],
-    ) -> Result<ArchiveEntry, CoreError> {
+    ) -> Result<(ArchiveEntry, [u8; 32]), CoreError> {
         let account_epoch = self.epoch();
         let account_key =
             self.history
@@ -753,20 +819,89 @@ impl Account {
                 .ok_or(CoreError::HistoryGap {
                     epoch: account_epoch,
                 })?;
-        let account_id = self.roster.tip().roster.account;
-        seal_archive_with_key(p, account_id, account_key, key, group_info)
+        let tip = &self.roster.tip().roster;
+        if !tip
+            .devices
+            .iter()
+            .any(|d| d.device == self.own_device && d.signature_key == self.signer.public())
+        {
+            return Err(CoreError::NotInRoster);
+        }
+        let author = AuthorRef {
+            account: tip.account,
+            device: self.own_device,
+            roster_version: tip.version,
+        };
+        seal_archive_with_key(
+            p,
+            tip.account,
+            account_key,
+            key,
+            group_info,
+            self.signer.as_ref(),
+            author,
+        )
+    }
+
+    /// Seal a space `HistoryKey` and its `GroupInfo` into a signed account archive entry
+    /// under this account group's current history key (`H_acct(a)`).
+    pub fn seal_archive(
+        &self,
+        p: &impl OpenMlsProvider,
+        key: &HistoryKey,
+        group_info: &[u8],
+    ) -> Result<ArchiveEntry, CoreError> {
+        Ok(self.seal_archive_with_hash(p, key, group_info)?.0)
     }
 
     /// Open an account archive entry after verifying it matches the expected
-    /// `(account, account_epoch, space, space_epoch)` requested by the caller.
+    /// `(account, account_epoch, space, space_epoch)` and carries a valid same-account
+    /// authorship signature from an effective device of this account (failing closed before
+    /// history key lookup, HKDF, or AEAD decryption).
+    ///
+    /// Archive entries intentionally do **not** use [`crate::authorship::SpaceAuthorDirectory`]:
+    /// `spec/02` ("Account archive entries") requires a stricter same-account rule rather than
+    /// space membership. The same-account check (`e.author.account == account_id`) runs before
+    /// roster lookup, so a wrong-account entry returns [`CoreError::AuthorUnknown`] without
+    /// consulting `self.roster` or emitting roster transition events.
+    #[allow(clippy::too_many_arguments)]
     pub fn open_archive(
-        &self,
+        &mut self,
         e: &ArchiveEntry,
         expected_account: AccountId,
         expected_account_epoch: u64,
         expected_space: SpaceId,
         expected_space_epoch: u64,
+        now: TimeSample,
         crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<(HistoryKey, Vec<u8>), CoreError> {
+        self.open_archive_with_proofs(
+            e,
+            expected_account,
+            expected_account_epoch,
+            expected_space,
+            expected_space_epoch,
+            &RemovalProofs::new(),
+            now,
+            crypto,
+            sink,
+        )
+    }
+
+    /// Supply untrusted coverage proofs for entries signed by removed devices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_archive_with_proofs(
+        &mut self,
+        e: &ArchiveEntry,
+        expected_account: AccountId,
+        expected_account_epoch: u64,
+        expected_space: SpaceId,
+        expected_space_epoch: u64,
+        proofs: &RemovalProofs,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
     ) -> Result<(HistoryKey, Vec<u8>), CoreError> {
         let account_id = self.roster.tip().roster.account;
         if expected_account != account_id
@@ -776,13 +911,16 @@ impl Account {
         {
             return Err(CoreError::HistoryWrapInvalid);
         }
-        let account_key =
-            self.history
-                .get(self.id, expected_account_epoch)
-                .ok_or(CoreError::HistoryGap {
-                    epoch: expected_account_epoch,
-                })?;
-        open_archive_with_key(crypto, account_id, account_key, e)
+        open_archive_from_chain(
+            crypto,
+            account_id,
+            self.id,
+            &self.history,
+            e,
+            &mut self.roster.with_proofs(proofs),
+            now,
+            sink,
+        )
     }
 
     /// Retain this locally and show its bytes to the new device in person.
@@ -837,6 +975,7 @@ impl Account {
         })?;
         let mut candidate = self.roster.clone();
         let mut next = candidate.effective(now).clone();
+        next.removals.clear();
         let own = self.group.own_leaf().ok_or(CoreError::NotInRoster)?;
         if own.signature_key().as_slice() != self.signer.public()
             || identity_of(own.credential())? != (next.account, self.own_device)
@@ -878,7 +1017,17 @@ impl Account {
             let staged = self.group.pending_commit().ok_or_else(|| mls(()))?;
             let next_epoch = staged.group_context().epoch().as_u64();
             let h_next = HistoryKey::from_staged(staged, self.id, next_epoch, p.crypto())?;
-            let history_wrap = wrap(&h_prev, &h_next, p)?;
+            let history_wrap = wrap(
+                &h_prev,
+                &h_next,
+                p,
+                self.signer.as_ref(),
+                crate::authorship::AuthorRef {
+                    account: roster.roster.account,
+                    device: self.own_device,
+                    roster_version: roster.roster.version,
+                },
+            )?;
             let commit = encode(&commit)?;
             let welcome = encode(&welcome)?;
             let confirmation = offer.confirm(

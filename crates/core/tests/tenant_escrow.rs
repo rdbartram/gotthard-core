@@ -95,6 +95,7 @@ impl Setup {
             recovery_seal_key: vec![1; 1216],
             tenant_seal_key: Some(vec![2; 1216]),
             recovery_mode: Default::default(),
+            removals: Vec::new(),
         }
         .sign(a.signer(), SignerKind::Device)
         .unwrap();
@@ -119,6 +120,16 @@ impl Setup {
         n.version += 1;
         n.prev = self.g.hash(self.p.crypto()).unwrap();
         n.devices = vec![entry(&self.fresh)];
+        // T6: each dropped device carries an unsealed removal seal, sorted by device.
+        let mut seals: Vec<_> = self
+            .g
+            .roster
+            .devices
+            .iter()
+            .map(RemovalSeal::unsealed)
+            .collect();
+        seals.sort_by_key(|s| s.device);
+        n.removals = seals;
         n
     }
 

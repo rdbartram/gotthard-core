@@ -503,12 +503,18 @@ mod tests {
         let to = SpaceId([2; 32]);
         let wrap = |space: SpaceId, epoch: u64, body: u8| {
             WrappedHistoryKey {
+                author: gotthard_core::authorship::AuthorSig {
+                    account: AccountId([7; 32]),
+                    device: DeviceId([8; 16]),
+                    roster_version: 0,
+                    sig: vec![0; 64],
+                },
                 version_tag: PROTOCOL_VERSION,
                 space,
                 from_epoch: epoch,
                 to_epoch: epoch + 1,
                 nonce: [0; 12],
-                ct: vec![body],
+                ct: vec![body; 48],
             }
             .tls_serialize_detached()
             .unwrap()
@@ -524,6 +530,12 @@ mod tests {
             account_epoch: 5,
             nonce: [0; 12],
             ct: vec![12],
+            author: gotthard_core::authorship::AuthorSig {
+                account: AccountId([3; 32]),
+                device: DeviceId([4; 16]),
+                roster_version: 0,
+                sig: vec![0xCC; 64],
+            },
         }
         .tls_serialize_detached()
         .unwrap();
@@ -555,6 +567,12 @@ mod tests {
                 },
                 nonce: [item_version as u8; 12],
                 ct: body.to_vec(),
+                author: gotthard_core::authorship::AuthorSig {
+                    account: AccountId([1; 32]),
+                    device: DeviceId([2; 16]),
+                    roster_version: 0,
+                    sig: vec![0xAA; 64],
+                },
             }
             .tls_serialize_detached()
             .unwrap()
@@ -608,6 +626,12 @@ mod tests {
                 },
                 nonce: [0; 12],
                 ct: b"payload".to_vec(),
+                author: gotthard_core::authorship::AuthorSig {
+                    account: AccountId([1; 32]),
+                    device: DeviceId([2; 16]),
+                    roster_version: 0,
+                    sig: vec![0xBB; 64],
+                },
             }
             .tls_serialize_detached()
             .unwrap()
