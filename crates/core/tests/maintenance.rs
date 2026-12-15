@@ -313,7 +313,7 @@ fn snapshot_restores_vetoes_and_group_timers() {
         .account
         .snapshot_with_spaces(Vec::new(), &[&space])
         .unwrap();
-    assert!(snap.sections.iter().map(|(id, _)| *id).eq(1..=5));
+    assert!(snap.sections.iter().map(|(id, _)| *id).eq(1..=7));
     let wire = store.seal(None, &snap, &a.p).unwrap();
     let state = store
         .open(&wire, a.p.crypto(), &mut VecSink::default())

@@ -16,6 +16,11 @@ use openmls::prelude::{
 use std::collections::BTreeMap;
 
 pub enum Attack {
+    /// Release the escrow share of `account` on request, ignoring the release policy
+    /// (no delay, cancel or veto check). The client gate must still refuse it.
+    EarlyEscrowRelease {
+        account: AccountId,
+    },
     Replay {
         group: [u8; 32],
         seq: u64,
@@ -427,6 +432,35 @@ impl DeliveryServer for MaliciousServer {
 
     fn publish_roster(&mut self, account: AccountId, r: Vec<u8>) {
         self.inner.publish_roster(account, r)
+    }
+
+    fn escrow_upload(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>) {
+        self.inner.escrow_upload(account, account_epoch, share)
+    }
+
+    fn escrow_release(
+        &mut self,
+        account: AccountId,
+        account_epoch: u64,
+        recovery_hash: [u8; 32],
+    ) -> Option<Vec<u8>> {
+        let early = self
+            .attacks
+            .iter()
+            .any(|a| matches!(a, Attack::EarlyEscrowRelease { account: x } if *x == account));
+        if early {
+            return self.inner.stored_escrow_share(account, account_epoch);
+        }
+        self.inner
+            .escrow_release(account, account_epoch, recovery_hash)
+    }
+
+    fn escrow_delete_before(&mut self, account: AccountId, keep_epoch: u64) {
+        self.inner.escrow_delete_before(account, keep_epoch)
+    }
+
+    fn set_server_time(&mut self, now: gotthard_core::roster::ServerTime) {
+        self.inner.set_server_time(now)
     }
 
     fn rosters(&mut self, account: AccountId) -> Vec<Vec<u8>> {

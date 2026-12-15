@@ -41,6 +41,8 @@ pub struct Account {
     id: SpaceId,
     roster: RosterView,
     history: HistoryChain,
+    // R1 escrow request and released share (snapshot section 7, GOT-42 T9).
+    pub(crate) escrow: Option<crate::recovery::EscrowState>,
 }
 
 pub struct AccountUpdate {
@@ -281,6 +283,7 @@ impl Account {
                 signer: device.shared_signer(),
                 own_device: device.id,
                 pending_requests: Mutex::default(),
+                escrow: None,
                 history,
             },
             first,
@@ -367,6 +370,7 @@ impl Account {
                 }
                 Ok(())
             },
+            self.escrow.as_ref(),
         )
     }
 
@@ -458,6 +462,7 @@ impl Account {
                 signer: device.shared_signer(),
                 own_device: device.id,
                 pending_requests: Mutex::new(state.pending_requests),
+                escrow: state.escrow.take(),
                 history,
             },
             spaces,
@@ -587,6 +592,7 @@ impl Account {
             signer: device.shared_signer(),
             own_device: device.id,
             pending_requests: Mutex::default(),
+            escrow: None,
             history,
         }
     }
@@ -966,6 +972,7 @@ impl Account {
             signer: device.shared_signer(),
             own_device: device.id,
             pending_requests: Mutex::default(),
+            escrow: None,
             history,
         })
     }

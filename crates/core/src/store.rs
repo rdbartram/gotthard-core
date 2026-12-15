@@ -23,6 +23,12 @@ pub const ROSTER_VIEW: u16 = 2;
 pub const PENDING_REQUESTS: u16 = 3;
 pub const FRESHNESS: u16 = 4;
 pub const PENDING_VETO_STATE: u16 = 5;
+/// Authored-object index peaks (spec/07). Until T6b populates it, the only accepted body is
+/// the empty index: `uint32 count = 0`.
+pub const AUTHORED_INDEX: u16 = 6;
+/// R1 escrow request and released share (spec/07 "Escrow", GOT-42 T9).
+pub const ESCROW: u16 = 7;
+const EMPTY_AUTHORED_INDEX: [u8; 4] = [0, 0, 0, 0];
 
 /// One trusted device namespace. Wrap authenticated DEKs with a non-exportable
 /// platform key dedicated to [crate::labels::STATE]. Both wrap and unwrap
@@ -191,6 +197,7 @@ pub struct RestoredState {
     pub(crate) pending_requests: BTreeSet<[u8; 32]>,
     pub(crate) freshness: FreshnessSection,
     pub(crate) activity: BTreeMap<SpaceId, SavedActivity>,
+    pub(crate) escrow: Option<crate::recovery::EscrowState>,
 }
 
 impl RestoredState {
@@ -202,7 +209,7 @@ impl RestoredState {
 }
 
 impl DeviceSnapshot {
-    /// Assemble a roster-only snapshot with all five sections and a group-activity
+    /// Assemble a roster-only snapshot with all seven sections and a group-activity
     /// count of zero (spec/07).
     ///
     /// Because no account group activity record is encoded, [`crate::account::Account::from_restored`]
@@ -215,7 +222,7 @@ impl DeviceSnapshot {
         pending: &BTreeSet<[u8; 32]>,
         freshness: Vec<u8>,
     ) -> Result<Self, CoreError> {
-        Self::with_activity(mls, view, pending, freshness, 0, |_| Ok(()))
+        Self::with_activity(mls, view, pending, freshness, 0, |_| Ok(()), None)
     }
 
     pub(crate) fn with_activity(
@@ -225,6 +232,7 @@ impl DeviceSnapshot {
         freshness: Vec<u8>,
         groups: usize,
         encode_groups: impl FnOnce(&mut Vec<u8>) -> Result<(), CoreError>,
+        escrow: Option<&crate::recovery::EscrowState>,
     ) -> Result<Self, CoreError> {
         let mut mls = Zeroizing::new(mls);
         bound(mls.len(), MAX_SNAPSHOT_BYTES)?;
@@ -252,6 +260,11 @@ impl DeviceSnapshot {
         result
             .sections
             .push((PENDING_VETO_STATE, std::mem::take(&mut *pending_vetoes)));
+        result
+            .sections
+            .push((AUTHORED_INDEX, EMPTY_AUTHORED_INDEX.to_vec()));
+        let mut escrow = crate::recovery::EscrowState::encode_section(escrow)?;
+        result.sections.push((ESCROW, std::mem::take(&mut *escrow)));
         Ok(result)
     }
 
@@ -262,6 +275,8 @@ impl DeviceSnapshot {
             PENDING_REQUESTS,
             FRESHNESS,
             PENDING_VETO_STATE,
+            AUTHORED_INDEX,
+            ESCROW,
         ]) {
             return Err(CoreError::Codec);
         }
@@ -295,6 +310,7 @@ struct Sections<'a> {
     roster: RosterView,
     pending_requests: BTreeSet<[u8; 32]>,
     freshness: FreshnessSection,
+    escrow: Option<crate::recovery::EscrowState>,
 }
 
 fn restore<'a>(
@@ -337,6 +353,13 @@ fn restore<'a>(
     if !pending_vetoes.is_empty() {
         return Err(CoreError::Codec);
     }
+    if section(AUTHORED_INDEX)? != EMPTY_AUTHORED_INDEX {
+        return Err(CoreError::Codec);
+    }
+    let escrow = crate::recovery::EscrowState::decode_section(
+        section(ESCROW)?,
+        roster.tip().roster.account,
+    )?;
     let mut ids = vector(&mut requests, MAX_DEVICES_PER_ACCOUNT * 32)?;
     if !body.is_empty() || !requests.is_empty() || !ids.len().is_multiple_of(32) {
         return Err(CoreError::Codec);
@@ -356,6 +379,7 @@ fn restore<'a>(
         roster,
         pending_requests,
         freshness,
+        escrow,
     })
 }
 
@@ -386,6 +410,7 @@ pub fn fuzz_snapshot_sections_roundtrip(
             }
             Ok(())
         },
+        sections.escrow.as_ref(),
     )?;
     Ok(snapshot.encode()?.to_vec())
 }
@@ -518,13 +543,14 @@ pub(crate) fn open_state_with_events(
         roster: state.roster,
         pending_requests: state.pending_requests,
         freshness: state.freshness,
+        escrow: state.escrow,
     })
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn snapshot_seed_reencodes_all_five_sections() {
+    fn snapshot_seed_reencodes_all_seven_sections() {
         use openmls_traits::OpenMlsProvider;
         let seed = include_bytes!("../../../fuzz/seeds/snapshot_sections/valid_snapshot.bin");
         let p = openmls_libcrux_crypto::Provider::default();

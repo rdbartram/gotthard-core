@@ -25,6 +25,12 @@ use openmls_traits::{
 use tls_codec::{Serialize, TlsDeserialize, TlsSerialize, TlsSize, VLByteSlice, VLBytes};
 use zeroize::{Zeroize, Zeroizing};
 
+mod escrow;
+pub use escrow::{
+    check_escrow_usable, open_released_history_seal, open_released_history_seal_with_keypair,
+    EscrowRequest, EscrowState,
+};
+
 /// Which R1 tier a [`RecoverySeal`] carries (spec/02 "R1: immediate and history tiers").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
