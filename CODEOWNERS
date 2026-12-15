@@ -1,3 +1,4 @@
 /spec/ @rdbartram
 /models/ @rdbartram
 /crates/core/ @rdbartram
+/cooldown-allow.toml @rdbartram

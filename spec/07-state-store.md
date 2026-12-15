@@ -21,7 +21,7 @@ DeviceSnapshot = Section<V>
 Section = uint16 section_id || body<V>
 ```
 
-Use protocol version 1 and the numeric ID of GOTTHARD_SUITE. Generate a fresh 16-byte DEK and a fresh 12-byte nonce for every seal using the provider RNG. Wrap the DEK through the platform. Encrypt the TLS snapshot with the provider's AES-128-GCM. The AAD is exactly the 28 encoded header bytes. The ciphertext includes the authentication tag. The state label scopes the wrapping operation. It adds no bytes to the AAD.
+Encode `PROTOCOL_VERSION` (2) and `GOTTHARD_SUITE` (0x0010) as big-endian uint16 values. The first four header bytes are `00 02 00 10`. Generate a fresh 16-byte DEK and a fresh 12-byte nonce for every seal using the provider RNG. Wrap the DEK through the platform. Encrypt the TLS snapshot with the provider's AES-128-GCM. The AAD is exactly the 28 encoded header bytes. The ciphertext includes the authentication tag. The state label scopes the wrapping operation. It adds no bytes to the AAD.
 
 All five sections are mandatory and must appear in this order. Reject a snapshot with a missing section.
 
