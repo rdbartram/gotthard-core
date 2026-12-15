@@ -242,6 +242,9 @@ impl Account {
                 .iter()
                 .any(|d| d.device == *id && d.signature_key == prior.key.as_slice())
         });
+        // This is the listed peer's signed claim. Extension of the earlier
+        // claim is not authority for a removal: release must independently
+        // reconstruct the entire chain matching the commitment actually opened.
         if let Some(prior) = self
             .peer_index_roots
             .get(&delta.device)
@@ -285,17 +288,41 @@ impl Account {
             return Err(CoreError::RemovalSealNotEscrowed);
         }
         let mut next = parent.roster.clone();
+        let mut budgets: BTreeMap<_, _> = released
+            .roots
+            .iter()
+            .filter(|r| r.count != 0 && next.removals.iter().any(|seal| seal.device == r.device))
+            .map(|r| {
+                (
+                    r.device,
+                    (
+                        r.count,
+                        u128::from(r.count) + crate::MAX_HISTORY_WALK as u128,
+                    ),
+                )
+            })
+            .collect();
         let mut candidates = BTreeMap::<DeviceId, Vec<SignedDelta>>::new();
         for entry in entries {
             let entry = entry.borrow();
-            if !released.roots.iter().any(|r| {
-                r.device == entry.author.device
-                    && entry.space_epoch > 0
-                    && entry.space_epoch <= r.count
-            }) {
+            if entry.space != INDEX_SPACE
+                || entry.author.account != next.account
+                || entry.space_epoch == 0
+            {
                 continue;
             }
-            match self.verified_index_delta(entry, Some(released), now, crypto, sink) {
+            let Some((count, remaining)) = budgets.get_mut(&entry.author.device) else {
+                continue;
+            };
+            if entry.space_epoch > *count {
+                continue;
+            }
+            // Charge before signature verification or AEAD, including duplicates
+            // and entries that turn out to be invalid. Never sign a partial result.
+            *remaining = remaining
+                .checked_sub(1)
+                .ok_or(CoreError::RemovalSealNotEscrowed)?;
+            match self.verified_index_delta(entry, Some(released), now, crypto, &mut NoopSink) {
                 Ok(delta) => candidates
                     .entry(delta.delta.device)
                     .or_default()

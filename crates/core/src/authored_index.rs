@@ -90,6 +90,7 @@ pub trait AuthoredPageStore {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PageCheckpoint {
+    pub generation: u64,
     pub owner: DeviceId,
     pub account: AccountId,
     pub author: DeviceId,
@@ -229,8 +230,9 @@ impl AuthoredIndex {
         owner: DeviceId,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<(), CoreError> {
-        for (&(account, author, _), log) in &self.0 {
+        for (&(account, author, generation), log) in &self.0 {
             let key = PageCheckpoint {
+                generation,
                 owner,
                 account,
                 author,
@@ -257,6 +259,7 @@ impl AuthoredIndex {
         let mut result = Self::default();
         for (&(account, author, generation), expected) in checkpoints {
             let key = PageCheckpoint {
+                generation,
                 owner,
                 account,
                 author,
