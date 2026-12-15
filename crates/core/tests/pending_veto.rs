@@ -328,13 +328,7 @@ fn ordinary_update_still_supersedes_pending() {
     // 3. Expiry superseded by ordinary update from any current device.
     let _exp_prop = a
         .account
-        .propose_expiry(
-            &a.p,
-            b.device.id,
-            &Default::default(),
-            sample(t1),
-            &mut VecSink::default(),
-        )
+        .propose_expiry(&a.p, b.device.id, sample(t1), &mut VecSink::default())
         .unwrap();
     let mut exp_sink = VecSink::default();
     assert_eq!(
@@ -617,11 +611,18 @@ fn restored_veto_retried_and_applied_by_missed_peer() {
     let mut store = StateStore::new(&mut keys, a.device.id);
     let snap = a
         .account
-        .snapshot_with_spaces(Vec::new(), &[&space])
+        .snapshot_with_spaces(gotthard_testkit::snapshot_export(&a.p), &[&space])
         .unwrap();
-    let wire = store.seal(None, &snap, &a.p).unwrap();
+    let wire = store
+        .seal_with_inventory(None, &snap, &a.p, gotthard_testkit::snapshot_inventory)
+        .unwrap();
     let state = store
-        .open(&wire, a.p.crypto(), &mut VecSink::default())
+        .open_with_inventory(
+            &wire,
+            a.p.crypto(),
+            &mut VecSink::default(),
+            gotthard_testkit::snapshot_inventory,
+        )
         .unwrap();
     let (restored_acct, _spaces) =
         Account::from_restored_with_spaces(&a.p, &a.device, acct_id, state, &[space.id()]).unwrap();
@@ -1718,13 +1719,7 @@ fn sync_broadcasts_auto_expiry_veto_and_keeps_retry_state() {
         let account = a.device.account;
         let expiry = a
             .account
-            .propose_expiry(
-                &a.p,
-                b.device.id,
-                &Default::default(),
-                sample(t_exp),
-                &mut VecSink::default(),
-            )
+            .propose_expiry(&a.p, b.device.id, sample(t_exp), &mut VecSink::default())
             .unwrap();
         server.publish_roster(account, expiry.tls_serialize_detached().unwrap());
 
@@ -1752,13 +1747,7 @@ fn sync_broadcasts_auto_expiry_veto_and_keeps_retry_state() {
         let account = a.device.account;
         let expiry = a
             .account
-            .propose_expiry(
-                &a.p,
-                b.device.id,
-                &Default::default(),
-                sample(t_exp),
-                &mut VecSink::default(),
-            )
+            .propose_expiry(&a.p, b.device.id, sample(t_exp), &mut VecSink::default())
             .unwrap();
         if expiry_first {
             server.publish_roster(account, expiry.tls_serialize_detached().unwrap());
@@ -1793,13 +1782,7 @@ fn sync_broadcasts_auto_expiry_veto_and_keeps_retry_state() {
         let account = a.device.account;
         let expiry = a
             .account
-            .propose_expiry(
-                &a.p,
-                b.device.id,
-                &Default::default(),
-                sample(t_exp),
-                &mut VecSink::default(),
-            )
+            .propose_expiry(&a.p, b.device.id, sample(t_exp), &mut VecSink::default())
             .unwrap();
         server.publish_roster(account, expiry.tls_serialize_detached().unwrap());
         server.post(a.account.id().0, vec![0xDE, 0xAD]);
@@ -2278,13 +2261,7 @@ fn early_mls_remove_retries_after_local_maturity() {
     let start = T + DEVICE_EXPIRY_SECS + 100;
     let expiry = a
         .account
-        .propose_expiry(
-            &a.p,
-            b.device.id,
-            &Default::default(),
-            sample(start),
-            &mut VecSink::default(),
-        )
+        .propose_expiry(&a.p, b.device.id, sample(start), &mut VecSink::default())
         .unwrap();
     let sender_ready = start + RECOVERY_DELAY_SECS;
     assert_eq!(
@@ -2335,13 +2312,7 @@ fn s4_sync_staged_expiry_promotes_and_processes_mls_remove() {
     // 1. A proposes expiry of silent device B and publishes it (no MLS Remove yet, spec/02:133).
     let expiry = a
         .account
-        .propose_expiry(
-            &a.p,
-            b.device.id,
-            &Default::default(),
-            sample(t_exp),
-            &mut VecSink::default(),
-        )
+        .propose_expiry(&a.p, b.device.id, sample(t_exp), &mut VecSink::default())
         .unwrap();
     server.publish_roster(account, expiry.tls_serialize_detached().unwrap());
 

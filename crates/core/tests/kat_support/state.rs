@@ -10,10 +10,20 @@ use tls_codec::{Deserialize, Serialize, VLBytes};
 use zeroize::Zeroizing;
 
 // One public test namespace. Prefix the wrapped DEK with its GCM nonce as in testkit.
-struct FixtureKeyStore<'a> {
+pub(super) struct FixtureKeyStore<'a> {
     provider: &'a SeededProvider,
     key: Zeroizing<[u8; 16]>,
     counter: Cell<u64>,
+}
+
+impl<'a> FixtureKeyStore<'a> {
+    pub(super) fn new(provider: &'a SeededProvider) -> Self {
+        Self {
+            provider,
+            key: Zeroizing::new(provider.draw()),
+            counter: Cell::new(0),
+        }
+    }
 }
 
 impl KeyStore for FixtureKeyStore<'_> {
@@ -60,11 +70,7 @@ pub fn envelope(v: &mut Vectors, device: DeviceId, snapshot: &DeviceSnapshot) ->
     let p = SeededProvider::new("state_store");
     let plaintext = snapshot.sections.tls_serialize_detached().unwrap();
     let mls = b"opaque MLS storage";
-    let mut ks = FixtureKeyStore {
-        provider: &p,
-        key: Zeroizing::new(p.draw()),
-        counter: Cell::new(0),
-    };
+    let mut ks = FixtureKeyStore::new(&p);
     let case = "first_save";
     v.bytes(case, "wrapping_key", ks.key.as_slice());
     v.bytes(case, "wrap_aad", labels::STATE.as_bytes());
@@ -130,28 +136,37 @@ pub fn envelope(v: &mut Vectors, device: DeviceId, snapshot: &DeviceSnapshot) ->
     );
 
     // Authenticate an actual reordered snapshot, so the parser reaches the section check.
-    let mut reordered = snapshot.sections.clone();
-    reordered.swap(3, 4);
-    let bad_nonce: [u8; 12] = p.draw();
-    let bad_ct = p
-        .crypto()
-        .aead_encrypt(
-            GOTTHARD_SUITE.aead_algorithm(),
-            &dek,
-            &reordered.tls_serialize_detached().unwrap(),
-            &bad_nonce,
-            header,
-        )
-        .unwrap();
-    let mut bad = header.to_vec();
-    wrapped.tls_serialize(&mut bad).unwrap();
-    bad.extend(bad_nonce);
-    bad_ct.tls_serialize(&mut bad).unwrap();
-    let bad = v.sealed("reordered_sections", &bad);
-    v.error(
-        "reordered_sections",
-        StateStore::new(&mut ks, device).open(&bad, p.crypto(), &mut VecSink::default()),
-        CoreError::Codec,
-    );
+    for case in ["reordered_sections", "missing_lineage_section"] {
+        let mut reordered = snapshot.sections.clone();
+        if case == "reordered_sections" {
+            reordered.swap(3, 4);
+        } else {
+            assert_eq!(
+                reordered.pop().unwrap(),
+                (gotthard_core::store::LINEAGE_TABLE, vec![0])
+            );
+        }
+        let bad_nonce: [u8; 12] = p.draw();
+        let bad_ct = p
+            .crypto()
+            .aead_encrypt(
+                GOTTHARD_SUITE.aead_algorithm(),
+                &dek,
+                &reordered.tls_serialize_detached().unwrap(),
+                &bad_nonce,
+                header,
+            )
+            .unwrap();
+        let mut bad = header.to_vec();
+        wrapped.tls_serialize(&mut bad).unwrap();
+        bad.extend(bad_nonce);
+        bad_ct.tls_serialize(&mut bad).unwrap();
+        let bad = v.sealed(case, &bad);
+        v.error(
+            case,
+            StateStore::new(&mut ks, device).open(&bad, p.crypto(), &mut VecSink::default()),
+            CoreError::Codec,
+        );
+    }
     state
 }

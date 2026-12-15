@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod account;
+mod authored_index;
 pub mod authorship;
 pub mod chunked;
 mod clock;

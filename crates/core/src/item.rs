@@ -7,8 +7,8 @@
 
 use crate::{
     authorship::{
-        ciphertext_hash, sign_object, verify_object, AuthorDirectory, AuthorRef, AuthorSig,
-        SignedKind, SpaceAuthorDirectory,
+        ciphertext_hash, sign_object, AuthorDirectory, AuthorRef, AuthorSig, SignedKind,
+        SpaceAuthorDirectory,
     },
     check_suite, check_version,
     history::{HistoryChain, HistoryKey, HISTORY_KEY_LEN},
@@ -287,6 +287,8 @@ pub fn seal_item(
 /// 3. History key lookup, HKDF, AEAD decryption, and A4 unpadding.
 ///
 /// Use [`open_item_with_ref`] to open a published item.
+/// For retirement coverage, pass [`Account::lineage_sink`](crate::account::Account::lineage_sink).
+/// A plain event sink leaves the device’s lineage index untouched.
 #[cfg(feature = "testkit")]
 #[allow(clippy::too_many_arguments)]
 pub fn open_item(
@@ -309,6 +311,7 @@ pub fn open_item(
         crypto,
         sink,
     )
+    .map(|(plaintext, _)| plaintext)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -321,7 +324,7 @@ fn open_single_shot(
     now: TimeSample,
     crypto: &impl OpenMlsCrypto,
     sink: &mut dyn SecurityEventSink,
-) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+) -> Result<(Zeroizing<Vec<u8>>, crate::authorship::AcceptedObject), CoreError> {
     check_version(s.header.version_tag)?;
     let suite = Ciphersuite::try_from(s.header.suite).map_err(|_| CoreError::UnsupportedSuite)?;
     check_suite(suite)?;
@@ -331,7 +334,7 @@ fn open_single_shot(
 
     // Verify space membership at `(header.space, header.epoch)` and author signature
     // BEFORE history key lookup, HKDF, or AEAD (spec/01).
-    let aad = s.verify_author(dir, now, crypto, sink)?;
+    let (aad, verified) = s.verify_author_and_hash(dir, now, crypto, sink)?;
     let key = chain
         .get(s.header.space, s.header.epoch)
         .ok_or(CoreError::ItemOpenFailed)?;
@@ -354,12 +357,22 @@ fn open_single_shot(
             .map_err(|_| CoreError::ItemOpenFailed)?,
     );
 
-    unpad(padded)
+    let plaintext = unpad(padded)?;
+    crate::history::lineage_index::observe(
+        sink,
+        s.header.space,
+        s.header.epoch..=s.header.epoch,
+        verified.object_hash,
+        crate::history::lineage_index::Observation::Accepted,
+    )?;
+    Ok((plaintext, crate::authorship::AcceptedObject(verified)))
 }
 
 impl SealedItem {
     /// Authenticate the signed header and ciphertext before requesting historical keys.
     /// Returns the authenticated TLS header used as AEAD associated data.
+    /// For retirement coverage, pass [`Account::lineage_sink`](crate::account::Account::lineage_sink).
+    /// A plain event sink leaves the device’s lineage index untouched.
     pub fn verify_author(
         &self,
         dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
@@ -367,24 +380,37 @@ impl SealedItem {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<Vec<u8>, CoreError> {
+        self.verify_author_and_hash(dir, now, crypto, sink)
+            .map(|(aad, _)| aad)
+    }
+
+    fn verify_author_and_hash(
+        &self,
+        dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<(Vec<u8>, crate::authorship::VerifiedAuthor), CoreError> {
         check_version(self.header.version_tag)?;
         let suite =
             Ciphersuite::try_from(self.header.suite).map_err(|_| CoreError::UnsupportedSuite)?;
         check_suite(suite)?;
         let aad = encode(&self.header).map_err(|_| CoreError::ItemOpenFailed)?;
         let ct_hash = ciphertext_hash(&self.nonce, &self.ct, crypto)?;
-        verify_object(
+        let verified = crate::authorship::verify_scoped_object(
             SignedKind::Item,
             &aad,
             ct_hash,
             &self.author,
-            &mut dir.at(self.header.space, self.header.epoch),
+            self.header.space,
+            self.header.epoch..=self.header.epoch,
+            dir,
             now,
             crypto,
             sink,
         )?;
 
-        Ok(aad)
+        Ok((aad, verified))
     }
 }
 
@@ -404,6 +430,8 @@ impl SealedItem {
 /// 3. History key lookup, HKDF, AEAD decryption, and A4 unpadding.
 ///
 /// Use [`open_item_with_ref`] when the caller also has an authenticated epoch and content type.
+/// For retirement coverage, pass [`Account::lineage_sink`](crate::account::Account::lineage_sink).
+/// A plain event sink leaves the device’s lineage index untouched.
 #[allow(clippy::too_many_arguments)]
 pub fn open_item_version(
     s: &SealedItem,
@@ -433,6 +461,7 @@ pub fn open_item_version(
         crypto,
         sink,
     )
+    .map(|(plaintext, _)| plaintext)
 }
 
 /// Primary entry point to open a single-shot sealed item against an authenticated
@@ -457,6 +486,8 @@ pub fn open_item_version(
 /// The sealing primitives provide cryptographic domain separation (`gotthard/v1/item` vs
 /// `gotthard/v1/item-chunk` / `gotthard/v1/item-chunk-key`); the publication layer (S1 item
 /// store) owns the "one object per revision" invariant.
+/// For retirement coverage, pass [`Account::lineage_sink`](crate::account::Account::lineage_sink).
+/// A plain event sink leaves the device’s lineage index untouched.
 #[allow(clippy::too_many_arguments)]
 pub fn open_item_with_ref(
     s: &SealedItem,
@@ -467,6 +498,23 @@ pub fn open_item_with_ref(
     crypto: &impl OpenMlsCrypto,
     sink: &mut dyn SecurityEventSink,
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    open_item_with_receipt(s, expected, chain, dir, now, crypto, sink)
+        .map(|(plaintext, _)| plaintext)
+}
+
+/// Verify the expected reference and decrypt before issuing a removal-index receipt.
+/// For retirement coverage, pass [`Account::lineage_sink`](crate::account::Account::lineage_sink).
+/// A plain event sink leaves the device’s lineage index untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn open_item_with_receipt(
+    s: &SealedItem,
+    expected: &TrustedItemRef,
+    chain: &HistoryChain,
+    dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+    now: TimeSample,
+    crypto: &impl OpenMlsCrypto,
+    sink: &mut dyn SecurityEventSink,
+) -> Result<(Zeroizing<Vec<u8>>, crate::authorship::AcceptedObject), CoreError> {
     if expected.format != ItemFormat::SingleShot {
         return Err(CoreError::ItemOpenFailed);
     }

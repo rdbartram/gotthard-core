@@ -39,10 +39,24 @@ fn bag(
 }
 
 /// At most 64 peaks in descending height. The caller owns uniqueness of appended values.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, TlsSerialize, TlsSize)]
 pub struct FrontierAccumulator {
     count: u64,
     peaks: Vec<Hash>,
+}
+
+impl Deserialize for FrontierAccumulator {
+    fn tls_deserialize<R: Read>(input: &mut R) -> Result<Self, Error> {
+        let count = u64::tls_deserialize(input)?;
+        let expected = count.count_ones() as usize;
+        // Exactly one peak per occupied height. Check the byte length before allocating.
+        if crate::wire::read_varint(input)? != (expected * 32) as u64 {
+            return Err(Error::InvalidInput);
+        }
+        let mut peaks = vec![[0; 32]; expected];
+        input.read_exact(peaks.as_flattened_mut())?;
+        Ok(Self { count, peaks })
+    }
 }
 
 impl FrontierAccumulator {
@@ -70,6 +84,11 @@ impl FrontierAccumulator {
     }
 }
 
+/// Built removal manifest holding the accepted values, retained Merkle levels, and root.
+///
+/// Retaining the `2n - popcount(n) < 2n` internal Merkle nodes alongside `values` (kept for
+/// paging and [`count`](Self::count)) roughly triples in-memory footprint to `~3 * 32 * n` bytes
+/// (vs `~32 * n` for `values` alone), in exchange for `O(log n)` zero-hash proof generation.
 #[derive(Debug)]
 pub struct RemovalManifest {
     values: Vec<Hash>,
@@ -103,8 +122,9 @@ impl RemovalManifest {
 
 /// Build in acceptance order. No sorting, truncation, or global entry cap.
 ///
-/// Retains the `< 2n` internal Merkle nodes computed during construction so each
-/// subsequent [`prove`] call runs in `O(log n)` lookups with zero extra hashing.
+/// Retains the `2n - popcount(n) < 2n` internal Merkle nodes computed during construction
+/// (total manifest memory `~3 * 32 * n` bytes including `values`, vs `~32 * n` for `values`
+/// alone) so each subsequent [`prove`] call runs in `O(log n)` lookups with zero extra hashing.
 pub fn build(values: &[Hash], crypto: &impl OpenMlsCrypto) -> Result<RemovalManifest, CoreError> {
     let mut seen = BTreeSet::new();
     let mut level_0 = Vec::with_capacity(values.len());
@@ -269,6 +289,10 @@ impl Deserialize for AccumulatorProof {
     }
 }
 
+/// Build an inclusion proof for `index` in `O(log n)` lookups from the retained Merkle levels.
+///
+/// `_crypto` is intentionally unused and kept only for API stability; all sibling hashes are
+/// precomputed during [`build`].
 pub fn prove(
     manifest: &RemovalManifest,
     index: u64,
@@ -297,6 +321,39 @@ pub fn prove(
         peaks,
     })
 }
+
+/// Build an inclusion proof against any accumulator whose values are available through
+/// `value_at` (C3 lineage index). Recomputes the sibling subtrees, so it costs `O(n)` hashing;
+/// removal manifests use [`prove`], which keeps the retained levels.
+pub(crate) fn prove_at(
+    accumulator: &FrontierAccumulator,
+    index: u64,
+    value_at: impl Fn(u64) -> Option<Hash>,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<AccumulatorProof, CoreError> {
+    let count = accumulator.count();
+    let loc = locate(count, index)?;
+    let mut path = Vec::with_capacity(loc.height as usize);
+    let offset = index - loc.start;
+    for height in 0..loc.height {
+        let size = 1u64 << height;
+        let start = loc.start + (((offset >> height) ^ 1) << height);
+        let mut subtree = FrontierAccumulator::default();
+        for i in start..start.checked_add(size).ok_or(CoreError::Codec)? {
+            subtree.append(value_at(i).ok_or(CoreError::Codec)?, crypto)?;
+        }
+        path.push(subtree.root(crypto)?);
+    }
+    let mut peaks = accumulator.peaks.clone();
+    peaks.remove(loc.position);
+    Ok(AccumulatorProof {
+        index,
+        count,
+        path,
+        peaks,
+    })
+}
+
 pub fn verify(
     value: &Hash,
     root: Hash,
@@ -330,4 +387,35 @@ pub fn verify(
         return Err(CoreError::AuthorNotCovered);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod index_state_tests {
+    use super::*;
+    use openmls_traits::OpenMlsProvider;
+    use tls_codec::Serialize;
+
+    #[test]
+    fn authored_index_state_encodes_only_count_and_canonical_peaks() {
+        let p = openmls_libcrux_crypto::Provider::default();
+        let mut acc = FrontierAccumulator::default();
+        for i in 0..7 {
+            acc.append([i; 32], p.crypto()).unwrap();
+        }
+        let encoded = acc.tls_serialize_detached().unwrap();
+        let mut expected = 7u64.to_be_bytes().to_vec();
+        expected.extend_from_slice(&[0x40, 96]);
+        expected.extend_from_slice(acc.peaks().as_flattened());
+        assert_eq!(encoded, expected);
+        assert_eq!(
+            crate::decode_exact::<FrontierAccumulator>(&encoded),
+            Ok(acc)
+        );
+        let mut invalid = encoded;
+        invalid[7] = 8;
+        assert_eq!(
+            crate::decode_exact::<FrontierAccumulator>(&invalid),
+            Err(CoreError::Codec)
+        );
+    }
 }

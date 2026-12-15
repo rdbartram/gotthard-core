@@ -22,6 +22,8 @@ fn entry(d: &Device) -> RosterEntry {
 
 fn policy(account_access: TenantAccountAccess) -> TenantRecoveryPolicy {
     TenantRecoveryPolicy {
+        admin_set_version: 0,
+        admin_set_hash: [0; 32],
         account_access,
         history: TenantHistoryRelease::AfterDelay,
     }
@@ -475,14 +477,15 @@ fn tenant_policy_wire_is_strict() {
     let f = Setup::new(TenantAccountAccess::Immediate);
     let tenant = f.g.roster.recovery_signers[1].clone();
     let bytes = tenant.tls_serialize_detached().unwrap();
-    // kind ‖ key<32> ‖ threshold ‖ present ‖ account_access ‖ history
-    assert_eq!(bytes.len(), 1 + 1 + 32 + 1 + 1 + 2);
+    // kind ‖ key<32> ‖ threshold ‖ present ‖ account_access ‖ history ‖ admin set
+    // version<8> ‖ admin set hash<32> (T11b r1, I1)
+    assert_eq!(bytes.len(), 1 + 1 + 32 + 1 + 1 + 2 + 8 + 32);
     assert_eq!(decode_exact::<RecoverySigner>(&bytes).unwrap(), tenant);
     let user = f.g.roster.recovery_signers[0].clone();
     let user_bytes = user.tls_serialize_detached().unwrap();
     assert_eq!(user_bytes.len(), 1 + 1 + 32 + 1 + 1);
     assert_eq!(decode_exact::<RecoverySigner>(&user_bytes).unwrap(), user);
-    let n = bytes.len();
+    let n = bytes.len() - 40;
     for (at, value) in [(n - 3, 2u8), (n - 2, 0), (n - 2, 3), (n - 1, 0), (n - 1, 3)] {
         let mut bad = bytes.clone();
         bad[at] = value;
@@ -491,6 +494,11 @@ fn tenant_policy_wire_is_strict() {
             "byte {at} = {value}"
         );
     }
+    // A policy cut short in the admin set hash is refused.
+    assert_eq!(
+        decode_exact::<RecoverySigner>(&bytes[..bytes.len() - 1]),
+        Err(CoreError::Codec)
+    );
     // The whole roster round-trips with mixed signer widths.
     let wire = f.g.tls_serialize_detached().unwrap();
     assert_eq!(decode_exact::<SignedRoster>(&wire).unwrap(), f.g);
@@ -525,13 +533,13 @@ fn tenant_roster_needs_sorted_unsealed_removal_seals() {
     assert_eq!(apply(good.clone()), Ok(RosterChange::Applied));
     let mut missing = good.clone();
     missing.removals.pop();
-    assert!(apply(missing).is_err());
+    assert_eq!(apply(missing), Err(CoreError::Codec));
     let mut unsorted = good.clone();
     unsorted.removals.reverse();
-    assert!(apply(unsorted).is_err());
+    assert_eq!(apply(unsorted), Err(CoreError::Codec));
     let mut sealed = good.clone();
     sealed.removals[0].authored_count = 1;
-    assert!(apply(sealed).is_err());
+    assert_eq!(apply(sealed), Err(CoreError::Codec));
 }
 
 // --- S2 (Ryan ruled NO, 2026-12-15): tenant-immediate supersedes only a pending user recovery.
@@ -603,6 +611,53 @@ fn s2_unrelated_pending_proposal_also_blocks_tenant_immediate() {
     n.prev = f.g.hash(f.p.crypto()).unwrap();
     n.recovery_seal_key[0] ^= 1;
     let rotation = n.sign(f.a.signer(), SignerKind::Device).unwrap();
-    let (_, got) = pending_then_tenant(&f, rotation);
+    let (view, got) = pending_then_tenant(&f, rotation.clone());
     assert_eq!(got, Err(CoreError::RosterFork));
+    // S2 m3: the person's proposal and the history are untouched.
+    assert_eq!(view.pending().map(|(p, _)| p.clone()), Some(rotation));
+    assert_eq!(
+        view.history().cloned().collect::<Vec<_>>(),
+        vec![f.g.clone()]
+    );
 }
+
+#[test]
+fn s2_pending_expiry_blocks_tenant_immediate() {
+    // S2 m2: a pending device-signed expiry of b is the person's own proposal too.
+    let f = Setup::new(TenantAccountAccess::Immediate);
+    let mut n = f.g.roster.clone();
+    n.version += 1;
+    n.prev = f.g.hash(f.p.crypto()).unwrap();
+    n.removals = removal_fixture::empty_index_drops(&n, |e| e.device == f.b.id, f.p.crypto());
+    n.devices.retain(|d| d.device != f.b.id);
+    let expiry = n
+        .sign_with_reason(f.a.signer(), SignerKind::Device, ChangeReason::Expiry)
+        .unwrap();
+    let (view, got) = pending_then_tenant(&f, expiry.clone());
+    assert_eq!(got, Err(CoreError::RosterFork));
+    assert_eq!(view.pending().map(|(p, _)| p.clone()), Some(expiry));
+    assert_eq!(
+        view.history().cloned().collect::<Vec<_>>(),
+        vec![f.g.clone()]
+    );
+}
+
+#[test]
+fn s2_pending_tenant_key_recovery_blocks_tenant_immediate() {
+    // S2 m2: a tenant-signed roster that changes the seals is delayed (S1) and pending; a
+    // second tenant roster does not supersede it, only a user recovery is superseded.
+    let f = Setup::new(TenantAccountAccess::Immediate);
+    let mut n = f.replacement(&f.g);
+    n.recovery_seal_key[0] ^= 1;
+    let rotation = n.sign(f.tenant.signer(), SignerKind::Recovery).unwrap();
+    let (view, got) = pending_then_tenant(&f, rotation.clone());
+    assert_eq!(got, Err(CoreError::RosterFork));
+    assert_eq!(view.pending().map(|(p, _)| p.clone()), Some(rotation));
+    assert_eq!(
+        view.history().cloned().collect::<Vec<_>>(),
+        vec![f.g.clone()]
+    );
+}
+
+#[path = "support/removals.rs"]
+mod removal_fixture;

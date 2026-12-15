@@ -260,6 +260,20 @@ impl Account {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<(HistoryKey, Vec<IndexCommitment>), CoreError> {
+        let released = self.open_escrowed_index(code, seal, immediate, now, crypto, sink)?;
+        Ok((released.key, released.roots))
+    }
+
+    /// Mint recovery-index authority only after the local escrow gate and both seal bindings.
+    pub fn open_escrowed_index(
+        &mut self,
+        code: &RecoveryCode,
+        seal: &RecoverySeal,
+        immediate: &ImmediateOpened,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<crate::account::ReleasedIndex, CoreError> {
         let state = self.escrow.as_ref().ok_or(CoreError::RecoveryKeyMismatch)?;
         let share = state.share.as_ref().ok_or(CoreError::RecoveryKeyMismatch)?;
         let request = state.request;
@@ -276,6 +290,43 @@ impl Account {
             sink,
         )?;
         self.escrow = None;
-        Ok(opened)
+        Ok(crate::account::ReleasedIndex {
+            key: opened.0,
+            roots: opened.1,
+            recovery: request.roster_hash,
+        })
     }
+}
+
+/// Open the tenant seal's history tier with a released tenant share, behind the tenant gate
+/// (GOT-42 T11b, spec/03 "Client gate for the tenant history tier").
+///
+/// Requires `request.account_epoch == immediate.account_epoch`, runs the tenant gate on
+/// `view` (cancel/veto and history deny first, then 72 h on both clocks since this view's
+/// install, or two distinct admin accounts under `two_admins_immediate`), opens with the
+/// tenant seal keypair and only then emits [`SecurityEvent::EscrowReleased`].
+#[allow(clippy::too_many_arguments)]
+pub fn open_tenant_history_seal(
+    kp: &HpkeKeyPair,
+    share: &[u8; ESCROW_SHARE_LEN],
+    seal: &RecoverySeal,
+    immediate: &ImmediateOpened,
+    request: &EscrowRequest,
+    view: &mut RosterView,
+    now: TimeSample,
+    approvals: Option<crate::roster::EscrowApprovals<'_>>,
+    crypto: &impl OpenMlsCrypto,
+    sink: &mut dyn SecurityEventSink,
+) -> Result<(HistoryKey, Vec<IndexCommitment>), CoreError> {
+    if request.account_epoch != immediate.account_epoch {
+        return Err(CoreError::RecoveryKeyMismatch);
+    }
+    view.check_tenant_history(request.account, request.roster_hash, now, approvals, crypto)?;
+    let opened =
+        open_history_seal_with_keypair(kp, share, seal, immediate, request.account, crypto)?;
+    sink.emit(SecurityEvent::EscrowReleased {
+        account: request.account,
+        account_epoch: request.account_epoch,
+    });
+    Ok(opened)
 }

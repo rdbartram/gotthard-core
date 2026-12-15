@@ -47,7 +47,8 @@ pub enum SignedKind {
     ChunkedObject = 2,
     HistoryWrap = 3,
     ArchiveEntry = 4,
-    /// Durable P2 owner-removal record (`spec/01` P2, Q-P2; kind 5 reserved for C3 HistoryBridge).
+    HistoryBridge = 5,
+    /// Durable P2 owner-removal record (`spec/01` P2, Q-P2).
     OwnerRemoval = 6,
 }
 
@@ -160,6 +161,15 @@ pub trait AuthorDirectory {
         None
     }
 
+    /// Fetch a detached proof after authenticating both the author and the removal commitment.
+    fn fetch_removal_proof(
+        &mut self,
+        author: &VerifiedAuthor,
+        _seal: &RemovalSealRef,
+    ) -> Option<crate::frontier::AccumulatorProof> {
+        self.removal_proof(&author.object_hash).cloned()
+    }
+
     fn with_proofs<'a>(&'a mut self, proofs: &'a RemovalProofs) -> ProofDirectory<'a, Self>
     where
         Self: Sized,
@@ -191,6 +201,16 @@ impl<D: AuthorDirectory> AuthorDirectory for ProofDirectory<'_, D> {
     ) -> AuthorStatus {
         self.directory
             .status(account, device, version, now, crypto, sink)
+    }
+    fn fetch_removal_proof(
+        &mut self,
+        author: &VerifiedAuthor,
+        seal: &RemovalSealRef,
+    ) -> Option<crate::frontier::AccumulatorProof> {
+        self.proofs
+            .get(&author.object_hash)
+            .cloned()
+            .or_else(|| self.directory.fetch_removal_proof(author, seal))
     }
     fn removal_proof(&self, object: &[u8; 32]) -> Option<&crate::frontier::AccumulatorProof> {
         self.proofs.get(object)
@@ -256,6 +276,13 @@ struct EpochLookup<'a, D> {
     epoch: u64,
 }
 impl<D: AuthorDirectory> AuthorDirectory for EpochLookup<'_, D> {
+    fn fetch_removal_proof(
+        &mut self,
+        author: &VerifiedAuthor,
+        seal: &RemovalSealRef,
+    ) -> Option<crate::frontier::AccumulatorProof> {
+        self.rosters.fetch_removal_proof(author, seal)
+    }
     fn removal_proof(&self, object: &[u8; 32]) -> Option<&crate::frontier::AccumulatorProof> {
         self.rosters.removal_proof(object)
     }
@@ -284,6 +311,93 @@ impl<D: AuthorDirectory> AuthorDirectory for EpochLookup<'_, D> {
     }
 }
 
+/// Signature verification for a retired group. The caller must independently
+/// check lineage coverage (including held-object release) before opening bytes.
+/// This type deliberately does not implement the live group's AuthorDirectory.
+pub struct RetiredAuthorDirectory<'a> {
+    key: &'a crate::roster::HistoricalAuthorKey,
+    scheme: SignatureScheme,
+}
+
+impl<'a> RetiredAuthorDirectory<'a> {
+    /// Use the immutable Lineage authenticated in the successor GroupContext.
+    pub fn at(
+        lineage: &crate::history::bridge::Lineage<'_>,
+        epoch: u64,
+        membership: &crate::history::author_table::VerifiedAuthorTable<'_>,
+        key: &'a crate::roster::HistoricalAuthorKey,
+    ) -> Result<Self, CoreError> {
+        crate::check_version(lineage.fields.old_protocol_version)?;
+        let suite = openmls::prelude::Ciphersuite::try_from(lineage.fields.old_suite)
+            .map_err(|_| CoreError::UnsupportedSuite)?;
+        crate::check_suite(suite)?;
+        Self::with_scheme(lineage, epoch, membership, key, suite.signature_algorithm())
+    }
+
+    pub(crate) fn with_scheme(
+        lineage: &crate::history::bridge::Lineage<'_>,
+        epoch: u64,
+        membership: &crate::history::author_table::VerifiedAuthorTable<'_>,
+        key: &'a crate::roster::HistoricalAuthorKey,
+        scheme: SignatureScheme,
+    ) -> Result<Self, CoreError> {
+        if !membership.matches(lineage) || !membership.contains(key.author.account, epoch) {
+            return Err(CoreError::AuthorUnknown);
+        }
+        Ok(Self { key, scheme })
+    }
+
+    /// Verify original signed bytes at the caller's authenticated object epoch.
+    /// Returns author metadata, never an acceptance receipt or plaintext.
+    pub fn verify(
+        &self,
+        kind: SignedKind,
+        object_aad: &[u8],
+        ct_hash: [u8; 32],
+        sig: &AuthorSig,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<VerifiedAuthor, CoreError> {
+        if sig.sig.len() != signature_len(self.scheme)? {
+            return Err(CoreError::Codec);
+        }
+        let author = self.key.author;
+        if (sig.account, sig.device, sig.roster_version)
+            != (author.account, author.device, author.roster_version)
+        {
+            return Err(CoreError::AuthorUnknown);
+        }
+        let input = encode_author_sig_input(kind, object_aad, ct_hash, author)?;
+        verify_signature_input(
+            author,
+            self.scheme,
+            &self.key.public_key,
+            &input,
+            &sig.sig,
+            crypto,
+        )
+    }
+}
+
+fn verify_signature_input(
+    author: AuthorRef,
+    scheme: SignatureScheme,
+    pk: &[u8],
+    input: &[u8],
+    signature: &[u8],
+    crypto: &impl OpenMlsCrypto,
+) -> Result<VerifiedAuthor, CoreError> {
+    check_author_key(scheme, pk)?;
+    crypto
+        .verify_signature(scheme, input, pk, signature)
+        .map_err(|_| CoreError::AuthorSignatureInvalid)?;
+    Ok(VerifiedAuthor {
+        account: author.account,
+        device: author.device,
+        roster_version: author.roster_version,
+        object_hash: hash_32(input, crypto)?,
+    })
+}
+
 /// Authenticated author metadata produced after signature verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedAuthor {
@@ -293,6 +407,10 @@ pub struct VerifiedAuthor {
     /// `ObjectHash = Hash(AuthorSigInput)` used in removal seals (GOT-42 T6).
     pub object_hash: [u8; 32],
 }
+
+/// A receipt issued after a complete, authenticated read. Its fields are private so a
+/// caller cannot substitute the identity or transcript hash before indexing it.
+pub struct AcceptedObject(pub(crate) VerifiedAuthor);
 
 /// Explicit verification outcome returned by [`verify_object_or_hold`].
 ///
@@ -463,24 +581,39 @@ pub fn verify_object_or_hold(
         crypto,
         sink,
     );
+    verify_resolved_object(author, &input, sig, status, crypto, sink)
+}
+
+/// Verify against the same roster result used for edge-specific authorization.
+pub(crate) fn verify_resolved_object(
+    author: AuthorRef,
+    input: &[u8],
+    sig: &AuthorSig,
+    status: AuthorStatus,
+    crypto: &impl OpenMlsCrypto,
+    sink: &mut dyn SecurityEventSink,
+) -> Result<AuthorVerification, CoreError> {
     let pk = match &status {
         AuthorStatus::Listed(pk) | AuthorStatus::Removed { pk, .. } => pk.as_slice(),
         AuthorStatus::Unknown => return Err(CoreError::AuthorUnknown),
     };
-    check_author_key(scheme, pk)?;
-    crypto
-        .verify_signature(scheme, &input, pk, &sig.sig)
-        .map_err(|_| CoreError::AuthorSignatureInvalid)?;
-    let obj_hash = hash_32(&input, crypto)?;
-    let verified = VerifiedAuthor {
-        account: sig.account,
-        device: sig.device,
-        roster_version: sig.roster_version,
-        object_hash: obj_hash,
-    };
+    let verified = verify_signature_input(
+        author,
+        suite_signature_scheme(),
+        pk,
+        input,
+        &sig.sig,
+        crypto,
+    )?;
     match status {
         AuthorStatus::Listed(_) => Ok(AuthorVerification::Accepted(verified)),
-        AuthorStatus::Removed { seal: None, .. } => Ok(AuthorVerification::Held(verified)),
+        AuthorStatus::Removed { seal: None, .. } => {
+            sink.emit(crate::SecurityEvent::RemovalSealMissing {
+                account: verified.account,
+                device: verified.device,
+            });
+            Ok(AuthorVerification::Held(verified))
+        }
         AuthorStatus::Removed {
             seal: Some(seal), ..
         } => Ok(AuthorVerification::NeedsCoverage {
@@ -521,13 +654,30 @@ pub fn verify_object_with_proof(
     crypto: &impl OpenMlsCrypto,
     sink: &mut dyn SecurityEventSink,
 ) -> Result<VerifiedAuthor, CoreError> {
-    match verify_object_or_hold(kind, object_aad, ct_hash, sig, dir, now, crypto, sink)? {
+    let result = verify_object_or_hold(kind, object_aad, ct_hash, sig, dir, now, crypto, sink)?;
+    resolve_coverage(result, dir, proof, crypto)
+}
+
+pub(crate) fn resolve_coverage(
+    result: AuthorVerification,
+    dir: &mut impl AuthorDirectory,
+    proof: Option<&crate::frontier::AccumulatorProof>,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<VerifiedAuthor, CoreError> {
+    match result {
         AuthorVerification::Accepted(verified) => Ok(verified),
         AuthorVerification::Held(_) => Err(CoreError::AuthorRemovedUnsealed),
         AuthorVerification::NeedsCoverage { author, seal } => {
-            let proof = proof
-                .or_else(|| dir.removal_proof(&author.object_hash))
-                .ok_or(CoreError::AuthorNotCovered)?;
+            let fetched;
+            let proof = match proof {
+                Some(proof) => proof,
+                None => {
+                    fetched = dir
+                        .fetch_removal_proof(&author, &seal)
+                        .ok_or(CoreError::AuthorNotCovered)?;
+                    &fetched
+                }
+            };
             crate::frontier::verify(
                 &author.object_hash,
                 seal.authored_root,
@@ -538,4 +688,33 @@ pub fn verify_object_with_proof(
             Ok(author)
         }
     }
+}
+
+/// This wrapper is internal. Only a typed caller can bind the signed AAD to its
+/// actual space and epoch when recording a Q2.16 hold.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_scoped_object(
+    kind: SignedKind,
+    aad: &[u8],
+    digest: [u8; 32],
+    sig: &AuthorSig,
+    space: crate::SpaceId,
+    epochs: std::ops::RangeInclusive<u64>,
+    dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+    now: TimeSample,
+    crypto: &impl OpenMlsCrypto,
+    sink: &mut dyn SecurityEventSink,
+) -> Result<VerifiedAuthor, CoreError> {
+    let mut lookup = dir.at(space, *epochs.end());
+    let result = verify_object_or_hold(kind, aad, digest, sig, &mut lookup, now, crypto, sink)?;
+    if let AuthorVerification::Held(author) = &result {
+        crate::history::lineage_index::observe(
+            sink,
+            space,
+            epochs,
+            author.object_hash,
+            crate::history::lineage_index::Observation::Held,
+        )?;
+    }
+    resolve_coverage(result, &mut lookup, None, crypto)
 }

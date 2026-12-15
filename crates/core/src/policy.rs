@@ -9,7 +9,7 @@ use crate::{
         check_policy_diff_with_hygiene, GroupCaps, SpaceCommitAad, SpacePolicy, Subject, ROLE_OWNER,
     },
     roster::{DeviceRoster, RosterView},
-    space::read_space_extensions,
+    space::{read_space_extensions, read_space_extensions_ordinary},
     AccountId,
     AdmissionReason::*,
     CoreError::{self, AdmissionDenied, PermissionDenied},
@@ -262,8 +262,13 @@ pub(crate) fn admit_with_context(
     limits::group_leaves(staged.remove_proposals().take(cap + 1).count())?;
     limits::group_leaves(staged.add_proposals().take(cap + 1).count())?;
 
-    let (old_rule, old_policy) = read_space_extensions(group.extensions())?;
-    let (new_rule, new_policy) = read_space_extensions(staged.group_context().extensions())?;
+    let space_id = crate::SpaceId::from_group_id(group.group_id())?;
+    let (old_rule, old_policy) = read_space_extensions(group.extensions(), space_id)?;
+    let (new_rule, new_policy) = read_space_extensions_ordinary(
+        group.extensions(),
+        staged.group_context().extensions(),
+        space_id,
+    )?;
 
     let removed: BTreeSet<LeafNodeIndex> = staged
         .remove_proposals()
@@ -299,7 +304,11 @@ pub(crate) fn admit_with_context(
             Proposal::Remove(_) => {}
             Proposal::ExternalInit(_) => external = true,
             Proposal::GroupContextExtensions(proposal) => {
-                read_space_extensions(proposal.extensions())?;
+                read_space_extensions_ordinary(
+                    group.extensions(),
+                    proposal.extensions(),
+                    space_id,
+                )?;
             }
             // Device identity changes require an explicit remove and add.
             _ => return Err(AdmissionDenied(KeyNotInRoster)),

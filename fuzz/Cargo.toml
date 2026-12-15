@@ -106,3 +106,10 @@ path = "fuzz_targets/space_policy.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "lineage"
+path = "fuzz_targets/lineage.rs"
+test = false
+doc = false
+bench = false

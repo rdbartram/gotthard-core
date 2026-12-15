@@ -122,13 +122,27 @@ impl GroupActivity {
     }
 
     pub(crate) fn encode(&self, out: &mut Vec<u8>, group: &MlsGroup) -> Result<(), CoreError> {
-        put(out, &SpaceId::from_group_id(group.group_id())?)?;
-        put(out, &group.epoch().as_u64())?;
-        let auth: &[u8; 32] = group
-            .epoch_authenticator()
-            .as_slice()
-            .try_into()
-            .map_err(|_| CoreError::Codec)?;
+        self.encode_at(
+            out,
+            SpaceId::from_group_id(group.group_id())?,
+            group.epoch().as_u64(),
+            group
+                .epoch_authenticator()
+                .as_slice()
+                .try_into()
+                .map_err(|_| CoreError::Codec)?,
+        )
+    }
+
+    pub(crate) fn encode_at(
+        &self,
+        out: &mut Vec<u8>,
+        id: SpaceId,
+        epoch: u64,
+        auth: &[u8; 32],
+    ) -> Result<(), CoreError> {
+        put(out, &id)?;
+        put(out, &epoch)?;
         put(out, auth)?;
         self.timers().encode(out)
     }
@@ -209,7 +223,7 @@ impl SavedActivity {
         })
     }
 
-    pub(crate) fn bind(self, group: &MlsGroup) -> Result<GroupActivity, CoreError> {
+    pub(crate) fn check(&self, group: &MlsGroup) -> Result<(), CoreError> {
         let mut peers = group
             .members()
             .filter(|m| m.index != group.own_leaf_index());
@@ -220,6 +234,11 @@ impl SavedActivity {
         {
             return Err(CoreError::Codec);
         }
+        Ok(())
+    }
+
+    pub(crate) fn bind(self, group: &MlsGroup) -> Result<GroupActivity, CoreError> {
+        self.check(group)?;
         Ok(GroupActivity(Mutex::new(self.timers)))
     }
 }

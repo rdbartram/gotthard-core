@@ -45,13 +45,20 @@ impl RosterView {
         for hash in &self.quiet_forks {
             put(&mut out, hash)?;
         }
-        if !self.matured_versions.is_empty() {
+        // Trailing, both optional: matured versions, then the tenant install (T11b). With a
+        // tenant install and no matured versions the count is 0.
+        if !self.matured_versions.is_empty() || self.tenant_install.is_some() {
             let count = u16::try_from(self.matured_versions.len()).map_err(|_| CoreError::Codec)?;
             put(&mut out, &count)?;
             for &version in &self.matured_versions {
                 let version = u16::try_from(version).map_err(|_| CoreError::Codec)?;
                 put(&mut out, &version)?;
             }
+        }
+        if let Some(t) = &self.tenant_install {
+            put(&mut out, &t.version)?;
+            put(&mut out, &t.installed)?;
+            put(&mut out, &u8::from(t.denied))?;
         }
         Ok(out)
     }
@@ -132,7 +139,8 @@ impl RosterView {
         }
         if !bytes.is_empty() {
             let n = usize::from(read::<u16>(&mut bytes)?);
-            if n == 0 || n > edges {
+            // A zero count is canonical only when a tenant install follows.
+            if (n == 0 && bytes.is_empty()) || n > edges {
                 return Err(CoreError::Codec);
             }
             for _ in 0..n {
@@ -145,6 +153,30 @@ impl RosterView {
                 }
                 view.matured_versions.insert(version);
             }
+        }
+        if !bytes.is_empty() {
+            let version: u64 = read(&mut bytes)?;
+            let installed: Observation = read(&mut bytes)?;
+            let denied = match read::<u8>(&mut bytes)? {
+                0 => false,
+                1 => true,
+                _ => return Err(CoreError::Codec),
+            };
+            let observed = view
+                .clock
+                .as_ref()
+                .is_some_and(|clock| clock.has_observed(installed));
+            let immediate = view
+                .effective_version(version)
+                .is_some_and(|r| view.installed_immediately(r));
+            if !observed || !immediate {
+                return Err(CoreError::Codec);
+            }
+            view.tenant_install = Some(TenantInstall {
+                version,
+                installed,
+                denied,
+            });
         }
         if !bytes.is_empty() {
             return Err(CoreError::Codec);
@@ -293,7 +325,7 @@ impl crate::authorship::AuthorDirectory for RosterView {
         }) else {
             return AuthorStatus::Listed(entry.signature_key.clone());
         };
-        // A key rotation keeps the device ID listed and has no removal seal.
+        // Older same-ID rotations may lack a seal from the retired key.
         let Some(drop) = transition.roster.removals.iter().find(matches) else {
             return AuthorStatus::Removed {
                 pk: entry.signature_key.clone(),
@@ -338,5 +370,82 @@ impl crate::authorship::AuthorDirectory for std::collections::BTreeMap<AccountId
             .map_or(crate::authorship::AuthorStatus::Unknown, |view| {
                 view.status(account, device, roster_version, now, crypto, sink)
             })
+    }
+}
+
+/// Device key at an exact authenticated roster version. Only a complete walk
+/// from the locally effective tip can issue this evidence.
+pub struct HistoricalAuthorKey {
+    pub(crate) author: crate::authorship::AuthorRef,
+    pub(crate) public_key: Vec<u8>,
+}
+
+impl RosterView {
+    /// Read one exactly encoded signed roster per page, newest first, through
+    /// genesis. The independently authenticated effective tip pins *all* bytes
+    /// of the settled chain, including its signatures and removal decisions.
+    /// No supplied page can establish the anchor or advance a local delay.
+    pub fn historical_author_key<P: AsRef<[u8]>>(
+        &mut self,
+        author: crate::authorship::AuthorRef,
+        pages: impl IntoIterator<Item = P>,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<HistoricalAuthorKey, CoreError> {
+        self.effective_with_events(now, crypto, sink);
+        let tip = &self.current;
+        if tip.roster.account != author.account || author.roster_version > tip.roster.version {
+            return Err(CoreError::AuthorUnknown);
+        }
+        let mut expected_version = Some(tip.roster.version);
+        let mut expected_hash = tip.hash(crypto)?;
+        let mut child: Option<SignedRoster> = None;
+        let mut key = None;
+        for page in pages {
+            let version = expected_version.ok_or(CoreError::RosterChainMissing)?;
+            let signed: SignedRoster = crate::decode_exact(page.as_ref())?;
+            if signed.roster.account != author.account
+                || signed.roster.version != version
+                || signed.hash(crypto)? != expected_hash
+            {
+                return Err(CoreError::RosterFork);
+            }
+            if let Some(child) = child.take() {
+                child.verify(&signed.roster, crypto)?;
+            }
+            if version == author.roster_version {
+                let entry = signed
+                    .roster
+                    .devices
+                    .iter()
+                    .find(|d| d.device == author.device)
+                    .ok_or(CoreError::AuthorUnknown)?;
+                if signed
+                    .roster
+                    .recovery_signers
+                    .iter()
+                    .chain(&tip.roster.recovery_signers)
+                    .any(|s| s.signature_key == entry.signature_key)
+                {
+                    return Err(CoreError::AuthorUnknown);
+                }
+                key = Some(entry.signature_key.clone());
+            }
+            expected_version = version.checked_sub(1);
+            expected_hash = signed.roster.prev;
+            if version == 0 {
+                Self::genesis(signed, crypto)?;
+            } else {
+                child = Some(signed);
+            }
+        }
+        if expected_version.is_some() {
+            return Err(CoreError::RosterChainMissing);
+        }
+        Ok(HistoricalAuthorKey {
+            author,
+            public_key: key.ok_or(CoreError::AuthorUnknown)?,
+        })
     }
 }

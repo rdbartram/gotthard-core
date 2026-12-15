@@ -24,11 +24,12 @@ use openmls_traits::{crypto::OpenMlsCrypto, types::SignatureScheme, OpenMlsProvi
 use std::collections::BTreeMap;
 use tls_codec::Serialize;
 
-const ALL_KINDS: [SignedKind; 4] = [
+const ALL_KINDS: [SignedKind; 5] = [
     SignedKind::Item,
     SignedKind::ChunkedObject,
     SignedKind::HistoryWrap,
     SignedKind::ArchiveEntry,
+    SignedKind::HistoryBridge,
 ];
 
 #[test]
@@ -147,6 +148,8 @@ fn recovery_or_tenant_key_rejected_as_author() {
                 signature_key: tenant_pk.clone(),
                 threshold: 1,
                 tenant_policy: Some(gotthard_core::roster::TenantRecoveryPolicy {
+                    admin_set_version: 0,
+                    admin_set_hash: [0; 32],
                     account_access: gotthard_core::roster::TenantAccountAccess::Delayed,
                     history: gotthard_core::roster::TenantHistoryRelease::AfterDelay,
                 }),
@@ -233,6 +236,8 @@ fn recovery_or_tenant_key_rejected_as_author() {
                 signature_key: tenant_pk,
                 threshold: 1,
                 tenant_policy: Some(gotthard_core::roster::TenantRecoveryPolicy {
+                    admin_set_version: 0,
+                    admin_set_hash: [0; 32],
                     account_access: gotthard_core::roster::TenantAccountAccess::Delayed,
                     history: gotthard_core::roster::TenantHistoryRelease::AfterDelay,
                 }),
@@ -521,6 +526,13 @@ fn removed_author_fails_closed_and_hold_requires_opt_in() {
         })
     );
 
+    let advisory = SecurityEvent::RemovalSealMissing {
+        account: alice.device.account,
+        device: alice.device.id,
+    };
+    assert_eq!(sink.0.last(), Some(&advisory));
+    let events_before_invalid = sink.0.len();
+
     // An invalid signature claiming a removed unsealed device still fails signature verification
     // rather than returning Held or AuthorRemovedUnsealed.
     let mut forged_old = sig_old_v0.clone();
@@ -551,6 +563,8 @@ fn removed_author_fails_closed_and_hold_requires_opt_in() {
         ),
         Err(CoreError::AuthorSignatureInvalid)
     );
+
+    assert_eq!(sink.0.len(), events_before_invalid);
 
     // The newly matured v1 device is now Listed and accepted by verify_object.
     let verified_new = verify_object(
@@ -740,9 +754,15 @@ fn matured_roster_promotion_during_verify_emits_roster_events() {
         ),
         Err(CoreError::AuthorRemovedUnsealed)
     );
+    let missing = SecurityEvent::RemovalSealMissing {
+        account: alice.device.account,
+        device: alice.device.id,
+    };
+    direct_sink.0.push(missing.clone());
     assert_eq!(verify_sink.0, direct_sink.0);
+    verify_sink.0.clear();
 
-    // Subsequent verification against the already-promoted view emits no duplicate events.
+    // A retry emits the hold advisory again, without duplicating promotion events.
     let _ = verify_object_or_hold(
         SignedKind::Item,
         aad,
@@ -754,7 +774,7 @@ fn matured_roster_promotion_during_verify_emits_roster_events() {
         &mut verify_sink,
     )
     .unwrap();
-    assert_eq!(verify_sink.0, direct_sink.0);
+    assert_eq!(verify_sink.0, vec![missing]);
 
     // Advancing via a BTreeMap<AccountId, RosterView> directory also emits the exact same events.
     let mut map_dir: BTreeMap<AccountId, RosterView> =
@@ -919,6 +939,7 @@ fn wrong_kind_or_aad_or_ct_hash_fails() {
         SignedKind::ChunkedObject,
         SignedKind::HistoryWrap,
         SignedKind::ArchiveEntry,
+        SignedKind::HistoryBridge,
     ] {
         assert_eq!(
             verify_object(
@@ -1097,4 +1118,340 @@ fn author_sig_kat_vectors() {
             digest.as_slice()
         );
     }
+}
+
+#[test]
+fn old_key_rotation_coverage_requires_the_retiring_signer() {
+    use gotthard_core::frontier::{build, prove};
+    use gotthard_core::roster::RemovalSeal;
+    let mut server = HonestServer::default();
+    let (mut old, _) = TestClient::first_device(&mut server, sample(10));
+    let peer = old.add_own_device(&mut server, sample(11));
+    let replacement = Device::generate(&old.p, old.device.account).unwrap();
+    let base = old.account.roster().clone();
+    let parent = base.history().last().unwrap();
+    let crypto = old.p.crypto();
+    let (signature, hash) = sign_object(
+        SignedKind::Item,
+        b"rotation",
+        [3; 32],
+        old.device.signer(),
+        old.account.author_ref(),
+        crypto,
+    )
+    .unwrap();
+    let manifest = build(&[hash], crypto).unwrap();
+    let proof = prove(&manifest, 0, crypto).unwrap();
+    let mut next = parent.roster.clone();
+    next.version += 1;
+    next.prev = parent.hash(crypto).unwrap();
+    let entry = next
+        .devices
+        .iter_mut()
+        .find(|entry| entry.device == old.device.id)
+        .unwrap();
+    let retired_key =
+        std::mem::replace(&mut entry.signature_key, replacement.public_key().to_vec());
+    for sealed in [false, true] {
+        if sealed {
+            next.removals = vec![RemovalSeal {
+                device: old.device.id,
+                signature_key: retired_key.clone(),
+                authored_count: 1,
+                authored_root: Some(manifest.root()),
+            }];
+            let other = next
+                .clone()
+                .sign(peer.device.signer(), SignerKind::Device)
+                .unwrap();
+            assert_eq!(
+                base.clone().apply(other, sample(200_000), crypto),
+                Err(CoreError::Codec)
+            );
+        }
+        let mut view = base.clone();
+        let update = next
+            .clone()
+            .sign(old.device.signer(), SignerKind::Device)
+            .unwrap();
+        view.apply(update, sample(200_000), crypto).unwrap();
+        let result = gotthard_core::authorship::verify_object_with_proof(
+            SignedKind::Item,
+            b"rotation",
+            [3; 32],
+            &signature,
+            &mut view,
+            Some(&proof),
+            sample(200_000 + RECOVERY_DELAY_SECS),
+            crypto,
+            &mut VecSink::default(),
+        );
+        if sealed {
+            assert_eq!(result.unwrap().object_hash, hash);
+        } else {
+            assert_eq!(result, Err(CoreError::AuthorRemovedUnsealed));
+        }
+    }
+    let expected = old
+        .account
+        .removal_manifest(old.device.account, old.device.id, crypto)
+        .unwrap();
+    let (rotation, built) = old
+        .account
+        .propose_key_rotation(
+            replacement.public_key(),
+            sample(200_000),
+            crypto,
+            &mut VecSink::default(),
+        )
+        .unwrap();
+    assert_eq!(rotation.signer_key, retired_key);
+    assert_eq!(
+        (built.count(), built.root()),
+        (expected.count(), expected.root())
+    );
+    assert_eq!(
+        rotation.roster.removals[0].authored_root,
+        Some(built.root())
+    );
+}
+
+use gotthard_core::authorship::RetiredAuthorDirectory;
+use gotthard_core::history::{
+    author_table::{encode_author_page, verify_author_table, AuthorTableEntry},
+    bridge::{author_table_prefix, Lineage, LineageFields},
+};
+
+fn retired_membership(
+    account: AccountId,
+    crypto: &impl OpenMlsCrypto,
+) -> (Lineage<'static>, Vec<u8>) {
+    let row = AuthorTableEntry {
+        account,
+        first_epoch: 1,
+        last_epoch: 3,
+    };
+    let page = encode_author_page(0, &[row]).unwrap();
+    let mut transcript = author_table_prefix(1).unwrap();
+    transcript.extend(&page[9..]);
+    let digest = crypto
+        .hash(GOTTHARD_SUITE.hash_algorithm(), &transcript)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    (
+        Lineage {
+            fields: LineageFields {
+                old_space: gotthard_core::SpaceId([7; 32]),
+                old_last_epoch: 4,
+                old_suite: u16::from(GOTTHARD_SUITE),
+                old_protocol_version: PROTOCOL_VERSION,
+                old_epoch_authenticator: [1; 32],
+                old_key_commitment: [2; 32],
+                lineage_root: [3; 32],
+                lineage_count: 1,
+                held_root: [4; 32],
+                author_table_hash: digest,
+            },
+            prev_lineage: None,
+        },
+        page,
+    )
+}
+
+#[test]
+fn false_membership_cannot_supply_signing_key() {
+    let mut server = HonestServer::default();
+    let (mut alice, _) = TestClient::first_device(&mut server, sample(100));
+    let author = alice.account.author_ref();
+    let crypto = alice.p.crypto();
+    let impostor = Device::generate(&alice.p, author.account).unwrap();
+    let (sig, _) = sign_object(
+        SignedKind::Item,
+        b"retired",
+        [1; 32],
+        impostor.signer(),
+        author,
+        crypto,
+    )
+    .unwrap();
+    let (mut lineage, page) = retired_membership(author.account, crypto);
+    let mut scratch = [0; 128];
+    let table = verify_author_table([page], &lineage, &mut scratch, crypto).unwrap();
+    let mut view = alice.account.roster().clone();
+    let evidence = view
+        .history()
+        .next()
+        .unwrap()
+        .tls_serialize_detached()
+        .unwrap();
+    let key = view
+        .historical_author_key(
+            author,
+            [&evidence],
+            sample(100),
+            crypto,
+            &mut VecSink::default(),
+        )
+        .unwrap();
+    let directory = RetiredAuthorDirectory::at(&lineage, 1, &table, &key).unwrap();
+    assert_eq!(
+        directory.verify(SignedKind::Item, b"retired", [1; 32], &sig, crypto),
+        Err(CoreError::AuthorSignatureInvalid)
+    );
+    // Epoch 4 is past the member's last interval. Epoch 5 is past retirement.
+    for epoch in [4, 5] {
+        assert_eq!(
+            RetiredAuthorDirectory::at(&lineage, epoch, &table, &key).err(),
+            Some(CoreError::AuthorUnknown)
+        );
+    }
+    lineage.fields.old_suite = 0xffff;
+    assert!(matches!(
+        RetiredAuthorDirectory::at(&lineage, 1, &table, &key),
+        Err(CoreError::UnsupportedSuite)
+    ));
+    lineage.fields.old_suite = u16::from(GOTTHARD_SUITE);
+    lineage.fields.author_table_hash[0] ^= 1;
+    assert_eq!(
+        RetiredAuthorDirectory::at(&lineage, 1, &table, &key).err(),
+        Some(CoreError::AuthorUnknown)
+    );
+    // Even an internally valid, self-signed genesis for this same account
+    // and device cannot replace the independently authenticated roster tip.
+    let mut forged = view.history().next().unwrap().roster.clone();
+    forged.devices[0].signature_key = impostor.public_key().to_vec();
+    let signed = forged.sign(impostor.signer(), SignerKind::Device).unwrap();
+    RosterView::genesis(signed.clone(), crypto).unwrap();
+    let fork = signed.tls_serialize_detached().unwrap();
+    assert!(matches!(
+        view.historical_author_key(author, [fork], sample(100), crypto, &mut VecSink::default()),
+        Err(CoreError::RosterFork)
+    ));
+    let mut changed = evidence;
+    *changed.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        view.historical_author_key(
+            author,
+            [changed],
+            sample(100),
+            crypto,
+            &mut VecSink::default()
+        )
+        .err(),
+        Some(CoreError::RosterFork)
+    );
+}
+
+// Reuse the published RFC 8032 KAT identities for a reproducible paged chain.
+#[allow(dead_code)]
+mod kat_support;
+
+#[test]
+fn retired_author_requires_full_authenticated_roster() {
+    let provider = kat_support::provider::SeededProvider::new("historical_author");
+    let identity = kat_support::identity::Identity::new();
+    let author = AuthorRef {
+        account: AccountId([1; 32]),
+        device: DeviceId([2; 16]),
+        roster_version: 0,
+    };
+    let crypto = provider.crypto();
+    let genesis = identity.roster(&provider, author.account, author.device);
+    let mut view = RosterView::genesis(genesis, crypto).unwrap();
+    let (sig, hash) = sign_object(
+        SignedKind::HistoryWrap,
+        b"wrap",
+        [7; 32],
+        &identity.signer,
+        author,
+        crypto,
+    )
+    .unwrap();
+    for _ in 0..=gotthard_core::limits::MAX_HISTORY_WALK {
+        let parent = view.history().last().unwrap();
+        let mut next = parent.roster.clone();
+        next.version += 1;
+        next.prev = parent.hash(crypto).unwrap();
+        view.apply(
+            next.sign(&identity.signer, SignerKind::Device).unwrap(),
+            sample(100),
+            crypto,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        view.status(
+            author.account,
+            author.device,
+            0,
+            sample(100),
+            crypto,
+            &mut VecSink::default()
+        ),
+        AuthorStatus::Unknown
+    );
+    let pages: Vec<_> = view
+        .history()
+        .map(|s| s.tls_serialize_detached().unwrap())
+        .collect();
+    let incomplete = pages
+        .iter()
+        .rev()
+        .enumerate()
+        .filter_map(|(i, p)| (i != 32).then_some(p));
+    assert_eq!(
+        view.historical_author_key(
+            author,
+            incomplete,
+            sample(100),
+            crypto,
+            &mut VecSink::default()
+        )
+        .err(),
+        Some(CoreError::RosterFork)
+    );
+    assert_eq!(
+        view.historical_author_key(
+            author,
+            pages[1..].iter().rev(),
+            sample(100),
+            crypto,
+            &mut VecSink::default()
+        )
+        .err(),
+        Some(CoreError::RosterChainMissing)
+    );
+    // Omitting the effective tip disagrees with the independently pinned hash.
+    assert_eq!(
+        view.historical_author_key(
+            author,
+            pages[..pages.len() - 1].iter().rev(),
+            sample(100),
+            crypto,
+            &mut VecSink::default()
+        )
+        .err(),
+        Some(CoreError::RosterFork)
+    );
+    let key = view
+        .historical_author_key(
+            author,
+            pages.iter().rev(),
+            sample(100),
+            crypto,
+            &mut VecSink::default(),
+        )
+        .unwrap();
+    let (lineage, page) = retired_membership(author.account, crypto);
+    let mut scratch = [0; 128];
+    let table = verify_author_table([page], &lineage, &mut scratch, crypto).unwrap();
+    let directory = RetiredAuthorDirectory::at(&lineage, 3, &table, &key).unwrap();
+    assert_eq!(
+        directory
+            .verify(SignedKind::HistoryWrap, b"wrap", [7; 32], &sig, crypto)
+            .unwrap()
+            .object_hash,
+        hash
+    );
 }

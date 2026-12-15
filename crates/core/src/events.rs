@@ -12,6 +12,8 @@ use crate::{AccountId, DeviceId, SpaceId};
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecurityEvent {
+    /// Authenticated migration claims differ from this member’s local inventory.
+    LineageMismatch { space: SpaceId, epoch: u64 },
     /// Authenticated snapshot outside the trusted counter window.
     StateRollbackRefused {
         device: DeviceId,
@@ -50,6 +52,11 @@ pub enum SecurityEvent {
     ForkDetected { account: AccountId, version: u64 },
     /// A device became part of the effective roster.
     DeviceAdded {
+        account: AccountId,
+        device: DeviceId,
+    },
+    /// The authenticated author was removed without a coverage seal. Retain the object for retry.
+    RemovalSealMissing {
         account: AccountId,
         device: DeviceId,
     },
@@ -126,6 +133,11 @@ pub enum SecurityEvent {
 
 /// Receives security events. Implementations must not block.
 pub trait SecurityEventSink {
+    /// Optional device-bound observer for complete reads and authenticated Q2.16 holds.
+    fn lineage_observer(&self) -> Option<&crate::history::lineage_index::LineageObserver> {
+        None
+    }
+
     fn emit(&mut self, e: SecurityEvent);
 
     /// Whether this sink consumes events. If `false`, the core skips the
