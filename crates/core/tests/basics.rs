@@ -10,7 +10,12 @@ use tls_codec::Serialize;
 #[test]
 fn default_suite_is_supported_by_provider() {
     let p = Provider::default();
+    assert_eq!(u16::from(GOTTHARD_SUITE), 0x0010);
     assert!(p.crypto().supports(GOTTHARD_SUITE).is_ok());
+    assert!(p
+        .crypto()
+        .supported_ciphersuites()
+        .contains(&GOTTHARD_SUITE));
 }
 
 #[test]
@@ -25,15 +30,15 @@ fn other_suites_are_rejected() {
 }
 
 #[test]
-fn versions_other_than_one_rejected() {
-    assert!(check_version(1).is_ok());
+fn versions_other_than_two_rejected() {
+    assert!(check_version(2).is_ok());
     assert!(matches!(
         check_version(0),
         Err(CoreError::UnsupportedVersion(0))
     ));
     assert!(matches!(
-        check_version(2),
-        Err(CoreError::UnsupportedVersion(2))
+        check_version(1),
+        Err(CoreError::UnsupportedVersion(1))
     ));
 }
 

@@ -19,7 +19,7 @@ use proptest::prelude::*;
 use std::collections::BTreeMap;
 use std::time::Instant;
 use tls_codec::{Serialize as _, TlsSerialize, TlsSize, VLByteSlice};
-use wrap_fixture::WrapFixture;
+use wrap_fixture::{genesis_author, WrapFixture};
 
 const T: gotthard_core::TimeSample = gotthard_testkit::sample(100_000);
 const ALLOW: SpaceRule = SpaceRule {
@@ -135,7 +135,7 @@ fn wrap_signed_by_device_not_in_roster_rejected() {
     let old = space.history().get(space.id(), 0).unwrap();
     let new = space.current_history_key().unwrap();
     let unlisted = Device::generate(&a.p, a.device.account).unwrap();
-    let forged = wrap(old, new, &a.p, unlisted.signer(), unlisted.author_ref(0)).unwrap();
+    let forged = wrap(old, new, &a.p, unlisted.signer(), genesis_author(&unlisted)).unwrap();
     let membership = space.membership_at_current_epoch().unwrap();
     let mut sink = VecSink::default();
     let mut check = WrapVerification {
@@ -277,14 +277,14 @@ fn wrap_with_swapped_epochs_rejected() {
     let h1 = space.current_history_key().unwrap().clone();
 
     // Direct wrap with swapped epochs must fail precondition check.
-    let err = wrap(&h1, &h0, &a.p, a.device.signer(), a.device.author_ref(0))
+    let err = wrap(&h1, &h0, &a.p, a.device.signer(), a.account.author_ref())
         .expect_err("swapped epochs in wrap must fail");
     assert_eq!(err, CoreError::HistoryWrapInvalid);
 
     // Non-consecutive epochs must also fail.
     let _ = advance_epoch(&mut space, &a);
     let h2 = space.current_history_key().unwrap().clone();
-    let err = wrap(&h0, &h2, &a.p, a.device.signer(), a.device.author_ref(0))
+    let err = wrap(&h0, &h2, &a.p, a.device.signer(), a.account.author_ref())
         .expect_err("non-consecutive epochs in wrap must fail");
     assert_eq!(err, CoreError::HistoryWrapInvalid);
 
@@ -616,7 +616,7 @@ fn unwrap_chain_of_10k_epochs_completes() {
                 &keys[e + 1],
                 &p,
                 device.signer(),
-                device.author_ref(0),
+                genesis_author(&device),
             )
             .unwrap(),
         );
@@ -699,7 +699,7 @@ fn history_walk_over_limit_in_one_call_rejected() {
     // MAX_WRAP_CANDIDATES_PER_EDGE (16) candidates on one edge is accepted; 17 is rejected with LimitExceeded.
     let h0 = HistoryKey::from_bytes(space, 0, [0x10; 32]);
     let h1 = HistoryKey::from_bytes(space, 1, [0x20; 32]);
-    let w = wrap(&h0, &h1, &p, device.signer(), device.author_ref(0)).unwrap();
+    let w = wrap(&h0, &h1, &p, device.signer(), genesis_author(&device)).unwrap();
     let at_cap = vec![w.clone(); gotthard_core::MAX_WRAP_CANDIDATES_PER_EDGE];
     let ok = unwrap_chain(
         &h1,
@@ -762,7 +762,7 @@ proptest! {
         let older = HistoryKey::from_bytes(space, epoch, older_bytes);
         let newer = HistoryKey::from_bytes(space, epoch + 1, newer_bytes);
 
-        let wrapped = wrap(&older, &newer, &p, device.signer(), device.author_ref(0)).unwrap();
+        let wrapped = wrap(&older, &newer, &p, device.signer(), genesis_author(&device)).unwrap();
 
         // 1. Every other label in labels::ALL must fail to open the ciphertext.
         let aad = ProbeWrapAad {
@@ -890,7 +890,7 @@ fn zz_irrelevant_foreign_wrap_kills_walk() {
     let t = SpaceId::random(p.rand()).unwrap();
     let k0 = HistoryKey::from_bytes(s, 0, [1; 32]);
     let k1 = HistoryKey::from_bytes(s, 1, [2; 32]);
-    let w = wrap(&k0, &k1, &p, device.signer(), device.author_ref(0)).unwrap();
+    let w = wrap(&k0, &k1, &p, device.signer(), genesis_author(&device)).unwrap();
 
     let mut far = w.clone();
     far.from_epoch = 900;
@@ -1118,7 +1118,7 @@ fn history_walker_pages_10k_epochs_and_tracks_cursor() {
                 &keys[e + 1],
                 &p,
                 device.signer(),
-                device.author_ref(0),
+                genesis_author(&device),
             )
             .unwrap(),
         );
@@ -1175,7 +1175,7 @@ fn history_walker_custom_page_size_and_deny_break_resume() {
                 &keys[ep + 1],
                 &p,
                 device.signer(),
-                device.author_ref(0),
+                genesis_author(&device),
             )
             .unwrap(),
         );
@@ -1258,7 +1258,7 @@ fn history_walker_custom_page_size_and_deny_break_resume() {
         &keys[1],
         &p,
         device.signer(),
-        device.author_ref(0),
+        genesis_author(&device),
     )
     .unwrap();
     bad_wrap.ct[0] ^= 0xff;
@@ -1287,12 +1287,12 @@ fn unwrap_chain_rejects_oversized_wrap_slice() {
         to_epoch: 1,
         nonce: [0; 12],
         ct: Vec::new(),
-        author: wrap(&h0, &h1, &p, device.signer(), device.author_ref(0))
+        author: wrap(&h0, &h1, &p, device.signer(), genesis_author(&device))
             .unwrap()
             .author,
     };
     let mut oversized = vec![dummy; MAX_WRAP_SLICE_PER_CALL];
-    oversized.push(wrap(&h0, &h1, &p, device.signer(), device.author_ref(0)).unwrap());
+    oversized.push(wrap(&h0, &h1, &p, device.signer(), genesis_author(&device)).unwrap());
     assert_eq!(
         unwrap_chain(
             &h1,
@@ -1322,7 +1322,7 @@ fn next_page_into_keeps_progress_before_mid_page_error() {
         &keys[2],
         &p,
         device.signer(),
-        device.author_ref(0),
+        genesis_author(&device),
     )
     .unwrap();
     bad_2_to_1.ct[0] ^= 0xff;
@@ -1332,7 +1332,7 @@ fn next_page_into_keeps_progress_before_mid_page_error() {
             &keys[1],
             &p,
             device.signer(),
-            device.author_ref(0),
+            genesis_author(&device),
         )
         .unwrap(),
         bad_2_to_1,
@@ -1341,7 +1341,7 @@ fn next_page_into_keeps_progress_before_mid_page_error() {
             &keys[3],
             &p,
             device.signer(),
-            device.author_ref(0),
+            genesis_author(&device),
         )
         .unwrap(),
         wrap(
@@ -1349,7 +1349,7 @@ fn next_page_into_keeps_progress_before_mid_page_error() {
             &keys[4],
             &p,
             device.signer(),
-            device.author_ref(0),
+            genesis_author(&device),
         )
         .unwrap(),
     ];

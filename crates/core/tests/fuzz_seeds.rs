@@ -80,9 +80,7 @@ impl KeyStore for SeedKeyStore {
 #[allow(dead_code)]
 mod kat_support;
 
-#[test]
-#[ignore = "run explicitly to regenerate the signed wrap fuzz seed"]
-fn generate_signed_wrap_seed() {
+fn signed_wrap_seed() -> WrappedHistoryKey {
     let p = kat_support::provider::SeededProvider::new("history_wrap");
     let identity = kat_support::identity::Identity::new();
     let older = HistoryKey::from_bytes(FIXED_SPACE, 0, [0x01; 32]);
@@ -92,10 +90,15 @@ fn generate_signed_wrap_seed() {
         device: DeviceId([2; 16]),
         roster_version: 0,
     };
-    let wrapped = wrap(&older, &newer, &p, &identity.signer, author).unwrap();
+    wrap(&older, &newer, &p, &identity.signer, author).unwrap()
+}
+
+#[test]
+#[ignore = "run explicitly to regenerate the signed wrap fuzz seed"]
+fn generate_signed_wrap_seed() {
     std::fs::write(
         seeds_dir().join("wrapped_history_key/valid_wrap.bin"),
-        wrapped.tls_serialize_detached().unwrap(),
+        signed_wrap_seed().tls_serialize_detached().unwrap(),
     )
     .unwrap();
 }
@@ -309,7 +312,7 @@ fn committed_fuzz_seeds_are_valid() {
     let wrap_wire = std::fs::read(base.join("wrapped_history_key/valid_wrap.bin")).unwrap();
     let decoded_wrap: WrappedHistoryKey = gotthard_core::decode_exact(&wrap_wire).unwrap();
     assert_eq!(decoded_wrap.tls_serialize_detached().unwrap(), wrap_wire);
-    assert_eq!(decoded_wrap.space, FIXED_SPACE);
+    assert_eq!(decoded_wrap, signed_wrap_seed());
 
     // archive_entry
     let arch_wire = std::fs::read(base.join("archive_entry/valid_entry.bin")).unwrap();

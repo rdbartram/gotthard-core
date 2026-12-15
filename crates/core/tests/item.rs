@@ -172,10 +172,10 @@ fn tampered_header_field_fails() {
     // Version check runs before key lookup / derivation (even against an empty chain).
     let empty_chain = HistoryChain::new();
     let mut bad_version = sealed.clone();
-    bad_version.header.version_tag = 2;
+    bad_version.header.version_tag = 1;
     assert_eq!(
         open_item(&bad_version, space_a, item_id, &empty_chain, p.crypto()).unwrap_err(),
-        CoreError::UnsupportedVersion(2)
+        CoreError::UnsupportedVersion(1)
     );
 
     // Classic suite check runs before key lookup / derivation (even against an empty chain).

@@ -59,7 +59,7 @@ pub struct AuthorRef {
 
 impl crate::device::Device {
     /// Identify this signing device at the supplied authenticated roster version.
-    pub fn author_ref(&self, roster_version: u64) -> AuthorRef {
+    pub(crate) fn author_ref(&self, roster_version: u64) -> AuthorRef {
         AuthorRef {
             account: self.account,
             device: self.id,

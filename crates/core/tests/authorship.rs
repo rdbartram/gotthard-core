@@ -19,7 +19,6 @@ use gotthard_core::{
     GOTTHARD_SUITE, PROTOCOL_VERSION,
 };
 use gotthard_testkit::{sample, HonestServer, TestClient};
-use openmls_basic_credential::SignatureKeyPair;
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::{crypto::OpenMlsCrypto, types::SignatureScheme, OpenMlsProvider};
 use std::collections::BTreeMap;
@@ -132,9 +131,9 @@ fn recovery_or_tenant_key_rejected_as_author() {
     let rec_signer = rec_code.bind(&rec_pk, crypto).unwrap();
 
     // Tenant recovery signer.
-    let tenant_signer = SignatureKeyPair::new(GOTTHARD_SUITE.signature_algorithm()).unwrap();
-    let tenant_pk = tenant_signer.public().to_vec();
-    let (tenant_code, _) = generate_recovery_key(&p).unwrap();
+    // A tenant signer is an Ed25519 key from the provider; a second recovery key gives one.
+    let (tenant_code, tenant_pk) = generate_recovery_key(&p).unwrap();
+    let tenant_signer = tenant_code.bind(&tenant_pk, crypto).unwrap();
     let tenant_seal_pk = tenant_code.seal_keypair(account_id, crypto).unwrap().public;
 
     let (mut account, _) = Account::create(
@@ -823,8 +822,17 @@ fn non_suite_signer_rejected() {
     let p = Provider::new().unwrap();
     let account = AccountId::random(p.rand()).unwrap();
     let device = DeviceId::random(p.rand()).unwrap();
-    let wrong_scheme_signer = SignatureKeyPair::new(SignatureScheme::ECDSA_SECP256R1_SHA256)
-        .expect("provider supports P-256 for negative suite test");
+    // A signer that reports a non-suite scheme; sign_object must refuse before signing.
+    struct WrongScheme;
+    impl openmls_traits::signatures::Signer for WrongScheme {
+        fn sign(&self, _: &[u8]) -> Result<Vec<u8>, openmls_traits::signatures::SignerError> {
+            Ok(vec![0; 64])
+        }
+        fn signature_scheme(&self) -> SignatureScheme {
+            SignatureScheme::ECDSA_SECP256R1_SHA256
+        }
+    }
+    let wrong_scheme_signer = WrongScheme;
     assert_eq!(
         sign_object(
             SignedKind::Item,
@@ -1021,7 +1029,6 @@ fn author_sig_encode_decode_exact_and_bounds() {
 }
 
 #[test]
-#[ignore = "GOT-49: defer vectors/author_sig.json until openmls 0.10 bumps PROTOCOL_VERSION to 2"]
 fn author_sig_kat_vectors() {
     let p = Provider::new().unwrap();
     let crypto = p.crypto();

@@ -1,10 +1,10 @@
 //! Group-local delivery warnings. Only admitted inbound progress resets silence.
+use crate::device::SignatureKeyPair;
 use crate::{
     clock::{ElapsedClock, Observation},
     CoreError, SecurityEvent, SecurityEventSink, SpaceId, TimeSample, FRESHNESS_WARN_SECS,
 };
 use openmls::prelude::{LeafNodeIndex, MlsGroup, MlsMessageOut, OpenMlsProvider, StagedCommit};
-use openmls_basic_credential::SignatureKeyPair;
 use std::collections::BTreeMap;
 
 // Reserve this exact application frame so ordinary eight-byte data cannot

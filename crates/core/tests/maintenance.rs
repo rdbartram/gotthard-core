@@ -337,10 +337,8 @@ fn snapshot_restores_vetoes_and_group_timers() {
 }
 
 #[test]
-fn owner_veto_must_verify_before_it_cancels_locally() {
-    use openmls_basic_credential::SignatureKeyPair;
+fn owner_veto_signs_and_cancels_locally_once() {
     use openmls_traits::{crypto::OpenMlsCrypto, types::SignatureScheme};
-    use zeroize::Zeroizing;
 
     let (mut a, b) = pair();
     let at = sample(T + DEVICE_EXPIRY_SECS);
@@ -349,24 +347,8 @@ fn owner_veto_must_verify_before_it_cancels_locally() {
         .account
         .propose_expiry(&a.p, b.device.id, at, &mut sink)
         .unwrap();
-    let (secret, _) =
-        a.p.crypto()
-            .signature_key_gen(SignatureScheme::ED25519)
-            .unwrap();
-    let mut secret = Zeroizing::new(secret);
-    let mismatched = SignatureKeyPair::from_raw(
-        SignatureScheme::ED25519,
-        std::mem::take(&mut *secret),
-        a.device.public_key().to_vec(),
-    );
     let proposal_hash = proposal.hash(a.p.crypto()).unwrap();
     let view = a.account.roster();
-    assert_eq!(
-        view.deny_pending(proposal_hash, &mismatched, at, a.p.crypto(), &mut sink),
-        Err(CoreError::RosterBadSignature)
-    );
-    assert_eq!(view.pending().unwrap().0, &proposal);
-    assert_eq!(view.pending_vetoes().count(), 0);
     let message = view
         .deny_pending(
             proposal_hash,

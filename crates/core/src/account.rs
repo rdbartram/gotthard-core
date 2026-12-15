@@ -1,4 +1,5 @@
 //! Per-person MLS account group and in-person device approval (spec 02).
+use crate::device::SignatureKeyPair;
 use crate::freshness::Freshness;
 pub use crate::trial::AccountReceiveStorage;
 use crate::trial::ReceiveProvider;
@@ -22,7 +23,6 @@ use crate::{
     maintenance::{changes, check_update, GroupActivity},
 };
 use openmls::prelude::*;
-use openmls_basic_credential::SignatureKeyPair;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},

@@ -152,7 +152,7 @@ struct {
 
 ### Authorship signatures (Q1.7 resolved)
 
-**Draft for Ryan (GOT-42).** Every authored object carries a signature by its author device's roster and MLS signature key (Ed25519) under `gotthard/v1/item-sig` (G0 decision 4, GOT-42 G1).
+Every authored object carries a signature by its author device's roster and MLS signature key (Ed25519) under `gotthard/v1/item-sig` (G0 decision 4, GOT-42 G1).
 
 ```
 enum { item(1), chunked_object(2), history_wrap(3), archive_entry(4), (255) } SignedKind;
@@ -190,7 +190,7 @@ Against a server that drops, replays, reorders, forges and substitutes everythin
 1. **No history key for the server.** The server learns no `H(e)`, `K_wrap` or `K_item`.
 2. **Removed members learn nothing new.** A person removed in the commit that creates epoch `r` learns no `H(e)` for any `e ≥ r`. The wraps `W(e→e+1)` for `e+1 ≥ r` are sealed under keys the removed person cannot derive.
 3. **`Deny` keeps history from joiners.** A person who joins at epoch `j` in a `Deny` space learns no `H(e)` for any `e < j`, from honest members' wraps or from the server.
-4. **No substituted history keys or forged objects.** **Draft for Ryan (GOT-42).** A device accepts `H(e)` from a wrap, an item, a chunked object or an archive entry only if it carries a valid author signature ([Authorship signatures](#authorship-signatures-q17-resolved)) and opens with the expected associated data. This holds against any party without the author's device key, including the server, a recovery-code holder and a share-link holder. A genuine device of a member account can still sign backdated objects into epochs whose keys it holds, until its removal seal covers it; after removal, only objects in its seal are accepted.
+4. **No substituted history keys or forged objects.** A device accepts `H(e)` from a wrap, an item, a chunked object or an archive entry only if it carries a valid author signature ([Authorship signatures](#authorship-signatures-q17-resolved)) and opens with the expected associated data. This holds against any party without the author's device key, including the server, a recovery-code holder and a share-link holder. A genuine device of a member account can still sign backdated objects into epochs whose keys it holds, until its removal seal covers it; after removal, only objects in its seal are accepted.
 5. **No cross-use.** History keys, wrap keys and item keys of different spaces, epochs or purposes are separated by `space_id`, the epochs and distinct labels.
 
 ## Non-goals
@@ -200,7 +200,7 @@ Against a server that drops, replays, reorders, forges and substitutes everythin
 - **Availability.** The server can withhold or delete wraps. That shows as missing history, never as wrong history.
 - **Hiding metadata.** The server sees how many epochs a space has, when wraps are uploaded, and their sizes.
 - **Fine-grained access to history** (per item or per date). The rule is per space.
-- **Backdating by a genuine device before its removal.** **Draft for Ryan (GOT-42).** A device of a member account that holds `H(e)` can sign new objects claiming epoch `e`. These are attributable to that device. Once the device is removed, objects not covered by its removal seal are rejected ([02](02-device-group.md#removal-seals-got-42-g5)). Objects it signed and that a sealing device had accepted stay valid.
+- **Backdating by a genuine device before its removal.** A device of a member account that holds `H(e)` can sign new objects claiming epoch `e`. These are attributable to that device. Once the device is removed, objects not covered by its removal seal are rejected ([02](02-device-group.md#removal-seals-got-42-g5)). Objects it signed and that a sealing device had accepted stay valid.
 
 ## Open questions
 
