@@ -1,11 +1,11 @@
 //! Printed offline recovery code for the per-person device group (spec/02-device-group.md).
 
+use crate::device::SignatureKeyPair;
 use crate::error::CoreError;
 use crate::ids::AccountId;
 use crate::labels;
 use crate::suite::GOTTHARD_SUITE;
 use crate::PROTOCOL_VERSION;
-use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::crypto::OpenMlsCrypto;
 use openmls_traits::types::{HpkeKeyPair, SignatureScheme};
 use openmls_traits::OpenMlsProvider;
@@ -107,28 +107,12 @@ impl RecoveryCode {
         crypto: &impl OpenMlsCrypto,
     ) -> Result<SignatureKeyPair, CoreError> {
         crate::limits::wire(expected_public.len())?;
-        crate::account::check_ed25519_key(expected_public)
-            .map_err(|_| CoreError::RecoveryKeyMismatch)?;
-        let sig = crypto
-            .sign(
-                SignatureScheme::ED25519,
-                labels::RECOVERY_BIND.as_bytes(),
-                self.0.as_slice(),
-            )
-            .map_err(|_| CoreError::RecoveryKeyMismatch)?;
-        crypto
-            .verify_signature(
-                SignatureScheme::ED25519,
-                labels::RECOVERY_BIND.as_bytes(),
-                expected_public,
-                &sig,
-            )
-            .map_err(|_| CoreError::RecoveryKeyMismatch)?;
-        Ok(SignatureKeyPair::from_raw(
-            SignatureScheme::ED25519,
-            self.0.to_vec(),
-            expected_public.to_vec(),
-        ))
+        SignatureKeyPair::from_raw(self.0.as_slice(), expected_public, crypto).map_err(|err| {
+            match err {
+                CoreError::SigningKeyMismatch => CoreError::RecoveryKeyMismatch,
+                other => other,
+            }
+        })
     }
 
     /// Derive the Q2.1(A) HPKE seal keypair for `account` from the recovery code.
@@ -199,7 +183,7 @@ mod tests {
         let mut expected = Vec::with_capacity(60);
         expected.push(0x19); // 25-byte VLByteSlice length prefix
         expected.extend_from_slice(b"gotthard/v1/recovery-bind");
-        expected.extend_from_slice(&[0x00, 0x01]); // uint16 PROTOCOL_VERSION = 1
+        expected.extend_from_slice(&[0x00, 0x02]); // uint16 PROTOCOL_VERSION = 2
         expected.extend_from_slice(&[0x00; 32]); // opaque account_id[32]
 
         assert_eq!(info.len(), 60);

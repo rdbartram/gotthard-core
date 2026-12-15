@@ -1,9 +1,9 @@
 use super::{provider::SeededProvider, unhex};
+use gotthard_core::device::SignatureKeyPair;
 use gotthard_core::{
     labels, roster::*, AccountId, DeviceId, RecoveryCode, GOTTHARD_SUITE, PROTOCOL_VERSION,
 };
-use openmls_basic_credential::SignatureKeyPair;
-use openmls_traits::{crypto::OpenMlsCrypto, types::SignatureScheme, OpenMlsProvider};
+use openmls_traits::{crypto::OpenMlsCrypto, OpenMlsProvider};
 use zeroize::Zeroizing;
 
 pub const DEVICE_PUBLIC: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
@@ -22,11 +22,11 @@ impl Identity {
         let p = SeededProvider::new("identities");
         let signing_seed = Zeroizing::new(p.draw());
         let recovery_seed = Zeroizing::new(p.draw());
-        let signer = SignatureKeyPair::from_raw(
-            SignatureScheme::ED25519,
-            signing_seed.to_vec(),
-            unhex(DEVICE_PUBLIC),
-        );
+        let device_code = reference_printable(&signing_seed, p.crypto());
+        let signer = RecoveryCode::parse(&device_code, p.crypto())
+            .unwrap()
+            .bind(&unhex(DEVICE_PUBLIC), p.crypto())
+            .unwrap();
         let printable = reference_printable(&recovery_seed, p.crypto());
         let code = RecoveryCode::parse(&printable, p.crypto()).unwrap();
         assert!(*code.to_printable(p.crypto()).unwrap() == *printable);

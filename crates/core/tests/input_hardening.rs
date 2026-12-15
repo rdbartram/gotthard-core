@@ -811,6 +811,8 @@ fn agy04_rejoin_external_rejects_unauthenticated_leaf_and_existing_group_id() {
         .use_ratchet_tree_extension(true)
         .capabilities(
             openmls::prelude::Capabilities::builder()
+                .credentials(vec![openmls::prelude::CredentialType::Basic])
+                .ciphersuites(vec![GOTTHARD_SUITE])
                 .extensions(vec![openmls::prelude::ExtensionType::Unknown(0xF0A1)])
                 .build(),
         )

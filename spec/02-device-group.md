@@ -82,7 +82,7 @@ struct {
 
 #### Removal seals (GOT-42, G5)
 
-**Draft for Ryan (GOT-42).** A roster version that drops devices commits to everything they wrote.
+A roster version that drops devices commits to everything they wrote.
 
 ```
 struct {
@@ -150,7 +150,7 @@ On `RosterFork`, alert the user. Never store the competing proposal, demote the 
 
 #### Tenant-signed rosters (GOT-42, G4)
 
-**Draft for Ryan (GOT-42).** Version 2 only ([GOT-42 protocol version](00-overview.md#got-42-protocol-version)). The `tenant_recovery` signer entry carries the tenant's policy ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)):
+Version 2 only ([version 2](00-overview.md#version-2)). The `tenant_recovery` signer entry carries the tenant's policy ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)):
 
 ```
 enum { immediate(1), delayed(2), (255) } TenantAccountAccess;
@@ -332,7 +332,7 @@ This construction is provider-only (Q2.3).
 
 #### R1: immediate and history tiers (GOT-42, G2/G3)
 
-**Draft for Ryan (GOT-42).** Version 2 only ([GOT-42 protocol version](00-overview.md#got-42-protocol-version)). Devices write two seals per account epoch, and add `uint8 kind` (`immediate(1)`, `history(2)`) to `RecoverySeal`, `RecoverySealInfo` and `RecoverySealAad`.
+Version 2 only ([version 2](00-overview.md#version-2)). Devices write two seals per account epoch, and add `uint8 kind` (`immediate(1)`, `history(2)`) to `RecoverySeal`, `RecoverySealInfo` and `RecoverySealAad`.
 
 - **Immediate tier.** `hpke_seal` to `recovery_seal_key` as above, with a payload of the account group's GroupInfo (and optionally single-person spaces' GroupInfos) and **no history key**. The F1 check (GroupInfo `group_id` and epoch match the seal) still applies.
 - **History tier:**
@@ -355,8 +355,8 @@ This construction is provider-only (Q2.3).
 
 #### Limits of the recovery delay and code rotation
 
-- **What the 72-hour delay covers under R1.** **Draft for Ryan (GOT-42).** The code alone opens the immediate tier: the GroupInfo, which gives forward epochs once the roster is effective. Archived history needs the escrow share. A thief who is not the operator waits 72 hours, announced and vetoable. **A thief colluding with the operator reads at once.** With no device left to veto, the thief reads everything after 72 hours. Forgery at archived epochs is closed by author signatures ([01](01-history-keys.md#authorship-signatures-q17-resolved)). Treat the printed code as sensitive as a master password.
-- **Rotating the code revokes older seals only with an honest server.** **Draft for Ryan (GOT-42).** Rotation replaces the `user_recovery` signing key and `recovery_seal_key` for future seals, and asks the server to delete escrow shares of older history tiers. An honest server makes old seals useless; a server or attacker that kept the shares, plus the old code, still opens history covered by them. The client must say so when the user rotates because of exposure.
+- **What the 72-hour delay covers under R1.** The code alone opens the immediate tier: the GroupInfo, which gives forward epochs once the roster is effective. Archived history needs the escrow share. A thief who is not the operator waits 72 hours, announced and vetoable. **A thief colluding with the operator reads at once.** With no device left to veto, the thief reads everything after 72 hours. Forgery at archived epochs is closed by author signatures ([01](01-history-keys.md#authorship-signatures-q17-resolved)). Treat the printed code as sensitive as a master password.
+- **Rotating the code revokes older seals only with an honest server.** Rotation replaces the `user_recovery` signing key and `recovery_seal_key` for future seals, and asks the server to delete escrow shares of older history tiers. An honest server makes old seals useless; a server or attacker that kept the shares, plus the old code, still opens history covered by them. The client must say so when the user rotates because of exposure.
 
 ### Account archive entries
 
@@ -373,7 +373,7 @@ entry  = AEAD(K_arch, ArchivePayload)
 
 where `a` is the account group's current epoch (`account_epoch`), the associated data is `struct { uint16 version; opaque account_id[32]; uint64 account_epoch; opaque space_id[32]; uint64 space_epoch; }`, the stored object is `struct { uint16 version_tag; opaque space[32]; uint64 space_epoch; uint64 account_epoch; opaque nonce[12]; opaque ct<V>; }`, and `ArchivePayload` is `struct { opaque space_id[32]; uint64 epoch; opaque history_key[32]; opaque group_info<V>; }`. Callers pass the expected `(account_id, account_epoch, space_id, space_epoch)` when opening an entry and reject any mismatch. How often entries are written is Q2.6.
 
-**Draft for Ryan (GOT-42).** Archive entries carry an `AuthorSig` (`kind = archive_entry`) by a device of the **same** account. A reader rejects entries that are not signed, or that are signed by another account. This closes forgery by `H_acct` holders: a code holder or a removed own device.
+Archive entries carry an `AuthorSig` (`kind = archive_entry`) by a device of the **same** account. A reader rejects entries that are not signed, or that are signed by another account. This closes forgery by `H_acct` holders: a code holder or a removed own device.
 
 **Escrowed authored index (draft for Ryan, GOT-42, Q2.16 ruling 2026-12-15).**
 - **What is archived.** With every archive write (Q2.6), and at least once per account epoch in which it authored anything, each device also archives its authored-object index ([07](07-state-store.md) section 6 side store).
@@ -432,7 +432,7 @@ For `NEW_DEVICE_COOL_OFF_SECS` (24 h) after a device is added to the roster, the
 2. **No rollback or skipped versions.** Versions extend a hash chain; the server cannot make a device accept an older roster or a version that skips one.
 3. **Recovery is cancellable from any remaining device** that sees the pending update in time.
 4. **The recovery code works only for its own account.** A code acts only for an account whose signed roster lists its public key, and the roster signature covers `account_id`.
-5. **Archive confidentiality.** The server learns no archived `H(e)` or GroupInfo. Devices removed from the account learn no archive entry sealed after their removal (by [01](01-history-keys.md) goal 2 applied to the account group). **Draft for Ryan (GOT-42).** Under R1, the recovery-code holder alone learns no archived `H(e)` until a recovery roster has been pending for `RECOVERY_DELAY_SECS` with no veto and the server releases the escrow share. Together with the server, it learns them at once.
+5. **Archive confidentiality.** The server learns no archived `H(e)` or GroupInfo. Devices removed from the account learn no archive entry sealed after their removal (by [01](01-history-keys.md) goal 2 applied to the account group). Under R1, the recovery-code holder alone learns no archived `H(e)` until a recovery roster has been pending for `RECOVERY_DELAY_SECS` with no veto and the server releases the escrow share. Together with the server, it learns them at once.
 6. **Dropped devices learn nothing new.** A device dropped from the roster learns nothing written in the account group or in any space after the commit that removes it there ([01](01-history-keys.md) goal 2). The window between the roster becoming effective and the Remove commit is a stated limit, and it is as short as the first member device online can make it.
 
 ## Non-goals
@@ -456,7 +456,7 @@ For `NEW_DEVICE_COOL_OFF_SECS` (24 h) after a device is added to the roster, the
   Under (A) or (B), anyone with the code reads the data at once; the 72 h delay then protects only roster acceptance (other members, shared spaces), not the person's own archive. **Recommendation:** (A), with that trade-off stated plainly. G0 decides, because it adds a component (HPKE, through the provider).
 - **Q2.2 Withholding.** The 72 h delay protects only if the person's devices see the pending roster. **Recommendation:** treat it as unguaranteed until akd; then devices check their own akd entry regularly, and a roster version they have not seen is an alert.
 - **Q2.3 Code to key.** The proposal above prints the provider-generated Ed25519 secret key itself. Checked in the pinned sources:
-  - `signature_key_gen` returns `(sk, pk)` with a 32-byte `sk` (openmls_libcrux_crypto 0.4.0, `crypto.rs`);
+  - `signature_key_gen` returns `(sk, pk)` with a 32-byte `sk` (openmls_libcrux_crypto 0.5.0-rc.2, `crypto.rs`);
   - `sign(alg, data, key)` takes that raw 32-byte `sk`;
   - `verify_signature` checks a signature against the roster's `pk`.
 

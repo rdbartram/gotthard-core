@@ -43,7 +43,7 @@ pub use suite::{check_suite, check_version, GOTTHARD_SUITE};
 pub use wire::decode_exact;
 
 /// Wire/protocol version of the Gotthard key model.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 // The account-capture KAT needs a fixed MLS leaf lifetime and device signer.
 // Its setup and deterministic provider exist only in the unit-test binary.

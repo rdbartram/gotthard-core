@@ -8,7 +8,7 @@ Changes to `spec/` need the maintainer's review (`CODEOWNERS`). After G0, any ch
 
 | Document | Construction | Model | Status |
 |---|---|---|---|
-| [00-overview.md](00-overview.md) | Threat model, suite, encoding, label registry | n/a | Draft v0.1, G0 approved 2026-12-12 |
+| [00-overview.md](00-overview.md) | Threat model, suite, encoding, label registry | n/a | Protocol v2 proposed for maintainer review |
 | [01-history-keys.md](01-history-keys.md) | 1. History keys for new members | `history_keys.pv` (Task 3) | Draft v0.1, G0 approved 2026-12-12 |
 | [02-device-group.md](02-device-group.md) | 2. Per-person device group and recovery code | `device_group.pv` (Task 3) | Draft v0.1, G0 approved 2026-12-12 |
 | [03-admin-assisted-recovery.md](03-admin-assisted-recovery.md) | 3. Admin-assisted recovery | `admin_recovery.pv` (Task 3) | Draft v0.1, G0 approved 2026-12-12 |
