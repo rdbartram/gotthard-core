@@ -244,8 +244,11 @@ fn recovery_cases(v: &mut Vectors) {
         CoreError::RecoveryCodeChecksum,
     );
 
+    // Immediate tier (spec/02 R1): no history key in the payload.
+    let kind_imm = [1u8];
     let aad = [
         &PROTOCOL_VERSION.to_be_bytes()[..],
+        &kind_imm,
         &account.0,
         &group.0,
         &key.epoch.to_be_bytes(),
@@ -255,12 +258,11 @@ fn recovery_cases(v: &mut Vectors) {
     let payload = [
         &group.0[..],
         &key.epoch.to_be_bytes(),
-        key.as_bytes(),
         &wire(&VLByteSlice(group_info)),
+        &[0u8][..], // space_group_infos<V>: empty
     ]
     .concat();
     v.bytes("seal", "account_id", &account.0);
-    v.bytes("seal", "history_key", key.as_bytes());
     v.bytes("seal", "group_info", group_info);
     v.bytes("seal", "plaintext", &payload);
     v.bytes("seal", "public_key", &recipient.public);
@@ -276,18 +278,46 @@ fn recovery_cases(v: &mut Vectors) {
     );
     v.text("seal", "expect", "ok");
 
+    // History tier: two index commitments, ascending by device.
+    let mut roots = [
+        IndexCommitment {
+            device: DeviceId(p.draw()),
+            root: p.draw(),
+            count: 5,
+        },
+        IndexCommitment {
+            device: DeviceId(p.draw()),
+            root: p.draw(),
+            count: 0,
+        },
+    ];
+    roots.sort_by_key(|x| x.device);
     let make = || {
-        seal_account_for_recovery(p.crypto(), account, &recipient.public, &key, group_info).unwrap()
+        seal_account_for_recovery(
+            &p,
+            account,
+            &recipient.public,
+            &key,
+            group_info,
+            &[],
+            &roots,
+        )
+        .unwrap()
     };
-    let open = |s: &RecoverySeal| open_recovery_seal(&code, s, account, p.crypto());
-    let seal: RecoverySeal = decode_exact(&v.frozen("seal", || wire(&make()))).unwrap();
-    for record in [&seal, &make()] {
-        let (opened, gi) = open(record).unwrap();
-        assert!(opened.as_bytes() == key.as_bytes());
+    let fresh = make();
+    let open = |s: &RecoverySeal| open_immediate_seal(&code, s, account, p.crypto());
+    let seal: RecoverySeal = decode_exact(&v.frozen("seal", || wire(&fresh.immediate))).unwrap();
+    for record in [&seal, &fresh.immediate] {
+        let opened = open(record).unwrap();
         assert_eq!(
-            (opened.space, opened.epoch, gi.as_slice()),
+            (
+                opened.account_group,
+                opened.account_epoch,
+                opened.group_info.as_slice()
+            ),
             (group, key.epoch, group_info.as_slice())
         );
+        assert!(opened.space_group_infos.is_empty());
     }
     v.bytes("seal", "enc", &seal.kem_output);
     v.bytes("seal", "ciphertext", &seal.ciphertext);
@@ -348,6 +378,92 @@ fn recovery_cases(v: &mut Vectors) {
         assert!(opened == payload);
         v.error(case, open(&record), CoreError::RecoveryKeyMismatch);
     }
+
+    // History tier (spec/02 R1, Q2.16 round 2): HPKE(history payload) then AEAD under K_esc.
+    let kind_hist = [2u8];
+    let hist_aad = [
+        &PROTOCOL_VERSION.to_be_bytes()[..],
+        &kind_hist,
+        &account.0,
+        &group.0,
+        &key.epoch.to_be_bytes(),
+    ]
+    .concat();
+    let hist_payload = [
+        key.as_bytes(),
+        &key.epoch.to_be_bytes(),
+        &wire(&roots.to_vec()),
+    ]
+    .concat();
+    v.bytes("history", "aad", &hist_aad);
+    v.bytes("history", "info", &info(labels::RECOVERY_BIND, &hist_aad));
+    v.bytes("history", "plaintext", &hist_payload);
+    v.bytes("history", "history_key", key.as_bytes());
+    v.bytes(
+        "history",
+        "escrow_info",
+        &[
+            info(
+                labels::RECOVERY_BIND,
+                &[
+                    &PROTOCOL_VERSION.to_be_bytes()[..],
+                    &account.0,
+                    &group.0,
+                    &key.epoch.to_be_bytes(),
+                ]
+                .concat(),
+            ),
+            wire(&VLByteSlice(b"escrow")),
+        ]
+        .concat(),
+    );
+    v.text("history", "expect", "ok");
+    let hist: RecoverySeal = decode_exact(&v.frozen("history", || wire(&fresh.history))).unwrap();
+    let share_bytes = v.frozen("history_share", || fresh.escrow.share.to_vec());
+    let share: [u8; ESCROW_SHARE_LEN] = share_bytes.as_slice().try_into().unwrap();
+    let open_hist = |s: &RecoverySeal, sh: &[u8; ESCROW_SHARE_LEN]| {
+        open_history_seal(
+            &code,
+            sh,
+            s,
+            &ImmediateOpened {
+                account_group: s.account_group,
+                account_epoch: s.account_epoch,
+                group_info: Vec::new(),
+                space_group_infos: Vec::new(),
+            },
+            account,
+            p.crypto(),
+        )
+    };
+    for (record, sh) in [(&hist, &share), (&fresh.history, &*fresh.escrow.share)] {
+        let (opened, got_roots) = open_hist(record, sh).unwrap();
+        assert!(opened.as_bytes() == key.as_bytes());
+        assert_eq!((opened.space, opened.epoch), (group, key.epoch));
+        assert_eq!(got_roots, roots.to_vec());
+    }
+    let mut wrong_share = share;
+    wrong_share[0] ^= 1;
+    v.error(
+        "history_wrong_share",
+        open_hist(&hist, &wrong_share),
+        CoreError::RecoveryKeyMismatch,
+    );
+    // The code alone cannot open the history tier.
+    v.error(
+        "history_code_alone",
+        open(&hist),
+        CoreError::RecoveryKeyMismatch,
+    );
+    let mut bad = hist.clone();
+    bad.ciphertext[20] ^= 1;
+    let frozen: RecoverySeal =
+        decode_exact(&v.sealed("history_ciphertext_bit", &wire(&bad))).unwrap();
+    v.error(
+        "history_ciphertext_bit",
+        open_hist(&frozen, &share),
+        CoreError::RecoveryKeyMismatch,
+    );
 }
 
 fn roster_input(signed: &SignedRoster) -> Vec<u8> {
