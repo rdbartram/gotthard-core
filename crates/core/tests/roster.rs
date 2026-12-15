@@ -1100,7 +1100,9 @@ fn unknown_reason_rejected_and_legacy_revoke_round_trips() {
 fn recovery_signer_not_expired_via_this_path() {
     let f = Setup::new();
     let mut n = f.next();
-    n.devices.pop();
+    let removed = n.devices.pop().unwrap();
+    n.removals =
+        vec![RemovalSeal::from_index(&removed, &Default::default(), f.p.crypto()).unwrap()];
     n.recovery_signers[0].signature_key = f.c.public_key().to_vec();
     let next = n
         .sign_with_reason(f.a.signer(), SignerKind::Device, ChangeReason::Expiry)
@@ -1168,8 +1170,21 @@ fn late_seal_backfill_after_recovery_is_sensitive_and_accepted() {
     seal.authored_root = Some(manifest.root());
     seal.authored_count = 1;
     next.removals = vec![seal];
+    let mut absent = next.clone();
+    absent.removals[0].authored_root = None;
+    absent.removals[0].authored_count = 0;
+    assert_eq!(
+        view.apply(device(absent, &f.a), sample(later), c),
+        Err(CoreError::Codec)
+    );
+    let expiry = next
+        .clone()
+        .sign_with_reason(f.a.signer(), SignerKind::Device, ChangeReason::Expiry)
+        .unwrap();
+    assert_eq!(view.apply(expiry, sample(later), c), Err(CoreError::Codec));
+    let late = device(next, &f.a);
     assert!(matches!(
-        view.apply(device(next, &f.a), sample(later), c),
+        view.apply(late.clone(), sample(later), c),
         Ok(RosterChange::PendingRecovery { .. })
     ));
     let status = |view: &mut RosterView, t| {
@@ -1201,6 +1216,20 @@ fn late_seal_backfill_after_recovery_is_sensitive_and_accepted() {
     };
     assert_eq!(
         check(&mut view, later),
+        Err(CoreError::AuthorRemovedUnsealed)
+    );
+    let mut vetoed = view.clone();
+    vetoed
+        .deny_pending(
+            late.hash(c).unwrap(),
+            f.a.signer(),
+            sample(later),
+            c,
+            &mut gotthard_core::VecSink::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        check(&mut vetoed, later + RECOVERY_DELAY_SECS),
         Err(CoreError::AuthorRemovedUnsealed)
     );
     assert_eq!(
@@ -1260,6 +1289,26 @@ fn malformed_removal_seals_do_not_change_the_effective_roster() {
         assert!(view.pending().is_none());
         assert_eq!(view.effective(sample(T)).version, 0);
     }
+    let mut all_dropped = f.next();
+    all_dropped.removals = all_dropped
+        .devices
+        .iter()
+        .map(RemovalSeal::unsealed)
+        .collect();
+    all_dropped.devices = vec![entry(&f.c)];
+    all_dropped
+        .removals
+        .sort_by_key(|s| std::cmp::Reverse(s.device));
+    assert_eq!(
+        view.apply(
+            all_dropped
+                .sign(f.r.signer(), SignerKind::Recovery)
+                .unwrap(),
+            sample(T),
+            c
+        ),
+        Err(CoreError::Codec)
+    );
     let mut nonzero = unsealed;
     nonzero.authored_count = 1;
     for invalid in [sealed, nonzero] {
