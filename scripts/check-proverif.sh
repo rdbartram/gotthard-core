@@ -36,7 +36,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-models=(history_keys device_group admin_recovery index_segment share_link chunked_sealing item_authorship)
+models=(history_keys device_group admin_recovery recovery_escrow index_segment share_link chunked_sealing item_authorship)
 
 if [ -n "${PROVERIF:-}" ]; then
   pv() { $PROVERIF "$@"; }

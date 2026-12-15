@@ -37,6 +37,7 @@ labels=(
   "gotthard/v1/share-link"
   "gotthard/v1/index-manifest"
   "gotthard/v1/item-sig"
+  "gotthard/v1/admin-approval"
 )
 
 fail=0
