@@ -17,7 +17,10 @@ struct AuthorLog {
 }
 
 #[derive(Default, Clone)]
-pub(crate) struct AuthoredIndex(BTreeMap<Author, AuthorLog>);
+pub(crate) struct AuthoredIndex {
+    logs: BTreeMap<Author, AuthorLog>,
+    pub(crate) scoped: crate::history::lineage_index::ScopedHistory,
+}
 
 impl AuthoredIndex {
     pub(crate) fn record(
@@ -26,7 +29,7 @@ impl AuthoredIndex {
         hash: ObjectHash,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<(), CoreError> {
-        if let Some(log) = self.0.get_mut(&author) {
+        if let Some(log) = self.logs.get_mut(&author) {
             if !log.seen.contains(&hash) {
                 log.frontier.append(hash, crypto)?;
                 log.seen.insert(hash);
@@ -35,7 +38,7 @@ impl AuthoredIndex {
         } else {
             let mut frontier = FrontierAccumulator::default();
             frontier.append(hash, crypto)?;
-            self.0.insert(
+            self.logs.insert(
                 author,
                 AuthorLog {
                     values: vec![hash],
@@ -48,7 +51,7 @@ impl AuthoredIndex {
     }
 
     pub(crate) fn frontier(&self, author: Author) -> FrontierAccumulator {
-        self.0
+        self.logs
             .get(&author)
             .map(|log| log.frontier.clone())
             .unwrap_or_default()
@@ -59,7 +62,7 @@ impl AuthoredIndex {
         author: Author,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<RemovalManifest, CoreError> {
-        let log = self.0.get(&author);
+        let log = self.logs.get(&author);
         let values = log.map(|log| log.values.as_slice()).unwrap_or_default();
         let manifest = frontier::build(values, crypto)?;
         let expected = self.frontier(author);
@@ -218,7 +221,7 @@ pub(crate) fn encode_checkpoints(
 
 impl AuthoredIndex {
     pub(crate) fn checkpoints(&self) -> Checkpoints {
-        self.0
+        self.logs
             .iter()
             .map(|(author, log)| (*author, log.frontier.clone()))
             .collect()
@@ -230,7 +233,7 @@ impl AuthoredIndex {
         owner: DeviceId,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<(), CoreError> {
-        for (&(account, author, generation), log) in &self.0 {
+        for (&(account, author, generation), log) in &self.logs {
             let key = PageCheckpoint {
                 generation,
                 owner,
@@ -256,7 +259,10 @@ impl AuthoredIndex {
         checkpoints: &Checkpoints,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<Self, CoreError> {
-        let mut result = Self::default();
+        let mut result = Self {
+            scoped: crate::history::lineage_index::ScopedHistory::without_checkpoint(),
+            ..Self::default()
+        };
         for (&(account, author, generation), expected) in checkpoints {
             let key = PageCheckpoint {
                 generation,
@@ -376,7 +382,7 @@ impl AuthoredIndex {
     ) -> Result<Option<AuthoredIndexArchive>, CoreError> {
         let (account, device, _) = author;
         let values = self
-            .0
+            .logs
             .get(&author)
             .map(|log| log.values.as_slice())
             .unwrap_or_default();

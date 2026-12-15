@@ -1254,9 +1254,32 @@ fn generate_history_bridge_domains() {
     Vectors::write("author_sig", author_cases);
 }
 
+fn history_bridge_cases(v: &mut Vectors) {
+    let p = SeededProvider::new("history_bridge");
+    for (case, ordinary, held) in [
+        (
+            "sorted",
+            &[[1u8; 32], [3; 32], [7; 32]][..],
+            &[[4u8; 32], [9; 32]][..],
+        ),
+        ("empty", &[][..], &[][..]),
+    ] {
+        for (name, hashes) in [("ordinary", ordinary), ("held", held)] {
+            let manifest = gotthard_core::frontier::build(hashes, p.crypto()).unwrap();
+            v.bytes(case, &format!("{name}_hashes"), hashes.as_flattened());
+            v.bytes(case, &format!("{name}_root"), &manifest.root());
+            v.bytes(
+                case,
+                &format!("{name}_count"),
+                &manifest.count().to_be_bytes(),
+            );
+        }
+    }
+}
+
 fixtures! {
     item_seal => item_cases, history_wrap => history_cases,
-    removal_manifest => removal_manifest_cases, roster_sign => roster_cases, pending_veto => pending_veto_cases, labels => label_cases,
+    history_bridge => history_bridge_cases, removal_manifest => removal_manifest_cases, roster_sign => roster_cases, pending_veto => pending_veto_cases, labels => label_cases,
     chunked_item => chunked::cases, heartbeat => heartbeat_frame::cases,
     author_sig => author_cases
 }

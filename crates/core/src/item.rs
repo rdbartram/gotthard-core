@@ -7,8 +7,8 @@
 
 use crate::{
     authorship::{
-        ciphertext_hash, sign_object, verify_object, AuthorDirectory, AuthorRef, AuthorSig,
-        SignedKind, SpaceAuthorDirectory,
+        ciphertext_hash, sign_object, AuthorDirectory, AuthorRef, AuthorSig, SignedKind,
+        SpaceAuthorDirectory,
     },
     check_suite, check_version,
     history::{HistoryChain, HistoryKey, HISTORY_KEY_LEN},
@@ -355,7 +355,15 @@ fn open_single_shot(
             .map_err(|_| CoreError::ItemOpenFailed)?,
     );
 
-    Ok((unpad(padded)?, crate::authorship::AcceptedObject(verified)))
+    let plaintext = unpad(padded)?;
+    crate::history::lineage_index::observe(
+        sink,
+        s.header.space,
+        s.header.epoch..=s.header.epoch,
+        verified.object_hash,
+        crate::history::lineage_index::Observation::Accepted,
+    )?;
+    Ok((plaintext, crate::authorship::AcceptedObject(verified)))
 }
 
 impl SealedItem {
@@ -385,12 +393,14 @@ impl SealedItem {
         check_suite(suite)?;
         let aad = encode(&self.header).map_err(|_| CoreError::ItemOpenFailed)?;
         let ct_hash = ciphertext_hash(&self.nonce, &self.ct, crypto)?;
-        let verified = verify_object(
+        let verified = crate::authorship::verify_scoped_object(
             SignedKind::Item,
             &aad,
             ct_hash,
             &self.author,
-            &mut dir.at(self.header.space, self.header.epoch),
+            self.header.space,
+            self.header.epoch..=self.header.epoch,
+            dir,
             now,
             crypto,
             sink,

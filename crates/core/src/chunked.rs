@@ -651,8 +651,25 @@ pub fn open_object_with_receipt(
     let desc: ChunkDescriptor = decode_exact(&desc_bytes)?;
     validate_descriptor(&desc, expected)?;
 
-    let (root, verified) = leaves.verify_author_and_hash(&desc, author, dir, now, crypto, sink)?;
-    let (chunk_key, aad) = prepare_read_key(&desc, expected, chain, crypto)?;
+    let (root, status) = leaves.classify_author(&desc, author, dir, now, crypto, sink)?;
+    let held = matches!(&status, crate::authorship::AuthorVerification::Held(_));
+    // With a tracking reader a held object gets a receipt only for a complete,
+    // matching ciphertext stream. It never requests a key or writes plaintext.
+    if held && sink.lineage_observer().is_none() {
+        return Err(CoreError::AuthorRemovedUnsealed);
+    }
+    let (verified, decrypt) = match status {
+        crate::authorship::AuthorVerification::Held(author) => (author, None),
+        other => (
+            crate::authorship::resolve_coverage(
+                other,
+                &mut dir.at(desc.header.space, desc.header.epoch),
+                None,
+                crypto,
+            )?,
+            Some(prepare_read_key(&desc, expected, chain, crypto)?),
+        ),
+    };
     let mut i = 0;
     let actual_root = commitment::fold_tree(
         leaves.0.len(),
@@ -663,8 +680,10 @@ pub fn open_object_with_receipt(
             if hash != leaves.0[i as usize] {
                 return Err(CoreError::ItemOpenFailed);
             }
-            let plaintext = decrypt_chunk_ct(&chunk_key, &desc, &aad, i, &ct, crypto)?;
-            output.write_all(&plaintext).map_err(|_| CoreError::Codec)?;
+            if let Some((chunk_key, aad)) = &decrypt {
+                let plaintext = decrypt_chunk_ct(chunk_key, &desc, aad, i, &ct, crypto)?;
+                output.write_all(&plaintext).map_err(|_| CoreError::Codec)?;
+            }
             i += 1;
             Ok(hash)
         },
@@ -678,6 +697,21 @@ pub fn open_object_with_receipt(
         return Err(CoreError::ItemOpenFailed);
     }
 
+    let status = if held {
+        crate::history::lineage_index::Observation::Held
+    } else {
+        crate::history::lineage_index::Observation::Accepted
+    };
+    crate::history::lineage_index::observe(
+        sink,
+        desc.header.space,
+        desc.header.epoch..=desc.header.epoch,
+        verified.object_hash,
+        status,
+    )?;
+    if held {
+        return Err(CoreError::AuthorRemovedUnsealed);
+    }
     Ok((desc, crate::authorship::AcceptedObject(verified)))
 }
 
@@ -693,11 +727,17 @@ impl ChunkLeaves {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<[u8; 32], CoreError> {
-        self.verify_author_and_hash(desc, author, dir, now, crypto, sink)
-            .map(|(root, _)| root)
+        let (root, status) = self.classify_author(desc, author, dir, now, crypto, sink)?;
+        crate::authorship::resolve_coverage(
+            status,
+            &mut dir.at(desc.header.space, desc.header.epoch),
+            None,
+            crypto,
+        )?;
+        Ok(root)
     }
 
-    fn verify_author_and_hash(
+    fn classify_author(
         &self,
         desc: &ChunkDescriptor,
         author: &AuthorSig,
@@ -705,7 +745,7 @@ impl ChunkLeaves {
         now: TimeSample,
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
-    ) -> Result<([u8; 32], crate::authorship::VerifiedAuthor), CoreError> {
+    ) -> Result<([u8; 32], crate::authorship::AuthorVerification), CoreError> {
         if self.0.len() != desc.header.total_chunks as usize {
             return Err(CoreError::ItemOpenFailed);
         }
@@ -714,7 +754,7 @@ impl ChunkLeaves {
             descriptor: *desc,
             root,
         };
-        let verified = verify_object(
+        let verified = crate::authorship::verify_object_or_hold(
             SignedKind::ChunkedObject,
             &encode(&commitment)?,
             root,

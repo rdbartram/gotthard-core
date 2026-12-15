@@ -36,7 +36,7 @@ pub use pairing::{seal_key_package, PairingOffer};
 use pairing::{welcome_hash, Confirmation};
 
 pub struct Account {
-    index: Mutex<Arc<crate::authored_index::AuthoredIndex>>,
+    index: Arc<Mutex<Arc<crate::authored_index::AuthoredIndex>>>,
     peer_index_roots: crate::authored_index::PeerRoots,
     freshness: Freshness,
     activity: GroupActivity,
@@ -290,7 +290,7 @@ impl Account {
                 signer: device.shared_signer(),
                 own_device: device.id,
                 pending_requests: Mutex::default(),
-                index: Mutex::default(),
+                index: Arc::default(),
                 peer_index_roots: BTreeMap::new(),
                 escrow: None,
                 history,
@@ -477,7 +477,7 @@ impl Account {
                 signer: device.shared_signer(),
                 own_device: device.id,
                 pending_requests: Mutex::new(state.pending_requests),
-                index: Mutex::new(Arc::new(state.index)),
+                index: Arc::new(Mutex::new(Arc::new(state.index))),
                 peer_index_roots: state.peers,
                 escrow: state.escrow.take(),
                 history,
@@ -546,17 +546,55 @@ impl Account {
         Ok(author)
     }
 
-    fn record_own(&self, hash: [u8; 32], crypto: &impl OpenMlsCrypto) -> Result<(), CoreError> {
-        let mut index = self.index.lock().map_err(mls)?;
-        Arc::make_mut(&mut *index).record(
-            self.index_author(
-                self.roster.tip().roster.account,
-                self.own_device,
-                self.roster.tip().roster.version,
-            ),
-            hash,
-            crypto,
-        )
+    /// Bind verified reads and Q2.16 holds to this device while forwarding security events.
+    /// Keep the observer on the reader for both preflight verification and the full open.
+    pub fn lineage_sink<'a>(
+        &self,
+        events: &'a mut dyn SecurityEventSink,
+    ) -> crate::history::lineage_index::LineageSink<'a> {
+        crate::history::lineage_index::LineageSink {
+            index: crate::history::lineage_index::LineageObserver(self.index.clone()),
+            events,
+        }
+    }
+
+    /// Freeze both manifests at the live MLS epoch using this device's scoped receipts.
+    pub fn build_lineage_seals(
+        &self,
+        space: &crate::space::Space,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<crate::history::lineage_index::LineageSeals, CoreError> {
+        let floor = space.lineage_floor(
+            self.author_ref().account,
+            self.own_device,
+            self.signer.public(),
+        )?;
+        let checkpoint = self.index.lock().map_err(mls)?.clone();
+        checkpoint
+            .scoped
+            .freeze(space.id(), floor, self.own_device, space.epoch(), crypto)
+    }
+
+    fn record_output(
+        &self,
+        author: AuthorRef,
+        hash: [u8; 32],
+        scope: Option<(SpaceId, std::ops::RangeInclusive<u64>)>,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<(), CoreError> {
+        let owner = self.index_author(author.account, author.device, author.roster_version);
+        let mut locked = self.index.lock().map_err(mls)?;
+        let index = Arc::make_mut(&mut *locked);
+        index.record(owner, hash, crypto)?;
+        if let Some((space, epochs)) = scope {
+            index.scoped.record(
+                space,
+                epochs,
+                hash,
+                crate::history::lineage_index::Observation::Accepted,
+            );
+        }
+        Ok(())
     }
 
     pub fn seal_item(
@@ -578,7 +616,12 @@ impl Account {
             self.checked_author_ref()?,
             provider,
         )?;
-        self.record_own(hash, provider.crypto())?;
+        self.record_output(
+            self.author_ref(),
+            hash,
+            Some((key.space, key.epoch..=key.epoch)),
+            provider.crypto(),
+        )?;
         Ok(sealed)
     }
 
@@ -606,7 +649,12 @@ impl Account {
             self.checked_author_ref()?,
             provider,
         )?;
-        self.record_own(sealed.object_hash, provider.crypto())?;
+        self.record_output(
+            self.author_ref(),
+            sealed.object_hash,
+            Some((key.space, key.epoch..=key.epoch)),
+            provider.crypto(),
+        )?;
         Ok(sealed)
     }
 
@@ -851,7 +899,7 @@ impl Account {
             signer: device.shared_signer(),
             own_device: device.id,
             pending_requests: Mutex::default(),
-            index: Mutex::default(),
+            index: Arc::default(),
             peer_index_roots: BTreeMap::new(),
             escrow: None,
             history,
@@ -1072,7 +1120,7 @@ impl Account {
             self.signer.as_ref(),
             author,
         )?;
-        self.record_own(sealed.1, p.crypto())?;
+        self.record_output(self.author_ref(), sealed.1, None, p.crypto())?;
         Ok(sealed)
     }
 
@@ -1388,7 +1436,7 @@ impl Account {
             signer: device.shared_signer(),
             own_device: device.id,
             pending_requests: Mutex::default(),
-            index: Mutex::default(),
+            index: Arc::default(),
             peer_index_roots: BTreeMap::new(),
             escrow: None,
             history,

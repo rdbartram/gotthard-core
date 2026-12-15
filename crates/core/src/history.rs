@@ -1,9 +1,10 @@
 //! Epoch history keys, backward wrap chains, and account archive entries (spec 01 and 02).
 
 pub mod bridge;
+pub mod lineage_index;
 pub use crate::authored_index::AuthoredIndexArchive;
 use crate::authorship::{
-    ciphertext_hash, sign_object, verify_object, AuthorDirectory, AuthorRef, AuthorSig, SignedKind,
+    ciphertext_hash, sign_object, AuthorDirectory, AuthorRef, AuthorSig, SignedKind,
     SpaceAuthorDirectory,
 };
 use crate::{
@@ -388,12 +389,14 @@ fn unwrap_one(
     }
 
     let (info, aad) = wrap_info_and_aad(w.space, w.from_epoch, w.to_epoch)?;
-    let verified = verify_object(
+    let verified = crate::authorship::verify_scoped_object(
         SignedKind::HistoryWrap,
         &aad,
         ciphertext_hash(&w.nonce, &w.ct, crypto)?,
         &w.author,
-        &mut verification.authors.at(w.space, w.to_epoch),
+        w.space,
+        w.from_epoch..=w.to_epoch,
+        &mut verification.authors,
         verification.now,
         crypto,
         verification.sink,
@@ -485,7 +488,16 @@ fn unwrap_edge(
     }
     match recovered {
         Some(key) => {
-            receipts.into_iter().for_each(&mut accepted);
+            for receipt in receipts {
+                lineage_index::observe(
+                    verification.sink,
+                    cur.space,
+                    target_epoch..=cur.epoch,
+                    receipt.0.object_hash,
+                    lineage_index::Observation::Accepted,
+                )?;
+                accepted(receipt);
+            }
             Ok(key)
         }
         None => Err(last_err.unwrap_or(CoreError::HistoryGap {

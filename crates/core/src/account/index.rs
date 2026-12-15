@@ -80,13 +80,19 @@ impl Account {
                 &wrap.author.sig,
             )
             .map_err(|_| CoreError::AuthorSignatureInvalid)?;
-        self.record_accepted(
-            crate::authorship::AcceptedObject(crate::authorship::VerifiedAuthor {
-                account: author.account,
-                device: author.device,
-                roster_version: author.roster_version,
-                object_hash: crate::authorship::hash_32(&input, crypto)?,
-            }),
+        let hash = crate::authorship::hash_32(&input, crypto)?;
+        crate::check_version(wrap.version_tag)?;
+        if wrap.from_epoch.checked_add(1) != Some(wrap.to_epoch)
+            || wrap.ct.len()
+                != crate::history::HISTORY_KEY_LEN
+                    + crate::GOTTHARD_SUITE.aead_algorithm().tag_size()
+        {
+            return Err(CoreError::HistoryWrapInvalid);
+        }
+        self.record_output(
+            author,
+            hash,
+            Some((wrap.space, wrap.from_epoch..=wrap.to_epoch)),
             crypto,
         )
     }

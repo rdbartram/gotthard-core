@@ -93,6 +93,11 @@ pub enum SecurityEvent {
 
 /// Receives security events. Implementations must not block.
 pub trait SecurityEventSink {
+    /// Optional device-bound observer for complete reads and authenticated Q2.16 holds.
+    fn lineage_observer(&self) -> Option<&crate::history::lineage_index::LineageObserver> {
+        None
+    }
+
     fn emit(&mut self, e: SecurityEvent);
 
     /// Whether this sink consumes events. If `false`, the core skips the

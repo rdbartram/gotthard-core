@@ -258,20 +258,34 @@ pub fn prove(
     index: u64,
     crypto: &impl OpenMlsCrypto,
 ) -> Result<AccumulatorProof, CoreError> {
-    let count = manifest.count();
+    prove_at(
+        &manifest.accumulator,
+        index,
+        |i| manifest.values.get(usize::try_from(i).ok()?).copied(),
+        crypto,
+    )
+}
+
+pub(crate) fn prove_at(
+    accumulator: &FrontierAccumulator,
+    index: u64,
+    value_at: impl Fn(u64) -> Option<Hash>,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<AccumulatorProof, CoreError> {
+    let count = accumulator.count();
     let loc = locate(count, index)?;
     let mut path = Vec::with_capacity(loc.height as usize);
-    let offset = (index - loc.start) as usize;
+    let offset = index - loc.start;
     for height in 0..loc.height {
-        let size = 1usize << height;
-        let start = loc.start as usize + (((offset >> height) ^ 1) << height);
+        let size = 1u64 << height;
+        let start = loc.start + (((offset >> height) ^ 1) << height);
         let mut subtree = FrontierAccumulator::default();
-        for value in &manifest.values[start..start + size] {
-            subtree.append(*value, crypto)?;
+        for i in start..start.checked_add(size).ok_or(CoreError::Codec)? {
+            subtree.append(value_at(i).ok_or(CoreError::Codec)?, crypto)?;
         }
         path.push(subtree.root(crypto)?);
     }
-    let mut peaks = manifest.accumulator.peaks.clone();
+    let mut peaks = accumulator.peaks.clone();
     peaks.remove(loc.position);
     Ok(AccumulatorProof {
         index,
