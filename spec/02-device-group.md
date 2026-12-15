@@ -428,6 +428,14 @@ where `a` is the account group's current epoch (`account_epoch`), the associated
 
 Archive entries carry an `AuthorSig` (`kind = archive_entry`) by a device of the **same** account. A reader rejects entries that are not signed, or that are signed by another account. This closes forgery by `H_acct` holders: a code holder or a removed own device.
 
+In a live account group, an entry from a removed signing key needs proof of its exact object hash in that key’s removal seal. An entry the removing device never saw is absent from the list and is lost to readers.
+
+**Draft for Ryan (GOT-41 C3 T7b).** After a recovery drop, readers of items and archive entries use the escrow-backed seal in the first later device-signed version that adds the missing root for that device ID and signing key (Q2.16). Stop looking if the same ID and key are re-added. A seal for a replacement key never covers the earlier key. Readers allow intervening device changes, but the core can publish the backfill only while the recovery version is the newest one.
+
+**Draft for Ryan (GOT-41 C3 T7b).** After migration, entries in the retired group stay closed unless a recovery releases them. Ordinary opening through the retired account returns `AuthorNotCovered` even if the signer is still listed. Opening that old entry through the successor returns `AuthorSignatureInvalid` before key lookup. Require proof of the exact object hash in the signing device’s `IndexCommitment` from the released history tier and, if the key was removed, in its removal seal. Migration therefore re-archives every live entry in the successor before requesting retirement of the old shares (T9b).
+
+A live account group is a successor exactly when its authenticated GroupContext carries `gotthard_lineage` (`0xf0a3`). For a retired group, check for `prev_lineage` in its authenticated retirement record. For every successor entry, including authored-index entries, append the signing group’s 32 raw MLS group ID bytes to the associated data for both the signature and AEAD. Genesis has no suffix. Verify only that transcript before epoch-key lookup, HKDF or AEAD. The stored layout and HKDF info are unchanged.
+
 **Escrowed authored index (draft for Ryan, GOT-42, Q2.16 ruling 2026-12-15).**
 - **What is archived.** With every archive write (Q2.6), and at least once per account epoch in which it authored anything, each device also archives its authored-object index ([07](07-state-store.md) section 6 side store).
   - Format:
