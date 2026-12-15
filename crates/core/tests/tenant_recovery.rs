@@ -495,7 +495,10 @@ fn tenant_policy_wire_is_strict() {
         );
     }
     // A policy cut short in the admin set hash is refused.
-    assert!(decode_exact::<RecoverySigner>(&bytes[..bytes.len() - 1]).is_err());
+    assert_eq!(
+        decode_exact::<RecoverySigner>(&bytes[..bytes.len() - 1]),
+        Err(CoreError::Codec)
+    );
     // The whole roster round-trips with mixed signer widths.
     let wire = f.g.tls_serialize_detached().unwrap();
     assert_eq!(decode_exact::<SignedRoster>(&wire).unwrap(), f.g);

@@ -73,6 +73,9 @@ impl TenantAdminSet {
     /// SHA-256 of the set's signed input (`TenantAdminSetTBS`): the value a device-signed
     /// roster's tenant policy names in `admin_set_hash`.
     pub fn hash(&self, crypto: &impl OpenMlsCrypto) -> Result<[u8; 32], CoreError> {
+        // SHA-256 is the suite hash of the only suite (T11b n1 ruling); a second suite must
+        // revisit this binding.
+        debug_assert_eq!(crate::GOTTHARD_SUITE.hash_algorithm(), HashType::Sha2_256);
         crypto
             .hash(HashType::Sha2_256, &self.signed_bytes()?)
             .map_err(|_| CoreError::Codec)?

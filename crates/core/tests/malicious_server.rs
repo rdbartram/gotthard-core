@@ -3068,6 +3068,9 @@ mod got42_sweep {
                         tenant_policy: Some(TenantRecoveryPolicy {
                             account_access: access,
                             history,
+                            // T11b: the person's devices name the current admin list, set_v2.
+                            admin_set_version: 2,
+                            admin_set_hash: set_v2.set.hash(p.crypto()).unwrap(),
                         }),
                     },
                 ],
@@ -3260,10 +3263,10 @@ mod got42_sweep {
             n.prev = g_hash;
             for r in &mut n.recovery_signers {
                 if r.kind == RecoverySignerKind::TenantRecovery {
-                    r.tenant_policy = Some(TenantRecoveryPolicy {
-                        account_access: TenantAccountAccess::Delayed,
-                        history: TenantHistoryRelease::AfterDelay,
-                    });
+                    if let Some(policy) = r.tenant_policy.as_mut() {
+                        policy.account_access = TenantAccountAccess::Delayed;
+                        policy.history = TenantHistoryRelease::AfterDelay;
+                    }
                 }
             }
             n.sign(f.a1.signer(), SignerKind::Device).unwrap()
@@ -3919,11 +3922,10 @@ mod got42_sweep {
         );
         assert_eq!(s.tenant_escrow_release(f.account, t_hash), None);
 
-        // Documented T11 / S0b residual (closed by pending T11b roster-pinned admin-set hash):
-        // if a removed admin (adm_old) from a prior tenant-signed set_v1 colludes with the server
-        // to sign fresh version-1 approvals for the new roster_hash while the server serves the
-        // stale set_v1, T11 alone cannot detect set rollback because set_v1's tenant signature is
-        // still valid.
+        // Formerly a T11 residual, closed by T11b: a removed admin (adm_old) from the earlier
+        // tenant-signed set_v1 colludes with the server, signs fresh version-1 approvals for the
+        // new roster_hash, and the server serves the stale set_v1. Its tenant signature is still
+        // valid, but the parent roster names set_v2 by version and hash, so nothing counts.
         s.attack(Attack::InjectAdminApproval {
             approval: f.approve(&f.adm1, t_hash, 1),
         });
@@ -3932,8 +3934,11 @@ mod got42_sweep {
         });
         assert_eq!(
             s.tenant_escrow_decision(f.account, t_hash),
-            ReleaseDecision::Release
+            ReleaseDecision::NotYet {
+                release_at: ServerTime(T + 1 + RECOVERY_DELAY_SECS)
+            }
         );
+        assert_eq!(s.tenant_escrow_release(f.account, t_hash), None);
         s.clear_attacks();
 
         // 2d) Withheld deny_tenant_history veto: honest baseline blocks; colluding server releases.
