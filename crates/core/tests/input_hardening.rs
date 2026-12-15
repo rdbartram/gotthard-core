@@ -2395,3 +2395,30 @@ fn m2_key_package_restore_failure_propagates_error() {
 
 #[path = "support/removals.rs"]
 mod removal_fixture;
+
+#[test]
+fn lineage_decoder_rejects_incomplete_or_noncanonical_records() {
+    use gotthard_core::history::bridge::Lineage;
+    // 212 fixed bytes followed by the optional predecessor discriminant.
+    let mut record = vec![0; 213];
+    assert_eq!(
+        Lineage::decode_exact(&record).unwrap().encode().unwrap(),
+        record
+    );
+    for length in 0..record.len() {
+        assert_eq!(
+            Lineage::decode_exact(&record[..length]).err(),
+            Some(CoreError::Codec)
+        );
+    }
+    let end = record.len() - 1;
+    record[end] = 2;
+    assert_eq!(Lineage::decode_exact(&record).err(), Some(CoreError::Codec));
+    record[end] = 1;
+    record.extend_from_slice(&[0x40, 0]);
+    assert_eq!(Lineage::decode_exact(&record).err(), Some(CoreError::Codec));
+    assert_eq!(
+        Lineage::decode_exact(&vec![0; 4097]).err(),
+        Some(CoreError::Codec)
+    );
+}

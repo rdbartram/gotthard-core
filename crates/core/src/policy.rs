@@ -254,7 +254,11 @@ pub fn admit(
             Proposal::Remove(_) => {}
             Proposal::ExternalInit(_) => external = true,
             Proposal::GroupContextExtensions(proposal) => {
-                SpaceRule::read(proposal.extensions())?;
+                SpaceRule::ordinary(
+                    group.extensions(),
+                    proposal.extensions(),
+                    crate::SpaceId::from_group_id(group.group_id())?,
+                )?;
             }
             // Device identity changes require an explicit remove and add.
             _ => return Err(AdmissionDenied(KeyNotInRoster)),

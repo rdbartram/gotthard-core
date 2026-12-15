@@ -9,6 +9,20 @@ use tls_codec::Serialize;
 #[path = "state.rs"]
 mod state;
 
+pub(crate) fn roundtrip_snapshot(
+    snapshot: &crate::store::DeviceSnapshot,
+    device: DeviceId,
+) -> crate::store::RestoredState {
+    let p = SeededProvider::new("migration_restore");
+    let mut ks = state::FixtureKeyStore::new(&p);
+    let mut store = crate::store::StateStore::new(&mut ks, device);
+    let sealed = store.seal(None, snapshot, &p).unwrap();
+    store.commit(1).unwrap();
+    store
+        .open(&sealed, p.crypto(), &mut crate::VecSink::default())
+        .unwrap()
+}
+
 fn cases(v: &mut Vectors) {
     let p = SeededProvider::new("state_account");
     let account = AccountId(p.draw());

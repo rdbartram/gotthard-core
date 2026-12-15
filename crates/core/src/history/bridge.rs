@@ -51,7 +51,10 @@ impl<'a> Lineage<'a> {
         })
     }
 
-    fn validate(&self) -> Result<(), CoreError> {
+    fn validate(&self, successor: Option<SpaceId>) -> Result<(), CoreError> {
+        if successor == Some(self.fields.old_space) {
+            return Err(CoreError::Codec);
+        }
         let mut spaces = [self.fields.old_space; MAX_BRIDGE_DEPTH];
         let mut depth = 1;
         let mut next = self.prev_lineage;
@@ -60,7 +63,9 @@ impl<'a> Lineage<'a> {
                 return Err(CoreError::Codec);
             }
             let entry = Self::decode_one(bytes)?;
-            if spaces[..depth].contains(&entry.fields.old_space) {
+            if successor == Some(entry.fields.old_space)
+                || spaces[..depth].contains(&entry.fields.old_space)
+            {
                 return Err(CoreError::Codec);
             }
             spaces[depth] = entry.fields.old_space;
@@ -73,16 +78,23 @@ impl<'a> Lineage<'a> {
     /// Structural decoding only. The migration admission layer compares each
     /// predecessor field with local authenticated state before accepting it.
     pub fn decode_exact(bytes: &'a [u8]) -> Result<Self, CoreError> {
+        Self::decode_for(bytes, None)
+    }
+
+    pub(crate) fn decode_for(
+        bytes: &'a [u8],
+        successor: Option<SpaceId>,
+    ) -> Result<Self, CoreError> {
         if bytes.len() > MAX_LINEAGE_BYTES {
             return Err(CoreError::Codec);
         }
         let record = Self::decode_one(bytes)?;
-        record.validate()?;
+        record.validate(successor)?;
         Ok(record)
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, CoreError> {
-        self.validate()?;
+        self.validate(None)?;
         let mut out = self
             .fields
             .tls_serialize_detached()

@@ -11,6 +11,8 @@ use crate::{AccountId, DeviceId, SpaceId};
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecurityEvent {
+    /// Authenticated migration claims differ from this member’s local inventory.
+    LineageMismatch { space: SpaceId, epoch: u64 },
     /// Authenticated snapshot outside the trusted counter window.
     StateRollbackRefused {
         device: DeviceId,

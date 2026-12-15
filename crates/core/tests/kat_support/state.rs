@@ -10,10 +10,20 @@ use tls_codec::{Deserialize, Serialize, VLBytes};
 use zeroize::Zeroizing;
 
 // One public test namespace. Prefix the wrapped DEK with its GCM nonce as in testkit.
-struct FixtureKeyStore<'a> {
+pub(super) struct FixtureKeyStore<'a> {
     provider: &'a SeededProvider,
     key: Zeroizing<[u8; 16]>,
     counter: Cell<u64>,
+}
+
+impl<'a> FixtureKeyStore<'a> {
+    pub(super) fn new(provider: &'a SeededProvider) -> Self {
+        Self {
+            provider,
+            key: Zeroizing::new(provider.draw()),
+            counter: Cell::new(0),
+        }
+    }
 }
 
 impl KeyStore for FixtureKeyStore<'_> {
@@ -60,11 +70,7 @@ pub fn envelope(v: &mut Vectors, device: DeviceId, snapshot: &DeviceSnapshot) ->
     let p = SeededProvider::new("state_store");
     let plaintext = snapshot.sections.tls_serialize_detached().unwrap();
     let mls = b"opaque MLS storage";
-    let mut ks = FixtureKeyStore {
-        provider: &p,
-        key: Zeroizing::new(p.draw()),
-        counter: Cell::new(0),
-    };
+    let mut ks = FixtureKeyStore::new(&p);
     let case = "first_save";
     v.bytes(case, "wrapping_key", ks.key.as_slice());
     v.bytes(case, "wrap_aad", labels::STATE.as_bytes());

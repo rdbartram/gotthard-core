@@ -925,6 +925,11 @@ pub fn complete_recovery_with_events(
         .with_config(config)
         .build_group(p, gi, new_device.credential_with_key())
         .map_err(mls)?
+        .leaf_node_parameters(
+            LeafNodeParameters::builder()
+                .with_capabilities(crate::space::capabilities())
+                .build(),
+        )
         .load_psks(p.storage())
         .map_err(mls)?
         .build(p.rand(), p.crypto(), new_device.signer(), |_| true)

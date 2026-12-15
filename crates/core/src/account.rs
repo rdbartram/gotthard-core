@@ -36,6 +36,9 @@ pub use pairing::{seal_key_package, PairingOffer};
 use pairing::{welcome_hash, Confirmation};
 
 pub struct Account {
+    // T6 must persist the checkpoint or a frozen marker atomically with lineage
+    // evidence so restoring that evidence cannot enable a second freeze.
+    pub(crate) frozen_lineages: BTreeMap<SpaceId, crate::migration::FrozenLineage>,
     index: Arc<Mutex<Arc<crate::authored_index::AuthoredIndex>>>,
     peer_index_roots: crate::authored_index::PeerRoots,
     freshness: Freshness,
@@ -264,6 +267,7 @@ impl Account {
         roster.effective(now);
         let id = SpaceId::random(p.rand())?;
         let config = MlsGroupCreateConfig::builder()
+            .capabilities(crate::space::capabilities())
             .ciphersuite(GOTTHARD_SUITE)
             .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
             .use_ratchet_tree_extension(true)
@@ -291,6 +295,7 @@ impl Account {
                 signer: device.shared_signer(),
                 own_device: device.id,
                 pending_requests: Mutex::default(),
+                frozen_lineages: BTreeMap::new(),
                 index: Arc::default(),
                 peer_index_roots: BTreeMap::new(),
                 escrow: None,
@@ -478,6 +483,7 @@ impl Account {
                 signer: device.shared_signer(),
                 own_device: device.id,
                 pending_requests: Mutex::new(state.pending_requests),
+                frozen_lineages: BTreeMap::new(),
                 index: Arc::new(Mutex::new(Arc::new(state.index))),
                 peer_index_roots: state.peers,
                 escrow: state.escrow.take(),
@@ -565,15 +571,40 @@ impl Account {
         space: &crate::space::Space,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<crate::history::lineage_index::LineageSeals, CoreError> {
-        let floor = space.lineage_floor(
+        self.build_lineage_at(
+            space.id(),
+            self.lineage_floor(space)?,
+            space.epoch(),
+            crypto,
+        )
+    }
+
+    pub(crate) fn local_signature_key(&self) -> &[u8] {
+        self.signer.public()
+    }
+
+    pub(crate) fn lineage_floor(&self, space: &crate::space::Space) -> Result<u64, CoreError> {
+        space.lineage_floor(
             self.author_ref().account,
             self.own_device,
             self.signer.public(),
-        )?;
+        )
+    }
+
+    pub(crate) fn build_lineage_at(
+        &self,
+        space: SpaceId,
+        floor: u64,
+        epoch: u64,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<crate::history::lineage_index::LineageSeals, CoreError> {
+        if self.frozen_lineages.contains_key(&space) {
+            return Err(CoreError::MigrationRejected);
+        }
         let checkpoint = self.index.lock().map_err(mls)?.clone();
         checkpoint
             .scoped
-            .freeze(space.id(), floor, self.own_device, space.epoch(), crypto)
+            .freeze(space, floor, self.own_device, epoch, crypto)
     }
 
     fn record_output(
@@ -900,6 +931,7 @@ impl Account {
             signer: device.shared_signer(),
             own_device: device.id,
             pending_requests: Mutex::default(),
+            frozen_lineages: BTreeMap::new(),
             index: Arc::default(),
             peer_index_roots: BTreeMap::new(),
             escrow: None,
@@ -1458,6 +1490,7 @@ impl Account {
             signer: device.shared_signer(),
             own_device: device.id,
             pending_requests: Mutex::default(),
+            frozen_lineages: BTreeMap::new(),
             index: Arc::default(),
             peer_index_roots: BTreeMap::new(),
             escrow: None,
@@ -1781,4 +1814,4 @@ fn check_commit(
 
 #[cfg(test)]
 #[path = "../tests/kat_support/account_capture.rs"]
-mod account_capture;
+pub(crate) mod account_capture;
