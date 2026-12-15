@@ -15,6 +15,7 @@ A member shares one item (a file version, a document, a message) with someone ou
 
 ## Construction
 
+0. **Capability gate (draft for Ryan, space permissions).** Before creating a share link or external item grant, the sharer's client MUST check that the sharer's subject (`AgentDevice` if assigned, else `Account`) holds the `share.outside` capability in the space's current `0xF0A2 SpacePolicy` ([01](01-history-keys.md#space-permissions-roles-and-group-change-authority-0xf0a2-draft-for-ryan)), in addition to space label checks. By default `owner`, `admin` and `member` hold `share.outside`, while `guest` does not. (Honest limit: enforced by honest clients; a malicious guest who holds `K_item` through MLS membership can still export decrypted content out-of-band.)
 1. The sharer's device draws `link_secret` (at least 128 bits; length Q5.1) and `share_id` (32 random bytes) from the RNG.
 2. It derives the wrap key and wraps the item key:
    ```

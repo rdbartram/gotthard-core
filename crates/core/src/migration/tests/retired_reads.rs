@@ -668,8 +668,7 @@ fn check_held(backdated: bool) {
         view.historical_author_key(who, pages, mature, crypto, &mut VecSink::default())
             .unwrap()
     };
-    // A genuine backfill after an intervening device update chains to the same
-    // recovery, but only its direct child is a retired-read attestation.
+    // Q2.16 permits a device update between recovery and the history release.
     let mut indirect = before.clone();
     let mut intermediate = update.roster.roster.clone();
     intermediate.removals.clear();
@@ -950,7 +949,7 @@ fn check_held(backdated: bool) {
                 &indirect_key,
                 held(&early_held, Some(&release_proof))
             ),
-            Err(CoreError::AuthorRemovedUnsealed)
+            Ok(b"before loss".to_vec())
         );
         for substituted in [&wrong_root, &wrong_count] {
             assert_eq!(
@@ -965,7 +964,9 @@ fn check_held(backdated: bool) {
         privileged.set(true);
         assert_eq!(
             read(&early, &key, held(&early_held, Some(&release_proof))),
-            Err(CoreError::PermissionDenied)
+            Err(CoreError::PermissionDenied(
+                crate::error::PermissionReason::MissingCapability
+            ))
         );
         privileged.set(false);
         assert_eq!(
@@ -1001,7 +1002,12 @@ fn check_held(backdated: bool) {
                 &crypto,
             );
             if privileged {
-                assert_eq!(result, Err(CoreError::PermissionDenied));
+                assert_eq!(
+                    result,
+                    Err(CoreError::PermissionDenied(
+                        crate::error::PermissionReason::MissingCapability
+                    ))
+                );
                 assert!(output.is_empty());
                 assert_eq!((crypto.hkdf_expands(), crypto.aead_decrypts()), (0, 0));
             } else {

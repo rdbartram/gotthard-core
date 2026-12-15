@@ -335,7 +335,7 @@ impl<D: AuthorDirectory> ContentAuthorDirectory<'_, D> {
             }
         };
         if let Some(release) = release {
-            // The locally settled recovery child attests the escrowed root and
+            // The settled device-signed backfill attests the escrowed root and
             // count for this signing lifetime. Readers need only its public proof.
             let Some(seal) = &evidence.key.release else {
                 return Ok(AuthorVerification::Held(author));
@@ -355,7 +355,9 @@ impl<D: AuthorDirectory> ContentAuthorDirectory<'_, D> {
                     SignedKind::Item | SignedKind::ChunkedObject | SignedKind::HistoryWrap
                 )
             {
-                return Err(CoreError::PermissionDenied);
+                return Err(CoreError::PermissionDenied(
+                    crate::error::PermissionReason::MissingCapability,
+                ));
             }
         }
         Ok(AuthorVerification::Accepted(author))

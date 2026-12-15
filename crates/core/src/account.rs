@@ -1199,9 +1199,7 @@ impl Account {
                 self.live_archive_group(entry)?,
                 &self.history,
                 entry,
-                &mut archive::ArchiveDirectory::new(&mut self.roster, |author, _| {
-                    proofs.get(&author.object_hash).cloned()
-                }),
+                &mut self.roster.with_proofs(proofs),
                 now,
                 sink,
             )?;
@@ -1386,9 +1384,7 @@ impl Account {
             self.live_archive_group(e)?,
             &self.history,
             e,
-            &mut archive::ArchiveDirectory::new(&mut self.roster, |author, _| {
-                proofs.get(&author.object_hash).cloned()
-            }),
+            &mut self.roster.with_proofs(proofs),
             now,
             sink,
         )?;

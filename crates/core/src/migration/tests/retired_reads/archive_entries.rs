@@ -82,14 +82,150 @@ fn retired_signing_account_denies_archive_before_key_work() {
 
 #[test]
 fn escrowed_archive_entry_opens_in_live_and_retired_signing_group() {
-    use crate::{account::ArchiveIndexProof, frontier, recovery::*};
+    check_escrowed_archive(Pair::new(false), false);
+}
+
+#[test]
+fn escrowed_successor_archive_opens_before_and_after_second_migration() {
     let mut pair = Pair::new(false);
+    let id = SpaceId([97; 32]);
+    let successor = retire_account_group_to(&mut pair, id);
+    let gid = successor.group_id();
+    let lineage = pair.account.lineage.clone();
+    let restore = |actor: &Actor, old: &mut Account| {
+        let group = MlsGroup::load(actor.p.storage(), gid).unwrap().unwrap();
+        let mut history = HistoryChain::new();
+        history.insert(crate::history::HistoryKey::current(&group, id, actor.p.crypto()).unwrap());
+        let mut account =
+            Account::from_recovered(group, id, old.roster().clone(), &actor.device, history, NOW);
+        account.lineage = lineage.clone();
+        account
+    };
+    pair.alice = MlsGroup::load(pair.a.p.storage(), gid).unwrap().unwrap();
+    pair.bob = MlsGroup::load(pair.b.p.storage(), gid).unwrap().unwrap();
+    pair.account = restore(&pair.a, &mut pair.account);
+    pair.receiver_account = restore(&pair.b, &mut pair.receiver_account);
+    check_escrowed_archive(pair, false);
+}
+
+#[test]
+fn item_and_archive_agree_on_backfill_after_device_addition() {
+    check_escrowed_archive(Pair::new(false), true);
+}
+
+fn install_late_backfill(
+    observer: &mut crate::roster::RosterView,
+    actor: &Actor,
+    roster: &crate::roster::DeviceRoster,
+    done: TimeSample,
+) {
+    // Use the same escrow-derived roots on a chain with a real intervening add.
+    use crate::roster::{RosterEntry, SignerKind};
+    let crypto = actor.p.crypto();
+    let extra = Actor::new(actor.device.account);
+    let sign =
+        |r: crate::roster::DeviceRoster| r.sign(actor.device.signer(), SignerKind::Device).unwrap();
+    let mut add = roster.clone();
+    add.removals.clear();
+    add.devices.push(RosterEntry {
+        device: extra.device.id,
+        signature_key: extra.device.public_key().to_vec(),
+        added_at: done.wall_secs,
+    });
+    let add = sign(add);
+    observer.apply(add.clone(), done, crypto).unwrap();
+    assert_eq!(observer.tip().roster.version, add.roster.version);
+    let mut backfill = add.roster.clone();
+    backfill.version += 1;
+    backfill.prev = add.hash(crypto).unwrap();
+    backfill.removals = roster.removals.clone();
+    observer.apply(sign(backfill), done, crypto).unwrap();
+}
+
+fn check_live_backfill(
+    reader: &mut Account,
+    space: &Space,
+    item: &SealedItem,
+    covered: &crate::history::ArchiveEntry,
+    proofs: &crate::authorship::RemovalProofs,
+    done: TimeSample,
+    provider: &Provider,
+) {
+    use crate::authorship::AuthorDirectory;
+    let crypto = CountingCrypto::new(provider.crypto());
+    let mut sink = VecSink::default();
+    let key = space.current_history_key().unwrap();
+    let membership = space.membership_at_current_epoch().unwrap();
+    let authority = reader.content_read_authority([space]).unwrap();
+    let missing = crate::authorship::RemovalProofs::new();
+    for (now, proofs, expected) in [
+        (done, proofs, Some(CoreError::AuthorRemovedUnsealed)),
+        (advance(done), &missing, Some(CoreError::AuthorNotCovered)),
+        (advance(done), proofs, None),
+    ] {
+        crypto.reset();
+        let mut roster = reader.roster().with_proofs(proofs);
+        let mut dir = SpaceAuthorDirectory {
+            rosters: &mut roster,
+            membership: &membership,
+        }
+        .for_content(authority.clone());
+        let opened = item::open_item_with_ref(
+            item,
+            &item.trusted_ref(),
+            space.history(),
+            &mut dir,
+            now,
+            &crypto,
+            &mut sink,
+        );
+        if expected.is_none() {
+            assert_eq!(opened.unwrap().as_slice(), b"before loss");
+        } else {
+            assert_eq!(opened.err(), expected);
+            assert_eq!((crypto.hkdf_expands(), crypto.aead_decrypts()), (0, 0));
+        }
+        crypto.reset();
+        let archive = reader.open_archive_with_proofs(
+            covered,
+            covered.author.account,
+            covered.account_epoch,
+            key.space,
+            key.epoch,
+            proofs,
+            now,
+            &crypto,
+            &mut sink,
+        );
+        if expected.is_none() {
+            assert_eq!(archive.unwrap().0.as_bytes(), key.as_bytes());
+        } else {
+            assert_eq!(archive.err(), expected);
+            assert_eq!((crypto.hkdf_expands(), crypto.aead_decrypts()), (0, 0));
+        }
+    }
+}
+
+fn check_escrowed_archive(mut pair: Pair, intervening_add: bool) {
+    use crate::{account::ArchiveIndexProof, frontier, recovery::*};
     let key = pair.receiver_space.current_history_key().unwrap().clone();
     let author = pair.receiver_account.author_ref();
     let (covered, hash) = pair
         .receiver_account
         .seal_archive_with_hash(&pair.b.p, &key, b"covered")
         .unwrap();
+    let item = intervening_add.then(|| {
+        pair.receiver_account
+            .seal_item(
+                &key,
+                ItemId([8; 16]),
+                1,
+                ContentType::File,
+                b"before loss",
+                &pair.b.p,
+            )
+            .unwrap()
+    });
     let seals = pair.receiver_account.seal_recovery(&pair.b.p).unwrap();
     let mut entries = Vec::new();
     let mut cursor = Default::default();
@@ -148,6 +284,7 @@ fn escrowed_archive_entry_opens_in_live_and_retired_signing_group() {
             &mut sink,
         )
         .unwrap();
+    let mut observer = reader.roster().clone();
     let update = reader
         .propose_released_removals(
             &released,
@@ -159,19 +296,49 @@ fn escrowed_archive_entry_opens_in_live_and_retired_signing_group() {
         )
         .unwrap();
     let mature = advance(done);
-    reader.roster().effective(mature);
     let manifest = &update
         .manifests
         .iter()
         .find(|(device, _)| *device == author.device)
         .unwrap()
         .1;
-    let index = manifest
-        .pages(author.account, author.device)
-        .flat_map(|p| p.hashes)
-        .position(|v| v == hash)
+    let inclusion_for = |object| {
+        let index = manifest
+            .pages(author.account, author.device)
+            .flat_map(|p| p.hashes)
+            .position(|v| v == object)
+            .unwrap();
+        frontier::prove(manifest, index as u64, &crypto).unwrap()
+    };
+    let inclusion = inclusion_for(hash);
+    reader.history_mut().insert(released.history_key().clone());
+    if let Some(item) = item {
+        install_late_backfill(&mut observer, &actor, &update.roster.roster, done);
+        *reader.roster() = observer;
+        use crate::authorship::{self, RemovalProofs, SignedKind};
+        let item_hash = authorship::object_hash(
+            SignedKind::Item,
+            &item.header.tls_serialize_detached().unwrap(),
+            authorship::ciphertext_hash(&item.nonce, &item.ct, &crypto).unwrap(),
+            author,
+            &crypto,
+        )
         .unwrap();
-    let inclusion = frontier::prove(manifest, index as u64, &crypto).unwrap();
+        let proofs = RemovalProofs::from([
+            (item_hash, inclusion_for(item_hash)),
+            (hash, inclusion.clone()),
+        ]);
+        check_live_backfill(
+            &mut reader,
+            &pair.receiver_space,
+            &item,
+            &covered,
+            &proofs,
+            done,
+            &actor.p,
+        );
+    }
+    reader.roster().effective(mature);
     let proof = ArchiveIndexProof {
         released: &released,
         inclusion: &inclusion,
@@ -183,7 +350,6 @@ fn escrowed_archive_entry_opens_in_live_and_retired_signing_group() {
         .map(|v| v.tls_serialize_detached().unwrap())
         .collect();
     pages.reverse();
-    reader.history_mut().insert(released.history_key().clone());
     let proofs = crate::authorship::RemovalProofs::from([(hash, inclusion.clone())]);
     let mut installed_successor = None;
     for retired in [false, true] {

@@ -34,13 +34,17 @@ pub(crate) fn read_varint(input: &mut impl std::io::Read) -> Result<u64, TlsErro
     Ok(value)
 }
 
+pub(crate) fn over_limit() -> TlsError {
+    TlsError::DecodingError(OVER_LIMIT.into())
+}
+
 pub(crate) fn bounded_length(
     input: &mut impl std::io::Read,
     max: usize,
 ) -> Result<usize, TlsError> {
     let len = read_varint(input)?;
     if len > max as u64 {
-        return Err(TlsError::DecodingError(OVER_LIMIT.into()));
+        return Err(over_limit());
     }
     usize::try_from(len).map_err(|_| TlsError::InvalidInput)
 }

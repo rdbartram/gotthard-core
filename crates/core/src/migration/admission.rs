@@ -7,6 +7,7 @@ use crate::space::{Space, LINEAGE, RULE};
 use std::sync::Arc;
 
 /// Permissions supplies the implementation from the authenticated predecessor policy.
+/// An actor without `space.migrate` is refused with `PermissionDenied(MissingCapability)`.
 pub(crate) trait MigrateAuthority {
     fn may_migrate(&self, space: SpaceId, actor: &Member, epoch: u64) -> Result<(), CoreError>;
 }
