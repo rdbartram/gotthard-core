@@ -893,10 +893,12 @@ fn p2_owner_removal_record_visible_to_late_joiner_walking_history() {
     for key in unwrapped {
         chain.insert(key);
     }
-    let mut auth_dir = SpaceAuthorDirectory {
+    let authority = late.account.content_read_authority([&s_late]).unwrap();
+    let mut content_dir = SpaceAuthorDirectory {
         rosters: &mut dir,
         membership: &membership,
-    };
+    }
+    .for_content(authority);
 
     // Late joiner opens the sealed space-history item, decodes OwnerRemovalRecord, and verifies it.
     let opened = open_item(
@@ -904,7 +906,7 @@ fn p2_owner_removal_record_visible_to_late_joiner_walking_history() {
         s_late.id(),
         item_id,
         &chain,
-        &mut auth_dir,
+        &mut content_dir,
         sample(T),
         late.p.crypto(),
         &mut VecSink::default(),
@@ -918,7 +920,7 @@ fn p2_owner_removal_record_visible_to_late_joiner_walking_history() {
             removal_epoch,
             Some(record.object_hash(late.p.crypto()).unwrap()),
             Some(&pre_removal_policy),
-            &mut auth_dir,
+            &mut content_dir.live,
             sample(T),
             late.p.crypto(),
             &mut VecSink::default(),
