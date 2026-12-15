@@ -459,7 +459,7 @@ fn deny_rule_existing_persons_new_device_reads_pre_join_via_archive() {
     b.sync(&mut s, T).unwrap();
 
     // Alice pairs a second device (a2), advancing Alice's account group from epoch 0 -> 1.
-    let a2 = a1.add_own_device(&mut s, T);
+    let mut a2 = a1.add_own_device(&mut s, T);
     assert_eq!(a2.account.epoch(), 1);
     assert!(
         !s.list_blobs(&wrap_edge_prefix(a1.account.id(), 1))
@@ -468,9 +468,19 @@ fn deny_rule_existing_persons_new_device_reads_pre_join_via_archive() {
     );
 
     // Device 2 recovers H_S(0) and GroupInfo from Alice's epoch-0 archive entry.
+    let mut sink = gotthard_core::VecSink::default();
     let (recovered_key, group_info) = a2
         .account
-        .open_archive(&entry, a1.device.account, 0, space_id, 0, a2.p.crypto())
+        .open_archive(
+            &entry,
+            a1.device.account,
+            0,
+            space_id,
+            0,
+            T,
+            a2.p.crypto(),
+            &mut sink,
+        )
         .unwrap();
     assert_eq!(recovered_key.space, space_id);
     assert_eq!(recovered_key.epoch, 0);
@@ -480,11 +490,29 @@ fn deny_rule_existing_persons_new_device_reads_pre_join_via_archive() {
     // Bob cannot open Alice's archive entry (neither with his own account nor claiming Alice's).
     assert!(b
         .account
-        .open_archive(&entry, b.device.account, 0, space_id, 0, b.p.crypto())
+        .open_archive(
+            &entry,
+            b.device.account,
+            0,
+            space_id,
+            0,
+            T,
+            b.p.crypto(),
+            &mut sink
+        )
         .is_err());
     assert!(b
         .account
-        .open_archive(&entry, a1.device.account, 0, space_id, 0, b.p.crypto())
+        .open_archive(
+            &entry,
+            a1.device.account,
+            0,
+            space_id,
+            0,
+            T,
+            b.p.crypto(),
+            &mut sink
+        )
         .is_err());
 
     // Adding Alice's second device to the existing Deny space via sync_person is NOT a new-person
@@ -922,7 +950,7 @@ fn zz_irrelevant_foreign_wrap_kills_walk() {
 // m3: open_archive checks expected (account, account_epoch, space, space_epoch) and rejects swaps.
 #[test]
 fn zz_archive_swap_across_space_and_epoch_opens() {
-    let a = client();
+    let mut a = client();
     let s1 = Space::create(&a.p, &a.device, ALLOW, T).unwrap();
     let mut s2 = Space::create(&a.p, &a.device, ALLOW, T).unwrap();
     let _c = s2
@@ -934,32 +962,69 @@ fn zz_archive_swap_across_space_and_epoch_opens() {
         .account
         .seal_archive(&a.p, s1.current_history_key().unwrap(), &gi)
         .unwrap();
+    let mut sink = gotthard_core::VecSink::default();
 
     // Client asked for (a, 0, s2, 1); server returns the authentic (s1, 0) entry -> rejected.
     assert_eq!(
         a.account
-            .open_archive(&e_s1_0, a.device.account, 0, s2.id(), 1, a.p.crypto())
+            .open_archive(
+                &e_s1_0,
+                a.device.account,
+                0,
+                s2.id(),
+                1,
+                T,
+                a.p.crypto(),
+                &mut sink,
+            )
             .err(),
         Some(CoreError::HistoryWrapInvalid)
     );
     // Wrong space with matching epoch -> rejected.
     assert_eq!(
         a.account
-            .open_archive(&e_s1_0, a.device.account, 0, s2.id(), 0, a.p.crypto())
+            .open_archive(
+                &e_s1_0,
+                a.device.account,
+                0,
+                s2.id(),
+                0,
+                T,
+                a.p.crypto(),
+                &mut sink,
+            )
             .err(),
         Some(CoreError::HistoryWrapInvalid)
     );
     // Wrong space_epoch -> rejected.
     assert_eq!(
         a.account
-            .open_archive(&e_s1_0, a.device.account, 0, s1.id(), 1, a.p.crypto())
+            .open_archive(
+                &e_s1_0,
+                a.device.account,
+                0,
+                s1.id(),
+                1,
+                T,
+                a.p.crypto(),
+                &mut sink,
+            )
             .err(),
         Some(CoreError::HistoryWrapInvalid)
     );
     // Wrong account_epoch -> rejected.
     assert_eq!(
         a.account
-            .open_archive(&e_s1_0, a.device.account, 1, s1.id(), 0, a.p.crypto())
+            .open_archive(
+                &e_s1_0,
+                a.device.account,
+                1,
+                s1.id(),
+                0,
+                T,
+                a.p.crypto(),
+                &mut sink,
+            )
             .err(),
         Some(CoreError::HistoryWrapInvalid)
     );
@@ -967,14 +1032,32 @@ fn zz_archive_swap_across_space_and_epoch_opens() {
     let other_account = AccountId::random(a.p.rand()).unwrap();
     assert_eq!(
         a.account
-            .open_archive(&e_s1_0, other_account, 0, s1.id(), 0, a.p.crypto())
+            .open_archive(
+                &e_s1_0,
+                other_account,
+                0,
+                s1.id(),
+                0,
+                T,
+                a.p.crypto(),
+                &mut sink,
+            )
             .err(),
         Some(CoreError::HistoryWrapInvalid)
     );
     // Matching expected tuple succeeds.
     let (k, _) = a
         .account
-        .open_archive(&e_s1_0, a.device.account, 0, s1.id(), 0, a.p.crypto())
+        .open_archive(
+            &e_s1_0,
+            a.device.account,
+            0,
+            s1.id(),
+            0,
+            T,
+            a.p.crypto(),
+            &mut sink,
+        )
         .unwrap();
     assert!(k.space == s1.id() && k.epoch == 0);
 }

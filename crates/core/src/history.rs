@@ -179,7 +179,7 @@ impl HistoryChain {
 }
 
 /// Sealed space `HistoryKey` plus `GroupInfo` stored in a person's account archive (spec 02).
-#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsSize)]
 pub struct ArchiveEntry {
     pub version_tag: u16,
     pub space: SpaceId,
@@ -187,6 +187,31 @@ pub struct ArchiveEntry {
     pub account_epoch: u64,
     pub nonce: [u8; 12],
     pub ct: Vec<u8>,
+    pub author: crate::authorship::AuthorSig,
+}
+
+impl tls_codec::Deserialize for ArchiveEntry {
+    fn tls_deserialize<R: std::io::Read>(r: &mut R) -> Result<Self, tls_codec::Error> {
+        let version_tag = u16::tls_deserialize(r)?;
+        let space = SpaceId::tls_deserialize(r)?;
+        let space_epoch = u64::tls_deserialize(r)?;
+        let account_epoch = u64::tls_deserialize(r)?;
+        let mut nonce = [0u8; 12];
+        r.read_exact(&mut nonce)?;
+        let ct_len = crate::wire::bounded_length(r, crate::MAX_WIRE_MESSAGE_BYTES)?;
+        let mut ct = vec![0u8; ct_len];
+        r.read_exact(&mut ct)?;
+        let author = crate::authorship::AuthorSig::tls_deserialize(r)?;
+        Ok(Self {
+            version_tag,
+            space,
+            space_epoch,
+            account_epoch,
+            nonce,
+            ct,
+            author,
+        })
+    }
 }
 
 #[derive(TlsSerialize, TlsSize)]
@@ -692,14 +717,22 @@ fn archive_info_and_aad(
     Ok((info, aad))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn seal_archive_with_key(
     p: &impl OpenMlsProvider,
     account_id: AccountId,
     account_key: &HistoryKey,
     space_key: &HistoryKey,
     group_info: &[u8],
-) -> Result<ArchiveEntry, CoreError> {
+    signer: &impl openmls_traits::signatures::Signer,
+    author: crate::authorship::AuthorRef,
+) -> Result<(ArchiveEntry, [u8; 32]), CoreError> {
+    use crate::authorship::{ciphertext_hash, sign_object, SignedKind};
+
     crate::limits::wire(group_info.len())?;
+    if author.account != account_id {
+        return Err(CoreError::AuthorUnknown);
+    }
     if account_key.key.len() != HISTORY_KEY_LEN || space_key.key.len() != HISTORY_KEY_LEN {
         return Err(CoreError::HistoryWrapInvalid);
     }
@@ -747,25 +780,80 @@ pub(crate) fn seal_archive_with_key(
             &aad,
         )
         .map_err(|_| CoreError::Mls("archive encryption failed"))?;
+    let ct_hash = ciphertext_hash(&nonce, &ct, p.crypto())?;
+    let (author_sig, obj_hash) = sign_object(
+        SignedKind::ArchiveEntry,
+        &aad,
+        ct_hash,
+        signer,
+        author,
+        p.crypto(),
+    )?;
 
-    Ok(ArchiveEntry {
-        version_tag: PROTOCOL_VERSION,
-        space: space_key.space,
-        space_epoch: space_key.epoch,
-        account_epoch: account_key.epoch,
-        nonce,
-        ct,
-    })
+    Ok((
+        ArchiveEntry {
+            version_tag: PROTOCOL_VERSION,
+            space: space_key.space,
+            space_epoch: space_key.epoch,
+            account_epoch: account_key.epoch,
+            nonce,
+            ct,
+            author: author_sig,
+        },
+        obj_hash,
+    ))
 }
 
-pub(crate) fn open_archive_with_key(
+/// Verify same-account authorship for an account archive entry before any history key lookup,
+/// HKDF, or AEAD decryption (`spec/02` "Account archive entries").
+///
+/// Archive entries intentionally do **not** use [`crate::authorship::SpaceAuthorDirectory`]:
+/// `spec/02` requires a stricter rule than space membership — the signer must be an effective
+/// device of the **same account** (`entry.author.account == account_id`).
+///
+/// The same-account check runs **before** [`crate::authorship::verify_object`], so an entry
+/// claiming a different account returns [`CoreError::AuthorUnknown`] without consulting
+/// `roster` (and therefore without advancing roster maturity or emitting roster events).
+///
+/// Fails closed via [`crate::authorship::verify_object`]: removed devices without a removal
+/// seal (including a device dropped by total-loss recovery) return
+/// [`CoreError::AuthorRemovedUnsealed`] until T6b escrowed-index coverage is supplied.
+#[allow(clippy::too_many_arguments)]
+fn verify_archive_author(
     crypto: &impl OpenMlsCrypto,
     account_id: AccountId,
+    entry: &ArchiveEntry,
+    aad: &[u8],
+    roster: &mut crate::roster::RosterView,
+    now: crate::TimeSample,
+    sink: &mut dyn crate::SecurityEventSink,
+) -> Result<(), CoreError> {
+    use crate::authorship::{ciphertext_hash, verify_object, SignedKind};
+
+    if entry.author.account != account_id {
+        return Err(CoreError::AuthorUnknown);
+    }
+    let ct_hash = ciphertext_hash(&entry.nonce, &entry.ct, crypto)?;
+    verify_object(
+        SignedKind::ArchiveEntry,
+        aad,
+        ct_hash,
+        &entry.author,
+        roster,
+        now,
+        crypto,
+        sink,
+    )?;
+    Ok(())
+}
+
+fn decrypt_archive_with_key(
+    crypto: &impl OpenMlsCrypto,
+    info: &[u8],
+    aad: &[u8],
     account_key: &HistoryKey,
     entry: &ArchiveEntry,
 ) -> Result<(HistoryKey, Vec<u8>), CoreError> {
-    check_version(entry.version_tag)?;
-    crate::limits::wire(entry.ct.len())?;
     if account_key.epoch != entry.account_epoch
         || account_key.key.len() != HISTORY_KEY_LEN
         || entry.ct.len() < GOTTHARD_SUITE.aead_algorithm().tag_size()
@@ -773,17 +861,11 @@ pub(crate) fn open_archive_with_key(
         return Err(CoreError::HistoryWrapInvalid);
     }
 
-    let (info, aad) = archive_info_and_aad(
-        account_id,
-        entry.account_epoch,
-        entry.space,
-        entry.space_epoch,
-    )?;
     let k_arch = crypto
         .hkdf_expand(
             GOTTHARD_SUITE.hash_algorithm(),
             account_key.as_bytes(),
-            &info,
+            info,
             GOTTHARD_SUITE.aead_key_length(),
         )
         .map_err(|_| CoreError::HistoryWrapInvalid)?;
@@ -794,7 +876,7 @@ pub(crate) fn open_archive_with_key(
                 k_arch.as_slice(),
                 &entry.ct,
                 &entry.nonce,
-                &aad,
+                aad,
             )
             .map_err(|_| CoreError::HistoryWrapInvalid)?,
     );
@@ -815,6 +897,66 @@ pub(crate) fn open_archive_with_key(
     let key = HistoryKey::from_bytes(payload.space_id, payload.epoch, payload.history_key);
     payload.history_key.zeroize();
     Ok((key, payload.group_info))
+}
+
+/// Open a signed [`ArchiveEntry`] from `history` after verifying same-account authorship.
+///
+/// Check order: protocol version, wire bound, same-account check (`entry.author.account ==
+/// account_id`, returning `AuthorUnknown` without consulting `roster`), detached signature and
+/// effective-device verification via `verify_object` (failing closed with
+/// `AuthorRemovedUnsealed` / `AuthorNotCovered`), and only then `H_acct` lookup, HKDF, and AEAD.
+/// Archive entries intentionally do not use `SpaceAuthorDirectory` (see `verify_archive_author`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_archive_from_chain(
+    crypto: &impl OpenMlsCrypto,
+    account_id: AccountId,
+    account_group_id: SpaceId,
+    history: &HistoryChain,
+    entry: &ArchiveEntry,
+    roster: &mut crate::roster::RosterView,
+    now: crate::TimeSample,
+    sink: &mut dyn crate::SecurityEventSink,
+) -> Result<(HistoryKey, Vec<u8>), CoreError> {
+    check_version(entry.version_tag)?;
+    crate::limits::wire(entry.ct.len())?;
+    let (info, aad) = archive_info_and_aad(
+        account_id,
+        entry.account_epoch,
+        entry.space,
+        entry.space_epoch,
+    )?;
+    // Verify authorship BEFORE history key lookup, HKDF, or AEAD (spec/01, spec/02).
+    verify_archive_author(crypto, account_id, entry, &aad, roster, now, sink)?;
+    let account_key =
+        history
+            .get(account_group_id, entry.account_epoch)
+            .ok_or(CoreError::HistoryGap {
+                epoch: entry.account_epoch,
+            })?;
+    decrypt_archive_with_key(crypto, &info, &aad, account_key, entry)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_archive_with_key(
+    crypto: &impl OpenMlsCrypto,
+    account_id: AccountId,
+    account_key: &HistoryKey,
+    entry: &ArchiveEntry,
+    roster: &mut crate::roster::RosterView,
+    now: crate::TimeSample,
+    sink: &mut dyn crate::SecurityEventSink,
+) -> Result<(HistoryKey, Vec<u8>), CoreError> {
+    check_version(entry.version_tag)?;
+    crate::limits::wire(entry.ct.len())?;
+    let (info, aad) = archive_info_and_aad(
+        account_id,
+        entry.account_epoch,
+        entry.space,
+        entry.space_epoch,
+    )?;
+    verify_archive_author(crypto, account_id, entry, &aad, roster, now, sink)?;
+    decrypt_archive_with_key(crypto, &info, &aad, account_key, entry)
 }
 
 #[cfg(test)]
@@ -957,16 +1099,53 @@ mod tests {
         let p = Provider::new().unwrap();
         let device = gotthard_core::device::Device::generate(&p, AccountId([7; 32])).unwrap();
         let account = AccountId::random(p.rand()).unwrap();
+        let dev = crate::device::Device::generate(&p, account).unwrap();
+        let (code, rec_pk) = crate::generate_recovery_key(&p).unwrap();
+        let rec_seal_pk = code.seal_keypair(account, p.crypto()).unwrap().public;
+        let now = crate::TimeSample {
+            wall_secs: 1_000,
+            mono_secs: 1,
+            boot_id: [1; 16],
+        };
+        let (mut acct, _) =
+            crate::account::Account::create(&p, &dev, rec_pk, rec_seal_pk, None, now).unwrap();
+        let mut roster = acct.roster().clone();
+        let author = crate::authorship::AuthorRef {
+            account,
+            device: dev.id,
+            roster_version: 0,
+        };
+        let mut sink = crate::VecSink::default();
+
         let space = SpaceId::random(p.rand()).unwrap();
         let acct_key = HistoryKey::from_bytes(SpaceId::random(p.rand()).unwrap(), 3, [0xAA; 32]);
         let space_key = HistoryKey::from_bytes(space, 7, [0xBB; 32]);
 
-        let entry = seal_archive_with_key(&p, account, &acct_key, &space_key, b"gi-bytes").unwrap();
+        let (entry, obj_hash) = seal_archive_with_key(
+            &p,
+            account,
+            &acct_key,
+            &space_key,
+            b"gi-bytes",
+            dev.signer(),
+            author,
+        )
+        .unwrap();
+        assert_ne!(obj_hash, [0u8; 32]);
         let wire = encode(&entry).unwrap();
         let decoded: ArchiveEntry = decode_exact(&wire).unwrap();
         assert_eq!(decoded, entry);
 
-        let (k, gi) = open_archive_with_key(p.crypto(), account, &acct_key, &decoded).unwrap();
+        let (k, gi) = open_archive_with_key(
+            p.crypto(),
+            account,
+            &acct_key,
+            &decoded,
+            &mut roster,
+            now,
+            &mut sink,
+        )
+        .unwrap();
         assert_eq!((k.space, k.epoch), (space, 7));
         assert!(k.as_bytes() == space_key.as_bytes());
         assert_eq!(gi, b"gi-bytes");
@@ -975,23 +1154,50 @@ mod tests {
         let mut bad_ver = decoded.clone();
         bad_ver.version_tag = PROTOCOL_VERSION + 1;
         assert_eq!(
-            open_archive_with_key(p.crypto(), account, &acct_key, &bad_ver).err(),
+            open_archive_with_key(
+                p.crypto(),
+                account,
+                &acct_key,
+                &bad_ver,
+                &mut roster,
+                now,
+                &mut sink,
+            )
+            .err(),
             Some(CoreError::UnsupportedVersion(PROTOCOL_VERSION + 1))
         );
 
-        // Tampered space_epoch -> HistoryWrapInvalid
+        // Tampered space_epoch -> AuthorSignatureInvalid before AEAD
         let mut bad_ep = decoded.clone();
         bad_ep.space_epoch = 8;
         assert_eq!(
-            open_archive_with_key(p.crypto(), account, &acct_key, &bad_ep).err(),
-            Some(CoreError::HistoryWrapInvalid)
+            open_archive_with_key(
+                p.crypto(),
+                account,
+                &acct_key,
+                &bad_ep,
+                &mut roster,
+                now,
+                &mut sink,
+            )
+            .err(),
+            Some(CoreError::AuthorSignatureInvalid)
         );
 
-        // Wrong account -> HistoryWrapInvalid
+        // Wrong account -> AuthorUnknown before AEAD
         let other_account = AccountId::random(p.rand()).unwrap();
         assert_eq!(
-            open_archive_with_key(p.crypto(), other_account, &acct_key, &decoded).err(),
-            Some(CoreError::HistoryWrapInvalid)
+            open_archive_with_key(
+                p.crypto(),
+                other_account,
+                &acct_key,
+                &decoded,
+                &mut roster,
+                now,
+                &mut sink,
+            )
+            .err(),
+            Some(CoreError::AuthorUnknown)
         );
 
         // WrappedHistoryKey TLS roundtrip

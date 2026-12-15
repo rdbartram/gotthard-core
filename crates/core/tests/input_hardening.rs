@@ -1482,6 +1482,7 @@ fn m1_recovery_group_info_binding_rejects_substitutions() {
 
     // 2. open_archive / open_archive_with_key rejects GroupInfo with wrong space_id or wrong epoch.
     let acct_ep = alice.account.epoch();
+    let mut arch_sink = VecSink::default();
     let arch_wrong_group = alice
         .account
         .seal_archive(&alice.p, &space1_key_ep0, &space2_gi_ep0)
@@ -1495,7 +1496,9 @@ fn m1_recovery_group_info_binding_rejects_substitutions() {
                 acct_ep,
                 space1_id,
                 0,
-                alice.p.crypto()
+                sample(10),
+                alice.p.crypto(),
+                &mut arch_sink,
             )
             .err(),
         Some(CoreError::HistoryWrapInvalid)
@@ -1513,7 +1516,9 @@ fn m1_recovery_group_info_binding_rejects_substitutions() {
                 acct_ep,
                 space1_id,
                 0,
-                alice.p.crypto()
+                sample(10),
+                alice.p.crypto(),
+                &mut arch_sink,
             )
             .err(),
         Some(CoreError::HistoryWrapInvalid)

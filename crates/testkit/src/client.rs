@@ -1602,8 +1602,28 @@ impl TestClient {
             &mut verification,
         )?;
         account_grp.history_mut().extend(recovered_acct);
-        let all_archives = account_grp.open_all_archives(&entries, p.crypto())?;
-        let latest_spaces = account_grp.archives_to_rejoin(&entries, p.crypto())?;
+        // Open verified account archive entries; hold (fail closed, do not open or rejoin)
+        // unsealed pre-loss entries from devices dropped by recovery until T6b installs
+        // post-release escrowed-index removal seals.
+        let mut all_archives = Vec::new();
+        let mut openable_entries = Vec::new();
+        for entry in &entries {
+            match account_grp.open_all_archives(
+                std::slice::from_ref(entry),
+                complete,
+                p.crypto(),
+                &mut sink,
+            ) {
+                Ok(mut opened) => {
+                    all_archives.append(&mut opened);
+                    openable_entries.push(entry.clone());
+                }
+                Err(CoreError::AuthorRemovedUnsealed) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let latest_spaces =
+            account_grp.archives_to_rejoin(&openable_entries, complete, p.crypto(), &mut sink)?;
 
         let mut cursor = 0;
         for commit in commits {

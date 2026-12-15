@@ -6,6 +6,7 @@ use gotthard_core::{
 };
 use openmls_traits::{crypto::OpenMlsCrypto, OpenMlsProvider};
 
+#[allow(clippy::too_many_arguments)]
 pub fn restore_archived_space_key(
     account: &mut Account,
     space: &mut Space,
@@ -13,8 +14,12 @@ pub fn restore_archived_space_key(
     entry: &ArchiveEntry,
     (account_id, account_epoch): (AccountId, u64),
     space_epoch: u64,
+    now: TimeSample,
     crypto: &impl OpenMlsCrypto,
-    verification: &mut gotthard_core::history::WrapVerification<'_, impl gotthard_core::authorship::AuthorDirectory>,
+    verification: &mut gotthard_core::history::WrapVerification<
+        '_,
+        impl gotthard_core::authorship::AuthorDirectory,
+    >,
 ) -> Result<(), CoreError> {
     let newest = account.current_history_key().ok_or(CoreError::HistoryGap {
         epoch: account.epoch(),
@@ -28,7 +33,9 @@ pub fn restore_archived_space_key(
         account_epoch,
         space.id(),
         space_epoch,
+        now,
         crypto,
+        verification.sink,
     )?;
     space.history_mut().insert(key);
     Ok(())
