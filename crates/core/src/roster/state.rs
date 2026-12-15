@@ -418,9 +418,9 @@ fn release_for_device(
 }
 
 impl RosterView {
-    /// Only the first drop of the signing key and its immediate recovery backfill
-    /// attest an escrowed index. A generic removal root cannot establish provenance.
-    pub(crate) fn archive_release(
+    /// An ordinary device-signed drop seals this signing lifetime directly.
+    /// A recovery drop requires the exact device-signed backfill on its child.
+    pub(crate) fn archive_removal_seal(
         &self,
         author: &crate::authorship::VerifiedAuthor,
     ) -> Option<crate::authorship::RemovalSealRef> {
@@ -439,6 +439,15 @@ impl RosterView {
                 .iter()
                 .any(|d| d.device == signer.device && d.signature_key == signer.signature_key)
         })?;
+        if parent.signer_kind == SignerKind::Device {
+            let sealed = parent.roster.removals.iter().find(|seal| {
+                seal.device == signer.device && seal.signature_key == signer.signature_key
+            })?;
+            return Some(crate::authorship::RemovalSealRef {
+                authored_root: sealed.authored_root?,
+                authored_count: sealed.authored_count,
+            });
+        }
         let (key, seal) = release_for_device(parent, chain.next()?, signer.device)?;
         (key == signer.signature_key).then_some(seal)
     }

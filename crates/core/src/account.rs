@@ -1154,8 +1154,8 @@ impl Account {
         self.open_all_archives_with_proofs(entries, &RemovalProofs::new(), now, crypto, sink)
     }
 
-    /// For a live signing group, accept a removed device's inclusion proof only under
-    /// its authenticated escrow backfill. Use [`Self::open_archive_with_released_index`]
+    /// In a live signing group the proof must match the signing key's ordinary
+    /// removal seal or its authenticated recovery backfill. Use [`Self::open_archive_with_released_index`]
     /// to present the opened escrow commitment directly or read from a retired group.
     pub fn open_all_archives_with_proofs(
         &mut self,
@@ -1203,8 +1203,8 @@ impl Account {
         self.archives_to_rejoin_with_proofs(entries, &RemovalProofs::new(), now, crypto, sink)
     }
 
-    /// For a live signing group, accept a removed device's inclusion proof only under
-    /// its authenticated escrow backfill. Use [`Self::open_archive_with_released_index`]
+    /// In a live signing group the proof must match the signing key's ordinary
+    /// removal seal or its authenticated recovery backfill. Use [`Self::open_archive_with_released_index`]
     /// to present the opened escrow commitment directly or read from a retired group.
     pub fn archives_to_rejoin_with_proofs(
         &mut self,
@@ -1275,6 +1275,7 @@ impl Account {
         let sealed = seal_archive_with_key(
             p,
             tip.account,
+            self.current_archive_binding(),
             account_key,
             key,
             group_info,
@@ -1331,8 +1332,8 @@ impl Account {
         )
     }
 
-    /// For a live signing group, accept a removed device's inclusion proof only under
-    /// its authenticated escrow backfill. Use [`Self::open_archive_with_released_index`]
+    /// In a live signing group the proof must match the signing key's ordinary
+    /// removal seal or its authenticated recovery backfill. Use [`Self::open_archive_with_released_index`]
     /// to present the opened escrow commitment directly or read from a retired group.
     #[allow(clippy::too_many_arguments)]
     pub fn open_archive_with_proofs(

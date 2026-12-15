@@ -119,6 +119,7 @@ impl Account {
         let (entry, _) = seal_archive_payload(
             p,
             author.account,
+            self.current_archive_binding(),
             key,
             INDEX_SPACE,
             delta.after.count(),
@@ -149,8 +150,13 @@ impl Account {
         if entry.space != INDEX_SPACE || entry.author.account != account {
             return Err(CoreError::Codec);
         }
-        let (info, aad) =
-            archive_info_and_aad(account, entry.account_epoch, INDEX_SPACE, entry.space_epoch)?;
+        let (info, aad) = archive_info_and_aad(
+            account,
+            self.current_archive_binding(),
+            entry.account_epoch,
+            INDEX_SPACE,
+            entry.space_epoch,
+        )?;
         let hash = ciphertext_hash(&entry.nonce, &entry.ct, crypto)?;
         let checked = verify_object_or_hold(
             SignedKind::ArchiveEntry,
@@ -549,6 +555,7 @@ mod tests {
             let (entry, _) = seal_archive_payload(
                 &p,
                 id,
+                acct.current_archive_binding(),
                 acct.current_history_key().unwrap(),
                 INDEX_SPACE,
                 body.after.count(),

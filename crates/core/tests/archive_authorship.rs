@@ -752,23 +752,17 @@ fn archive_entry_removed_device_fails_closed_including_recovery() {
         object_hash,
         gotthard_core::frontier::prove(&manifest, 0, alice2.p.crypto()).unwrap(),
     )]);
-    // This proof matches the ordinary revocation root, but there is no
-    // escrowed pre-loss commitment for the entry in this fixture.
-    let counter = CountingCrypto::new(alice2.p.crypto());
-    assert_eq!(
-        alice2
-            .account
-            .open_all_archives_with_proofs(
-                std::slice::from_ref(&entry_by_alice1),
-                &proofs,
-                t_revoke,
-                &counter,
-                &mut sink
-            )
-            .err(),
-        Some(CoreError::AuthorNotCovered)
-    );
-    assert_eq!((counter.hkdf_expands(), counter.aead_decrypts()), (0, 0));
+    let opened = alice2
+        .account
+        .open_all_archives_with_proofs(
+            std::slice::from_ref(&entry_by_alice1),
+            &proofs,
+            t_revoke,
+            alice2.p.crypto(),
+            &mut sink,
+        )
+        .unwrap();
+    assert_eq!(opened[0].1.as_bytes(), k_s.as_bytes());
 
     // Total loss: drop alice1/alice2/alice3, recover onto `recovered` (v4, SignerKind::Recovery).
     drop(alice1);
@@ -1173,4 +1167,119 @@ fn revoke_builds_manifest_from_accepted_objects() {
         alice.p.crypto(),
     )
     .unwrap();
+}
+
+#[test]
+fn surviving_device_reseals_archive_for_new_device_rejoin_and_read() {
+    use gotthard_core::{item::SealedItem, space::Space};
+    use std::collections::BTreeMap;
+    let mut server = HonestServer::default();
+    let (mut survivor, _) = TestClient::first_device(&mut server, sample(100));
+    let account = survivor.device.account;
+    let old = survivor.add_own_device(&mut server, sample(110));
+    let other_survivor = survivor.add_own_device(&mut server, sample(115));
+    let space = survivor.create_space(&mut server, SpaceRule::default());
+    let mut view = survivor.account.roster().clone();
+    survivor
+        .sync_person(&mut server, space, account, &mut view, sample(120))
+        .unwrap();
+    let now = sample(120 + gotthard_core::roster::NEW_DEVICE_COOL_OFF_SECS + 1);
+    survivor
+        .revoke_device(&mut server, old.device.id, now)
+        .unwrap();
+    survivor.sync(&mut server, now).unwrap();
+    let now = sample(now.wall_secs + RECOVERY_DELAY_SECS + 1);
+    survivor.sync(&mut server, now).unwrap();
+    assert!(!survivor
+        .account
+        .roster()
+        .effective(now)
+        .devices
+        .iter()
+        .any(|d| d.device == old.device.id));
+
+    // The core currently exposes ordinary MLS removal on the receive side.
+    // A second surviving member commits it before pairing the replacement.
+    use openmls::prelude::{GroupId, MlsGroup};
+    let mut group = MlsGroup::load(
+        other_survivor.p.storage(),
+        &GroupId::from_slice(&other_survivor.account.id().0),
+    )
+    .unwrap()
+    .unwrap();
+    let dropped = group
+        .members()
+        .find(|m| m.signature_key == old.device.public_key())
+        .unwrap()
+        .index;
+    let (remove, _, _) = group
+        .remove_members(
+            &other_survivor.p,
+            other_survivor.device.signer(),
+            &[dropped],
+        )
+        .unwrap();
+    server.post(
+        survivor.account.id().0,
+        remove.tls_serialize_detached().unwrap(),
+    );
+    survivor.sync(&mut server, now).unwrap();
+    let mut effective = survivor.account.roster().clone();
+    survivor
+        .sync_person(&mut server, space, account, &mut effective, now)
+        .unwrap();
+    let item = survivor.post_item(&mut server, space, b"resealed history");
+    let sealed: SealedItem = decode_exact(
+        &server
+            .get_blob(&gotthard_testkit::item_blob_key(space, item))
+            .unwrap(),
+    )
+    .unwrap();
+    let sp = &survivor.spaces[&space];
+    let key = sp.current_history_key().unwrap().clone();
+    let membership = sp.membership_at_current_epoch().unwrap();
+    let info = sp.export_group_info(&survivor.p, &survivor.device).unwrap();
+    let entry = survivor
+        .account
+        .seal_archive(&survivor.p, &key, &info)
+        .unwrap();
+    server.put_blob(
+        gotthard_testkit::archive_blob_key(account, space, key.epoch),
+        entry.tls_serialize_detached().unwrap(),
+    );
+
+    let mut new = survivor.try_add_own_device(&mut server, now).unwrap();
+    assert!(!new.spaces.contains_key(&space));
+    let bytes = server
+        .get_blob(&gotthard_testkit::archive_blob_key(
+            account, space, key.epoch,
+        ))
+        .unwrap();
+    let recovered = new
+        .account
+        .archives_to_rejoin(
+            &[decode_exact(&bytes).unwrap()],
+            now,
+            new.p.crypto(),
+            &mut VecSink::default(),
+        )
+        .unwrap();
+    let [(id, archived, group_info)] = recovered.try_into().ok().unwrap();
+    assert_eq!(id, space);
+    let mut rosters = BTreeMap::from([(account, new.account.roster().clone())]);
+    let (mut joined, commit) =
+        Space::rejoin_external(&new.p, &new.device, &group_info, &mut rosters, now).unwrap();
+    survivor
+        .spaces
+        .get_mut(&space)
+        .unwrap()
+        .process(&survivor.p, &commit, &mut rosters, now)
+        .unwrap();
+    joined.history_mut().insert(archived);
+    new.spaces.insert(space, joined);
+    assert_eq!(
+        new.read_item_with_membership(&mut server, &sealed.trusted_ref(), &membership)
+            .unwrap(),
+        b"resealed history"
+    );
 }

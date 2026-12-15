@@ -3,7 +3,11 @@ use crate::history::HistoryChain;
 
 /// Install the authenticated successor edge that the account migration hands to section 8.
 fn retire_account_group(pair: &mut Pair) -> MlsGroup {
-    let target = GroupId::from_slice(&[98; 32]);
+    retire_account_group_to(pair, SpaceId([98; 32]))
+}
+
+fn retire_account_group_to(pair: &mut Pair, id: SpaceId) -> MlsGroup {
+    let target = GroupId::from_slice(&id.0);
     let ext = lineage_extensions(&pair.alice, &pair.a.p);
     let msg = stage(
         &pair.a.p,
@@ -358,4 +362,68 @@ fn escrowed_archive_entry_opens_in_live_and_retired_signing_group() {
         .unwrap();
     assert_eq!(opened.as_bytes(), key.as_bytes());
     assert_eq!(info, b"covered");
+}
+
+#[test]
+fn plain_successor_archive_open_rejects_predecessor_at_same_epoch_before_key_work() {
+    let mut pair = Pair::new(false);
+    let key = pair.receiver_space.current_history_key().unwrap().clone();
+    let mut old = pair
+        .receiver_account
+        .seal_archive(&pair.b.p, &key, b"old")
+        .unwrap();
+    // Check genesis -> successor, then two distinct migrated groups. Both
+    // comparisons use the same account and overlapping numeric epoch.
+    for id in [SpaceId([98; 32]), SpaceId([99; 32])] {
+        let successor = retire_account_group_to(&mut pair, id);
+        pair.alice = MlsGroup::load(pair.a.p.storage(), successor.group_id())
+            .unwrap()
+            .unwrap();
+        pair.bob = MlsGroup::load(pair.b.p.storage(), successor.group_id())
+            .unwrap()
+            .unwrap();
+        let fresh = crate::history::HistoryKey::current(&successor, id, pair.a.p.crypto()).unwrap();
+        assert_eq!(old.account_epoch, fresh.epoch);
+        let mut history = HistoryChain::new();
+        history.insert(fresh);
+        let mut reader = Account::from_recovered(
+            successor,
+            id,
+            pair.account.roster().clone(),
+            &pair.a.device,
+            history,
+            NOW,
+        );
+        reader.lineage = pair.account.lineage.clone();
+        let crypto = CountingCrypto::new(pair.a.p.crypto());
+        let mut sink = VecSink::default();
+        let result = reader.open_archive(
+            &old,
+            pair.a.device.account,
+            old.account_epoch,
+            key.space,
+            key.epoch,
+            NOW,
+            &crypto,
+            &mut sink,
+        );
+        assert_eq!((crypto.hkdf_expands(), crypto.aead_decrypts()), (0, 0));
+        assert_eq!(result.err(), Some(CoreError::AuthorSignatureInvalid));
+        let local = reader.seal_archive(&pair.a.p, &key, b"successor").unwrap();
+        let (opened, info) = reader
+            .open_archive(
+                &local,
+                pair.a.device.account,
+                local.account_epoch,
+                key.space,
+                key.epoch,
+                NOW,
+                &crypto,
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!(info, b"successor");
+        assert_eq!(opened.as_bytes(), key.as_bytes());
+        old = local;
+    }
 }
