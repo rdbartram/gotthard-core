@@ -428,6 +428,10 @@ where `a` is the account group's current epoch (`account_epoch`), the associated
 
 Archive entries carry an `AuthorSig` (`kind = archive_entry`) by a device of the **same** account. A reader rejects entries that are not signed, or that are signed by another account. This closes forgery by `H_acct` holders: a code holder or a removed own device.
 
+**Draft for Ryan (GOT-41 C3 T7b).** In a live account group an archive entry follows the same ordinary removal-seal coverage rule as other authored objects: an entry from a revoked signing key requires proof of its exact object hash in that key’s removal seal. Recovery-dropped keys require the escrow-backed release described in Q2.16.
+
+**Draft for Ryan (GOT-41 C3 T7b, M3).** For every archive entry signed in a successor account group, append the 32 raw bytes of that MLS group ID to the associated data defined above. Use the resulting bytes for both the AEAD and the archive author signature, including for authored-index archive entries. A genesis account group uses the original associated data without a suffix. Select the expected signing group from the authenticated account GroupContext, or from its authenticated retirement Lineage for historical reads. A retired group was itself a successor exactly when its retirement record has a `prev_lineage`. Verify the signature using that one transcript before looking up the epoch key or doing HKDF or AEAD. The stored entry layout and HKDF info stay the same.
+
 **Escrowed authored index (draft for Ryan, GOT-42, Q2.16 ruling 2026-12-15).**
 - **What is archived.** With every archive write (Q2.6), and at least once per account epoch in which it authored anything, each device also archives its authored-object index ([07](07-state-store.md) section 6 side store).
   - Format:

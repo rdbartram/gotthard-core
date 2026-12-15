@@ -474,6 +474,19 @@ fn check_held(backdated: bool) {
             &pair.b.p,
         )
         .unwrap();
+    let older = pair
+        .sender_space
+        .history()
+        .get(key.space, key.epoch - 1)
+        .unwrap()
+        .clone();
+    let newest = key.clone();
+    let (wrap, wrap_hash) =
+        crate::history::wrap_with_hash(&older, key, &pair.b.p, pair.b.device.signer(), author)
+            .unwrap();
+    pair.receiver_account
+        .record_published_wrap(&wrap, pair.b.p.crypto())
+        .unwrap();
     let seals = pair.receiver_account.seal_recovery(&pair.b.p).unwrap();
     let mut entries = Vec::new();
     let mut cursor = Default::default();
@@ -602,6 +615,20 @@ fn check_held(backdated: bool) {
         Err(CoreError::AuthorRemovedUnsealed)
     );
     assert!(output.is_empty());
+    let counter = CountingCrypto::new(crypto);
+    let observed = crate::history::unwrap_chain(
+        &newest,
+        std::slice::from_ref(&wrap),
+        older.epoch,
+        &counter,
+        &mut crate::history::WrapVerification {
+            authors: held_dir,
+            now: done,
+            sink: &mut pair.account.lineage_sink(&mut events),
+        },
+    );
+    assert_eq!(observed.err(), Some(CoreError::AuthorRemovedUnsealed));
+    assert_eq!((counter.hkdf_expands(), counter.aead_decrypts()), (0, 0));
     let (page, body) = retire(&mut pair);
     let histories = sources.open(&mut pair);
     let update = recovered
@@ -714,7 +741,7 @@ fn check_held(backdated: bool) {
         .retirement_seals(early.header.space)
         .unwrap()
         .unwrap();
-    assert_eq!(frozen.held().count(), 3);
+    assert_eq!(frozen.held().count(), 4);
     let checked = VerifiedHeldManifest::verify(&lineage, frozen.held().pages(), crypto).unwrap();
     let held_proof = |hash| {
         let at = frozen
@@ -804,6 +831,47 @@ fn check_held(backdated: bool) {
     }
     let history = pair.receiver_space.history();
     let crypto = CountingCrypto::new(crypto);
+    let wrap_held = held_proof(wrap_hash);
+    let wrap_index = manifest
+        .pages(author.account, author.device)
+        .flat_map(|p| p.hashes)
+        .position(|h| h == wrap_hash)
+        .unwrap();
+    let wrap_release = frontier::prove(manifest, wrap_index as u64, &crypto).unwrap();
+    for (historical, released) in [(&pending_key, false), (&key, true)] {
+        let mut dir = SpaceAuthorDirectory {
+            rosters: &mut remote,
+            membership: &[],
+        }
+        .for_content(authority.clone());
+        dir.retired = Some(RetiredReadEvidence {
+            membership: &table,
+            key: historical,
+            coverage: ObjectCoverage::Held {
+                manifest: &checked,
+                held: &wrap_held,
+                release: released.then_some(&wrap_release),
+            },
+        });
+        crypto.reset();
+        let opened = crate::history::unwrap_chain(
+            &newest,
+            std::slice::from_ref(&wrap),
+            older.epoch,
+            &crypto,
+            &mut crate::history::WrapVerification {
+                authors: dir,
+                now: mature,
+                sink: &mut sink,
+            },
+        );
+        if released {
+            assert_eq!(opened.unwrap().last().unwrap().as_bytes(), older.as_bytes());
+        } else {
+            assert_eq!(opened.err(), Some(CoreError::AuthorRemovedUnsealed));
+            assert_eq!((crypto.hkdf_expands(), crypto.aead_decrypts()), (0, 0));
+        }
+    }
     let privileged = std::cell::Cell::new(false);
     let mut read = |item: &SealedItem,
                     key: &crate::roster::HistoricalAuthorKey,

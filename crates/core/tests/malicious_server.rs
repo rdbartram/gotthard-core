@@ -1870,7 +1870,7 @@ mod got42_sweep {
             .iter()
             .all(|d| d.device != a1.device.id));
 
-        // 1) Covered space objects open. The archive also needs its escrow-bound proof.
+        // 1) The ordinary revocation seal covers each of the four objects.
         {
             let mut sink = VecSink::default();
             let mut b_with_proofs = b_roster_of_a.with_proofs(&proofs);
@@ -1944,22 +1944,22 @@ mod got42_sweep {
             .unwrap();
             assert_eq!(unwrapped.last().unwrap().as_bytes(), h0.as_bytes());
 
-            // A device-signed removal proves the ordinary manifest. Opening the
-            // archived key also requires the signing account's pre-loss escrow index.
-            let counting = CountingCrypto::new(a2.p.crypto());
-            let archive = a2.account.open_archive_with_proofs(
-                &legit_archive,
-                account,
-                h_acct_for_archive.epoch,
-                space,
-                h1.epoch,
-                &proofs,
-                after_removal,
-                &counting,
-                &mut sink,
-            );
-            assert_eq!(archive.err(), Some(CoreError::AuthorNotCovered));
-            assert_eq!((counting.hkdf_expands(), counting.aead_decrypts()), (0, 0));
+            let (opened_hk, opened_gi) = a2
+                .account
+                .open_archive_with_proofs(
+                    &legit_archive,
+                    account,
+                    h_acct_for_archive.epoch,
+                    space,
+                    h1.epoch,
+                    &proofs,
+                    after_removal,
+                    a2.p.crypto(),
+                    &mut sink,
+                )
+                .unwrap();
+            assert_eq!(opened_hk.as_bytes(), h1.as_bytes());
+            assert_eq!(opened_gi, b"pre-removal archive gi");
         }
 
         // 2) Removed a1 colludes with MaliciousServer to backdate 4 NEW objects outside its

@@ -8,10 +8,13 @@ use crate::{
 };
 
 /// Issued by Account only for its live signing group.
-pub(crate) struct LiveArchiveGroup(SpaceId);
+pub(crate) struct LiveArchiveGroup {
+    id: SpaceId,
+    pub(crate) binding: Option<SpaceId>,
+}
 impl LiveArchiveGroup {
     pub(crate) fn id(self) -> SpaceId {
-        self.0
+        self.id
     }
 }
 
@@ -25,6 +28,13 @@ pub struct ArchiveIndexProof<'a> {
 }
 
 impl Account {
+    pub(super) fn current_archive_binding(&self) -> Option<SpaceId> {
+        self.group
+            .extensions()
+            .unknown(crate::space::LINEAGE)
+            .map(|_| self.id)
+    }
+
     pub(super) fn live_archive_group(
         &self,
         entry: &ArchiveEntry,
@@ -35,7 +45,10 @@ impl Account {
         if self.archive_context(self.id)?.is_some() {
             return Err(CoreError::AuthorNotCovered);
         }
-        Ok(LiveArchiveGroup(self.id))
+        Ok(LiveArchiveGroup {
+            id: self.id,
+            binding: self.current_archive_binding(),
+        })
     }
 
     fn archive_context(&self, group: SpaceId) -> Result<Option<HistoricalContext>, CoreError> {
@@ -90,15 +103,22 @@ impl Account {
         limits::wire(entry.ct.len())?;
         let anchor = proof.released.history_key();
         let context = self.archive_context(anchor.space)?;
-        let scheme = if let Some(context) = &context {
+        let (scheme, binding) = if let Some(context) = &context {
             context.check_header(anchor.space, entry.version_tag, u16::from(GOTTHARD_SUITE))?;
-            if anchor.epoch > context.lineage()?.fields.old_last_epoch {
+            let retirement = context.lineage()?;
+            if anchor.epoch > retirement.fields.old_last_epoch {
                 return Err(CoreError::AuthorNotCovered);
             }
-            context.signature_scheme()
+            (
+                context.signature_scheme(),
+                retirement.prev_lineage.map(|_| anchor.space),
+            )
         } else {
             crate::check_version(entry.version_tag)?;
-            GOTTHARD_SUITE.signature_algorithm()
+            (
+                GOTTHARD_SUITE.signature_algorithm(),
+                self.current_archive_binding(),
+            )
         };
         if entry.account_epoch > anchor.epoch {
             return Err(CoreError::AuthorNotCovered);
@@ -116,8 +136,13 @@ impl Account {
             crypto,
             sink,
         )?;
-        let (info, aad) =
-            archive_info_and_aad(account, entry.account_epoch, entry.space, entry.space_epoch)?;
+        let (info, aad) = archive_info_and_aad(
+            account,
+            binding,
+            entry.account_epoch,
+            entry.space,
+            entry.space_epoch,
+        )?;
         let verified = RetiredAuthorDirectory::for_account_archive(&key, scheme).verify(
             SignedKind::ArchiveEntry,
             &aad,
@@ -210,7 +235,7 @@ where
         author: &crate::authorship::VerifiedAuthor,
         seal: &crate::authorship::RemovalSealRef,
     ) -> Option<crate::frontier::AccumulatorProof> {
-        if self.roster.archive_release(author).as_ref() != Some(seal) {
+        if self.roster.archive_removal_seal(author).as_ref() != Some(seal) {
             return None;
         }
         (self.fetch)(author, seal)
