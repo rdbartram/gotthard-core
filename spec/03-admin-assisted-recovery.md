@@ -113,6 +113,92 @@ The tenant sets a `TenantRecoveryPolicy` ([02](02-device-group.md#tenant-signed-
   - The tag keeps the set and approval signatures apart under the one new label.
   - Its transport, rotation and key-transparency entry belong to S0b. The set that counts is the one the effective device-signed roster names by version and hash ([02](02-device-group.md#tenant-signed-rosters-got-42-g4)), so neither the server nor a holder of the tenant key alone can present another, older or newer. Removing an admin therefore also takes a device-signed roster change. The client checks approvals against it at the tenant gate below, and stores none ([07](07-state-store.md)).
 
+### Leaving a tenant (draft for Ryan)
+
+**Draft for Ryan. What leaving is.** Leaving is a roster change that removes the `tenant_recovery` signer and `tenant_seal_key`. After it, the company can no longer recover the person's account. It says nothing about the company's data: retention and litigation hold concern data in the company's spaces and need a separate design.
+
+**Draft for Ryan. Decided by Ryan on 2026-12-15.** Leaving is configurable, with two values:
+
+- *person decides* (`person_decides`): the person may leave after 72 hours, as today;
+- *company approves* (`company_approves`): leaving also needs an admin's approval.
+
+The company may choose the value at onboarding. The core doesn't require an app to show it or to offer a choice. An app may offer one.
+
+**Draft for Ryan. Proposal: where the value lives.** `TenantRecoveryPolicy` gains a field `leave` ([02](02-device-group.md#tenant-signed-rosters-got-42-g4)). The person's device copies it into the roster at enrolment, from the policy the tenant signed, and signs that roster. The server can't change it, and the core lets the app read it.
+
+**Draft for Ryan. Proposal: changing the value later.**
+
+| Change | Needs | Otherwise |
+|---|---|---|
+| To `company_approves` | A signature by one of the person's devices. Sensitive: 72 h, any device can veto. | A recovery- or tenant-signed roster that makes this change gives `LeavePolicyChangeRefused`. |
+| To `person_decides` | Only the tenant: a tenant-signed roster. It takes the delayed path that exists today: 72 h, any device can veto. | A device-signed or code-signed roster that makes this change gives `LeavePolicyChangeRefused`. |
+
+**Draft for Ryan. Proposal: approval.** Under `company_approves`, a successor signed by a device or by the recovery code that removes **or replaces** the tenant signer key or the tenant seal key must carry an approval. Replacing counts, because swapping in another key would also end the company's right to recover. Such a roster uses `ChangeReason::TenantExit` (TLS uint8 value 5 before `signer_kind`), and the approval follows the roster signature:
+
+```
+struct {
+    opaque label<V> = "gotthard/v1/leave-approval";
+    uint16 version = PROTOCOL_VERSION;
+    opaque account_id[32];
+    opaque parent_hash[32];               /* RosterHash(n) */
+    optional<opaque<V>> new_tenant_key;   /* both absent: leave; both present: key rotation */
+    optional<opaque<V>> new_tenant_seal_key;
+} LeaveApprovalTBS;                       /* Draft for Ryan */
+struct {
+    optional<opaque<V>> new_tenant_key;
+    optional<opaque<V>> new_tenant_seal_key;
+    opaque signature<V>;                  /* by the tenant recovery key of version n */
+} LeaveApproval;                          /* Draft for Ryan */
+```
+
+- The approval comes **before** the request. Without a valid one the roster gives `LeaveApprovalRequired`, and nothing becomes pending.
+- It travels inside the signed roster, so everyone who later checks the chain can verify it. `RosterHash` covers it.
+- It is bound to one account and one parent version, so it can't be kept and reused after the roster has changed.
+- With it, the change waits 72 hours and any device can veto, as under `person_decides`.
+- An approval on any other roster, or under `person_decides`, gives `Codec`.
+- Any holder of the tenant recovery key can approve. The signature doesn't show which admin it was; the tenant's Change log records that.
+
+**Draft for Ryan. Proposal: cancelling a pending leave.** The person's own device can cancel with a `PendingVeto`, as today. If no honest device is left, an admin **together with** the person's recovery code can cancel. An admin alone can't under `person_decides`. Under `company_approves` the tenant signature alone cancels a leave, because the company could have refused it in the first place.
+
+```
+struct {
+    opaque label<V> = "gotthard/v1/joint-cancel";
+    uint16 version = PROTOCOL_VERSION;
+    opaque account_id[32];
+    opaque parent_hash[32];      /* RosterHash(n) */
+    opaque proposal_hash[32];    /* RosterHash of the pending roster n+1 */
+} JointCancelTBS;                /* Draft for Ryan */
+struct {
+    opaque parent_hash[32];
+    opaque proposal_hash[32];
+    opaque tenant_signature<V>;              /* tenant recovery key of version n */
+    optional<opaque<V>> recovery_signature;  /* user recovery key of version n */
+} JointCancel;                               /* Draft for Ryan */
+```
+
+- It travels with the proposal it names (`JointCancelMessage = SignedRoster ‖ JointCancel`, as for `PendingVetoMessage`), so either order of delivery works. It drops that proposal and leaves the roster tip unchanged.
+- It also blocks **every** delayed device-signed change under the same parent (`DelayedChangeBlocked`). Otherwise a thief would start the next one at once. An ordinary device change that advances the roster lifts the block.
+- The admin's immediate recovery is then no longer blocked. A client sends the cancel and the tenant-signed roster together, and receivers apply them in that order.
+- **Wider than the controller's proposal, for Ryan to confirm:** the cancel covers any pending sensitive device change, not only leaving. The same attack works with a different change. A thief who proposes switching `account_access` to `delayed`, or a new recovery code, blocks the admin for 72 hours in the same way. Outside a `company_approves` leave, both signatures are always needed.
+
+**Draft for Ryan. Cases.**
+
+| Case | Result |
+|---|---|
+| A thief holds the only device, `person_decides` | They can start leaving. The admin and the person's recovery code together cancel it, and the admin then recovers the account. **Without the code nobody can stop it**, and after 72 hours the company can't recover the account. |
+| A thief holds the only device, `company_approves` | They can't start leaving without an approval. Admins must check with the person, not only with the device. The thief can still block an immediate recovery for 72 hours with another sensitive change; the joint cancel stops that too. |
+| An admin never answers | The person stays enrolled. Silence is never approval, and the core has no deadline. The person can still start a new account, which the company has no part in. |
+| No admin is left (nobody holds the tenant recovery key) | `person_decides`: leaving works as normal, but nobody can make a joint cancel. `company_approves`: leaving is **no longer possible** for this account. The core can't tell a lost key from an admin who doesn't answer, so it offers no way around it. |
+| A leave is pending and the person starts recovery with the code | Refused with `RosterFork`, as today, until the leave is cancelled or takes effect. After it takes effect the code still works. |
+| A leave is pending and the admin starts recovery | Not installed at once (S2), as today. After a cancel it is. |
+| A recovery is pending and a device asks to leave | Refused with `RosterFork`. The device first denies the recovery. |
+| A recovery took effect after an approval was given | The approval names the old parent and is worthless. |
+| The remaining device removes a stolen one with two factors while a leave is pending | The leave is discarded, whoever started it ([02](02-device-group.md#removing-a-stolen-device-with-two-factors-draft-for-ryan)). The person asks again if they want to leave. |
+| A thief holds a device **and** the recovery code | They can remove the honest device at once, and under `person_decides` then start leaving. The person's own copy of the code and an admin can still cancel that. |
+| Existing enrolments | The default is `person_decides`, which is today's behaviour. There is no reader for policies without the field: they give `Codec`, so a missing value is never guessed. Test accounts are enrolled again. |
+
+**Draft for Ryan. Limits.** An admin who takes an account over through immediate recovery controls a device in it, so they can also sign "to `company_approves`" as the person's device. That is the malicious-admin limit below, not a new one. Rotating the tenant key under `company_approves` needs one approval per account.
+
 ### Tenant history after account ReInit
 
 Refresh the tenant seals and shares at the successor epoch together with the account's other recovery tiers. Immediate account access does not authorize a history bridge. Require the tenant history grant bound to the successor account group, epoch and effective recovery roster, and apply the Q2.14 history gate. A tenant-installed roster cannot authorize the user's R1 share. On a device holding the suspended account group, pre-migration immediate seals fail to rejoin with `ExternalJoinNotAllowed`; see [02](02-device-group.md#account-group-migration) for the fresh-device availability residual.

@@ -25,6 +25,7 @@ Every stub has the same sections: Purpose, Components used, Construction, Securi
 |---|---|---|---|
 | 2026-12-12 | all | Draft v0.1 stubs and label registry written (AI-drafted) | Pending G0 |
 | 2026-12-12 | all | **G0 review.** Reviewer: maintainer (Ryan). Outcome: approved with the decisions below. Spec text is brought in line with them in the tasks that implement each construction. | G0 recorded |
+| 2026-12-16 | 00, 02, 03, 07 | **Draft for Ryan:** leaving a tenant, and removing a stolen device with two factors ([plan](../docs/plans/leave-and-joint-removal.md)) | Pending |
 
 ### G0 decisions (2026-12-12)
 

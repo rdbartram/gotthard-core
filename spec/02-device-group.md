@@ -69,9 +69,12 @@ enum { device(1), recovery(2), (255) } SignerKind;
 struct {
     RosterTBS tbs;
     /* ChangeReason: Revoke uses zero bytes; Expiry uses uint8 3. */
+    /* Draft for Ryan: JointRemoval uses uint8 4, TenantExit uint8 5. */
     SignerKind signer_kind;
     opaque signer_key<V>;         /* must be listed in version n-1 */
     opaque signature<V>;
+    /* Draft for Ryan: JointRemoval appends a JointCoSignature, TenantExit a LeaveApproval (03).
+       No other roster changes its encoding. */
 } SignedRoster;
 ```
 
@@ -143,6 +146,8 @@ A device update is **sensitive** if it changes recovery signers, changes either 
 | Recovery | Ordinary update (with changed roster content) by any current device | Discard the pending proposal, append the signed update immediately and return `RecoveryCancelled`. Use a `PendingVeto` to deny without advancing the tip. |
 | Sensitive device change | Ordinary update (with changed roster content) by a different current device | Discard the pending proposal, append the signed update immediately and return `RecoveryCancelled`. Use a `PendingVeto` to deny without advancing the tip. |
 | Any pending proposal | Semantic no-op successor (same set of `(device, signature_key)` pairs, recovery signers, and seal keys as parent, ignoring entry order and `added_at` metadata) by any current device | Return `PendingVetoRequired` (checked before the same-signer fork rule, so an unchanged roster never raises `ForkDetected`). Keep the pending proposal intact; denials must use `PendingVeto`. |
+| None or any (**draft for Ryan**) | Valid joint removal by a current device and a listed recovery signer | Discard any pending proposal (reported as cancelled), install at once and return `Applied`. Vetoes under this parent don't block it ([below](#removing-a-stolen-device-with-two-factors-draft-for-ryan)). |
+| Sensitive device change (**draft for Ryan**) | Valid `JointCancel` | Drop the pending proposal, leave the tip unchanged and refuse every delayed device-signed change under this parent with `DelayedChangeBlocked` ([03](03-admin-assisted-recovery.md#leaving-a-tenant-draft-for-ryan)). |
 | Any delayed change (Expiry, Recovery, or sensitive) | Valid `PendingVeto` by any current device (on the veto channel) | Retain the veto under the effective parent. Drop the matching pending proposal. A recovery veto also drops a different pending recovery under that parent. Emit the cancellation event once when a pending proposal is dropped. |
 
 On `RosterFork`, alert the user. Never store the competing proposal, demote the tip, or accept a successor through a rejected branch. To deny a pending delayed change without advancing the tip (and without risking a concurrent-Deny fork when multiple surviving devices deny at once), broadcast a signed `PendingVeto` as specified below. To make a sensitive change while another proposal is pending, first deny or supersede the pending proposal, then sign a new successor.
@@ -156,9 +161,11 @@ Version 2 only ([version 2](00-overview.md#version-2)). The `tenant_recovery` si
 ```
 enum { immediate(1), delayed(2), (255) } TenantAccountAccess;
 enum { after_delay(1), two_admins_immediate(2), (255) } TenantHistoryRelease;
+enum { person_decides(1), company_approves(2), (255) } TenantLeave;   /* Draft for Ryan (03) */
 struct {
     TenantAccountAccess account_access;
     TenantHistoryRelease history;
+    TenantLeave leave;           /* Draft for Ryan: who decides about leaving (03) */
     uint64 admin_set_version;    /* the tenant admin set these devices accept (T11b r1) */
     opaque admin_set_hash[32];   /* SHA-256(tls(TenantAdminSetTBS)) of that set; zero: none */
 } TenantRecoveryPolicy;
@@ -234,6 +241,50 @@ A malicious server can make a device appear stale by withholding traffic. It can
 Allow one pending authenticated recovery proposal per effective roster parent, across both recovery signer roles. Replaying that pending proposal preserves its original timer. Once the receiver verifies a device veto of a recovery under its effective parent, no recovery under that parent may become effective. Cancel any recovery already pending, even if the veto names a different proposal. Reject each different authenticated recovery proposal under that parent with `RecoveryRateLimited` and emit the corresponding event with the account ID and parent version. An exact replay of the vetoed proposal keeps the existing `PendingVetoed` result. The authenticated veto survives restore. On restoring an older snapshot that also contains a different pending recovery under that parent, discard the pending recovery before evaluating its timer. A device must advance the effective parent to permit a fresh recovery attempt. Elapsed time cannot reset this limit.
 
 Persist the successor versions promoted by the local delay timer with the authenticated roster view. Section 2 may end after its existing fork-hash list (no recorded promotions), or append a nonzero uint16 count followed by that many strictly increasing uint16 successor versions in the saved chain. Older snapshots with no such evidence cannot grant a retained-leaf exception.
+
+### Removing a stolen device with two factors (draft for Ryan)
+
+**Draft for Ryan. Why.** With two devices and one stolen, the honest device can't win today. Removing the last other device waits 72 hours, and the stolen device can veto it every time. Ryan approved the direction on 2026-12-15: the remaining device together with the recovery key, or together with an admin, removes the stolen device at once. The details below are proposals.
+
+**Draft for Ryan. Format.** A joint removal is a device-signed `SignedRoster` with `ChangeReason::JointRemoval` (TLS uint8 value 4 before `signer_kind`, encoded like `Expiry`). One co-signature follows the roster signature. Both the device signature and `RosterHash` cover the reason, and `RosterHash` also covers the co-signature. A server that strips the co-signature therefore leaves an invalid object (`Codec`), not an ordinary removal. All other rosters keep their encoding.
+
+```
+struct {
+    RecoverySignerKind kind;       /* user_recovery or tenant_recovery */
+    opaque signer_key<V>;          /* that signer's key in version n */
+    opaque signature<V>;
+} JointCoSignature;                /* Draft for Ryan */
+
+struct {
+    opaque label<V> = "gotthard/v1/joint-removal";
+    uint16 version = PROTOCOL_VERSION;
+    opaque account_id[32];
+    RecoverySignerKind kind;
+    opaque roster_input_hash[32];  /* SHA-256 of the bytes the device signed */
+} JointRemovalTBS;                 /* Draft for Ryan */
+```
+
+**Draft for Ryan. Acceptance.** Every receiver reaches the same answer from signed data alone, without a clock. All of these must hold, else `JointRemovalInvalid` with state unchanged:
+
+- the signer is a device of version `n` and stays in `n+1`;
+- `n+1` removes at least one device, adds none, and keeps the other entries, `recovery_signers` (with the tenant policy) and both seal keys as they are;
+- `removals` has a sealed root for every removed device, as for any device-signed removal;
+- the co-signature verifies under the `user_recovery` or `tenant_recovery` key listed in version `n`. "An admin" means a holder of the tenant recovery key, for either value of `account_access`. A personal account has only the recovery key.
+
+**Draft for Ryan. Effect.** The roster applies at once. It discards any pending proposal under `n` and reports it as cancelled. An earlier veto under `n` doesn't block it. The other devices are told, and the remaining device then commits the MLS Removes as after any removal. It is not a recovery: it releases no history share, and it doesn't use up the parent's one recovery.
+
+**Draft for Ryan. Who may veto.** Nobody. A `PendingVeto` that names a joint removal gives `PendingVetoInvalid`. If the removed device could veto, the standoff would be back. Any other change keeps today's veto rule.
+
+**Draft for Ryan. Devices the stolen device added.** Adding a device has no 72-hour wait, so a thief can add a third device that outlives the stolen one. The core follows `signer_key` through the roster chain and returns every device that a given device added, directly or through others. The function that builds a joint removal refuses with `AddedDevicesNotCovered` unless each of those is either removed too or named by the caller as one to keep. This is a check on the person's own device, not a rule for receivers, because only the person knows which devices are theirs. The app decides how to show it.
+
+**Draft for Ryan. Misuse.** These follow from the rule and can't be removed without bringing the standoff back:
+
+- A thief with one device **and** the recovery code can remove the honest device at once. Today that ends in a standoff. In a company whose policy is `immediate`, an admin can still recover the account. In a personal account it is lost to the person.
+- A rogue admin who also holds one of the person's devices can remove the others at once, even under `delayed`. Under `immediate` an admin can already take the account over alone.
+- A thief with a device but neither second factor gains nothing.
+- After a joint removal with the recovery code, the client recommends a new code. That is a sensitive change and takes 72 hours.
+
+**Draft for Ryan. Limits.** A thief can still race: an ordinary update from the stolen device that reaches the server first advances the chain, and the joint removal must be signed again for the new parent, by both keys. A server that withholds the joint removal delays it, as with every change here.
 
 ### Ordinary device addition (Q2.12)
 
