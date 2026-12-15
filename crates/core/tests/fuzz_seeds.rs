@@ -179,6 +179,17 @@ fn generate_fuzz_seeds() {
     let mut server = HonestServer::default();
     let (alice, _) = TestClient::first_device(&mut server, sample(1_000));
     let (mut bob, _) = TestClient::first_device(&mut server, sample(1_000));
+
+    // signed_roster: a genesis in the current wire format.
+    let (mut g, _) = TestClient::first_device(&mut server, sample(1_000));
+    let genesis = g.account.roster().history().next().unwrap().clone();
+    let roster_dir = base.join("signed_roster");
+    std::fs::create_dir_all(&roster_dir).unwrap();
+    std::fs::write(
+        roster_dir.join("valid_genesis.bin"),
+        genesis.tls_serialize_detached().unwrap(),
+    )
+    .unwrap();
     let mut space =
         Space::create(&alice.p, &alice.device, SpaceRule::default(), sample(1_000)).unwrap();
     let bob_kp = bob.device.key_package(&bob.p).unwrap();

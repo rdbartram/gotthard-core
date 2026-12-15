@@ -233,6 +233,7 @@ impl Account {
             kind: RecoverySignerKind::UserRecovery,
             signature_key: recovery_public,
             threshold: 1,
+            tenant_policy: None,
         }];
         let tenant_seal_key = tenant.map(|(signer, key)| {
             recovery_signers.push(signer);

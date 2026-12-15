@@ -36,11 +36,37 @@ pub enum SignerKind {
     Recovery = 2,
 }
 
+/// Whether a tenant-signed roster applies at once (GOT-42 G4, spec/02 "Tenant-signed rosters").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+#[repr(u8)]
+pub enum TenantAccountAccess {
+    Immediate = 1,
+    Delayed = 2,
+}
+
+/// How the server releases the tenant history share (GOT-42 G4; the release rule is T11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+#[repr(u8)]
+pub enum TenantHistoryRelease {
+    AfterDelay = 1,
+    TwoAdminsImmediate = 2,
+}
+
+/// The tenant's recovery policy, copied into the `tenant_recovery` signer entry at enrolment.
+/// Changing it is a sensitive device change (Q2.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub struct TenantRecoveryPolicy {
+    pub account_access: TenantAccountAccess,
+    pub history: TenantHistoryRelease,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsSize)]
 pub struct RecoverySigner {
     pub kind: RecoverySignerKind,
     pub signature_key: Vec<u8>,
     pub threshold: u8,
+    /// Present iff `kind` is `TenantRecovery` (version 2 only).
+    pub tenant_policy: Option<TenantRecoveryPolicy>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsSize)]
@@ -255,7 +281,10 @@ impl DeviceRoster {
         let (mut users, mut tenants) = (0usize, 0usize);
         for r in &self.recovery_signers {
             crate::account::check_ed25519_key(&r.signature_key)?;
-            if r.threshold != 1 || !keys.insert(&r.signature_key) {
+            if r.threshold != 1
+                || !keys.insert(&r.signature_key)
+                || r.tenant_policy.is_some() != (r.kind == RecoverySignerKind::TenantRecovery)
+            {
                 return Err(CoreError::Codec);
             }
             match r.kind {
@@ -275,6 +304,14 @@ impl DeviceRoster {
 
     fn has_key(&self, key: &[u8]) -> bool {
         self.devices.iter().any(|d| d.signature_key == key)
+    }
+
+    /// The tenant policy of the `tenant_recovery` signer whose key is `key`, if any.
+    fn tenant_policy_for(&self, key: &[u8]) -> Option<TenantRecoveryPolicy> {
+        self.recovery_signers
+            .iter()
+            .find(|r| r.kind == RecoverySignerKind::TenantRecovery && r.signature_key == key)
+            .and_then(|r| r.tenant_policy)
     }
 
     // Shape validation permits one signer per role and rejects duplicate keys.
@@ -484,6 +521,21 @@ impl SignedRoster {
             return Err(CoreError::Codec);
         }
         Ok(removed.device)
+    }
+
+    /// GOT-42 G4: true iff `self` is signed by the parent's `tenant_recovery` key, the parent's
+    /// policy (never the proposal's) grants `immediate` account access, and the proposal keeps
+    /// every recovery signer, the tenant policy and both seal keys unchanged. Anything else
+    /// signed by the tenant key stays a delayed recovery (fail closed).
+    pub(crate) fn is_tenant_immediate(&self, parent: &DeviceRoster) -> bool {
+        self.signer_kind == SignerKind::Recovery
+            && self.reason == ChangeReason::Revoke
+            && parent
+                .tenant_policy_for(&self.signer_key)
+                .is_some_and(|p| p.account_access == TenantAccountAccess::Immediate)
+            && self.roster.recovery_signers == parent.recovery_signers
+            && self.roster.recovery_seal_key == parent.recovery_seal_key
+            && self.roster.tenant_seal_key == parent.tenant_seal_key
     }
 
     /// Structural check (independent of local cool-off clocks): true iff `self`
@@ -835,7 +887,27 @@ impl RosterView {
                     .iter()
                     .any(|d| d.device == id && d.signature_key == key)
             })
-            .is_some_and(|parent| self.matured_versions.contains(&(parent.roster.version + 1)))
+            .is_some_and(|parent| {
+                let version = parent.roster.version + 1;
+                self.matured_versions.contains(&version)
+                    || self
+                        .history()
+                        .find(|r| r.roster.version == version)
+                        .is_some_and(|r| r.is_tenant_immediate(&parent.roster))
+            })
+    }
+
+    /// True iff the effective chain holds `roster` and it was installed at once as a
+    /// tenant-immediate recovery (GOT-42 G4), so no delay elapsed for it on this device.
+    pub(crate) fn installed_immediately(&self, roster: &SignedRoster) -> bool {
+        let mut previous: Option<&SignedRoster> = None;
+        for r in self.history() {
+            if r == roster {
+                return previous.is_some_and(|p| r.is_tenant_immediate(&p.roster));
+            }
+            previous = Some(r);
+        }
+        false
     }
 
     fn observe_devices(&mut self, start: Observation) {
@@ -938,7 +1010,25 @@ impl RosterView {
             .is_some_and(|(_, start)| !now.matured(*start, NEW_DEVICE_COOL_OFF_SECS))
     }
 
+    /// S2 (Ryan, 2026-12-15): a tenant-immediate roster applies at once only with nothing
+    /// pending or a pending **user** recovery, which it supersedes. With any other proposal
+    /// pending (leaving the tenant, switching to `delayed`, or anything else) it takes the
+    /// delayed path, so it cannot wipe a change the person's devices proposed.
+    fn applies_at_once(&self, next: &SignedRoster) -> bool {
+        next.is_tenant_immediate(&self.current.roster)
+            && self.pending.as_ref().is_none_or(|p| {
+                p.signed.signer_kind == SignerKind::Recovery
+                    && self.current.roster.recovery_signers.iter().any(|r| {
+                        r.kind == RecoverySignerKind::UserRecovery
+                            && r.signature_key == p.signed.signer_key
+                    })
+            })
+    }
+
     fn is_delayed(&self, next: &SignedRoster, now: Observation) -> bool {
+        if self.applies_at_once(next) {
+            return false;
+        }
         next.reason == ChangeReason::Expiry
             || next.signer_kind == SignerKind::Recovery
             || self.sensitive(next, now)
@@ -1101,7 +1191,28 @@ impl RosterView {
                     }
                 }
             }
-            Ok(RosterChange::Applied) => {}
+            Ok(RosterChange::Applied) => {
+                let installed = self.history.len() == before.history_len + 1
+                    && candidate.signer_kind == SignerKind::Recovery
+                    && self.current == candidate;
+                if installed {
+                    // Only a tenant-immediate recovery installs a recovery-signed roster at once.
+                    if let Some((hash, kind, expiry_target)) = before.pending {
+                        self.remember_fork(hash);
+                        if let Some(device) = expiry_target {
+                            sink.emit(SecurityEvent::ExpiryCancelled { account, device });
+                        } else if kind == SignerKind::Recovery {
+                            sink.emit(SecurityEvent::RecoveryCancelled { account });
+                        } else {
+                            sink.emit(SecurityEvent::DeviceChangeCancelled { account });
+                        }
+                    }
+                    sink.emit(SecurityEvent::TenantRecoveryApplied {
+                        account,
+                        admin_approvals: 0,
+                    });
+                }
+            }
             Err(CoreError::RecoveryRateLimited) => {
                 sink.emit(SecurityEvent::RecoveryRateLimited {
                     account,
@@ -1271,6 +1382,14 @@ impl RosterView {
         if next.signer_kind == SignerKind::Recovery && self.has_recovery_veto() {
             return Err(CoreError::RecoveryRateLimited);
         }
+        if self.applies_at_once(&next) {
+            // GOT-42 G4: a recovery under this parent that applies at once. It supersedes only a
+            // pending user recovery (S2; reported as cancelled by the event path) and, like a
+            // matured recovery, gives the new devices a full cool-off from now.
+            self.pending = None;
+            self.install(next, now, false);
+            return Ok(RosterChange::Applied);
+        }
         if delayed && next.reason == ChangeReason::Expiry {
             let target = next.expiry_target(&self.current.roster)?;
             if let Some((_, key)) = self.vetoes.local.as_ref().filter(|(id, _)| *id == target) {
@@ -1322,5 +1441,84 @@ impl RosterView {
         } else {
             RosterChange::Applied
         })
+    }
+}
+
+#[cfg(test)]
+mod tenant_tests {
+    use super::*;
+    use crate::device::Device;
+    use openmls_libcrux_crypto::Provider;
+    use openmls_traits::OpenMlsProvider;
+
+    fn sample(n: u64) -> TimeSample {
+        TimeSample {
+            wall_secs: n,
+            mono_secs: n,
+            boot_id: [7; 16],
+        }
+    }
+
+    fn entry(d: &Device) -> RosterEntry {
+        RosterEntry {
+            device: d.id,
+            signature_key: d.public_key().to_vec(),
+            added_at: 1,
+        }
+    }
+
+    /// The removed devices' retained MLS leaves are tolerated after a tenant-immediate
+    /// install exactly as after a matured recovery, and only then.
+    #[test]
+    fn removed_after_tenant_immediate_install_is_tolerated() {
+        let p = Provider::new().unwrap();
+        let account = AccountId::random(p.rand()).unwrap();
+        let make = || Device::generate(&p, account).unwrap();
+        let (a, fresh, user, tenant) = (make(), make(), make(), make());
+        let roster = |access| DeviceRoster {
+            version_tag: PROTOCOL_VERSION,
+            account,
+            version: 0,
+            prev: [0; 32],
+            devices: vec![entry(&a)],
+            recovery_signers: vec![
+                RecoverySigner {
+                    kind: RecoverySignerKind::UserRecovery,
+                    signature_key: user.public_key().to_vec(),
+                    threshold: 1,
+                    tenant_policy: None,
+                },
+                RecoverySigner {
+                    kind: RecoverySignerKind::TenantRecovery,
+                    signature_key: tenant.public_key().to_vec(),
+                    threshold: 1,
+                    tenant_policy: Some(TenantRecoveryPolicy {
+                        account_access: access,
+                        history: TenantHistoryRelease::AfterDelay,
+                    }),
+                },
+            ],
+            recovery_seal_key: vec![1; SEAL_LEN],
+            tenant_seal_key: Some(vec![2; SEAL_LEN]),
+            recovery_mode: RecoveryMode::Escrowed,
+            removals: Vec::new(),
+        };
+        for (access, tolerated) in [
+            (TenantAccountAccess::Immediate, true),
+            (TenantAccountAccess::Delayed, false),
+        ] {
+            let g = roster(access).sign(a.signer(), SignerKind::Device).unwrap();
+            let mut next = g.roster.clone();
+            next.version = 1;
+            next.prev = g.hash(p.crypto()).unwrap();
+            next.devices = vec![entry(&fresh)];
+            next.removals = vec![RemovalSeal::unsealed(&entry(&a))];
+            let next = next.sign(tenant.signer(), SignerKind::Recovery).unwrap();
+            let mut view = RosterView::genesis(g, p.crypto()).unwrap();
+            view.effective(sample(10));
+            view.apply(next.clone(), sample(11), p.crypto()).unwrap();
+            assert_eq!(view.removed_after_delay(a.id, a.public_key()), tolerated);
+            assert_eq!(view.installed_immediately(&next), tolerated);
+        }
     }
 }
