@@ -23,10 +23,10 @@ use gotthard_core::{
     item::{open_item_with_ref, seal_item, ContentType, SealedItem},
     policy::RosterDirectory,
     recovery::{
-        complete_recovery, is_single_account_group_info, observe_recovery, open_history_seal,
-        open_immediate_seal, start_recovery, RecoverySeal, ESCROW_SHARE_LEN,
+        complete_recovery, is_single_account_group_info, observe_recovery, open_immediate_seal,
+        start_recovery, EscrowRequest, RecoverySeal, ESCROW_SHARE_LEN,
     },
-    roster::{PendingVetoMessage, RosterChange, RosterView, SignedRoster},
+    roster::{PendingVetoMessage, RosterChange, RosterView, ServerTime, SignedRoster},
     space::{Space, SpaceEvent, SpaceRule},
     AccountId, AdmissionReason, CoreError, DeviceId, ItemId, RecoveryCode, SpaceId, TimeSample,
     VecSink, GOTTHARD_SUITE,
@@ -125,13 +125,6 @@ pub fn recovery_seal_blob_key(account: AccountId) -> Vec<u8> {
 /// Blob key for the R1 history-tier recovery seal: `recovery_seal_history/<account id>`.
 pub fn recovery_history_seal_blob_key(account: AccountId) -> Vec<u8> {
     format!("recovery_seal_history/{}", hex(&account.0)).into_bytes()
-}
-
-/// Blob key for the escrow share of the history tier: `escrow/<account id>/<account epoch>`.
-///
-/// The testkit stores shares as plain blobs; the server-side release gate is plan-got42 T9.
-pub fn escrow_share_blob_key(account: AccountId, account_epoch: u64) -> Vec<u8> {
-    format!("escrow/{}/{account_epoch}", hex(&account.0)).into_bytes()
 }
 
 /// Blob key for a sealed item: `item/<space id>/<item id>`.
@@ -980,7 +973,8 @@ impl TestClient {
         Ok(())
     }
 
-    fn publish_account_recovery_state(&self, s: &mut dyn DeliveryServer) -> Result<(), CoreError> {
+    /// Upload both seal tiers and the escrow share; returns the sealed account epoch.
+    fn publish_account_recovery_state(&self, s: &mut dyn DeliveryServer) -> Result<u64, CoreError> {
         let seals = self.account.seal_recovery(&self.p)?;
         s.put_blob(
             recovery_seal_blob_key(self.device.account),
@@ -990,11 +984,12 @@ impl TestClient {
             recovery_history_seal_blob_key(self.device.account),
             bytes(&seals.history)?,
         );
-        s.put_blob(
-            escrow_share_blob_key(seals.escrow.account, seals.escrow.account_epoch),
+        s.escrow_upload(
+            seals.escrow.account,
+            seals.escrow.account_epoch,
             seals.escrow.share.to_vec(),
         );
-        Ok(())
+        Ok(seals.escrow.account_epoch)
     }
 
     fn archive_observed_space(
@@ -1510,7 +1505,11 @@ impl TestClient {
         let seal: RecoverySeal = decode_exact(&raw_seal)?;
         let immediate = open_immediate_seal(code, &seal, account, p.crypto())?;
         let acct_gi = immediate.group_info.clone();
+        // The escrow request binds the share to this immediate tier and this recovery roster.
+        let request = EscrowRequest::for_recovery(account, &immediate, &proposal, p.crypto())?;
 
+        // Simulation: the server's own clock reads `start` when it first sees the proposal.
+        s.set_server_time(ServerTime(start.wall_secs));
         s.publish_roster(account, bytes(&proposal)?);
         let mut sink = VecSink::default();
         let mut view = observe_recovery(&initial_chain, proposal, start, p.crypto(), &mut sink)?;
@@ -1546,20 +1545,32 @@ impl TestClient {
             complete,
         )?;
 
-        // R1 history tier: needs the code plus the released escrow share (release gate: T9).
+        // R1 history tier: needs the code plus the escrow share, which the server releases only
+        // after the recovery has been pending RECOVERY_DELAY_SECS by its own clock with no
+        // cancel and no veto. The share is requested at the epoch recovery used, and the
+        // history open is bound to the same (account_group, account_epoch) as the immediate tier.
         let raw_history = s
             .get_blob(&recovery_history_seal_blob_key(account))
             .ok_or(CoreError::Codec)?;
         let history_seal: RecoverySeal = decode_exact(&raw_history)?;
-        // The share is looked up at the epoch recovery used; open_history_seal binds the seal
-        // to the same (account_group, account_epoch) so an older seal cannot be substituted.
+        account_grp.begin_escrow(request)?;
+        s.set_server_time(ServerTime(complete.wall_secs));
         let raw_share = s
-            .get_blob(&escrow_share_blob_key(account, immediate.account_epoch))
+            .escrow_release(account, request.account_epoch, request.roster_hash)
             .ok_or(CoreError::RecoveryKeyMismatch)?;
         let share = <[u8; ESCROW_SHARE_LEN]>::try_from(raw_share.as_slice())
             .map_err(|_| CoreError::RecoveryKeyMismatch)?;
-        let (h_acct_prev, _index_roots) =
-            open_history_seal(code, &share, &history_seal, &immediate, account, p.crypto())?;
+        account_grp.store_released_share(request.account_epoch, &share)?;
+        // Client gate: the share is used only once this device's own view shows the recovery
+        // roster as effective on both clocks; emits EscrowReleased.
+        let (h_acct_prev, _index_roots) = account_grp.open_escrowed_history(
+            code,
+            &history_seal,
+            &immediate,
+            complete,
+            p.crypto(),
+            &mut sink,
+        )?;
 
         // Only walk old account wraps when an archive actually needs an older key.
         let entries = load_archives(s, account)?;
@@ -1724,7 +1735,11 @@ impl TestClient {
             client.device.id,
             bytes(&client.device.key_package(&client.p)?)?,
         );
-        client.publish_account_recovery_state(s)?;
+        // Rotation: the new code's seals replace the old ones, so ask the server to delete the
+        // shares for every older seal (honest-server behaviour).
+        let sealed_epoch = client.publish_account_recovery_state(s)?;
+        s.escrow_delete_before(account, sealed_epoch);
+        client.last_security_events = sink.0;
         Ok((client, new_code))
     }
 }

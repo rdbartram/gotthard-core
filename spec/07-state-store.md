@@ -95,7 +95,20 @@ Section 7 holds `uint8 present`. If present:
 - the pending release request `(account_epoch, roster_hash)`;
 - the released 32-byte escrow share. It is zeroized on drop and never logged.
 
-It is cleared once the history tier has been opened and the keys installed. A restored device re-checks local effectiveness before it uses a stored share.
+```
+EscrowSection =
+    uint8 present                    /* 0 or 1; any other value gives Codec */
+    if present == 1:
+        uint64 account_epoch         /* the opened immediate tier's epoch */
+        opaque roster_hash[32]       /* the recovery-signed roster waited on */
+        uint8 share_present          /* 0 or 1 */
+        if share_present == 1:
+            opaque share[32]
+```
+
+The account of the request is the restored roster's account. A body of any other length gives `Codec`. A share is stored only for the request's `account_epoch`; another epoch gives `RecoveryKeyMismatch`. The section is cleared (`present = 0`) once the history tier has been opened and the keys installed. A restored device re-checks local effectiveness before it uses a stored share ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)).
+
+**Section 6 until the authored index is implemented.** The only valid body is the empty index, a uint32 count of 0 (`00 00 00 00`). Any other body gives `Codec`. The encoding above then applies unchanged.
 
 ## Save and open
 
