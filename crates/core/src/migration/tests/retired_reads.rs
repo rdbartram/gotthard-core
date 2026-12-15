@@ -448,6 +448,7 @@ fn check_held(backdated: bool) {
         roster::RosterView,
     };
     let mut pair = Pair::new(true);
+    let sources = history_sources::HistorySources::capture(&pair);
     let author = pair.receiver_account.author_ref();
     let key = pair.receiver_space.current_history_key().unwrap();
     let post = |id, text: &[u8]| {
@@ -469,6 +470,19 @@ fn check_held(backdated: bool) {
             &mut stream,
             &pair.b.p,
         )
+        .unwrap();
+    let older = pair
+        .sender_space
+        .history()
+        .get(key.space, key.epoch - 1)
+        .unwrap()
+        .clone();
+    let newest = key.clone();
+    let (wrap, wrap_hash) =
+        crate::history::wrap_with_hash(&older, key, &pair.b.p, pair.b.device.signer(), author)
+            .unwrap();
+    pair.receiver_account
+        .record_published_wrap(&wrap, pair.b.p.crypto())
         .unwrap();
     let seals = pair.receiver_account.seal_recovery(&pair.b.p).unwrap();
     let mut entries = Vec::new();
@@ -598,7 +612,22 @@ fn check_held(backdated: bool) {
         Err(CoreError::AuthorRemovedUnsealed)
     );
     assert!(output.is_empty());
+    let counter = CountingCrypto::new(crypto);
+    let observed = crate::history::unwrap_chain(
+        &newest,
+        std::slice::from_ref(&wrap),
+        older.epoch,
+        &counter,
+        &mut crate::history::WrapVerification {
+            authors: held_dir,
+            now: done,
+            sink: &mut pair.account.lineage_sink(&mut events),
+        },
+    );
+    assert_eq!(observed.err(), Some(CoreError::AuthorRemovedUnsealed));
+    assert_eq!((counter.hkdf_expands(), counter.aead_decrypts()), (0, 0));
     let (page, body) = retire(&mut pair);
+    let histories = sources.open(&mut pair);
     let update = recovered
         .propose_released_removals(
             &released,
@@ -636,8 +665,7 @@ fn check_held(backdated: bool) {
         view.historical_author_key(who, pages, mature, crypto, &mut VecSink::default())
             .unwrap()
     };
-    // A genuine backfill after an intervening device update chains to the same
-    // recovery, but only its direct child is a retired-read attestation.
+    // Q2.16 permits a device update between recovery and the history release.
     let mut indirect = before.clone();
     let mut intermediate = update.roster.roster.clone();
     intermediate.removals.clear();
@@ -656,6 +684,25 @@ fn check_held(backdated: bool) {
     indirect.apply(sign(descendant), done, crypto).unwrap();
     indirect.effective(mature);
     let indirect_key = lookup(&mut indirect, author);
+    // Keep the trusted indirect tip and every other honest roster page. Substitute
+    // the signed direct filler for the equal-version intermediate it actually links to.
+    let mut forged_pages: Vec<_> = indirect
+        .history()
+        .map(|row| {
+            if row.roster.version == update.roster.roster.version {
+                update.roster.tls_serialize_detached().unwrap()
+            } else {
+                row.tls_serialize_detached().unwrap()
+            }
+        })
+        .collect();
+    forged_pages.reverse();
+    assert_eq!(
+        indirect
+            .historical_author_key(author, forged_pages, mature, crypto, &mut sink)
+            .err(),
+        Some(CoreError::RosterFork)
+    );
     // A remote reader verifies the public proof against the signed commitment,
     // even when the substituted root/count are themselves signed correctly.
     let substituted_key = |change_count: bool| {
@@ -690,7 +737,7 @@ fn check_held(backdated: bool) {
         .retirement_seals(early.header.space)
         .unwrap()
         .unwrap();
-    assert_eq!(frozen.held().count(), 3);
+    assert_eq!(frozen.held().count(), 4);
     let checked = VerifiedHeldManifest::verify(&lineage, frozen.held().pages(), crypto).unwrap();
     let held_proof = |hash| {
         let at = frozen
@@ -715,8 +762,112 @@ fn check_held(backdated: bool) {
         .receiver_account
         .content_read_authority([&pair.receiver_space])
         .unwrap();
+    let local_authority = pair
+        .account
+        .content_read_authority([&pair.sender_space])
+        .unwrap();
+    let local_hold = pair
+        .account
+        .local_hold(early.header.space, early_hash)
+        .unwrap();
+    for (reader, historical, proof, expected) in [
+        (
+            &authority,
+            &key,
+            &release_proof,
+            Err(CoreError::AuthorNotCovered),
+        ),
+        (
+            &local_authority,
+            &pending_key,
+            &release_proof,
+            Err(CoreError::AuthorRemovedUnsealed),
+        ),
+        (
+            &local_authority,
+            &key,
+            &chunk_release,
+            Err(CoreError::AuthorNotCovered),
+        ),
+        (
+            &local_authority,
+            &key,
+            &release_proof,
+            Ok(b"before loss".to_vec()),
+        ),
+    ] {
+        let mut directory = SpaceAuthorDirectory {
+            rosters: &mut remote,
+            membership: &[],
+        }
+        .for_content(reader.clone());
+        directory.retired = Some(RetiredReadEvidence {
+            membership: &table,
+            key: historical,
+            coverage: ObjectCoverage::LocallyHeld {
+                receipt: &local_hold,
+                release: Some(proof),
+            },
+        });
+        for history in &histories {
+            assert_eq!(
+                item::open_item_with_ref(
+                    &early,
+                    &early.trusted_ref(),
+                    history,
+                    &mut directory,
+                    mature,
+                    crypto,
+                    &mut sink
+                )
+                .map(|pt| pt.to_vec()),
+                expected
+            );
+        }
+    }
     let history = pair.receiver_space.history();
     let crypto = CountingCrypto::new(crypto);
+    let wrap_held = held_proof(wrap_hash);
+    let wrap_index = manifest
+        .pages(author.account, author.device)
+        .flat_map(|p| p.hashes)
+        .position(|h| h == wrap_hash)
+        .unwrap();
+    let wrap_release = frontier::prove(manifest, wrap_index as u64, &crypto).unwrap();
+    for (historical, released) in [(&pending_key, false), (&key, true)] {
+        let mut dir = SpaceAuthorDirectory {
+            rosters: &mut remote,
+            membership: &[],
+        }
+        .for_content(authority.clone());
+        dir.retired = Some(RetiredReadEvidence {
+            membership: &table,
+            key: historical,
+            coverage: ObjectCoverage::Held {
+                manifest: &checked,
+                held: &wrap_held,
+                release: released.then_some(&wrap_release),
+            },
+        });
+        crypto.reset();
+        let opened = crate::history::unwrap_chain(
+            &newest,
+            std::slice::from_ref(&wrap),
+            older.epoch,
+            &crypto,
+            &mut crate::history::WrapVerification {
+                authors: dir,
+                now: mature,
+                sink: &mut sink,
+            },
+        );
+        if released {
+            assert_eq!(opened.unwrap().last().unwrap().as_bytes(), older.as_bytes());
+        } else {
+            assert_eq!(opened.err(), Some(CoreError::AuthorRemovedUnsealed));
+            assert_eq!((crypto.hkdf_expands(), crypto.aead_decrypts()), (0, 0));
+        }
+    }
     let privileged = std::cell::Cell::new(false);
     let mut read = |item: &SealedItem,
                     key: &crate::roster::HistoricalAuthorKey,
@@ -795,7 +946,7 @@ fn check_held(backdated: bool) {
                 &indirect_key,
                 held(&early_held, Some(&release_proof))
             ),
-            Err(CoreError::AuthorRemovedUnsealed)
+            Ok(b"before loss".to_vec())
         );
         for substituted in [&wrong_root, &wrong_count] {
             assert_eq!(
@@ -947,3 +1098,6 @@ fn release_attestation_checks_recovery_parent_and_same_account_signer() {
     );
     apply(backfill, &recovering.device).unwrap();
 }
+
+mod archive_entries;
+mod history_sources;

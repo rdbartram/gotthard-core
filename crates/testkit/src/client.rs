@@ -6,8 +6,8 @@ use crate::DeliveryServer;
 use gotthard_core::{
     account::{seal_key_package, Account, AccountEvent, PairingOffer},
     authorship::{
-        AuthorDirectory, AuthorSig, AuthorStatus, RemovalProofs, SpaceAuthorDirectory,
-        SpaceMembershipInterval,
+        AuthorDirectory, AuthorSig, AuthorStatus, RemovalProofs, RetiredReadProofs,
+        SpaceAuthorDirectory, SpaceMembershipInterval,
     },
     chunked::{
         open_object_with_receipt, validate_descriptor, ChunkDescriptor, ChunkLeaves, ItemFormat,
@@ -17,7 +17,7 @@ use gotthard_core::{
     device::{identity_of, Device},
     generate_recovery_key,
     history::{
-        wrap, ArchiveEntry, HistoryKey, HistoryWalker, WalkStep, WrapVerification,
+        wrap, ArchiveEntry, HistoryChain, HistoryKey, HistoryWalker, WalkStep, WrapVerification,
         WrappedHistoryKey,
     },
     item::{open_item_with_receipt, ContentType, SealedItem},
@@ -504,12 +504,14 @@ impl TestClient {
                     newest.epoch,
                 )];
                 let mut events = VecSink::default();
+                let authority = account.content_read_authority([])?;
                 let mut tracked = account.lineage_sink(&mut events);
                 let mut verification = WrapVerification {
                     authors: SpaceAuthorDirectory {
                         rosters: account.roster(),
                         membership: &membership,
-                    },
+                    }
+                    .for_content(authority),
                     now,
                     sink: &mut tracked,
                 };
@@ -1125,18 +1127,14 @@ impl TestClient {
         };
         if let Some(released) = &self.recovery_index {
             let entries = load_index_archives(s, self.device.account, self.device.id);
-            let update = match self.account.propose_released_removals(
+            let update = self.account.propose_released_removals(
                 released,
                 entries,
                 &[],
                 now,
                 self.p.crypto(),
                 sink,
-            ) {
-                Ok(update) => update,
-                Err(CoreError::RemovalSealNotEscrowed) => return Ok(()),
-                Err(err) => return Err(err),
-            };
+            )?;
             for (device, manifest) in &update.manifests {
                 crate::server::publish_removal_manifest(s, self.device.account, *device, manifest)?;
             }
@@ -1173,6 +1171,7 @@ impl TestClient {
             self.device.account,
             self.account.epoch(),
         )];
+        let authority = self.account.content_read_authority(self.spaces.values())?;
         let mut tracked = self.account.lineage_sink(sink);
         let mut directory = Directory::new(s, &self.p, self.device.id, now);
         directory.own = Some((self.device.account, self.account.roster()));
@@ -1186,7 +1185,8 @@ impl TestClient {
                 authors: SpaceAuthorDirectory {
                     rosters: &mut directory,
                     membership: &membership,
-                },
+                }
+                .for_content(authority),
                 now,
                 sink: &mut tracked,
             },
@@ -1590,7 +1590,9 @@ impl TestClient {
         space: SpaceId,
         epoch: u64,
         supplied_membership: &[SpaceMembershipInterval],
+        evidence: &RetiredReadProofs,
     ) -> Result<(), CoreError> {
+        let authority = self.account.content_read_authority(self.spaces.values())?;
         let sp = self
             .spaces
             .get_mut(&space)
@@ -1621,7 +1623,9 @@ impl TestClient {
                 authors: SpaceAuthorDirectory {
                     rosters: &mut dir.with_proofs(&self.removal_proofs),
                     membership: &membership,
-                },
+                }
+                .for_content(authority)
+                .with_retired_objects(evidence),
                 now: self.now,
                 sink: &mut tracked,
             },
@@ -1643,6 +1647,16 @@ impl TestClient {
         expected: &TrustedItemRef,
         membership: &[SpaceMembershipInterval],
     ) -> Result<Vec<u8>, CoreError> {
+        self.read_item_with_evidence(s, expected, membership, &RetiredReadProofs::new())
+    }
+
+    pub fn read_item_with_evidence(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        expected: &TrustedItemRef,
+        membership: &[SpaceMembershipInterval],
+        evidence: &RetiredReadProofs,
+    ) -> Result<Vec<u8>, CoreError> {
         if expected.format != ItemFormat::SingleShot {
             return Err(CoreError::ItemOpenFailed);
         }
@@ -1650,7 +1664,7 @@ impl TestClient {
             .get_blob(&item_blob_key(expected.space, expected.item))
             .ok_or(CoreError::ItemOpenFailed)?;
         let sealed: SealedItem = decode_exact(&raw)?;
-        self.open_decoded_item_with_membership(s, &sealed, expected, membership)
+        self.open_decoded_item_with_membership(s, &sealed, expected, membership, evidence)
     }
 
     pub fn space_membership(&self, space: SpaceId) -> Vec<SpaceMembershipInterval> {
@@ -1676,7 +1690,13 @@ impl TestClient {
         {
             return Err(CoreError::NotInRoster);
         }
-        self.open_decoded_item_with_membership(s, sealed, expected, &membership)
+        self.open_decoded_item_with_membership(
+            s,
+            sealed,
+            expected,
+            &membership,
+            &RetiredReadProofs::new(),
+        )
     }
 
     fn open_decoded_item_with_membership(
@@ -1685,6 +1705,7 @@ impl TestClient {
         sealed: &SealedItem,
         expected: &TrustedItemRef,
         membership: &[SpaceMembershipInterval],
+        evidence: &RetiredReadProofs,
     ) -> Result<Vec<u8>, CoreError> {
         if expected.format != ItemFormat::SingleShot {
             return Err(CoreError::ItemOpenFailed);
@@ -1711,7 +1732,8 @@ impl TestClient {
                 rosters: &mut lookup.with_proofs(&self.removal_proofs),
                 membership,
             }
-            .for_content(content_authority),
+            .for_content(content_authority)
+            .with_retired_objects(evidence),
             self.now,
             self.p.crypto(),
             &mut tracked,
@@ -1720,23 +1742,7 @@ impl TestClient {
         verified?;
         // A covered account archive permits a historical read even when the
         // device has not joined the live space. It grants no MLS membership.
-        let mut archived = gotthard_core::history::HistoryChain::new();
-        if self.spaces.contains_key(&expected.space) {
-            self.fetch_item_history(s, expected.space, expected.epoch, membership)?;
-        } else {
-            if !self
-                .personal_archive_epochs
-                .contains(&(expected.space, expected.epoch))
-            {
-                return Err(CoreError::NotInRoster);
-            }
-            let key = self
-                .archived_space_keys
-                .get(&expected.space)
-                .and_then(|keys| keys.iter().find(|key| key.epoch == expected.epoch))
-                .ok_or(CoreError::NotInRoster)?;
-            archived.insert(key.clone());
-        }
+        let archived = self.prepare_read_history(s, expected, membership, evidence)?;
         let history = self
             .spaces
             .get(&expected.space)
@@ -1751,7 +1757,8 @@ impl TestClient {
             rosters: &mut proofs,
             membership,
         }
-        .for_content(content_authority);
+        .for_content(content_authority)
+        .with_retired_objects(evidence);
         let opened = open_item_with_receipt(
             sealed,
             expected,
@@ -1767,6 +1774,33 @@ impl TestClient {
         let (plaintext, receipt) = opened?;
         self.account.record_accepted(receipt, self.p.crypto())?;
         Ok(plaintext.to_vec())
+    }
+
+    fn prepare_read_history(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        expected: &TrustedItemRef,
+        membership: &[SpaceMembershipInterval],
+        evidence: &RetiredReadProofs,
+    ) -> Result<HistoryChain, CoreError> {
+        let mut archived = HistoryChain::new();
+        if self.spaces.contains_key(&expected.space) {
+            self.fetch_item_history(s, expected.space, expected.epoch, membership, evidence)?;
+        } else {
+            if !self
+                .personal_archive_epochs
+                .contains(&(expected.space, expected.epoch))
+            {
+                return Err(CoreError::NotInRoster);
+            }
+            let key = self
+                .archived_space_keys
+                .get(&expected.space)
+                .and_then(|keys| keys.iter().find(|key| key.epoch == expected.epoch))
+                .ok_or(CoreError::NotInRoster)?;
+            archived.insert(key.clone());
+        }
+        Ok(archived)
     }
 
     /// Seal `pt` as a chunked object under the space's current history key and store it at `chunked/<space>/<item>`.
@@ -1813,6 +1847,16 @@ impl TestClient {
         expected: &TrustedItemRef,
         membership: &[SpaceMembershipInterval],
     ) -> Result<Vec<u8>, CoreError> {
+        self.read_chunked_with_evidence(s, expected, membership, &RetiredReadProofs::new())
+    }
+
+    pub fn read_chunked_with_evidence(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        expected: &TrustedItemRef,
+        membership: &[SpaceMembershipInterval],
+        evidence: &RetiredReadProofs,
+    ) -> Result<Vec<u8>, CoreError> {
         if !matches!(expected.format, ItemFormat::Chunked { .. }) {
             return Err(CoreError::ItemOpenFailed);
         }
@@ -1851,21 +1895,22 @@ impl TestClient {
                 rosters: &mut lookup.with_proofs(&self.removal_proofs),
                 membership,
             }
-            .for_content(content_authority),
+            .for_content(content_authority)
+            .with_retired_objects(evidence),
             self.now,
             self.p.crypto(),
             &mut tracked,
         );
         self.last_security_events.extend(events.0);
-        match verified {
-            Ok(_) => self.fetch_item_history(s, expected.space, expected.epoch, membership)?,
-            Err(CoreError::AuthorRemovedUnsealed) => (),
+        let archived = match verified {
+            Ok(_) => self.prepare_read_history(s, expected, membership, evidence)?,
+            Err(CoreError::AuthorRemovedUnsealed) => HistoryChain::new(),
             Err(err) => return Err(err),
-        }
-        let sp = self
+        };
+        let history = self
             .spaces
             .get(&expected.space)
-            .ok_or(CoreError::ItemOpenFailed)?;
+            .map_or(&archived, Space::history);
         let mut sink = VecSink::default();
         let content_authority = self.account.content_read_authority(self.spaces.values())?;
         let mut tracked = self.account.lineage_sink(&mut sink);
@@ -1882,10 +1927,11 @@ impl TestClient {
                 rosters: &mut dir.with_proofs(&self.removal_proofs),
                 membership,
             }
-            .for_content(content_authority),
+            .for_content(content_authority)
+            .with_retired_objects(evidence),
             self.now,
             &mut tracked,
-            sp.history(),
+            history,
             self.p.crypto(),
         );
         self.last_security_events.extend(sink.0);
@@ -1964,6 +2010,23 @@ impl TestClient {
     /// Recover `account` using only the printed `code`, observing the two-clock delay from
     /// `start` to `complete`, rejoining single-person spaces, and restoring archived history.
     pub fn recover(
+        s: &mut dyn DeliveryServer,
+        code: &RecoveryCode,
+        account: AccountId,
+        start: TimeSample,
+        complete: TimeSample,
+    ) -> Result<(Self, RecoveryCode), CoreError> {
+        let (mut client, new_code) =
+            Self::recover_before_backfill(s, code, account, start, complete)?;
+        let mut sink = VecSink::default();
+        client.restore_released_history(s, complete, &mut sink)?;
+        client.last_security_events.extend(sink.0);
+        Ok((client, new_code))
+    }
+
+    /// Pause before publication so a test can keep the recovered device and retry
+    /// with `sync` if the delivery server withholds the pre-loss index.
+    pub fn recover_before_backfill(
         s: &mut dyn DeliveryServer,
         code: &RecoveryCode,
         account: AccountId,
@@ -2068,12 +2131,14 @@ impl TestClient {
             account,
             account_grp.epoch(),
         )];
+        let authority = account_grp.content_read_authority([])?;
         let mut tracked = account_grp.lineage_sink(&mut sink);
         let mut verification = WrapVerification {
             authors: SpaceAuthorDirectory {
                 rosters: account_grp.roster(),
                 membership: &membership,
-            },
+            }
+            .for_content(authority),
             now: complete,
             sink: &mut tracked,
         };
@@ -2221,6 +2286,9 @@ impl TestClient {
                 {
                     let membership = space.membership_at_current_epoch()?;
                     let mut receipts = Vec::new();
+                    let authority = client.account.content_read_authority(
+                        client.spaces.values().chain(std::iter::once(&space)),
+                    )?;
                     let mut tracked = client.account.lineage_sink(&mut sink);
                     unwrap_space_history(
                         &mut space,
@@ -2232,7 +2300,8 @@ impl TestClient {
                             authors: SpaceAuthorDirectory {
                                 rosters: client.account.roster(),
                                 membership: &membership,
-                            },
+                            }
+                            .for_content(authority),
                             now: complete,
                             sink: &mut tracked,
                         },
@@ -2285,7 +2354,6 @@ impl TestClient {
         // shares for every older seal (honest-server behaviour).
         let sealed_epoch = client.publish_account_recovery_state(s)?;
         s.escrow_delete_before(account, sealed_epoch);
-        client.restore_released_history(s, complete, &mut sink)?;
         client.last_security_events = sink.0;
         Ok((client, new_code))
     }

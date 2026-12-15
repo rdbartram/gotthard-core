@@ -119,6 +119,7 @@ impl Account {
         let (entry, _) = seal_archive_payload(
             p,
             author.account,
+            self.current_archive_binding(),
             key,
             INDEX_SPACE,
             delta.after.count(),
@@ -138,7 +139,7 @@ impl Account {
     fn verified_index_delta(
         &mut self,
         entry: &ArchiveEntry,
-        released: Option<&ReleasedIndex>,
+        released: Option<(&ReleasedIndex, &[crate::roster::RemovalSeal])>,
         now: TimeSample,
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
@@ -149,8 +150,13 @@ impl Account {
         if entry.space != INDEX_SPACE || entry.author.account != account {
             return Err(CoreError::Codec);
         }
-        let (info, aad) =
-            archive_info_and_aad(account, entry.account_epoch, INDEX_SPACE, entry.space_epoch)?;
+        let (info, aad) = archive_info_and_aad(
+            account,
+            self.current_archive_binding(),
+            entry.account_epoch,
+            INDEX_SPACE,
+            entry.space_epoch,
+        )?;
         let hash = ciphertext_hash(&entry.nonce, &entry.ct, crypto)?;
         let checked = verify_object_or_hold(
             SignedKind::ArchiveEntry,
@@ -167,7 +173,7 @@ impl Account {
             AuthorVerification::Held(author) if released.is_some() => author,
             _ => return Err(CoreError::RemovalSealNotEscrowed),
         };
-        if let Some(release) = released {
+        if let Some((release, removals)) = released {
             let signer = self
                 .roster
                 .history()
@@ -179,7 +185,7 @@ impl Account {
                         .find(|d| d.device == verified.device)
                 })
                 .ok_or(CoreError::AuthorUnknown)?;
-            if !self.roster.tip().roster.removals.iter().any(|s| {
+            if !removals.iter().any(|s| {
                 s.device == signer.device
                     && s.signature_key == signer.signature_key
                     && s.authored_root.is_none()
@@ -192,7 +198,7 @@ impl Account {
             }
         }
         let key = released
-            .map(|release| &release.key)
+            .map(|(release, _)| &release.key)
             .filter(|k| k.epoch == entry.account_epoch)
             .or_else(|| self.history.get(self.id, entry.account_epoch))
             .ok_or(CoreError::HistoryGap {
@@ -286,18 +292,45 @@ impl Account {
     ) -> Result<RecoveryManifests, CoreError> {
         self.roster.effective_with_events(now, crypto, sink);
         let parent = self.roster.tip();
-        if released.key.space != self.id
-            || parent.hash(crypto)? != released.recovery
-            || parent.signer_kind != SignerKind::Recovery
-            || parent.roster.removals.is_empty()
-        {
+        if released.key.space != self.id {
             return Err(CoreError::RemovalSealNotEscrowed);
         }
+        // Only settled, verified versions can connect the opened tier to our tip.
+        // Never carry a drop across a new device lifetime or publish it twice.
+        let (recovery, dropped) = {
+            let mut chain = self.roster.history();
+            let recovery = loop {
+                let row = chain.next().ok_or(CoreError::RemovalSealNotEscrowed)?;
+                if row.signer_kind == SignerKind::Recovery && row.hash(crypto)? == released.recovery
+                {
+                    break row;
+                }
+            };
+            let dropped: BTreeSet<_> = recovery.roster.removals.iter().map(|s| s.device).collect();
+            if dropped.is_empty()
+                || chain.any(|row| {
+                    row.roster
+                        .devices
+                        .iter()
+                        .any(|d| dropped.contains(&d.device))
+                        || row
+                            .roster
+                            .removals
+                            .iter()
+                            .any(|s| dropped.contains(&s.device))
+                })
+            {
+                return Err(CoreError::RemovalSealNotEscrowed);
+            }
+            (recovery, dropped)
+        };
         let mut next = parent.roster.clone();
+        next.prev = parent.hash(crypto)?;
+        next.removals.clone_from(&recovery.roster.removals);
         let mut budgets: BTreeMap<_, _> = released
             .roots
             .iter()
-            .filter(|r| r.count != 0 && next.removals.iter().any(|seal| seal.device == r.device))
+            .filter(|r| r.count != 0 && dropped.contains(&r.device))
             .map(|r| {
                 (
                     r.device,
@@ -328,7 +361,13 @@ impl Account {
             *remaining = remaining
                 .checked_sub(1)
                 .ok_or(CoreError::RemovalSealNotEscrowed)?;
-            match self.verified_index_delta(entry, Some(released), now, crypto, &mut NoopSink) {
+            match self.verified_index_delta(
+                entry,
+                Some((released, &next.removals)),
+                now,
+                crypto,
+                &mut NoopSink,
+            ) {
                 Ok(delta) => candidates
                     .entry(delta.delta.device)
                     .or_default()
@@ -386,41 +425,10 @@ impl Account {
             .version
             .checked_add(1)
             .ok_or(CoreError::RosterChainMissing)?;
-        next.prev = released.recovery;
         let roster = next.sign(&self.signer, SignerKind::Device)?;
         self.roster
             .apply_with_events(roster.clone(), now, crypto, sink)?;
         Ok(RecoveryManifests { roster, manifests })
-    }
-}
-
-/// All author status decisions come from the account's locally observed roster.
-/// The delivery service supplies only untrusted Merkle inclusion proofs.
-struct LocalArchiveDirectory<'a, D> {
-    roster: &'a mut RosterView,
-    source: &'a mut D,
-}
-
-impl<D: AuthorDirectory> AuthorDirectory for LocalArchiveDirectory<'_, D> {
-    fn status(
-        &mut self,
-        account: AccountId,
-        device: DeviceId,
-        version: u64,
-        now: TimeSample,
-        crypto: &impl OpenMlsCrypto,
-        sink: &mut dyn SecurityEventSink,
-    ) -> crate::authorship::AuthorStatus {
-        self.roster
-            .status(account, device, version, now, crypto, sink)
-    }
-
-    fn fetch_removal_proof(
-        &mut self,
-        author: &crate::authorship::VerifiedAuthor,
-        seal: &crate::authorship::RemovalSealRef,
-    ) -> Option<crate::frontier::AccumulatorProof> {
-        self.source.fetch_removal_proof(author, seal)
     }
 }
 
@@ -437,13 +445,12 @@ impl Account {
         let (key, info, receipt) = open_archive_from_chain(
             crypto,
             account,
-            self.id,
+            self.live_archive_group(entry)?,
             &self.history,
             entry,
-            &mut LocalArchiveDirectory {
-                roster: &mut self.roster,
-                source,
-            },
+            &mut archive::ArchiveDirectory::new(&mut self.roster, |author, seal| {
+                source.fetch_removal_proof(author, seal)
+            }),
             now,
             sink,
         )?;
@@ -580,6 +587,7 @@ mod tests {
             let (entry, _) = seal_archive_payload(
                 &p,
                 id,
+                acct.current_archive_binding(),
                 acct.current_history_key().unwrap(),
                 INDEX_SPACE,
                 body.after.count(),
