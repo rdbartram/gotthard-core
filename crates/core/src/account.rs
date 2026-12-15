@@ -32,6 +32,7 @@ use std::{
 mod index;
 pub use index::{IndexArchiveCursor, RecoveryManifests, ReleasedIndex};
 mod pairing;
+mod reinit;
 pub use pairing::{seal_key_package, PairingOffer};
 use pairing::{welcome_hash, Confirmation};
 

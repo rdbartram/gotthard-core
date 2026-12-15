@@ -2650,3 +2650,61 @@ fn sync_delivers_outstanding_forks_beyond_replay_cache_capacity() {
 
 #[path = "support/removals.rs"]
 mod removal_fixture;
+
+/// The local preconditions for account-group ReInit survive a restart (GOT-41 C3 T9a).
+#[test]
+fn account_reinit_check_survives_restore_and_needs_both_clocks() {
+    let (_, mut a, _, _, code) = three_devices();
+    let (id, account) = (a.device.id, a.device.account);
+    let settled = T + NEW_DEVICE_COOL_OFF_SECS;
+    let blocked = Err(CoreError::MigrationRejected);
+    let mut half = sample(settled);
+    half.mono_secs = sample(T).mono_secs;
+    let roster = a.account.roster();
+    assert_eq!(
+        roster.check_account_reinit(id, sample(settled - 1)),
+        blocked
+    );
+    assert_eq!(roster.clone().check_account_reinit(id, half), blocked);
+    assert_eq!(roster.check_account_reinit(id, sample(settled)), Ok(()));
+
+    let chain: Vec<_> = roster.history().cloned().collect();
+    let fresh = Device::generate(&a.p, account).unwrap();
+    let (proposal, _) = start_recovery(&a.p, &code, &chain, &fresh, sample(settled)).unwrap();
+    let hash = proposal.hash(a.p.crypto()).unwrap();
+    roster
+        .apply(proposal, sample(settled), a.p.crypto())
+        .unwrap();
+    let restored = |a: &TestClient| {
+        let mut keys = InMemoryKeyStore::new().unwrap();
+        let mut store = StateStore::new(&mut keys, id);
+        let snapshot = a.account.snapshot(Vec::new()).unwrap();
+        let wire = store.seal(None, &snapshot, &a.p).unwrap();
+        store
+            .open(&wire, a.p.crypto(), &mut VecSink::default())
+            .unwrap()
+            .roster
+    };
+    let mut pending = restored(&a);
+    assert!(pending.pending().is_some());
+    assert_eq!(
+        pending.check_account_reinit(id, sample(settled + RECOVERY_DELAY_SECS - 1)),
+        blocked
+    );
+    a.account
+        .roster()
+        .deny_pending(
+            hash,
+            a.device.signer(),
+            sample(settled),
+            a.p.crypto(),
+            &mut VecSink::default(),
+        )
+        .unwrap();
+    let mut vetoed = restored(&a);
+    assert!(vetoed.pending().is_none());
+    assert_eq!(
+        vetoed.check_account_reinit(id, sample(settled + 2 * RECOVERY_DELAY_SECS)),
+        blocked
+    );
+}

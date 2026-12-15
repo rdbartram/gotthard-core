@@ -136,6 +136,30 @@ impl RosterView {
             .any(|v| v.proposal.signer_kind == SignerKind::Recovery)
     }
 
+    /// Refuse account-group ReInit while this device's own effective view is unsettled
+    /// (spec/02, Account-group migration): a pending user or tenant recovery, a recovery
+    /// veto retained under the effective parent, or the local device's cool-off.
+    /// Both the committer and every receiver call this before merging the commit.
+    ///
+    /// The cool-off check covers any newly added local device, not only a recovered one.
+    /// A refusal is retryable: nothing but the local clock advances here.
+    pub fn check_account_reinit(
+        &mut self,
+        local_device: DeviceId,
+        now: TimeSample,
+    ) -> Result<(), CoreError> {
+        // Advance first: a proposal that has matured is the effective parent, not pending.
+        let cooling = self.in_cool_off(local_device, now);
+        let recovering = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.signed.signer_kind == SignerKind::Recovery);
+        if cooling || recovering || self.has_recovery_veto() {
+            return Err(CoreError::MigrationRejected);
+        }
+        Ok(())
+    }
+
     fn record_veto(&mut self, message: &PendingVetoMessage) -> Result<bool, CoreError> {
         let cancels_pending = self.pending.as_ref().is_some_and(|p| {
             p.signed == message.proposal
