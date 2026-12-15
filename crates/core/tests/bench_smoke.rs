@@ -21,7 +21,7 @@ const ITEM_COUNT: usize = 10_000;
 const T0: u64 = 100_000;
 
 #[test]
-#[ignore = "bench smoke: run manually with --release --ignored --nocapture"]
+#[ignore = "bench smoke: run `cargo test --locked --release -p gotthard-core --test bench_smoke -- --ignored --nocapture`"]
 fn verify_10k_signed_items_smoke() {
     let mut server = HonestServer::default();
     let (mut writer, _code) = TestClient::first_device(&mut server, sample(T0));

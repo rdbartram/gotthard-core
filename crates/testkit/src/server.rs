@@ -186,9 +186,52 @@ impl HonestServer {
         (chain, vetoes)
     }
 
+    /// Read-only snapshot of stored roster bytes for `account`.
+    pub(crate) fn rosters_snapshot(&self, account: AccountId) -> Vec<Vec<u8>> {
+        self.rosters.get(&account).cloned().unwrap_or_default()
+    }
+
+    /// Read-only snapshot of decoded `PendingVetoMessage` blobs for `account`.
+    pub(crate) fn vetoes_snapshot(&self, account: AccountId) -> Vec<PendingVetoMessage> {
+        let prefix = format!("pending-veto/{}/", hex(&account.0)).into_bytes();
+        self.blobs
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .filter_map(|(_, v)| decode_exact(v).ok())
+            .collect()
+    }
+
     /// The stored share, ignoring the release policy (inspection by tests and the malicious server).
     pub fn stored_escrow_share(&self, account: AccountId, account_epoch: u64) -> Option<Vec<u8>> {
         self.escrow.get(&(account, account_epoch)).cloned()
+    }
+
+    /// The stored tenant share at `account_epoch`, ignoring the release policy (inspection by tests
+    /// and the malicious server).
+    pub fn stored_tenant_escrow_share(
+        &self,
+        account: AccountId,
+        account_epoch: u64,
+    ) -> Option<Vec<u8>> {
+        self.tenant_escrow.get(&(account, account_epoch)).cloned()
+    }
+
+    /// The latest stored tenant share for `account`, ignoring the release policy.
+    pub fn latest_tenant_escrow_share(&self, account: AccountId) -> Option<(u64, Vec<u8>)> {
+        self.tenant_escrow
+            .range((account, 0)..=(account, u64::MAX))
+            .next_back()
+            .map(|((_, epoch), share)| (*epoch, share.clone()))
+    }
+
+    /// The currently configured signed tenant admin set, if any.
+    pub fn tenant_admin_set(&self) -> Option<&SignedTenantAdminSet> {
+        self.admin_set.as_ref()
+    }
+
+    /// The currently held admin approvals.
+    pub fn admin_approvals(&self) -> &[AdminApproval] {
+        &self.admin_approvals
     }
 
     /// Epochs for which this server still holds a share of `account`.
