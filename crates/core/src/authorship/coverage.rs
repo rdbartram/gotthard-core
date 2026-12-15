@@ -264,7 +264,9 @@ impl<D: AuthorDirectory> ContentAuthorDirectory<'_, D> {
                 if self.privileged_operation
                     || !matches!(kind, SignedKind::Item | SignedKind::ChunkedObject)
                 {
-                    return Err(CoreError::PermissionDenied);
+                    return Err(CoreError::PermissionDenied(
+                        crate::error::PermissionReason::MissingCapability,
+                    ));
                 }
             }
         }
