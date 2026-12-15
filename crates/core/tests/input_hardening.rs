@@ -3,7 +3,7 @@ use gotthard_core::{
     decode_exact,
     device::Device,
     recovery::{
-        complete_recovery, is_single_account_group_info, observe_recovery, open_recovery_seal,
+        complete_recovery, is_single_account_group_info, observe_recovery, open_immediate_seal,
         seal_account_for_recovery, start_recovery,
     },
     roster::{
@@ -1101,6 +1101,7 @@ fn agy12_small_order_ed25519_keys_rejected() {
             }],
             recovery_seal_key: seal_pk.clone(),
             tenant_seal_key: None,
+            recovery_mode: Default::default(),
         };
         let forged_genesis = SignedRoster {
             roster: roster_weak_dev,
@@ -1134,6 +1135,7 @@ fn agy12_small_order_ed25519_keys_rejected() {
             }],
             recovery_seal_key: seal_pk.clone(),
             tenant_seal_key: None,
+            recovery_mode: Default::default(),
         };
         let signed_weak_rec = roster_weak_rec
             .sign(real_dev.signer(), SignerKind::Device)
@@ -1439,27 +1441,33 @@ fn m1_recovery_group_info_binding_rejects_substitutions() {
     // 1. open_recovery_seal rejects GroupInfo with wrong group_id or wrong epoch.
     let seal_pk = code.seal_keypair(account, alice.p.crypto()).unwrap().public;
     let seal_wrong_group = seal_account_for_recovery(
-        alice.p.crypto(),
+        &alice.p,
         account,
         &seal_pk,
         &acct_key_ep0,
         &space2_gi_ep0,
+        &[],
+        &[],
     )
-    .unwrap();
+    .unwrap()
+    .immediate;
     assert_eq!(
-        open_recovery_seal(&code, &seal_wrong_group, account, alice.p.crypto()).err(),
+        open_immediate_seal(&code, &seal_wrong_group, account, alice.p.crypto()).err(),
         Some(CoreError::RecoveryKeyMismatch)
     );
     let seal_wrong_epoch = seal_account_for_recovery(
-        alice.p.crypto(),
+        &alice.p,
         account,
         &seal_pk,
         &acct_key_ep0,
         &acct_gi_ep1,
+        &[],
+        &[],
     )
-    .unwrap();
+    .unwrap()
+    .immediate;
     assert_eq!(
-        open_recovery_seal(&code, &seal_wrong_epoch, account, alice.p.crypto()).err(),
+        open_immediate_seal(&code, &seal_wrong_epoch, account, alice.p.crypto()).err(),
         Some(CoreError::RecoveryKeyMismatch)
     );
 

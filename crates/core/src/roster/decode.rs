@@ -71,6 +71,10 @@ impl Deserialize for DeviceRoster {
                 1 => Some(fixed::<SEAL_LEN>(r)?),
                 _ => return Err(Error::InvalidInput),
             },
+            recovery_mode: match u8::tls_deserialize(r)? {
+                1 => RecoveryMode::Escrowed,
+                _ => return Err(Error::InvalidInput),
+            },
         })
     }
 }

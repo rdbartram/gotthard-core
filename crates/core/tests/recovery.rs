@@ -4,8 +4,9 @@ use gotthard_core::{
     generate_recovery_key,
     history::{ArchiveEntry, HistoryKey},
     recovery::{
-        complete_recovery, complete_recovery_with_events, observe_recovery, open_recovery_seal,
-        start_recovery, RecoverySeal,
+        complete_recovery, complete_recovery_with_events, observe_recovery, open_history_seal,
+        open_immediate_seal, seal_account_for_recovery, start_recovery, IndexCommitment,
+        RecoverySeal, SealKind, ESCROW_SHARE_LEN,
     },
     roster::{
         RosterChange, RosterView, SignedRoster, SignerKind, NEW_DEVICE_COOL_OFF_SECS,
@@ -17,8 +18,8 @@ use gotthard_core::{
     FRESHNESS_WARN_SECS, MAX_HISTORY_WALK, PROTOCOL_VERSION,
 };
 use gotthard_testkit::{
-    recovery_seal_blob_key, sample, wrap_edge_prefix, DeliveryServer, HonestServer,
-    InMemoryKeyStore, TestClient,
+    escrow_share_blob_key, recovery_history_seal_blob_key, recovery_seal_blob_key, sample,
+    wrap_edge_prefix, DeliveryServer, HonestServer, InMemoryKeyStore, TestClient,
 };
 use openmls::prelude::{LeafNodeParameters, MlsGroup, MlsMessageBodyIn, MlsMessageIn};
 use openmls_libcrux_crypto::Provider;
@@ -535,15 +536,16 @@ fn existing_device_veto_blocks_recovery() {
         .unwrap();
     let raw_seal = server.get_blob(&recovery_seal_blob_key(account)).unwrap();
     let seal: RecoverySeal = decode_exact(&raw_seal).unwrap();
-    let (h_acct, acct_gi) = open_recovery_seal(&code, &seal, account, p_new.crypto()).unwrap();
+    let h_acct = open_immediate_seal(&code, &seal, account, p_new.crypto()).unwrap();
+    let acct_gi = h_acct.group_info.clone();
     let err = complete_recovery_with_events(
         &p_new,
         &new_device,
         &mut new_view,
         &[],
         &acct_gi,
-        h_acct.space,
-        h_acct.epoch,
+        h_acct.account_group,
+        h_acct.account_epoch,
         sample(t0 + 1000),
         &mut new_events,
     )
@@ -563,8 +565,8 @@ fn existing_device_veto_blocks_recovery() {
             &mut new_view,
             &[],
             &acct_gi,
-            h_acct.space,
-            h_acct.epoch,
+            h_acct.account_group,
+            h_acct.account_epoch,
             sample(t0 + RECOVERY_DELAY_SECS),
         )
         .err()
@@ -736,7 +738,8 @@ fn complete_recovery_emits_pending_and_completed_events() {
     let raw_seal = server.get_blob(&recovery_seal_blob_key(account)).unwrap();
     let seal: RecoverySeal = decode_exact(&raw_seal).unwrap();
     let p = Provider::new().unwrap();
-    let (h_acct, acct_gi) = open_recovery_seal(&code, &seal, account, p.crypto()).unwrap();
+    let h_acct = open_immediate_seal(&code, &seal, account, p.crypto()).unwrap();
+    let acct_gi = h_acct.group_info.clone();
     let new_device = Device::generate(&p, account).unwrap();
 
     let t0 = 90_000;
@@ -760,8 +763,8 @@ fn complete_recovery_emits_pending_and_completed_events() {
             &mut view,
             &[],
             &acct_gi,
-            h_acct.space,
-            h_acct.epoch,
+            h_acct.account_group,
+            h_acct.account_epoch,
             sample(t0 + RECOVERY_DELAY_SECS - 1)
         )
         .err()
@@ -778,8 +781,8 @@ fn complete_recovery_emits_pending_and_completed_events() {
         &mut view,
         &[],
         &acct_gi,
-        h_acct.space,
-        h_acct.epoch,
+        h_acct.account_group,
+        h_acct.account_epoch,
         sample(t0 + RECOVERY_DELAY_SECS),
         &mut sink,
     )
@@ -804,21 +807,21 @@ fn recovery_seal_and_archive_bounds_and_tamper_rejected() {
     let mut bad_ver = seal.clone();
     bad_ver.version_tag = PROTOCOL_VERSION + 1;
     assert_eq!(
-        open_recovery_seal(&code, &bad_ver, account, alice.p.crypto()).err(),
+        open_immediate_seal(&code, &bad_ver, account, alice.p.crypto()).err(),
         Some(CoreError::UnsupportedVersion(PROTOCOL_VERSION + 1))
     );
 
     // Wrong account -> RecoveryKeyMismatch.
     let other_account = AccountId::random(alice.p.rand()).unwrap();
     assert_eq!(
-        open_recovery_seal(&code, &seal, other_account, alice.p.crypto()).err(),
+        open_immediate_seal(&code, &seal, other_account, alice.p.crypto()).err(),
         Some(CoreError::RecoveryKeyMismatch)
     );
 
     // Wrong recovery code -> RecoveryKeyMismatch.
     let (wrong_code, _) = generate_recovery_key(&alice.p).unwrap();
     assert_eq!(
-        open_recovery_seal(&wrong_code, &seal, account, alice.p.crypto()).err(),
+        open_immediate_seal(&wrong_code, &seal, account, alice.p.crypto()).err(),
         Some(CoreError::RecoveryKeyMismatch)
     );
 
@@ -826,7 +829,7 @@ fn recovery_seal_and_archive_bounds_and_tamper_rejected() {
     let mut tampered = seal.clone();
     tampered.ciphertext[0] ^= 0xff;
     assert_eq!(
-        open_recovery_seal(&code, &tampered, account, alice.p.crypto()).err(),
+        open_immediate_seal(&code, &tampered, account, alice.p.crypto()).err(),
         Some(CoreError::RecoveryKeyMismatch)
     );
 
@@ -1001,4 +1004,173 @@ fn rejoin_external_initialises_freshness_at_rejoin_sample() {
             last_commit_at: rejoin_at.wall_secs,
         }]
     );
+}
+
+// ---- GOT-42 T8: R1 seal split (spec/02 "R1: immediate and history tiers") ----
+
+fn r1_fixture() -> (
+    HonestServer,
+    gotthard_core::RecoveryCode,
+    AccountId,
+    RecoverySeal,
+    RecoverySeal,
+    [u8; ESCROW_SHARE_LEN],
+    Provider,
+) {
+    let mut server = HonestServer::default();
+    let (alice, code) = TestClient::first_device(&mut server, sample(10));
+    let account = alice.device.account;
+    drop(alice);
+    let immediate: RecoverySeal =
+        decode_exact(&server.get_blob(&recovery_seal_blob_key(account)).unwrap()).unwrap();
+    let history: RecoverySeal = decode_exact(
+        &server
+            .get_blob(&recovery_history_seal_blob_key(account))
+            .unwrap(),
+    )
+    .unwrap();
+    let share: [u8; ESCROW_SHARE_LEN] = server
+        .get_blob(&escrow_share_blob_key(account, history.account_epoch))
+        .unwrap()
+        .as_slice()
+        .try_into()
+        .unwrap();
+    (
+        server,
+        code,
+        account,
+        immediate,
+        history,
+        share,
+        Provider::new().unwrap(),
+    )
+}
+
+#[test]
+fn r1_code_alone_cannot_open_history_tier() {
+    let (_s, code, account, _imm, history, _share, p) = r1_fixture();
+    assert_eq!(history.kind, SealKind::History);
+    // The immediate opener (code only) refuses the history tier.
+    assert_eq!(
+        open_immediate_seal(&code, &history, account, p.crypto()).err(),
+        Some(CoreError::RecoveryKeyMismatch)
+    );
+    // Guessing the share fails: an all-zero share does not open it.
+    assert_eq!(
+        open_history_seal(
+            &code,
+            &[0u8; ESCROW_SHARE_LEN],
+            &history,
+            account,
+            p.crypto()
+        )
+        .err(),
+        Some(CoreError::RecoveryKeyMismatch)
+    );
+}
+
+#[test]
+fn immediate_tier_has_no_history_key() {
+    let (_s, code, account, imm, history, _share, p) = r1_fixture();
+    assert_eq!(imm.kind, SealKind::Immediate);
+    let opened = open_immediate_seal(&code, &imm, account, p.crypto()).unwrap();
+    assert_eq!(
+        (opened.account_group, opened.account_epoch),
+        (history.account_group, history.account_epoch)
+    );
+    assert!(!opened.group_info.is_empty());
+    // The history opener refuses the immediate tier, whatever the share.
+    assert_eq!(
+        open_history_seal(&code, &[7u8; ESCROW_SHARE_LEN], &imm, account, p.crypto()).err(),
+        Some(CoreError::RecoveryKeyMismatch)
+    );
+}
+
+#[test]
+fn history_tier_opens_with_code_and_share() {
+    let (_s, code, account, _imm, history, share, p) = r1_fixture();
+    let (key, roots) = open_history_seal(&code, &share, &history, account, p.crypto()).unwrap();
+    assert_eq!(
+        (key.space, key.epoch),
+        (history.account_group, history.account_epoch)
+    );
+    assert!(roots.is_empty()); // filled once the authored index lands (T6b)
+}
+
+#[test]
+fn wrong_share_or_epoch_fails() {
+    let (_s, code, account, _imm, history, share, p) = r1_fixture();
+    let mut wrong = share;
+    wrong[31] ^= 0x80;
+    assert_eq!(
+        open_history_seal(&code, &wrong, &history, account, p.crypto()).err(),
+        Some(CoreError::RecoveryKeyMismatch)
+    );
+    let mut moved = history.clone();
+    moved.account_epoch += 1;
+    assert_eq!(
+        open_history_seal(&code, &share, &moved, account, p.crypto()).err(),
+        Some(CoreError::RecoveryKeyMismatch)
+    );
+    let mut other_group = history.clone();
+    other_group.account_group = SpaceId::random(p.rand()).unwrap();
+    assert_eq!(
+        open_history_seal(&code, &share, &other_group, account, p.crypto()).err(),
+        Some(CoreError::RecoveryKeyMismatch)
+    );
+    let mut relabelled = history.clone();
+    relabelled.kind = SealKind::Immediate;
+    assert_eq!(
+        open_history_seal(&code, &share, &relabelled, account, p.crypto()).err(),
+        Some(CoreError::RecoveryKeyMismatch)
+    );
+}
+
+#[test]
+fn index_roots_over_cap_unsorted_or_duplicate_rejected_on_seal() {
+    let (_s, code, account, _imm, _history, _share, p) = r1_fixture();
+    let seal_pk = code.seal_keypair(account, p.crypto()).unwrap().public;
+    let key = HistoryKey::from_bytes(SpaceId::random(p.rand()).unwrap(), 0, [9; 32]);
+    let c = |d: u8| IndexCommitment {
+        device: gotthard_core::DeviceId([d; 16]),
+        root: [0; 32],
+        count: 1,
+    };
+    for roots in [
+        vec![c(2), c(1)],
+        vec![c(1), c(1)],
+        (0..=gotthard_core::MAX_DEVICES_PER_ACCOUNT as u8)
+            .map(c)
+            .collect::<Vec<_>>(),
+    ] {
+        assert_eq!(
+            seal_account_for_recovery(&p, account, &seal_pk, &key, b"gi", &[], &roots).err(),
+            Some(CoreError::Codec)
+        );
+    }
+    let ok =
+        seal_account_for_recovery(&p, account, &seal_pk, &key, b"gi", &[], &[c(1), c(2)]).unwrap();
+    let (_, roots) =
+        open_history_seal(&code, &ok.escrow.share, &ok.history, account, p.crypto()).unwrap();
+    assert_eq!(roots, vec![c(1), c(2)]);
+}
+
+#[test]
+fn roster_recovery_mode_other_than_escrowed_is_codec() {
+    let mut server = HonestServer::default();
+    let (alice, _code) = TestClient::first_device(&mut server, sample(10));
+    let raw = server.rosters(alice.device.account)[0].clone();
+    let signed: SignedRoster = decode_exact(&raw).unwrap();
+    let tbs = signed.roster.tls_serialize_detached().unwrap();
+    // recovery_mode is the last byte of RosterTBS.
+    let pos = tbs.len() - 1;
+    assert_eq!(raw[pos], 1);
+    for bad in [0u8, 2, 0xff] {
+        let mut tampered = raw.clone();
+        tampered[pos] = bad;
+        assert_eq!(
+            decode_exact::<SignedRoster>(&tampered).err(),
+            Some(CoreError::Codec)
+        );
+    }
 }

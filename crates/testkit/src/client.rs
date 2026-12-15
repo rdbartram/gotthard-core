@@ -16,8 +16,8 @@ use gotthard_core::{
     item::{open_item_with_ref, seal_item, ContentType, SealedItem},
     policy::RosterDirectory,
     recovery::{
-        complete_recovery, is_single_account_group_info, observe_recovery, open_recovery_seal,
-        start_recovery, RecoverySeal,
+        complete_recovery, is_single_account_group_info, observe_recovery, open_history_seal,
+        open_immediate_seal, start_recovery, RecoverySeal, ESCROW_SHARE_LEN,
     },
     roster::{PendingVetoMessage, RosterChange, RosterView, SignedRoster},
     space::{Space, SpaceEvent, SpaceRule},
@@ -108,9 +108,21 @@ fn hex(raw: &[u8]) -> String {
     out
 }
 
-/// Blob key for the Q2.1(A) HPKE recovery seal: `recovery_seal/<account id>`.
+/// Blob key for the R1 immediate-tier recovery seal: `recovery_seal/<account id>`.
 pub fn recovery_seal_blob_key(account: AccountId) -> Vec<u8> {
     format!("recovery_seal/{}", hex(&account.0)).into_bytes()
+}
+
+/// Blob key for the R1 history-tier recovery seal: `recovery_seal_history/<account id>`.
+pub fn recovery_history_seal_blob_key(account: AccountId) -> Vec<u8> {
+    format!("recovery_seal_history/{}", hex(&account.0)).into_bytes()
+}
+
+/// Blob key for the escrow share of the history tier: `escrow/<account id>/<account epoch>`.
+///
+/// The testkit stores shares as plain blobs; the server-side release gate is plan-got42 T9.
+pub fn escrow_share_blob_key(account: AccountId, account_epoch: u64) -> Vec<u8> {
+    format!("escrow/{}/{account_epoch}", hex(&account.0)).into_bytes()
 }
 
 /// Blob key for a sealed item: `item/<space id>/<item id>`.
@@ -898,8 +910,19 @@ impl TestClient {
     }
 
     fn publish_account_recovery_state(&self, s: &mut dyn DeliveryServer) -> Result<(), CoreError> {
-        let seal = self.account.seal_recovery(&self.p)?;
-        s.put_blob(recovery_seal_blob_key(self.device.account), bytes(&seal)?);
+        let seals = self.account.seal_recovery(&self.p)?;
+        s.put_blob(
+            recovery_seal_blob_key(self.device.account),
+            bytes(&seals.immediate)?,
+        );
+        s.put_blob(
+            recovery_history_seal_blob_key(self.device.account),
+            bytes(&seals.history)?,
+        );
+        s.put_blob(
+            escrow_share_blob_key(seals.escrow.account, seals.escrow.account_epoch),
+            seals.escrow.share.to_vec(),
+        );
         Ok(())
     }
 
@@ -1286,12 +1309,13 @@ impl TestClient {
             .collect::<Result<Vec<SignedRoster>, _>>()?;
 
         let (proposal, new_code) = start_recovery(&p, code, &initial_chain, &device, start)?;
-        // Open Q2.1(A) recovery seal using the printed code alone to recover H_acct and account GroupInfo.
+        // R1 immediate tier: the printed code alone recovers the account GroupInfo (no history key).
         let raw_seal = s
             .get_blob(&recovery_seal_blob_key(account))
             .ok_or(CoreError::Codec)?;
         let seal: RecoverySeal = decode_exact(&raw_seal)?;
-        let (h_acct_prev, acct_gi) = open_recovery_seal(code, &seal, account, p.crypto())?;
+        let immediate = open_immediate_seal(code, &seal, account, p.crypto())?;
+        let acct_gi = immediate.group_info;
 
         s.publish_roster(account, bytes(&proposal)?);
         let mut sink = VecSink::default();
@@ -1323,10 +1347,23 @@ impl TestClient {
             &mut view,
             &updates,
             &acct_gi,
-            h_acct_prev.space,
-            h_acct_prev.epoch,
+            immediate.account_group,
+            immediate.account_epoch,
             complete,
         )?;
+
+        // R1 history tier: needs the code plus the released escrow share (release gate: T9).
+        let raw_history = s
+            .get_blob(&recovery_history_seal_blob_key(account))
+            .ok_or(CoreError::Codec)?;
+        let history_seal: RecoverySeal = decode_exact(&raw_history)?;
+        let raw_share = s
+            .get_blob(&escrow_share_blob_key(account, history_seal.account_epoch))
+            .ok_or(CoreError::RecoveryKeyMismatch)?;
+        let share = <[u8; ESCROW_SHARE_LEN]>::try_from(raw_share.as_slice())
+            .map_err(|_| CoreError::RecoveryKeyMismatch)?;
+        let (h_acct_prev, _index_roots) =
+            open_history_seal(code, &share, &history_seal, account, p.crypto())?;
 
         let mut cursor = 0;
         for commit in commits {
