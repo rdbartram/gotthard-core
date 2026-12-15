@@ -87,8 +87,8 @@ pub struct ContentReadAuthority(Arc<Mutex<LineageTable>>);
 
 impl crate::account::Account {
     /// Supply the authenticated live space inventory, including successor Welcomes
-    /// whose bridges have not arrived. Observing a predecessor here only denies
-    /// live reads. Native adoption or a verified bridge authorizes historical reads.
+    /// whose bridges have not arrived. A predecessor claim can hold an unknown
+    /// group for verification. Only local ReInit can retire a locally held space.
     pub fn content_read_authority<'a>(
         &self,
         spaces: impl IntoIterator<Item = &'a crate::space::Space>,
@@ -97,8 +97,20 @@ impl crate::account::Account {
             .lineage
             .lock()
             .map_err(|_| CoreError::MigrationRejected)?;
+        let owner = self.author_ref();
         for space in spaces {
-            table.observe_content_group(space.mls_group())?;
+            let group = space.mls_group();
+            table.observe_content_group(group)?;
+            if crate::space::Space::check_local_member(
+                group,
+                owner.account,
+                owner.device,
+                self.local_signature_key(),
+            )
+            .is_ok()
+            {
+                table.observe_local_space(space.id());
+            }
         }
         Ok(ContentReadAuthority(self.lineage.clone()))
     }
