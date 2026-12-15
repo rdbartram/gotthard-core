@@ -264,9 +264,24 @@ where
     Ok(wire)
 }
 
-/// The handles contain the authenticated proposal and predecessor identity. The
-/// resumption PSK remains in the suspended group's MLS storage.
+type SharedTable = Arc<std::sync::Mutex<crate::store::lineage::LineageTable>>;
+
+struct BindingWrite<'a> {
+    guard: std::sync::MutexGuard<'a, crate::store::lineage::LineageTable>,
+    next: crate::store::lineage::LineageTable,
+}
+
+impl BindingWrite<'_> {
+    fn publish(write: Option<Self>) {
+        if let Some(mut write) = write {
+            *write.guard = write.next;
+        }
+    }
+}
+
+/// The resumption PSK remains in the suspended group's MLS storage.
 pub(crate) struct Pending {
+    table: Option<SharedTable>,
     local_seals: Option<Arc<LineageSeals>>,
     proposal: ReInitProposal,
     predecessor: GroupId,
@@ -275,11 +290,33 @@ pub(crate) struct Pending {
     suspended_authenticator: Vec<u8>,
     committer: Member,
     own: LeafNodeIndex,
-    // T6 persists this digest with the successor binding for replay after restart.
+    // Account migration also uses this handle before it has space bindings.
     accepted_welcome: Option<Vec<u8>>,
 }
 
 impl Pending {
+    // Lock after application admission, in MLS transaction -> table order.
+    // Return the locked candidate so a backend commit failure drops it intact.
+    fn prepare_binding(
+        &self,
+        group: &MlsGroup,
+        digest: Option<&[u8]>,
+    ) -> Result<Option<BindingWrite<'_>>, CoreError> {
+        let Some(table) = &self.table else {
+            return Ok(None);
+        };
+        let guard = table.lock().map_err(mls)?;
+        let mut next = guard.clone();
+        next.record_successor(group)?;
+        if let Some(digest) = digest {
+            next.accepted_welcomes.insert(
+                SpaceId::from_group_id(&self.predecessor)?,
+                digest.try_into().map_err(mls)?,
+            );
+        }
+        Ok(Some(BindingWrite { guard, next }))
+    }
+
     /// Authenticated inputs needed to persist the predecessor edge in section 8.
     #[cfg_attr(
         not(test),
@@ -299,8 +336,10 @@ impl Pending {
         committer: Member,
         proposal: ReInitProposal,
         local_seals: Option<Arc<LineageSeals>>,
+        table: Option<SharedTable>,
     ) -> Self {
         Self {
+            table,
             local_seals,
             proposal,
             predecessor: old.group_id().clone(),
@@ -402,7 +441,7 @@ where
         let proposal = check(tx, &g, staged, &sender)?.clone();
         let seals = history.confirmed(&g, &proposal)?;
         admit(&g, &sender, &proposal)?;
-        let pending = Pending::capture(&g, sender, proposal, seals);
+        let pending = Pending::capture(&g, sender, proposal, seals, history.table());
         g.merge_pending_commit(tx).map_err(mls)?;
         pending.finish(g)
     })?;
@@ -467,7 +506,7 @@ where
         let proposal = check(tx, &g, &staged, &sender)?.clone();
         let seals = history.freeze(&g, tx.crypto())?;
         admit(&g, &sender, &proposal, seals.as_deref())?;
-        let pending = Pending::capture(&g, sender, proposal, seals);
+        let pending = Pending::capture(&g, sender, proposal, seals, history.table());
         g.merge_staged_commit(tx, *staged).map_err(mls)?;
         pending.finish(g)
     })?;
@@ -498,7 +537,7 @@ impl Pending {
             return Err(CoreError::MigrationRejected);
         }
         limits::group_leaves(kps.len().checked_add(1).ok_or(CoreError::Codec)?)?;
-        transaction(p, |tx| {
+        let (result, binding) = transaction(p, |tx| {
             let old = self.suspended(tx)?;
             // OpenMLS checks credential multisets on the recipient side. Bind
             // each signature key as well, including before the creator adopts.
@@ -545,8 +584,11 @@ impl Pending {
             new.merge_pending_commit(tx).map_err(mls)?;
             self.check_successor(&new)?;
             admit(&new)?;
-            Ok((new, wire))
-        })
+            let binding = self.prepare_binding(&new, None)?;
+            Ok(((new, wire), binding))
+        })?;
+        BindingWrite::publish(binding);
+        Ok(result)
     }
 
     #[cfg_attr(
@@ -575,7 +617,7 @@ impl Pending {
             };
         }
         let welcome = wire::decode_welcome(bytes, crate::MAX_GROUP_LEAVES)?;
-        let group = transaction(p, |tx| {
+        let (group, binding) = transaction(p, |tx| {
             let old = self.suspended(tx)?;
             let info = old
                 .reinit_info(self.proposal.clone())
@@ -621,8 +663,10 @@ impl Pending {
             admit(&staged)?;
             let new = staged.into_group(tx).map_err(mls)?;
             self.check_successor(&new)?;
-            Ok(new)
+            let binding = self.prepare_binding(&new, Some(&digest))?;
+            Ok((new, binding))
         })?;
+        BindingWrite::publish(binding);
         self.accepted_welcome = Some(digest);
         Ok(Some(group))
     }

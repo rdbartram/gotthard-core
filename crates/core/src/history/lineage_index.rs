@@ -23,16 +23,72 @@ pub(crate) enum Observation {
 #[derive(Default, Clone)]
 pub(crate) struct ScopedHistory {
     records: BTreeMap<SpaceId, BTreeMap<Hash, (RangeInclusive<u64>, Observation)>>,
-    missing_checkpoint: bool,
+    restored_spaces: Option<std::collections::BTreeSet<SpaceId>>,
 }
 
 impl ScopedHistory {
     // The persisted authored index carries no space, reachability or hold evidence.
     pub(crate) fn without_checkpoint() -> Self {
         Self {
-            missing_checkpoint: true,
+            restored_spaces: Some(Default::default()),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn start_scope(&mut self, space: SpaceId) {
+        if let Some(complete) = &mut self.restored_spaces {
+            complete.insert(space);
+        }
+    }
+
+    pub(crate) fn has_checkpoint(&self, space: SpaceId) -> bool {
+        self.restored_spaces
+            .as_ref()
+            .is_none_or(|ids| ids.contains(&space))
+    }
+
+    pub(crate) fn encode_space(&self, space: SpaceId, out: &mut Vec<u8>) -> Result<(), CoreError> {
+        use crate::store::put;
+        let mut rows = Vec::new();
+        if let Some(records) = self.records.get(&space) {
+            for (hash, (epochs, state)) in records {
+                put(&mut rows, hash)?;
+                put(&mut rows, epochs.start())?;
+                put(&mut rows, epochs.end())?;
+                put(&mut rows, &u8::from(matches!(state, Observation::Held)))?;
+            }
+        }
+        put(out, &tls_codec::VLByteSlice(&rows))
+    }
+
+    pub(crate) fn decode_space(
+        &mut self,
+        space: SpaceId,
+        input: &mut &[u8],
+    ) -> Result<(), CoreError> {
+        use crate::store::{read, vector};
+        let mut rows = vector(input, crate::MAX_SNAPSHOT_BYTES)?;
+        let mut last = None;
+        while !rows.is_empty() {
+            let hash = read(&mut rows)?;
+            let first: u64 = read(&mut rows)?;
+            let end: u64 = read(&mut rows)?;
+            let observation = match read::<u8>(&mut rows)? {
+                0 => Observation::Accepted,
+                1 => Observation::Held,
+                _ => return Err(CoreError::Codec),
+            };
+            if last.is_some_and(|previous| previous >= hash) || first > end {
+                return Err(CoreError::Codec);
+            }
+            last = Some(hash);
+            self.record(space, first..=end, hash, observation);
+        }
+        self.restored_spaces
+            .as_mut()
+            .ok_or(CoreError::Codec)?
+            .insert(space);
+        Ok(())
     }
 
     pub(crate) fn record(
@@ -63,7 +119,7 @@ impl ScopedHistory {
         cutoff: u64,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<LineageSeals, CoreError> {
-        if self.missing_checkpoint {
+        if !self.has_checkpoint(space) {
             return Err(CoreError::AuthoredIndexMismatch);
         }
         let mut ordinary = ManifestBuilder::default();
@@ -227,5 +283,84 @@ impl LineageManifest {
             },
             crypto,
         )
+    }
+}
+
+impl LineageSeals {
+    pub(crate) fn checkpoints(&self) -> [crate::store::LineagePageCheckpoint; 2] {
+        [(&self.ordinary, false), (&self.held, true)].map(|(manifest, held)| {
+            crate::store::LineagePageCheckpoint {
+                device: self.device,
+                space: self.space,
+                cutoff: self.cutoff,
+                held,
+                count: manifest.count(),
+                root: manifest.root(),
+            }
+        })
+    }
+
+    pub(crate) fn persist(
+        &self,
+        store: Option<&dyn crate::store::AuthoredPageStore>,
+    ) -> Result<(), CoreError> {
+        for (key, manifest) in self.checkpoints().iter().zip([&self.ordinary, &self.held]) {
+            for (first, values) in manifest.pages() {
+                store
+                    .ok_or(CoreError::AuthoredIndexMismatch)?
+                    .write_lineage_page(key, first, values)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore(
+        keys: &[crate::store::LineagePageCheckpoint; 2],
+        store: Option<&dyn crate::store::AuthoredPageStore>,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<Self, CoreError> {
+        let restore = |key: &crate::store::LineagePageCheckpoint| {
+            let mut builder = ManifestBuilder::default();
+            let mut previous = None;
+            let mut first = 0;
+            while first < key.count {
+                let count = (key.count - first).min(PAGE_HASHES as u64) as usize;
+                let values = store
+                    .ok_or(CoreError::AuthoredIndexMismatch)?
+                    .read_lineage_page(key, first, count)?;
+                if values.len() != count {
+                    return Err(CoreError::AuthoredIndexMismatch);
+                }
+                for hash in values {
+                    if previous.is_some_and(|last| last >= hash) {
+                        return Err(CoreError::AuthoredIndexMismatch);
+                    }
+                    builder.append(hash, crypto)?;
+                    previous = Some(hash);
+                }
+                first += count as u64;
+            }
+            let manifest = builder.finish(crypto)?;
+            if manifest.root() != key.root {
+                return Err(CoreError::AuthoredIndexMismatch);
+            }
+            Ok(manifest)
+        };
+        let ordinary = restore(&keys[0])?;
+        let held = restore(&keys[1])?;
+        let mut accepted = ordinary.data.pages.iter().flatten().peekable();
+        for hash in held.data.pages.iter().flatten() {
+            while accepted.next_if(|value| *value < hash).is_some() {}
+            if accepted.peek() == Some(&hash) {
+                return Err(CoreError::AuthoredIndexMismatch);
+            }
+        }
+        Ok(Self {
+            device: keys[0].device,
+            space: keys[0].space,
+            cutoff: keys[0].cutoff,
+            ordinary,
+            held,
+        })
     }
 }

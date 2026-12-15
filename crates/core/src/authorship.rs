@@ -319,13 +319,20 @@ impl<'a> RetiredAuthorDirectory<'a> {
         let suite = openmls::prelude::Ciphersuite::try_from(lineage.fields.old_suite)
             .map_err(|_| CoreError::UnsupportedSuite)?;
         crate::check_suite(suite)?;
+        Self::with_scheme(lineage, epoch, membership, key, suite.signature_algorithm())
+    }
+
+    pub(crate) fn with_scheme(
+        lineage: &crate::history::bridge::Lineage<'_>,
+        epoch: u64,
+        membership: &crate::history::author_table::VerifiedAuthorTable<'_>,
+        key: &'a crate::roster::HistoricalAuthorKey,
+        scheme: SignatureScheme,
+    ) -> Result<Self, CoreError> {
         if !membership.matches(lineage) || !membership.contains(key.author.account, epoch) {
             return Err(CoreError::AuthorUnknown);
         }
-        Ok(Self {
-            key,
-            scheme: suite.signature_algorithm(),
-        })
+        Ok(Self { key, scheme })
     }
 
     /// Verify original signed bytes at the caller's authenticated object epoch.

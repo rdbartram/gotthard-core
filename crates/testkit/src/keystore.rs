@@ -8,10 +8,11 @@ use openmls::prelude::{OpenMlsCrypto, OpenMlsProvider, OpenMlsRand};
 use openmls_libcrux_crypto::Provider;
 use std::cell::Cell;
 
-type SidePages = std::collections::BTreeMap<(gotthard_core::store::PageCheckpoint, u64), Vec<u8>>;
+type SidePages<K> = std::collections::BTreeMap<(K, u64), Vec<u8>>;
 
 pub struct InMemoryKeyStore {
-    pages: std::cell::RefCell<SidePages>,
+    pages: std::cell::RefCell<SidePages<gotthard_core::store::PageCheckpoint>>,
+    lineage: std::cell::RefCell<SidePages<gotthard_core::store::LineagePageCheckpoint>>,
     p: Provider,
     counter: Cell<u64>,
     fail: Cell<bool>,
@@ -26,6 +27,7 @@ impl InMemoryKeyStore {
         Ok(Self {
             p: Provider::new().map_err(failed)?,
             pages: Default::default(),
+            lineage: Default::default(),
             counter: Cell::new(0),
             fail: Cell::new(false),
         })
@@ -89,28 +91,30 @@ impl KeyStore for InMemoryKeyStore {
 
 // Test-only platform backend. Fresh nonces cover each encrypted page and the core
 // verifies its position and contents against the authenticated snapshot peaks.
-impl gotthard_core::store::AuthoredPageStore for InMemoryKeyStore {
-    fn write_page(
+impl InMemoryKeyStore {
+    fn write_values<K: Copy + Ord>(
         &self,
-        key: &gotthard_core::store::PageCheckpoint,
+        pages: &std::cell::RefCell<SidePages<K>>,
+        key: &K,
         first: u64,
         values: &[[u8; 32]],
     ) -> Result<(), CoreError> {
         let slot = (*key, first);
-        if self.pages.borrow().contains_key(&slot) {
+        if pages.borrow().contains_key(&slot) {
             return Ok(());
         }
         let encrypted = self.wrap(values.as_flattened())?;
-        self.pages.borrow_mut().insert(slot, encrypted);
+        pages.borrow_mut().insert(slot, encrypted);
         Ok(())
     }
-    fn read_page(
+    fn read_values<K: Copy + Ord>(
         &self,
-        key: &gotthard_core::store::PageCheckpoint,
+        pages: &std::cell::RefCell<SidePages<K>>,
+        key: &K,
         first: u64,
         count: usize,
     ) -> Result<Vec<[u8; 32]>, CoreError> {
-        let pages = self.pages.borrow();
+        let pages = pages.borrow();
         let encrypted = pages
             .get(&(*key, first))
             .ok_or(CoreError::AuthoredIndexMismatch)?;
@@ -137,5 +141,40 @@ impl gotthard_core::store::AuthoredPageStore for InMemoryKeyStore {
             return Err(CoreError::AuthoredIndexMismatch);
         }
         Ok(hashes.to_vec())
+    }
+}
+
+impl gotthard_core::store::AuthoredPageStore for InMemoryKeyStore {
+    fn write_page(
+        &self,
+        key: &gotthard_core::store::PageCheckpoint,
+        first: u64,
+        values: &[[u8; 32]],
+    ) -> Result<(), CoreError> {
+        self.write_values(&self.pages, key, first, values)
+    }
+    fn read_page(
+        &self,
+        key: &gotthard_core::store::PageCheckpoint,
+        first: u64,
+        count: usize,
+    ) -> Result<Vec<[u8; 32]>, CoreError> {
+        self.read_values(&self.pages, key, first, count)
+    }
+    fn write_lineage_page(
+        &self,
+        key: &gotthard_core::store::LineagePageCheckpoint,
+        first: u64,
+        values: &[[u8; 32]],
+    ) -> Result<(), CoreError> {
+        self.write_values(&self.lineage, key, first, values)
+    }
+    fn read_lineage_page(
+        &self,
+        key: &gotthard_core::store::LineagePageCheckpoint,
+        first: u64,
+        count: usize,
+    ) -> Result<Vec<[u8; 32]>, CoreError> {
+        self.read_values(&self.lineage, key, first, count)
     }
 }

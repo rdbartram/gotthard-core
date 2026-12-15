@@ -152,7 +152,16 @@ pub struct Space {
     rule: SpaceRule,
     history: HistoryChain,
     pending_history_key: Option<HistoryKey>,
-    lineage_floor: Option<u64>,
+    pub(crate) lineage_floor: Option<u64>,
+    // Once an ordinary commit wins the frozen parent, keep that witness until
+    // the account clears the abandoned transition or captures its next generation.
+    watched: std::sync::Mutex<Option<WatchedParent>>,
+}
+
+struct WatchedParent {
+    epoch: u64,
+    authenticator: Vec<u8>,
+    ordinary_won: bool,
 }
 
 fn mls<E>(_: E) -> CoreError {
@@ -191,6 +200,7 @@ impl Space {
         history.insert(h0);
         Ok(Self {
             freshness: Freshness::new(now),
+            watched: Default::default(),
             lineage_floor: Some(0),
             own_account: device.account,
             signer: device.shared_signer(),
@@ -201,6 +211,40 @@ impl Space {
             history,
             pending_history_key: None,
         })
+    }
+
+    pub(crate) fn watch_transition(&self, frozen: &crate::migration::FrozenLineage) {
+        *self.watched.lock().unwrap_or_else(|p| p.into_inner()) = Some(WatchedParent {
+            epoch: frozen.seals.cutoff(),
+            authenticator: frozen.old_authenticator.clone(),
+            ordinary_won: false,
+        });
+    }
+
+    pub(crate) fn ordinary_won(&self, frozen: &crate::migration::FrozenLineage) -> bool {
+        self.group.is_active()
+            && self
+                .watched
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .is_some_and(|w| {
+                    w.ordinary_won
+                        && w.epoch == frozen.seals.cutoff()
+                        && w.authenticator == frozen.old_authenticator
+                })
+    }
+
+    fn observe_ordinary_merge(&mut self, epoch: u64, authenticator: &[u8]) {
+        if let Some(w) = self.watched.get_mut().unwrap_or_else(|p| p.into_inner()) {
+            if w.epoch == epoch && w.authenticator == authenticator && self.group.is_active() {
+                w.ordinary_won = true;
+            }
+        }
+    }
+
+    pub(crate) fn mls_group(&self) -> &MlsGroup {
+        &self.group
     }
 
     pub(crate) fn lineage_floor(
@@ -254,6 +298,7 @@ impl Space {
         history.insert(HistoryKey::current(&group, id, p.crypto())?);
         Ok(Self {
             activity: timers.bind(&group)?,
+            watched: Default::default(),
             lineage_floor: None,
             own_account: device.account,
             group,
@@ -622,6 +667,7 @@ impl Space {
             Self {
                 freshness: Freshness::new(now),
                 activity: GroupActivity::new(&group, now),
+                watched: Default::default(),
                 lineage_floor: Some(group.epoch().as_u64()),
                 own_account: device.account,
                 signer: device.shared_signer(),
@@ -677,11 +723,24 @@ impl Space {
                 return Err(err);
             }
         };
+        Self::from_admitted_group(group, id, rule, device, now, p)
+    }
+
+    pub(crate) fn from_admitted_group(
+        group: MlsGroup,
+        id: SpaceId,
+        rule: SpaceRule,
+        device: &Device,
+        now: TimeSample,
+        p: &impl OpenMlsProvider,
+    ) -> Result<Self, CoreError> {
+        Self::check_local_member(&group, device.account, device.id, device.public_key())?;
         let h = HistoryKey::current(&group, id, p.crypto())?;
         let mut history = HistoryChain::new();
         history.insert(h);
         Ok(Self {
             freshness: Freshness::new(now),
+            watched: Default::default(),
             lineage_floor: Some(group.epoch().as_u64()),
             own_account: device.account,
             signer: device.shared_signer(),
@@ -984,7 +1043,12 @@ impl Space {
             self.id,
         )?;
         let deny_break = self.lineage_break(rule, &self.events(pending, rule)?);
+        let parent = (self.epoch(), self.epoch_authenticator().to_vec());
+        let ordinary = pending.reinit_proposal().is_none();
         self.group.merge_pending_commit(p).map_err(mls)?;
+        if ordinary {
+            self.observe_ordinary_merge(parent.0, &parent.1);
+        }
         if deny_break {
             self.lineage_floor = Some(pending_epoch);
         }
@@ -1116,6 +1180,8 @@ impl Space {
                     )?)
                 };
                 let (removed, refreshed) = changes(&self.group, &commit, false);
+                let parent = (self.epoch(), self.epoch_authenticator().to_vec());
+                let ordinary = commit.reinit_proposal().is_none();
                 trial.merge_staged_commit(p, *commit).map_err(mls)?;
                 self.activity.observe(now);
                 if let Some((member, _)) = &sender {
@@ -1124,6 +1190,9 @@ impl Space {
                 self.activity.reconcile(&trial, &removed, refreshed);
                 self.freshness.forget_removed(removed);
                 self.group = trial;
+                if ordinary {
+                    self.observe_ordinary_merge(parent.0, &parent.1);
+                }
                 if deny_break {
                     self.lineage_floor = Some(self.epoch());
                 }

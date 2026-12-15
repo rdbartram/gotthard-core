@@ -782,7 +782,11 @@ fn space_freshness_round_trip_requires_every_imported_group() {
     let mut store = StateStore::new(&mut k, a.device.id);
     let bytes = store.seal(None, &original, &a.p).unwrap();
     let mut events = VecSink::default();
-    let state = store.open(&bytes, a.p.crypto(), &mut events).unwrap();
+    let state = store
+        .open_with_inventory(&bytes, a.p.crypto(), &mut events, |_, ids| {
+            gotthard_testkit::snapshot_groups(&a.p, ids)
+        })
+        .unwrap();
     let (account, mut spaces) =
         Account::from_restored_with_spaces(&a.p, &a.device, a.account.id(), state, &ids).unwrap();
     // Reversing the caller's inventory preserves both canonical group sections.
@@ -957,10 +961,9 @@ fn missing_or_out_of_order_expiry_section_is_rejected() {
         let (a, mut k) = fixture();
         let mut snapshot = a.account.snapshot(vec![]).unwrap();
         if missing {
-            assert_eq!(snapshot.sections.pop().unwrap().0, ESCROW);
+            assert_eq!(snapshot.sections.remove(6).0, ESCROW);
         } else {
-            let last = snapshot.sections.len() - 1;
-            snapshot.sections.swap(last - 1, last);
+            snapshot.sections.swap(5, 6);
         }
         let wire = authenticated_fixture(&a, &k, 1, &snapshot);
         let mut store = StateStore::new(&mut k, a.device.id);
@@ -1088,4 +1091,67 @@ fn snapshot_round_trip_with_authored_index() {
         [SecurityEvent::StateRollbackRefused { .. }]
     ));
     assert_eq!(missing.counter().unwrap(), 0);
+}
+
+#[test]
+fn snapshot_section_numbers_match_spec07() {
+    let (a, mut ks) = fixture();
+    let snapshot = a.account.snapshot(Vec::new()).unwrap();
+    let tags: Vec<_> = snapshot.sections.iter().map(|(tag, _)| *tag).collect();
+    assert_eq!(tags, [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(snapshot.sections.last().unwrap().1, [0]);
+    assert!(!tags.contains(&9));
+    let mut store = StateStore::new(&mut ks, a.device.id);
+    let sealed = store.seal(None, &snapshot, &a.p).unwrap();
+    store
+        .open(&sealed, a.p.crypto(), &mut VecSink::default())
+        .unwrap();
+    assert_eq!(ks.counter().unwrap(), 1);
+}
+
+#[test]
+fn lineage_section_missing_duplicate_or_cyclic() {
+    use gotthard_core::{
+        history::bridge::{Lineage, LineageFields},
+        SpaceId,
+    };
+    use tls_codec::{Serialize, VLByteSlice};
+    let (a, mut k) = fixture();
+    let id = a.account.id();
+    let lineage = Lineage {
+        fields: LineageFields {
+            old_space: SpaceId(id.0),
+            old_last_epoch: 0,
+            old_suite: 0x10,
+            old_protocol_version: 2,
+            old_epoch_authenticator: [0; 32],
+            old_key_commitment: [1; 32],
+            lineage_root: [2; 32],
+            lineage_count: 0,
+            held_root: [3; 32],
+            author_table_hash: [4; 32],
+        },
+        prev_lineage: None,
+    }
+    .encode()
+    .unwrap();
+    let mut entry = id.0.to_vec();
+    entry.extend([0, 0x10, 0, 2, 1]);
+    entry.extend(id.0);
+    entry.push(1);
+    entry.extend(lineage);
+    let mut store = StateStore::new(&mut k, a.device.id);
+    for mode in 0..3 {
+        let mut snapshot = a.account.snapshot(Vec::new()).unwrap();
+        match mode {
+            0 => snapshot.sections.retain(|(id, _)| *id != 8),
+            1 => snapshot.sections.push((8, vec![0])),
+            _ => {
+                snapshot.sections.last_mut().unwrap().1 =
+                    VLByteSlice(&entry).tls_serialize_detached().unwrap()
+            }
+        }
+        assert_eq!(store.seal(None, &snapshot, &a.p), Err(CoreError::Codec));
+    }
+    assert_eq!(k.counter().unwrap(), 0);
 }

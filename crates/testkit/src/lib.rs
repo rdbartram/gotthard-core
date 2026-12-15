@@ -20,3 +20,18 @@ pub const fn sample(seconds: u64) -> gotthard_core::TimeSample {
         boot_id: [1; 16],
     }
 }
+
+/// Load groups from the fixture provider after importing the saved MLS export.
+pub fn snapshot_groups(
+    p: &impl openmls::prelude::OpenMlsProvider,
+    ids: &[gotthard_core::SpaceId],
+) -> Result<Vec<openmls::prelude::MlsGroup>, gotthard_core::CoreError> {
+    use openmls::prelude::{GroupId, MlsGroup};
+    ids.iter()
+        .map(|id| {
+            MlsGroup::load(p.storage(), &GroupId::from_slice(&id.0))
+                .map_err(|_| gotthard_core::CoreError::Codec)?
+                .ok_or(gotthard_core::CoreError::MigrationRejected)
+        })
+        .collect()
+}

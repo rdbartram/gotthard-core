@@ -24,16 +24,18 @@ pub(super) fn authorize(
 }
 
 /// Only the exact local staged proposal may consume this frozen inventory.
+#[derive(Clone)]
 pub(crate) struct FrozenLineage {
-    proposal: ReInitProposal,
-    old_authenticator: Vec<u8>,
-    seals: Arc<LineageSeals>,
+    pub(crate) proposal: ReInitProposal,
+    pub(crate) old_authenticator: Vec<u8>,
+    pub(crate) seals: Arc<LineageSeals>,
 }
 
 pub(crate) struct MigrationHistory<'a>(Option<SpaceSource<'a>>);
 
 struct SpaceSource<'a> {
     account: &'a mut Account,
+    source: &'a Space,
     space: SpaceId,
     epoch: u64,
     authenticator: Vec<u8>,
@@ -54,15 +56,27 @@ impl<'a> MigrationHistory<'a> {
         not(test),
         allow(dead_code, reason = "space migration admission integration")
     )]
-    pub(crate) fn space(account: &'a mut Account, space: &Space) -> Result<Self, CoreError> {
+    pub(crate) fn space(account: &'a mut Account, space: &'a Space) -> Result<Self, CoreError> {
         let floor = account.lineage_floor(space)?;
+        if account
+            .frozen_lineages
+            .get(&space.id())
+            .is_some_and(|record| space.ordinary_won(record))
+        {
+            account.frozen_lineages.remove(&space.id());
+        }
         Ok(Self(Some(SpaceSource {
+            source: space,
             account,
             space: space.id(),
             epoch: space.epoch(),
             authenticator: space.epoch_authenticator().to_vec(),
             floor,
         })))
+    }
+
+    pub(super) fn table(&self) -> Option<super::SharedTable> {
+        self.0.as_ref().map(|s| s.account.lineage.clone())
     }
 
     fn source(&self, old: &MlsGroup) -> Result<Option<&SpaceSource<'_>>, CoreError> {
@@ -129,14 +143,13 @@ impl<'a> MigrationHistory<'a> {
     // the transaction, so failed admissions can retry and concurrent builds cannot race.
     pub(super) fn install(self, proposal: ReInitProposal, seals: Option<Arc<LineageSeals>>) {
         if let (Some(s), Some(seals)) = (self.0, seals) {
-            s.account.frozen_lineages.insert(
-                s.space,
-                FrozenLineage {
-                    proposal,
-                    old_authenticator: s.authenticator,
-                    seals,
-                },
-            );
+            let record = FrozenLineage {
+                proposal,
+                old_authenticator: s.authenticator,
+                seals,
+            };
+            s.source.watch_transition(&record);
+            s.account.frozen_lineages.insert(s.space, record);
         }
     }
 }

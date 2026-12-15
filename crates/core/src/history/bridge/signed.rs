@@ -328,6 +328,54 @@ impl<'a> CheckedLineage<'a> {
         Ok(old)
     }
 
+    /// Bind a late joiner's history only after the verified bridge opens to the
+    /// committed key. Saving the live group by itself grants no retired access.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_and_record(
+        &self,
+        account: &crate::account::Account,
+        successor: &crate::space::Space,
+        candidates: &[&[u8]],
+        new: &HistoryKey,
+        authors: &mut impl AuthorDirectory,
+        authority: &dyn MigrateAuthority,
+        now: TimeSample,
+        sink: &mut dyn SecurityEventSink,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<HistoryKey, CoreError> {
+        let group = successor.mls_group();
+        let owner = account.author_ref();
+        crate::space::Space::check_local_member(
+            group,
+            owner.account,
+            owner.device,
+            account.local_signature_key(),
+        )?;
+        if successor.id() != self.start.space
+            || group.extensions().unknown(LINEAGE).map(|e| e.0.as_slice()) != Some(self.bytes)
+            || SpaceRule::read(group.extensions(), successor.id())?.history_for_new_people
+                == HistoryAccess::Deny
+        {
+            return Err(CoreError::HistoryWrapInvalid);
+        }
+        let key = self.open_candidates(
+            candidates,
+            successor.id(),
+            new,
+            authors,
+            authority,
+            now,
+            sink,
+            crypto,
+        )?;
+        account
+            .lineage
+            .lock()
+            .map_err(|_| CoreError::MigrationRejected)?
+            .record_edge(group)?;
+        Ok(key)
+    }
+
     /// Every valid candidate commits to the same predecessor key. Malformed
     /// candidates cannot suppress an authorized repair within the edge budget.
     #[allow(clippy::too_many_arguments)]
