@@ -2418,6 +2418,7 @@ fn suspended_space_saves_and_resumes_after_restart() {
 }
 
 mod retired_reads;
+mod local_retirement;
 
 #[test]
 fn pending_reinit_stops_old_writes() {

@@ -549,6 +549,7 @@ impl Account {
             )?;
             state.lineage.check_group(space.mls_group())?;
             state.lineage.observe_content_group(space.mls_group())?;
+            state.lineage.observe_local_space(*space_id);
             if let Some((floor, auth)) = state.floors.remove(space_id) {
                 if space.epoch_authenticator() != auth {
                     return Err(CoreError::AuthoredIndexMismatch);
