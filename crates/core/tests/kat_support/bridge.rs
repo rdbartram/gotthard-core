@@ -91,13 +91,17 @@ pub(super) fn cases(v: &mut Vectors) {
     };
     let author_start = aad.len() + 12 + 1 + ct.len();
     for (name, bytes, error) in [
-        ("deny", good.clone(), "PermissionDenied"),
+        ("deny", good.clone(), "MigrationNotPermitted"),
         ("successor_id", flip(0), "HistoryWrapInvalid"),
         ("successor_epoch", good.clone(), "HistoryWrapInvalid"),
         ("lineage", flip(32 + 44), "HistoryWrapInvalid"),
         ("ciphertext_length", flip(aad.len() + 12), "Codec"),
         ("unknown_author", flip(author_start), "AuthorUnknown"),
-        ("old_permission", good.clone(), "PermissionDenied"),
+        (
+            "old_permission",
+            good.clone(),
+            "PermissionDenied(MissingCapability)",
+        ),
         ("old_membership", good.clone(), "AuthorUnknown"),
         ("new_membership", good.clone(), "AuthorUnknown"),
         ("signature", flip(good.len() - 1), "AuthorSignatureInvalid"),

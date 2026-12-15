@@ -2,6 +2,7 @@
 //!
 //! Events carry identifiers and local timestamps only. No variant carries key
 //! material, signatures or message content, so deriving `Debug` is safe.
+use crate::permissions::{Subject, TakeoverKind};
 use crate::roster::SignerKind;
 use crate::{AccountId, DeviceId, SpaceId};
 
@@ -99,6 +100,35 @@ pub enum SecurityEvent {
     FreshnessWarning { group: SpaceId, last_commit_at: u64 },
     /// A pairing attempt for `account` failed.
     PairingFailed { account: AccountId },
+    /// An authenticated space commit removed an account holding `owner` (spec/01 P2).
+    OwnerRemoved {
+        space: SpaceId,
+        account: AccountId,
+        by: AccountId,
+    },
+    /// A `PendingTakeover` entered `SpacePolicy` (spec/01 P4, spec/03 P3).
+    /// `effective_at` is the earliest local wall bound.
+    TakeoverPending {
+        space: SpaceId,
+        kind: TakeoverKind,
+        target: AccountId,
+        effective_at: u64,
+    },
+    /// An active `PendingTakeover` was cancelled.
+    TakeoverCancelled { space: SpaceId },
+    /// A matured `PendingTakeover` activated and installed `target`'s role.
+    TakeoverActivated {
+        space: SpaceId,
+        kind: TakeoverKind,
+        target: AccountId,
+    },
+    /// An authenticated space commit changed a subject's role assignment.
+    RoleChanged {
+        space: SpaceId,
+        subject: Subject,
+        role_id: u16,
+        by: Subject,
+    },
 }
 
 /// Receives security events. Implementations must not block.

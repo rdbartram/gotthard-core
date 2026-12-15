@@ -355,7 +355,9 @@ impl<D: AuthorDirectory> ContentAuthorDirectory<'_, D> {
                     SignedKind::Item | SignedKind::ChunkedObject | SignedKind::HistoryWrap
                 )
             {
-                return Err(CoreError::PermissionDenied);
+                return Err(CoreError::PermissionDenied(
+                    crate::error::PermissionReason::MissingCapability,
+                ));
             }
         }
         Ok(AuthorVerification::Accepted(author))

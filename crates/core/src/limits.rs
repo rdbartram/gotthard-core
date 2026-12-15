@@ -30,6 +30,10 @@ pub const MAX_SNAPSHOT_BYTES: usize = 67_108_864;
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 1_048_576;
 pub const MAX_FORK_EVENTS_RETAINED: usize = 64;
 pub const MAX_SEEN_BOOTS: usize = 64;
+pub const MAX_ROLES: usize = 32;
+pub const MAX_CONTENT_RULES_PER_ROLE: usize = 32;
+pub const MAX_ROLE_NAME_BYTES: usize = 64;
+pub const MAX_CONTENT_KIND_BYTES: usize = 64;
 
 pub(crate) fn check(n: usize, max: usize, what: &'static str) -> Result<(), CoreError> {
     if n > max {
@@ -82,6 +86,22 @@ pub(crate) fn item_bytes(n: u64) -> Result<(), CoreError> {
     Ok(())
 }
 
+pub(crate) fn roles(n: usize) -> Result<(), CoreError> {
+    check(n, MAX_ROLES, "space roles")
+}
+
+pub(crate) fn content_rules_per_role(n: usize) -> Result<(), CoreError> {
+    check(n, MAX_CONTENT_RULES_PER_ROLE, "content rules per role")
+}
+
+pub(crate) fn role_name_bytes(n: usize) -> Result<(), CoreError> {
+    check(n, MAX_ROLE_NAME_BYTES, "role name bytes")
+}
+
+pub(crate) fn content_kind_bytes(n: usize) -> Result<(), CoreError> {
+    check(n, MAX_CONTENT_KIND_BYTES, "content kind bytes")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,4 +125,8 @@ mod tests {
     boundary!(chunk, super::chunk_bytes, 65536);
     boundary!(single_item, super::single_item, 983_039);
     boundary!(item, super::item_bytes, 4294967296u64);
+    boundary!(roles, super::roles, 32);
+    boundary!(content_rules_per_role, super::content_rules_per_role, 32);
+    boundary!(role_name_bytes, super::role_name_bytes, 64);
+    boundary!(content_kind_bytes, super::content_kind_bytes, 64);
 }

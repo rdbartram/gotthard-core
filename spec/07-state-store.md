@@ -35,7 +35,7 @@ A C3 version-2 snapshot has mandatory sections 1 through 8, in ascending order, 
 | 6 | Authored-object index (`AUTHORED_INDEX`), below. |
 | 7 | Escrow state (`ESCROW`), below. |
 | 8 | C3 lineage table. A zero-length entries vector is mandatory when there are no migration bindings. |
-| 9 | Reserved for permissions. Omit until the permissions format is enabled. |
+| 9 | Space permissions state (`SPACE_PERMISSIONS_STATE`, **draft for Ryan**), below. Omit until the permissions format is enabled. |
 
 OpenMLS 0.10.0-rc.2 with the libcrux provider uses `openmls_memory_storage` 0.7.0-rc.2. Its binary serialize and deserialize helpers require the test-utils feature. Its optional persistence module uses a separate file representation. Neither supplies a stable production snapshot contract for this build. The caller owns the versioning, consistent export and import of section 1. The core returns the bytes only on successful open.
 
@@ -152,6 +152,55 @@ A late joiner may persist its authenticated live successor while waiting for a b
 Write the freeze marker, both partition commitments and the MLS export in one generation. Protect the ordered hashes in immutable side-store pages of up to 64 hashes keyed by device, space, cutoff, partition, count, root and first index. Verify counts, order, disjointness and roots before releasing a generation or advancing its counter. The aggregate frozen hash payload reconstructed on open is bounded by the snapshot byte limit. Reopening a staged parent permits confirmation of the exact proposal. Clearing MLS pending state alone preserves the freeze. An authenticated commit winning the same parent supersedes the abandoned transition. An ordinary winner clears the freeze on capture or subsequent migration admission. Its in-memory witness expires on restart, so clearing MLS pending state alone cannot establish abandonment. A competing ReInit winner retains both frozen local partitions and binds them to its authenticated proposal. While the successor Welcome is outstanding, retain the suspended predecessor and its freeze across saves. Other spaces and the account can advance normally. A suspended predecessor cannot resume ordinary traffic. A receiver that reopens before processing the ReInit uses its saved floor and scoped observations. After adoption, an exact Welcome replay is idempotent and a different Welcome for the same binding is a fork.
 
 **Pre-C3 version-2 snapshots.** Restore always requires all eight mandatory sections (1–8); seven-section v2 snapshots have no upgrade path and are refused, requiring a fresh authenticated bootstrap.
+
+### Space permissions state (draft for Ryan)
+
+> **Draft for Ryan (space permissions, T3b/T5, I3, m6).** Snapshot section `9` (`SPACE_PERMISSIONS_STATE`) follows section 8 (`LINEAGE_TABLE`). **Enablement signal (m6):** section 9 is tied to the protocol-v2 space-permissions activation (once T3b ships, all v2 snapshots carry all nine mandatory sections 1–9, and an eight-section snapshot is refused with `Codec`, requiring a fresh bootstrap—matching the section 8 rule above; no silent omission). When empty, section 9 encodes `SpacePermissionsSection { entries: [] }` (one zero byte `0x00`).
+
+```text
+struct {
+    uint64 wall_secs;
+    uint64 elapsed_secs;
+} TwoClockObservation;
+
+struct {
+    opaque pending_hash[32];             /* SHA-256(tls(PendingTakeover)) */
+    TwoClockObservation first_seen;
+} PendingTakeoverObservation;
+
+struct {
+    opaque account[32];
+    uint64 cutoff_epoch;                 /* latest demotion/removal cutoff for account */
+    opaque frontier_root[32];
+    uint64 count;
+} DemotionFrontierRecord;
+
+struct {
+    opaque account[32];
+    uint64 count;
+    opaque peaks<V>;                     /* count.count_ones() * 32 bytes (<= 64 * 32 = 2,048 bytes) */
+} PrivilegedIndexPeaks;
+
+struct {
+    opaque space[32];
+    optional<PendingTakeoverObservation> pending_observation;
+    opaque policy_history_root[32];      /* O3 accumulator root over verified (epoch, policy_hash) side-store records */
+    uint64 policy_history_count;
+    DemotionFrontierRecord frontiers<V>; /* strictly ascending account; at most MAX_DEMOTION_FRONTIERS (4,096) */
+    PrivilegedIndexPeaks priv_peaks<V>;  /* strictly ascending account; at most MAX_SPACE_ACCOUNTS (1,024) */
+} SpacePermissionsEntry;
+
+struct {
+    SpacePermissionsEntry entries<V>;    /* strictly ascending space; 1:1 with authenticated live space inventory */
+} SpacePermissionsSection;
+```
+
+- **Concrete bounds and side-store split (I3):**
+  1. **Pending-takeover two-clock observations (P3/P4):** `pending_observation` is `Some` iff the space's live `SpacePolicy.pending` is `Some` and `pending_hash == SHA-256(tls(pending))`, preserving the 72-hour notice timer across restarts without resetting or skipping. (Because ReInit is refused while `pending` is set, `space` is always the live space ID.)
+  2. **Verified epoch-policy history (content-layer & `Allow` history walking):** the unbounded `(epoch → policy_hash)` mappings and deduplicated `(policy_hash → SpacePolicy)` blobs live in the append-only sealed **side store** (outside `MAX_SNAPSHOT_BYTES`, identical to [section 6](#authored-object-index-got-42)), pinned by `(policy_history_root, policy_history_count)` in section 9. On open, recompute the accumulator root from the side store (validating every `SpacePolicy` against [01](01-history-keys.md#space-permissions-roles-and-group-change-authority-0xf0a2-draft-for-ryan) bounds and `SHA-256(tls(policy)) == policy_hash`) and treat any mismatch as rollback (`StateRollbackRefused`).
+  3. **P5 demotion frontiers (one latest record per account, bounded for removed accounts, I3, draft for Ryan):** `frontiers` retains **at most one `DemotionFrontierRecord` per account** (the latest demotion/removal `cutoff_epoch` for that account), in strictly ascending `account` order, capped at `MAX_DEMOTION_FRONTIERS` (`4,096`, covering both currently demoted members and removed accounts). If distinct accounts ever demoted or removed in one space exceed `MAX_DEMOTION_FRONTIERS`, all current-member frontiers are retained and the oldest removed-account frontier (lowest `cutoff_epoch`, tie-broken by lowest `account`) is pruned from section 9 (any pruned removed account's pre-cutoff privileged ops fail closed on reads unless backed by a sealed side-store record, keeping section 9 strictly bounded). Soundness of keeping only the latest frontier per account: while an account is re-promoted and holds privileged capability, backdating into its earlier privileged epochs is already within its granted powers, so its latest frontier at re-demotion `e2 > e1` bounds every accepted privileged op through `e2` (T5 property-tests this invariant).
+  4. **Privileged-op accumulator peaks (Q-P4):** `priv_peaks` stores per-account O3 accumulator peaks (strictly ascending `account`, at most `MAX_SPACE_ACCOUNTS = 1,024`, `peaks.len() == count.count_ones() * 32 <= 2,048` bytes), backed by the same append-only sealed side store and no-cap rule as [section 6](#authored-object-index-got-42). On open, recompute each account's peaks from the side store and treat any mismatch as rollback (`StateRollbackRefused`).
+- Check all declared byte lengths and element counts against their bounds and remaining bytes before allocation. Reject duplicate, out-of-order, or extra entries, invalid `peaks` lengths, mismatched live space inventories, and any trailing bytes with `Codec`. Restore consumes no new time sample and pins section 9 to the same monotonic platform counter generation as sections 1–8.
 
 ## Save and open
 

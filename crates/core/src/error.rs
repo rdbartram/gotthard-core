@@ -19,6 +19,29 @@ pub enum AdmissionReason {
     IncompleteDeviceSet,
 }
 
+/// Why a space permission check or policy update was refused (spec/01 `0xF0A2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum PermissionReason {
+    #[error("missing required capability")]
+    MissingCapability,
+    #[error("capability ceiling exceeded")]
+    CeilingExceeded,
+    #[error("last owner cannot be removed or demoted")]
+    LastOwnerProtected,
+    #[error("built-in owner role is immutable")]
+    ImmutableOwnerRole,
+    #[error("invalid space policy diff")]
+    InvalidPolicyDiff,
+    #[error("takeover not eligible")]
+    TakeoverNotEligible,
+    #[error("takeover notice period not matured")]
+    TakeoverNotMatured,
+    #[error("agent device assignment requires expiry")]
+    AgentExpiryRequired,
+    #[error("owner removal record invalid")]
+    OwnerRemovalRecordInvalid,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum CoreError {
@@ -34,8 +57,8 @@ pub enum CoreError {
     StatePendingCommit,
     #[error("lineage restore requires an authenticated MLS inventory")]
     StateInventoryRequired,
-    #[error("migration permission denied")]
-    PermissionDenied,
+    #[error("migration not permitted")]
+    MigrationNotPermitted,
     #[error("migration admission failed")]
     MigrationRejected,
     #[error("conflicting migration successor")]
@@ -62,6 +85,8 @@ pub enum CoreError {
     PairingCodeMismatch,
     #[error("admission denied: {0}")]
     AdmissionDenied(AdmissionReason),
+    #[error("permission denied: {0}")]
+    PermissionDenied(PermissionReason),
     #[error("MLS Remove target is still in the effective roster")]
     RemoveTargetStillEffective,
     #[error("history gap at epoch {epoch}")]
