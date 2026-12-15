@@ -168,10 +168,10 @@ fn bridge_cannot_retire_locally_held_space() {
         .content_read_authority([&other, &pair.receiver_space])
         .unwrap();
     let mut table = account.lineage.lock().unwrap();
-    assert_eq!(
-        table.record_edge(other.mls_group()),
-        Err(CoreError::MigrationRejected)
-    );
+    table.record_edge(other.mls_group(), None).unwrap();
+    assert!(table
+        .context_via(other.id(), pair.receiver_space.id())
+        .is_ok());
     assert_eq!(table.successor(pair.receiver_space.id()), None);
 }
 
@@ -189,4 +189,7 @@ fn accepted_welcome_retires_a_previously_observed_space() {
         .accepted_migration_welcome(old, &welcome, pair.b.p.crypto())
         .unwrap());
     assert!(pair.receiver_account.historical_context(old).is_ok());
+    let table = pair.receiver_account.lineage.lock().unwrap();
+    assert!(!table.holds(old));
+    assert!(table.holds(target));
 }

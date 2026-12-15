@@ -372,7 +372,7 @@ impl<'a> CheckedLineage<'a> {
             .lineage
             .lock()
             .map_err(|_| CoreError::MigrationRejected)?
-            .record_edge(group)?;
+            .record_edge(group, account.frozen_lineages.get(&key.space))?;
         Ok(key)
     }
 

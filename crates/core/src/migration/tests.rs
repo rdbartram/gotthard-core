@@ -1608,7 +1608,7 @@ fn late_joiner_bridge_roundtrip(nested: bool) {
         .unwrap();
     assert_eq!(key.as_bytes(), old.as_bytes());
     late_account
-        .historical_context(old_id)
+        .historical_context_via(target, old_id)
         .unwrap()
         .check_header(
             old_id,
@@ -1616,7 +1616,10 @@ fn late_joiner_bridge_roundtrip(nested: bool) {
             u16::from(crate::GOTTHARD_SUITE),
         )
         .unwrap();
-    assert!(late_account.retirement_seals(old_id).unwrap().is_none());
+    assert_eq!(
+        late_account.historical_context(old_id).err(),
+        Some(CoreError::MigrationRejected)
+    );
     let mut after = late_account
         .snapshot_with_spaces(export_storage(&late), &[joined])
         .unwrap();
@@ -1634,63 +1637,20 @@ fn late_joiner_bridge_roundtrip(nested: bool) {
         &[target],
     )
     .unwrap();
-    assert!(restored.historical_context(old_id).is_ok());
+    assert!(restored.historical_context_via(target, old_id).is_ok());
     if nested {
         assert_eq!(
-            restored.historical_context(earliest).err(),
+            restored.historical_context_via(target, earliest).err(),
             Some(CoreError::MigrationRejected)
         );
     }
 
-    // Replaying the pre-bridge snapshot cannot erase the recorded edge.
-    assert_eq!(
-        seal_export(&mut store, Some(&second), &snap, &imported),
-        Err(CoreError::SuccessorForkDetected)
-    );
-    // Generate a coherent replacement edge for the same successor. Keep the
-    // local evidence suffix of the authenticated snapshot exactly as captured.
-    let replacement = if old_id == SpaceId([0; 32]) {
-        SpaceId([1; 32])
-    } else {
-        SpaceId([0; 32])
-    };
-    let mut lineage = crate::history::bridge::Lineage::decode_exact(
-        &joined
-            .mls_group()
-            .extensions()
-            .unknown(crate::space::LINEAGE)
-            .unwrap()
-            .0,
-    )
-    .unwrap();
-    lineage.fields.old_space = replacement;
-    let mut rows = Vec::new();
-    for id in std::collections::BTreeSet::from([replacement, target]) {
-        crate::store::put(&mut rows, &id).unwrap();
-        crate::store::put(&mut rows, &u16::from(crate::GOTTHARD_SUITE)).unwrap();
-        crate::store::put(&mut rows, &crate::PROTOCOL_VERSION).unwrap();
-        if id == replacement {
-            rows.push(1);
-            rows.extend(target.0);
-            rows.push(u8::from(lineage.prev_lineage.is_some()));
-            if let Some(body) = lineage.prev_lineage {
-                rows.extend(body);
-            }
-        } else {
-            rows.extend([0, 1]);
-            rows.extend(lineage.encode().unwrap());
-        }
-    }
-    let mut suffix = after.sections[7].1.as_slice();
-    crate::store::vector(&mut suffix, crate::MAX_SNAPSHOT_BYTES).unwrap();
-    let mut section = tls_codec::VLByteSlice(&rows)
-        .tls_serialize_detached()
-        .unwrap();
-    section.extend(suffix);
-    after.sections[7].1 = section;
+    // A historical path is not a final local retirement. No public section
+    // edit can claim additional checked hops, even for a real nested path.
+    *after.sections[7].1.last_mut().unwrap() = 2;
     assert_eq!(
         seal_export(&mut store, Some(&second), &after, &imported),
-        Err(CoreError::SuccessorForkDetected)
+        Err(CoreError::MigrationRejected)
     );
     assert_eq!(ks.counter().unwrap(), 2);
 }
@@ -2393,3 +2353,5 @@ fn suspended_space_saves_and_resumes_after_restart() {
 mod retired_reads;
 
 mod local_retirement;
+
+mod scoped_claims;

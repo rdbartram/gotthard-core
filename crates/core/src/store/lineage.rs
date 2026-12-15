@@ -86,8 +86,10 @@ pub(crate) struct LineageTable {
     // Rebuilt from this device's authenticated inventory. An unrelated group's
     // ancestry cannot retire a locally held space, even with matching evidence.
     local_spaces: BTreeSet<SpaceId>,
-    // Deny-only hints for groups absent from the local inventory.
-    observed_predecessors: BTreeSet<SpaceId>,
+    // The key is the authenticated group making the claim. Embedded ancestors
+    // never enter the local transition map. Only checked hops confer history.
+    claims: BTreeMap<SpaceId, Vec<u8>>,
+    pub(crate) opened: BTreeMap<SpaceId, u8>,
     // A successor observed from its first content epoch starts a complete
     // local inventory. After restart the authenticated live checkpoint supplies it.
     pub(crate) fresh_scopes: BTreeSet<SpaceId>,
@@ -183,12 +185,9 @@ impl LineageTable {
             }
             if let Some(body) = &entry.lineage {
                 let parent = Lineage::decode_for(body, Some(id))?.fields.old_space;
-                // A newly verified bridge can stop above an older, unopened
-                // bridge. Embedded bytes alone confer no lookup for that parent.
-                if match table.entries.get(&parent) {
-                    Some(p) => p.successor != Some(id),
-                    None => entry.successor.is_none() || inventory.contains(&parent),
-                } {
+                // Only the terminal row requires an incoming local edge. A
+                // retired group's own extension may contain unrelated ancestry.
+                if entry.successor.is_none() && table.successor(parent) != Some(id) {
                     return Err(CoreError::Codec);
                 }
             }
@@ -228,6 +227,10 @@ impl LineageTable {
         if let Some(bytes) = body {
             Lineage::decode_for(bytes, Some(id))?;
         }
+        let mut cursor = body;
+        for _ in 0..self.opened.get(&id).copied().unwrap_or_default() {
+            cursor = Lineage::decode_exact(cursor.ok_or(CoreError::Codec)?)?.prev_lineage;
+        }
         if self.entries.get(&id).is_some_and(|e| {
             e.successor.is_some()
                 || e.suite != u16::from(group.ciphersuite())
@@ -242,20 +245,42 @@ impl LineageTable {
     pub(crate) fn record_successor(&mut self, group: &MlsGroup) -> Result<(), CoreError> {
         let id = SpaceId::from_group_id(group.group_id())?;
         let first = !self.entries.contains_key(&id);
-        self.install_edge(group, true)?;
+        self.install_edge(group)?;
         if first {
             self.fresh_scopes.insert(id);
         }
         Ok(())
     }
 
-    /// A verified bridge can recover history for a late joiner. It cannot
-    /// replace local ReInit admission for a space this device already holds.
-    pub(crate) fn record_edge(&mut self, group: &MlsGroup) -> Result<(), CoreError> {
-        self.install_edge(group, false)
+    /// A bridge is evidence for this path alone. Only an independently
+    /// accepted suspension can make a missed Welcome a local retirement.
+    pub(crate) fn record_edge(
+        &mut self,
+        group: &MlsGroup,
+        frozen: Option<&crate::migration::FrozenLineage>,
+    ) -> Result<(), CoreError> {
+        let id = SpaceId::from_group_id(group.group_id())?;
+        let body = group
+            .extensions()
+            .unknown(crate::space::LINEAGE)
+            .ok_or(CoreError::MigrationRejected)?;
+        let parent = Lineage::decode_for(&body.0, Some(id))?.fields.old_space;
+        if self.successor(parent).is_none()
+            && frozen.is_some_and(|f| {
+                f.suspension.is_some()
+                    && f.proposal.group_id() == group.group_id()
+                    && f.proposal.ciphersuite() == group.ciphersuite()
+                    && f.proposal.extensions().unknown(crate::space::LINEAGE) == Some(body)
+            })
+        {
+            self.install_edge(group)?;
+        }
+        self.observe_content_group(group)?;
+        self.opened.entry(id).or_insert(1);
+        Ok(())
     }
 
-    fn install_edge(&mut self, group: &MlsGroup, native: bool) -> Result<(), CoreError> {
+    fn install_edge(&mut self, group: &MlsGroup) -> Result<(), CoreError> {
         let id = SpaceId::from_group_id(group.group_id())?;
         crate::check_suite(group.ciphersuite())?;
         let body = group
@@ -264,9 +289,6 @@ impl LineageTable {
             .ok_or(CoreError::MigrationRejected)?;
         let lineage = Lineage::decode_for(&body.0, Some(id))?;
         let parent = lineage.fields.old_space;
-        if !native && self.local_spaces.contains(&parent) {
-            return Err(CoreError::MigrationRejected);
-        }
         let old = Entry {
             suite: lineage.fields.old_suite,
             version: lineage.fields.old_protocol_version,
@@ -288,13 +310,6 @@ impl LineageTable {
             {
                 return Err(CoreError::SuccessorForkDetected);
             }
-        } else if lineage
-            .prev_lineage
-            .map(Lineage::decode_exact)
-            .transpose()?
-            .is_some_and(|previous| self.entries.contains_key(&previous.fields.old_space))
-        {
-            return Err(CoreError::SuccessorForkDetected);
         }
         if self
             .entries
@@ -304,7 +319,7 @@ impl LineageTable {
             return Err(CoreError::SuccessorForkDetected);
         }
         self.observe_content_group(group)?;
-        self.local_spaces.remove(&parent);
+        self.forget_local_space(parent);
         self.local_spaces.insert(id);
         self.entries.insert(parent, old);
         self.entries.insert(id, new);
@@ -312,7 +327,7 @@ impl LineageTable {
     }
 
     pub(super) fn needs_inventory(&self) -> bool {
-        !self.entries.is_empty()
+        !self.entries.is_empty() || !self.opened.is_empty()
     }
 
     pub(super) fn continues(&self, previous: &Self) -> Result<(), CoreError> {
@@ -351,19 +366,56 @@ impl LineageTable {
         }
     }
 
+    pub(crate) fn forget_local_space(&mut self, id: SpaceId) {
+        self.local_spaces.remove(&id);
+        self.claims.remove(&id);
+        self.opened.remove(&id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds(&self, id: SpaceId) -> bool {
+        self.local_spaces.contains(&id)
+    }
+
     pub(crate) fn observe_content_group(&mut self, group: &MlsGroup) -> Result<(), CoreError> {
-        let Some(body) = group.extensions().unknown(crate::space::LINEAGE) else {
+        let id = SpaceId::from_group_id(group.group_id())?;
+        if self.successor(id).is_some() {
             return Ok(());
-        };
-        let mut lineage =
-            Lineage::decode_for(&body.0, Some(SpaceId::from_group_id(group.group_id())?))?;
-        loop {
-            self.observed_predecessors.insert(lineage.fields.old_space);
-            let Some(prev) = lineage.prev_lineage else {
-                return Ok(());
-            };
-            lineage = Lineage::decode_exact(prev)?;
         }
+        if let Some(body) = group.extensions().unknown(crate::space::LINEAGE) {
+            Lineage::decode_for(&body.0, Some(id))?;
+            if self.claims.get(&id).is_some_and(|old| old != &body.0) {
+                self.opened.remove(&id);
+            }
+            self.claims.insert(id, body.0.clone());
+        } else {
+            self.claims.remove(&id);
+            self.opened.remove(&id);
+        }
+        Ok(())
+    }
+
+    /// Traverse only the authenticated bytes under this particular live anchor.
+    pub(crate) fn context_via(
+        &self,
+        anchor: SpaceId,
+        id: SpaceId,
+    ) -> Result<HistoricalContext, CoreError> {
+        let mut bytes = self.claims.get(&anchor).map(Vec::as_slice);
+        for _ in 0..self.opened.get(&anchor).copied().unwrap_or_default() {
+            let body = bytes.ok_or(CoreError::MigrationRejected)?;
+            let edge = Lineage::decode_exact(body)?;
+            if edge.fields.old_space == id {
+                return Ok(HistoricalContext {
+                    space: id,
+                    retirement: body.to_vec(),
+                    version: edge.fields.old_protocol_version,
+                    suite: registered(edge.fields.old_protocol_version, edge.fields.old_suite)?,
+                });
+            }
+            bytes = edge.prev_lineage;
+        }
+        Err(CoreError::MigrationRejected)
     }
 
     pub(crate) fn content_context(
@@ -373,8 +425,20 @@ impl LineageTable {
         if self.successor(id).is_some() {
             return self.historical_context(id).map(Some);
         }
-        if self.observed_predecessors.contains(&id) && !self.local_spaces.contains(&id) {
-            return Err(CoreError::MigrationRejected);
+        if !self.local_spaces.contains(&id) {
+            // A recovering reader may use independently archived history
+            // before rejoining. An unheld ancestor needs an explicit path,
+            // even before its bridge arrives. This never changes membership.
+            for body in self.claims.values() {
+                let mut bytes = Some(body.as_slice());
+                while let Some(b) = bytes {
+                    let edge = Lineage::decode_exact(b)?;
+                    if edge.fields.old_space == id {
+                        return Err(CoreError::MigrationRejected);
+                    }
+                    bytes = edge.prev_lineage;
+                }
+            }
         }
         Ok(None)
     }

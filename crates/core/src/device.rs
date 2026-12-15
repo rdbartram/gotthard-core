@@ -78,13 +78,33 @@ impl Signer for SignatureKeyPair {
     }
 }
 
+pub(crate) type LocalTable = std::sync::Weak<std::sync::Mutex<crate::store::lineage::LineageTable>>;
+
 pub struct Device {
+    // Admissions through this device register with its current account. A
+    // restored account replaces this link without retaining the previous one.
+    lineage: std::sync::Mutex<LocalTable>,
     pub id: DeviceId,
     pub account: AccountId,
     signer: Arc<SignatureKeyPair>,
 }
 
 impl Device {
+    pub(crate) fn bind_lineage(
+        &self,
+        table: crate::store::lineage::LineageTable,
+    ) -> Arc<std::sync::Mutex<crate::store::lineage::LineageTable>> {
+        let shared = Arc::new(std::sync::Mutex::new(table));
+        *self.lineage.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&shared);
+        shared
+    }
+    pub(crate) fn local_table(&self) -> LocalTable {
+        self.lineage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn generate(p: &impl OpenMlsProvider, account: AccountId) -> Result<Self, CoreError> {
         let id = DeviceId::random(p.rand())?;
         let (secret, public) = p
@@ -96,6 +116,7 @@ impl Device {
         Ok(Self {
             id,
             account,
+            lineage: Default::default(),
             signer: Arc::new(signer),
         })
     }
@@ -109,6 +130,7 @@ impl Device {
         Self {
             account,
             id,
+            lineage: Default::default(),
             signer: Arc::new(signer),
         }
     }

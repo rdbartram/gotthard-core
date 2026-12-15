@@ -143,6 +143,7 @@ pub enum SpaceEvent {
 }
 
 pub struct Space {
+    pub(crate) local_table: crate::device::LocalTable,
     freshness: Freshness,
     own_account: AccountId,
     signer: std::sync::Arc<crate::device::SignatureKeyPair>,
@@ -174,6 +175,16 @@ fn encode(msg: &impl Serialize) -> Result<Vec<u8>, CoreError> {
 }
 
 impl Space {
+    fn register_admission(group: &MlsGroup, device: &Device) -> Result<(), CoreError> {
+        Self::check_local_member(group, device.account, device.id, device.public_key())?;
+        if let Some(shared) = device.local_table().upgrade() {
+            let mut table = shared.lock().map_err(mls)?;
+            table.observe_content_group(group)?;
+            table.observe_local_space(SpaceId::from_group_id(group.group_id())?);
+        }
+        Ok(())
+    }
+
     pub fn create(
         p: &impl OpenMlsProvider,
         device: &Device,
@@ -199,11 +210,13 @@ impl Space {
         let h0 = HistoryKey::current(&group, id, p.crypto())?;
         let mut history = HistoryChain::new();
         history.insert(h0);
+        Self::register_admission(&group, device)?;
         Ok(Self {
             freshness: Freshness::new(now),
             watched: Default::default(),
             lineage_floor: Some(0),
             own_account: device.account,
+            local_table: device.local_table(),
             signer: device.shared_signer(),
             activity: GroupActivity::new(&group, now),
             group,
@@ -347,6 +360,7 @@ impl Space {
             own_account: device.account,
             group,
             id,
+            local_table: device.local_table(),
             signer: device.shared_signer(),
             rule,
             freshness,
@@ -719,6 +733,7 @@ impl Space {
         let h = HistoryKey::current(&group, id, p.crypto())?;
         let mut history = HistoryChain::new();
         history.insert(h);
+        Self::register_admission(&group, device)?;
         Ok((
             Self {
                 freshness: Freshness::new(now),
@@ -726,6 +741,7 @@ impl Space {
                 watched: Default::default(),
                 lineage_floor: Some(group.epoch().as_u64()),
                 own_account: device.account,
+                local_table: device.local_table(),
                 signer: device.shared_signer(),
                 group,
                 id,
@@ -779,7 +795,9 @@ impl Space {
                 return Err(err);
             }
         };
-        Self::from_admitted_group(group, id, rule, device, now, p)
+        let space = Self::from_admitted_group(group, id, rule, device, now, p)?;
+        Self::register_admission(&space.group, device)?;
+        Ok(space)
     }
 
     pub(crate) fn from_admitted_group(
@@ -799,6 +817,7 @@ impl Space {
             watched: Default::default(),
             lineage_floor: Some(group.epoch().as_u64()),
             own_account: device.account,
+            local_table: device.local_table(),
             signer: device.shared_signer(),
             activity: GroupActivity::new(&group, now),
             group,
@@ -1246,6 +1265,11 @@ impl Space {
                 self.activity.reconcile(&trial, &removed, refreshed);
                 self.freshness.forget_removed(removed);
                 self.group = trial;
+                if ordinary && !self.group.is_active() {
+                    if let Some(shared) = self.local_table.upgrade() {
+                        shared.lock().map_err(mls)?.forget_local_space(self.id);
+                    }
+                }
                 if ordinary {
                     self.observe_ordinary_merge(parent.0, &parent.1);
                 }

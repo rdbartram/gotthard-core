@@ -83,12 +83,26 @@ pub struct LocalAcceptance {
 /// A shared view of the reader's authenticated lineage table. A handle
 /// obtained before adoption observes newly recorded retirement edges.
 #[derive(Clone)]
-pub struct ContentReadAuthority(Arc<Mutex<LineageTable>>);
+pub struct ContentReadAuthority(Arc<Mutex<LineageTable>>, ReadPath);
+
+#[derive(Clone, Copy)]
+enum ReadPath {
+    Local,
+    History(SpaceId),
+}
+
+impl ContentReadAuthority {
+    /// Restrict historical verification to bridges opened through this anchor.
+    pub fn via(mut self, anchor: SpaceId) -> Self {
+        self.1 = ReadPath::History(anchor);
+        self
+    }
+}
 
 impl crate::account::Account {
     /// Supply the authenticated live space inventory, including successor Welcomes
-    /// whose bridges have not arrived. A predecessor claim can hold an unknown
-    /// group for verification. Only local ReInit can retire a locally held space.
+    /// whose bridges have not arrived. Local membership takes precedence over claims.
+    /// Use [`ContentReadAuthority::via`] to select a verified historical path.
     pub fn content_read_authority<'a>(
         &self,
         spaces: impl IntoIterator<Item = &'a crate::space::Space>,
@@ -100,7 +114,7 @@ impl crate::account::Account {
         let owner = self.author_ref();
         for space in spaces {
             let group = space.mls_group();
-            table.observe_content_group(group)?;
+
             if crate::space::Space::check_local_member(
                 group,
                 owner.account,
@@ -109,10 +123,11 @@ impl crate::account::Account {
             )
             .is_ok()
             {
+                table.observe_content_group(group)?;
                 table.observe_local_space(space.id());
             }
         }
-        Ok(ContentReadAuthority(self.lineage.clone()))
+        Ok(ContentReadAuthority(self.lineage.clone(), ReadPath::Local))
     }
 
     pub fn local_acceptance(
@@ -127,7 +142,7 @@ impl crate::account::Account {
             return Err(CoreError::AuthorNotCovered);
         }
         Ok(LocalAcceptance {
-            reader: ContentReadAuthority(self.lineage.clone()),
+            reader: ContentReadAuthority(self.lineage.clone(), ReadPath::Local),
             space,
             hash,
         })
@@ -166,7 +181,7 @@ impl<'a, D> SpaceAuthorDirectory<'a, D> {
             rosters: &mut *self.rosters,
             membership: self.membership,
         }
-        .for_content(ContentReadAuthority(Arc::default()))
+        .for_content(ContentReadAuthority(Arc::default(), ReadPath::Local))
     }
 }
 
@@ -196,12 +211,17 @@ impl<D: AuthorDirectory> ContentAuthorDirectory<'_, D> {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<AuthorVerification, CoreError> {
-        let context = self
-            .authority
-            .0
-            .lock()
-            .map_err(|_| CoreError::MigrationRejected)?
-            .content_context(space)?;
+        let context = {
+            let table = self
+                .authority
+                .0
+                .lock()
+                .map_err(|_| CoreError::MigrationRejected)?;
+            match self.authority.1 {
+                ReadPath::Local => table.content_context(space)?,
+                ReadPath::History(anchor) => Some(table.context_via(anchor, space)?),
+            }
+        };
         let Some(context) = context else {
             if self.retired.is_some() {
                 return Err(CoreError::MigrationRejected);
@@ -237,7 +257,8 @@ impl<D: AuthorDirectory> ContentAuthorDirectory<'_, D> {
                 )?;
             }
             ObjectCoverage::AcceptedHere(accepted) => {
-                if !Arc::ptr_eq(&self.authority.0, &accepted.reader.0)
+                if !matches!(self.authority.1, ReadPath::Local)
+                    || !Arc::ptr_eq(&self.authority.0, &accepted.reader.0)
                     || accepted.space != space
                     || accepted.hash != author.object_hash
                 {
