@@ -42,6 +42,9 @@ pub trait DeliveryServer {
     /// Store the R1 escrow share for the history-tier seal at `account_epoch`. An honest
     /// server keeps the first share for an epoch and ignores later writes (S0b: reject them).
     fn escrow_upload(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>);
+    /// Store the tenant seal's escrow share for `account_epoch` (GOT-42 T11). First write
+    /// wins, as for the user seal.
+    fn tenant_escrow_upload(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>);
     /// Ask for the share at `account_epoch` for the recovery roster `recovery_hash`. An honest
     /// server answers only when [`escrow_release_allowed`] says [`ReleaseDecision::Release`],
     /// and only for the one epoch the recovery roster was first released for.
@@ -101,14 +104,6 @@ impl HonestServer {
             self.now,
             p.crypto(),
         )
-    }
-
-    /// Store the tenant seal's escrow share for `account_epoch`. First write wins, as for the
-    /// user seal.
-    pub fn tenant_escrow_upload(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>) {
-        self.tenant_escrow
-            .entry((account, account_epoch))
-            .or_insert(share);
     }
 
     /// Replace the tenant's admin set. The release rule verifies its tenant signature, so a set
@@ -334,6 +329,12 @@ impl DeliveryServer for HonestServer {
         self.escrow.entry((account, account_epoch)).or_insert(share);
     }
 
+    fn tenant_escrow_upload(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>) {
+        self.tenant_escrow
+            .entry((account, account_epoch))
+            .or_insert(share);
+    }
+
     fn escrow_release(
         &mut self,
         account: AccountId,
@@ -363,4 +364,64 @@ impl DeliveryServer for HonestServer {
     fn set_server_time(&mut self, now: ServerTime) {
         self.now = now;
     }
+}
+
+fn removal_page_key(account: AccountId, device: DeviceId, root: [u8; 32], first: u64) -> Vec<u8> {
+    let mut key = b"removal-manifest/".to_vec();
+    key.extend(account.0);
+    key.extend(device.0);
+    key.extend(root);
+    key.extend(first.to_be_bytes());
+    key
+}
+
+/// Publish immutable manifest pages before publishing the signed roster.
+pub fn publish_removal_manifest(
+    server: &mut dyn DeliveryServer,
+    account: AccountId,
+    device: DeviceId,
+    manifest: &gotthard_core::frontier::RemovalManifest,
+) -> Result<(), gotthard_core::CoreError> {
+    use openmls::prelude::tls_codec::Serialize;
+    for page in manifest.pages(account, device) {
+        let bytes = page
+            .tls_serialize_detached()
+            .map_err(|_| gotthard_core::CoreError::Codec)?;
+        server.put_blob(
+            removal_page_key(account, device, manifest.root(), page.first_index),
+            bytes,
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn fetch_removal_proof(
+    server: &mut dyn DeliveryServer,
+    recipient: DeviceId,
+    author: &gotthard_core::authorship::VerifiedAuthor,
+    seal: &gotthard_core::authorship::RemovalSealRef,
+    crypto: &impl openmls::prelude::OpenMlsCrypto,
+) -> Option<gotthard_core::frontier::AccumulatorProof> {
+    use gotthard_core::frontier::{self, RemovalManifestPage};
+    let mut hashes = Vec::new();
+    let mut first = 0u64;
+    while first < seal.authored_count {
+        let key = removal_page_key(author.account, author.device, seal.authored_root, first);
+        let wire = server.get_blob_for(&key, recipient)?;
+        let page: RemovalManifestPage = decode_exact(&wire).ok()?;
+        if (page.account, page.device, page.first_index) != (author.account, author.device, first) {
+            return None;
+        }
+        first = first.checked_add(page.hashes.len() as u64)?;
+        if first > seal.authored_count {
+            return None;
+        }
+        hashes.extend(page.hashes);
+    }
+    let index = hashes.iter().position(|hash| hash == &author.object_hash)?;
+    let manifest = frontier::build(&hashes, crypto).ok()?;
+    if manifest.root() != seal.authored_root {
+        return None;
+    }
+    frontier::prove(&manifest, index as u64, crypto).ok()
 }

@@ -10,7 +10,7 @@ const MIN_GROUP_BYTES: usize = 148;
 
 pub(crate) struct SavedGroup {
     pub(crate) id: SpaceId,
-    epoch: u64,
+    pub(crate) epoch: u64,
     state: Freshness,
 }
 

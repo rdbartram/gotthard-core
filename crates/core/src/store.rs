@@ -1,4 +1,8 @@
 //! Device-local sealed state. Persist atomically before committing the counter (spec/07).
+pub(crate) mod evidence;
+pub(crate) mod lineage;
+use crate::authored_index::{decode_checkpoints, AuthoredIndex, Checkpoints};
+pub use crate::authored_index::{AuthoredPageStore, LineagePageCheckpoint, PageCheckpoint};
 use crate::{
     check_version,
     freshness::FreshnessSection,
@@ -9,8 +13,11 @@ use crate::{
     MAX_SNAPSHOT_BYTES, PROTOCOL_VERSION,
 };
 use crate::{maintenance::SavedActivity, SpaceId};
+pub use lineage::HistoricalContext;
+use lineage::LineageTable;
 use openmls::prelude::{OpenMlsCrypto, OpenMlsProvider, OpenMlsRand};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use tls_codec::{Deserialize, Serialize, Size, TlsDeserialize, TlsSerialize, TlsSize};
 use zeroize::Zeroize;
 pub use zeroize::Zeroizing;
@@ -23,18 +30,22 @@ pub const ROSTER_VIEW: u16 = 2;
 pub const PENDING_REQUESTS: u16 = 3;
 pub const FRESHNESS: u16 = 4;
 pub const PENDING_VETO_STATE: u16 = 5;
-/// Authored-object index peaks (spec/07). Until T6b populates it, the only accepted body is
-/// the empty index: `uint32 count = 0`.
+/// Authored-object index peaks in canonical author order (spec/07).
 pub const AUTHORED_INDEX: u16 = 6;
 /// R1 escrow request and released share (spec/07 "Escrow", GOT-42 T9).
 pub const ESCROW: u16 = 7;
-const EMPTY_AUTHORED_INDEX: [u8; 4] = [0, 0, 0, 0];
+/// Device-local retirement and migration bindings.
+pub const LINEAGE_TABLE: u16 = 8;
 
 /// One trusted device namespace. Wrap authenticated DEKs with a non-exportable
 /// platform key dedicated to [crate::labels::STATE]. Both wrap and unwrap
 /// must require that secret. Serialize writers and
 /// make advancement atomic and durable. Never allow the counter to decrease.
 pub trait KeyStore {
+    /// Protected, append-only storage outside the snapshot size limit.
+    fn authored_pages(&self) -> Option<&dyn AuthoredPageStore> {
+        None
+    }
     fn wrap(&self, dek: &[u8]) -> Result<Vec<u8>, CoreError>;
     fn unwrap(&self, wrapped: &[u8]) -> Result<Zeroizing<Vec<u8>>, CoreError>;
     fn counter(&self) -> Result<u64, CoreError>;
@@ -77,7 +88,21 @@ impl<'k, K: KeyStore> StateStore<'k, K> {
         snapshot: &DeviceSnapshot,
         provider: &impl OpenMlsProvider,
     ) -> Result<Vec<u8>, CoreError> {
-        seal_state(provider, snapshot, self.keystore, self.device, prev)
+        self.seal_with_inventory(prev, snapshot, provider, |_, _| {
+            Err(CoreError::StateInventoryRequired)
+        })
+    }
+
+    /// Validate groups imported from the exact section 1 export before sealing
+    /// a generation containing migration state. Import into isolated storage.
+    pub fn seal_with_inventory(
+        &mut self,
+        prev: Option<&[u8]>,
+        snapshot: &DeviceSnapshot,
+        provider: &impl OpenMlsProvider,
+        load: impl FnOnce(&[u8], &[SpaceId]) -> Result<Vec<openmls::prelude::MlsGroup>, CoreError>,
+    ) -> Result<Vec<u8>, CoreError> {
+        seal_state(provider, snapshot, self.keystore, self.device, prev, load)
     }
 
     /// Advance the trusted counter after the successor is durable.
@@ -85,7 +110,22 @@ impl<'k, K: KeyStore> StateStore<'k, K> {
         commit_sealed(self.keystore, counter)
     }
 
-    /// Restore the persisted state and complete a pending advance before release.
+    /// Check one isolated import of the authenticated MLS export before advancing
+    /// the counter. Return the account and spaces in the requested ID order.
+    pub fn open_with_inventory(
+        &mut self,
+        bytes: &[u8],
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+        load: impl FnOnce(&[u8], &[SpaceId]) -> Result<Vec<openmls::prelude::MlsGroup>, CoreError>,
+    ) -> Result<RestoredState, CoreError> {
+        open_validated(bytes, self.keystore, self.device, crypto, sink, |state| {
+            validate_inventory(state, load)
+        })
+    }
+
+    /// Open an empty lineage section. Local evidence or retirement bindings require
+    /// [Self::open_with_inventory] before a pending counter can advance.
     pub fn open(
         &mut self,
         bytes: &[u8],
@@ -180,6 +220,8 @@ pub(crate) fn vector<'a>(input: &mut &'a [u8], max: usize) -> Result<&'a [u8], C
 
 /// Plaintext sections. Never log or persist these bytes outside the envelope.
 pub struct DeviceSnapshot {
+    pub(crate) frozen: BTreeMap<SpaceId, crate::migration::FrozenLineage>,
+    pub(crate) index: Arc<AuthoredIndex>,
     pub sections: Vec<(u16, Vec<u8>)>,
 }
 impl Drop for DeviceSnapshot {
@@ -191,6 +233,11 @@ impl Drop for DeviceSnapshot {
 }
 
 pub struct RestoredState {
+    pub(crate) floors: BTreeMap<SpaceId, (u64, [u8; 32])>,
+    pub(crate) frozen: BTreeMap<SpaceId, crate::migration::FrozenLineage>,
+    pub(crate) lineage: LineageTable,
+    pub(crate) index: AuthoredIndex,
+    pub(crate) peers: crate::authored_index::PeerRoots,
     pub(crate) device: DeviceId,
     pub mls: Zeroizing<Vec<u8>>,
     pub roster: RosterView,
@@ -209,7 +256,16 @@ impl RestoredState {
 }
 
 impl DeviceSnapshot {
-    /// Assemble a roster-only snapshot with all seven sections and a group-activity
+    /// Import plaintext sections backed by an existing protected side store.
+    pub fn from_sections(sections: Vec<(u16, Vec<u8>)>) -> Self {
+        Self {
+            sections,
+            frozen: BTreeMap::new(),
+            index: Arc::default(),
+        }
+    }
+
+    /// Assemble a roster-only snapshot with all eight sections and a group-activity
     /// count of zero (spec/07).
     ///
     /// Because no account group activity record is encoded, [`crate::account::Account::from_restored`]
@@ -239,6 +295,8 @@ impl DeviceSnapshot {
         bound(pending.len(), MAX_DEVICES_PER_ACCOUNT)?;
         bound(freshness.len(), MAX_SNAPSHOT_BYTES)?;
         let mut result = Self {
+            frozen: BTreeMap::new(),
+            index: Arc::default(),
             sections: vec![(MLS_STORAGE, std::mem::take(&mut *mls))],
         };
         result.sections.push((ROSTER_VIEW, view.encode_state()?));
@@ -262,9 +320,10 @@ impl DeviceSnapshot {
             .push((PENDING_VETO_STATE, std::mem::take(&mut *pending_vetoes)));
         result
             .sections
-            .push((AUTHORED_INDEX, EMPTY_AUTHORED_INDEX.to_vec()));
+            .push((AUTHORED_INDEX, 0u32.to_be_bytes().to_vec()));
         let mut escrow = crate::recovery::EscrowState::encode_section(escrow)?;
         result.sections.push((ESCROW, std::mem::take(&mut *escrow)));
+        result.sections.push((LINEAGE_TABLE, vec![0]));
         Ok(result)
     }
 
@@ -277,6 +336,7 @@ impl DeviceSnapshot {
             PENDING_VETO_STATE,
             AUTHORED_INDEX,
             ESCROW,
+            LINEAGE_TABLE,
         ]) {
             return Err(CoreError::Codec);
         }
@@ -305,12 +365,74 @@ impl DeviceSnapshot {
 // Borrow the opaque storage while validating, so sealing large records does
 // not require a second owned copy of the MLS database.
 struct Sections<'a> {
+    device: DeviceId,
+    evidence: evidence::Evidence,
+    lineage: LineageTable,
+    index: Checkpoints,
+    peers: crate::authored_index::PeerRoots,
     mls: &'a [u8],
     activity: BTreeMap<SpaceId, SavedActivity>,
     roster: RosterView,
     pending_requests: BTreeSet<[u8; 32]>,
     freshness: FreshnessSection,
     escrow: Option<crate::recovery::EscrowState>,
+}
+
+impl Sections<'_> {
+    fn requires_inventory(&self) -> bool {
+        self.lineage.needs_inventory()
+            || self.evidence.has_frozen()
+            || !self.evidence.live.is_empty()
+    }
+
+    fn check_group(
+        &self,
+        record: &crate::freshness::SavedGroup,
+        group: &openmls::prelude::MlsGroup,
+    ) -> Result<(), CoreError> {
+        if (!group.is_active()
+            && (record.id == self.freshness.account.id
+                || self.lineage.successor(record.id).is_some()
+                || !self.evidence.suspended_group(record.id, group)))
+            || group.group_id().as_slice() != record.id.0
+            || group.epoch().as_u64() != record.epoch
+        {
+            return Err(CoreError::MigrationRejected);
+        }
+        let own = group
+            .member_at(group.own_leaf_index())
+            .ok_or(CoreError::NotInRoster)?;
+        if crate::device::identity_of(&own.credential)?
+            != (self.roster.tip().roster.account, self.device)
+            || crate::account::retained_id(&own, &self.roster)? != self.device
+        {
+            return Err(CoreError::NotInRoster);
+        }
+        self.lineage.check_group(group)?;
+        self.evidence.check_group(group)?;
+        self.activity
+            .get(&record.id)
+            .ok_or(CoreError::Codec)?
+            .check(group)
+    }
+}
+
+// The loader imports the authenticated platform export into isolated storage.
+// Only real MLS groups reach these checks. Callers cannot supply suite/floor flags.
+fn validate_inventory(
+    state: &Sections<'_>,
+    load: impl FnOnce(&[u8], &[SpaceId]) -> Result<Vec<openmls::prelude::MlsGroup>, CoreError>,
+) -> Result<(), CoreError> {
+    let records = std::iter::once(&state.freshness.account).chain(state.freshness.spaces.values());
+    let ids = records.clone().map(|g| g.id).collect::<Vec<_>>();
+    let groups = load(state.mls, &ids)?;
+    if groups.len() != ids.len() {
+        return Err(CoreError::Codec);
+    }
+    for (record, group) in records.zip(groups) {
+        state.check_group(record, &group)?;
+    }
+    Ok(())
 }
 
 fn restore<'a>(
@@ -353,13 +475,17 @@ fn restore<'a>(
     if !pending_vetoes.is_empty() {
         return Err(CoreError::Codec);
     }
-    if section(AUTHORED_INDEX)? != EMPTY_AUTHORED_INDEX {
-        return Err(CoreError::Codec);
-    }
+    let (index, peers) = decode_checkpoints(section(AUTHORED_INDEX)?)?;
     let escrow = crate::recovery::EscrowState::decode_section(
         section(ESCROW)?,
         roster.tip().roster.account,
     )?;
+    let inventory = std::iter::once(freshness.account.id)
+        .chain(freshness.spaces.keys().copied())
+        .collect();
+    let mut local = section(LINEAGE_TABLE)?;
+    let mut lineage = LineageTable::decode(&mut local, &inventory)?;
+    let evidence = evidence::Evidence::decode(&mut local, &freshness, device, &mut lineage)?;
     let mut ids = vector(&mut requests, MAX_DEVICES_PER_ACCOUNT * 32)?;
     if !body.is_empty() || !requests.is_empty() || !ids.len().is_multiple_of(32) {
         return Err(CoreError::Codec);
@@ -374,6 +500,11 @@ fn restore<'a>(
         prev_id = Some(id);
     }
     Ok(Sections {
+        device,
+        evidence,
+        lineage,
+        index,
+        peers,
         activity,
         mls,
         roster,
@@ -391,7 +522,7 @@ pub fn fuzz_snapshot_sections_roundtrip(
 ) -> Result<Vec<u8>, CoreError> {
     // Plaintext seeds omit the envelope; use a fixed local device for its binding check.
     let sections = restore(bytes, DeviceId([0x55; 16]), crypto)?;
-    let snapshot = DeviceSnapshot::with_activity(
+    let mut snapshot = DeviceSnapshot::with_activity(
         sections.mls.to_vec(),
         &sections.roster,
         &sections.pending_requests,
@@ -412,6 +543,14 @@ pub fn fuzz_snapshot_sections_roundtrip(
         },
         sections.escrow.as_ref(),
     )?;
+    snapshot.sections[5].1 =
+        crate::authored_index::encode_checkpoints(&sections.index, &sections.peers)?;
+    snapshot.sections[7].1 = sections.lineage.encode()?;
+    sections.evidence.append(
+        &sections.lineage,
+        &sections.evidence.scoped,
+        &mut snapshot.sections[7].1,
+    )?;
     Ok(snapshot.encode()?.to_vec())
 }
 
@@ -425,14 +564,15 @@ pub(crate) fn seal_state(
     keystore: &dyn KeyStore,
     device: DeviceId,
     prev: Option<&[u8]>,
+    load: impl FnOnce(&[u8], &[SpaceId]) -> Result<Vec<openmls::prelude::MlsGroup>, CoreError>,
 ) -> Result<Vec<u8>, CoreError> {
-    let found = match prev {
+    let (found, previous) = match prev {
         Some(bytes) => {
             let (counter, plaintext) = open_state(bytes, keystore, device, p.crypto())?;
-            restore(&plaintext, device, p.crypto())?;
-            counter
+            let sections = restore(&plaintext, device, p.crypto())?;
+            (counter, Some((sections.lineage, sections.evidence)))
         }
-        None => 0,
+        None => (0, None),
     };
     let expected = keystore.counter()?;
     if expected.checked_add(1) == Some(found) {
@@ -450,7 +590,36 @@ pub(crate) fn seal_state(
     };
     let plaintext = snapshot.encode()?;
     // Public section construction must never let a bad record strand the counter.
-    restore(&plaintext, device, p.crypto())?;
+    let sections = restore(&plaintext, device, p.crypto())?;
+    let was_frozen = previous.as_ref().is_some_and(|(_, e)| e.has_frozen());
+    if let Some((previous, evidence)) = previous {
+        sections.lineage.continues(&previous)?;
+        sections.evidence.continues(
+            &evidence,
+            &previous,
+            &sections.freshness,
+            &sections.lineage,
+        )?;
+    }
+    sections.evidence.check_capture(&snapshot.frozen)?;
+    if was_frozen || sections.requires_inventory() {
+        validate_inventory(&sections, load)?;
+    }
+    snapshot
+        .index
+        .persist(keystore.authored_pages(), device, p.crypto())?;
+    AuthoredIndex::restore(
+        keystore.authored_pages(),
+        device,
+        &sections.index,
+        p.crypto(),
+    )?;
+    for record in snapshot.frozen.values() {
+        record.seals.persist(keystore.authored_pages())?;
+    }
+    sections
+        .evidence
+        .restore_seals(keystore.authored_pages(), p.crypto())?;
     let dek = Zeroizing::new(p.rand().random_array::<DEK_LEN>().map_err(failed)?);
     let nonce = p.rand().random_array::<12>().map_err(failed)?;
     let wrapped = keystore.wrap(dek.as_slice())?;
@@ -522,6 +691,22 @@ pub(crate) fn open_state_with_events(
     crypto: &impl OpenMlsCrypto,
     sink: &mut dyn SecurityEventSink,
 ) -> Result<RestoredState, CoreError> {
+    open_validated(bytes, keystore, expected_device, crypto, sink, |state| {
+        if state.requires_inventory() {
+            return Err(CoreError::StateInventoryRequired);
+        }
+        Ok(())
+    })
+}
+
+fn open_validated(
+    bytes: &[u8],
+    keystore: &dyn KeyStore,
+    expected_device: DeviceId,
+    crypto: &impl OpenMlsCrypto,
+    sink: &mut dyn SecurityEventSink,
+    validate: impl FnOnce(&Sections<'_>) -> Result<(), CoreError>,
+) -> Result<RestoredState, CoreError> {
     let (found, pt) = open_state(bytes, keystore, expected_device, crypto)?;
     let expected = keystore.counter()?;
     if found != expected && expected.checked_add(1) != Some(found) {
@@ -533,10 +718,35 @@ pub(crate) fn open_state_with_events(
         return Err(CoreError::StateRollback { found, expected });
     }
     let state = restore(&pt, expected_device, crypto)?;
+    validate(&state)?;
+    let mut index = AuthoredIndex::restore(
+        keystore.authored_pages(),
+        expected_device,
+        &state.index,
+        crypto,
+    )
+    .inspect_err(|err| {
+        if matches!(err, CoreError::AuthoredIndexMismatch) {
+            sink.emit(SecurityEvent::StateRollbackRefused {
+                device: expected_device,
+                found,
+                expected,
+            });
+        }
+    })?;
+    let frozen = state
+        .evidence
+        .restore_seals(keystore.authored_pages(), crypto)?;
+    index.scoped = state.evidence.scoped;
     if found != expected {
         commit_sealed(keystore, found)?;
     }
     Ok(RestoredState {
+        floors: state.evidence.live,
+        frozen,
+        lineage: state.lineage,
+        index,
+        peers: state.peers,
         device: expected_device,
         mls: Zeroizing::new(state.mls.to_vec()),
         activity: state.activity,
@@ -550,9 +760,27 @@ pub(crate) fn open_state_with_events(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn snapshot_seed_reencodes_all_seven_sections() {
+    fn snapshot_seed_reencodes_all_eight_sections() {
         use openmls_traits::OpenMlsProvider;
-        let seed = include_bytes!("../../../fuzz/seeds/snapshot_sections/valid_snapshot.bin");
+        let p = openmls_libcrux_crypto::Provider::default();
+        for seed in [
+            include_bytes!("../../../fuzz/seeds/snapshot_sections/valid_snapshot.bin").as_slice(),
+            include_bytes!("../../../fuzz/seeds/snapshot_sections/valid_scoped.bin").as_slice(),
+            include_bytes!("../../../fuzz/seeds/snapshot_sections/suspended_reinit.bin").as_slice(),
+            include_bytes!("../../../fuzz/seeds/snapshot_sections/adopted_lineage.bin").as_slice(),
+        ] {
+            assert_eq!(
+                super::fuzz_snapshot_sections_roundtrip(seed, p.crypto()).unwrap(),
+                seed
+            );
+        }
+    }
+
+    #[test]
+    fn tenant_install_seed_reencodes() {
+        // T11b r1 (review m3): section 2 with a tenant-immediate install is canonical too.
+        use openmls_traits::OpenMlsProvider;
+        let seed = include_bytes!("../../../fuzz/seeds/snapshot_sections/tenant_install.bin");
         let p = openmls_libcrux_crypto::Provider::default();
         assert_eq!(
             super::fuzz_snapshot_sections_roundtrip(seed, p.crypto()).unwrap(),

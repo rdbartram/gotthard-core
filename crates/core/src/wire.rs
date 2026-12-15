@@ -7,7 +7,7 @@ use tls_codec::{Deserialize, Error as TlsError, Size, TlsVarInt};
 
 // InvalidVectorLength also represents non-minimal varints in tls_codec.
 // Tag only an explicit bound failure across the TLS Deserialize boundary.
-const OVER_LIMIT: &str = "gotthard: vector exceeds limit";
+pub(crate) const OVER_LIMIT: &str = "gotthard: vector exceeds limit";
 
 /// Read a canonical TLS variable-length integer while retrying `ErrorKind::Interrupted`
 /// and preserving partial reads.
@@ -238,6 +238,10 @@ pub(crate) fn stage_welcome<'a, P: OpenMlsProvider>(
 /// RUSTSEC-2026-0331: verify a ratchet-tree parent node's hybrid encryption key
 /// length before OpenMLS can ever pass it to libcrux HPKE.
 pub(crate) fn check_parent_node(parent: &ParentNode) -> Result<(), CoreError> {
+    #[cfg(test)]
+    let fixture = parent_key_tests::fixture_parent();
+    #[cfg(test)]
+    let parent = fixture.as_ref().unwrap_or(parent);
     let encoded =
         tls_codec::Serialize::tls_serialize_detached(parent).map_err(|_| CoreError::Codec)?;
     let mut rest = encoded.as_slice();
@@ -550,3 +554,6 @@ mod tests {
         assert_eq!(read_varint(&mut interrupted), Ok(256));
     }
 }
+
+#[cfg(test)]
+mod parent_key_tests;

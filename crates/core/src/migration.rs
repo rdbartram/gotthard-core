@@ -1,10 +1,15 @@
 //! Native ReInit. Each admission hook runs inside the MLS storage transaction.
 //! The account and space layers supply their own policy before suspension and adoption.
 
+mod admission;
+use crate::history::lineage_index::LineageSeals;
 use crate::trial::{AccountReceiveStorage, ReceiveProvider};
 use crate::{limits, wire, CoreError, SpaceId};
+use admission::{authorize, bind_seals};
+pub(crate) use admission::{FrozenLineage, MigrateAuthority, MigrationHistory, Suspension};
 use openmls::prelude::*;
-use openmls_traits::{crypto::OpenMlsCrypto, types::HashType, OpenMlsProvider};
+use openmls_traits::{crypto::OpenMlsCrypto, OpenMlsProvider};
+use std::sync::Arc;
 use tls_codec::Serialize;
 
 fn mls<E>(_: E) -> CoreError {
@@ -75,12 +80,108 @@ fn check_inline_proposal<'a>(
     Ok(())
 }
 
+// The space layer alone carries the authenticated history-rule extension.
+// Account migration supplies its separate admission guard.
+fn check_space_lineage(
+    old: &MlsGroup,
+    proposal: &ReInitProposal,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<(), CoreError> {
+    use crate::history::{
+        bridge::{old_key_commitment, Lineage},
+        HistoryKey,
+    };
+    use crate::space::{SpaceRule, LINEAGE, RULE};
+    if old.extensions().unknown(RULE).is_none() {
+        return Ok(());
+    }
+    let mismatch = CoreError::SuccessorForkDetected;
+    let id = SpaceId::from_group_id(old.group_id())?;
+    let target = SpaceId::from_group_id(proposal.group_id())?;
+    let next = proposal.extensions();
+    SpaceRule::read(old.extensions(), id)?;
+    SpaceRule::read(next, target).map_err(|_| mismatch.clone())?;
+    // Retain each authenticated policy extension byte-for-byte. The strict
+    // SpaceRule parser rejects any unsupported type in the negotiated set.
+    for ext in old.extensions().iter() {
+        if ext.extension_type() != ExtensionType::RequiredCapabilities
+            && ext.extension_type() != ExtensionType::Unknown(LINEAGE)
+            && !next.iter().any(|value| value == ext)
+        {
+            return Err(mismatch);
+        }
+    }
+    let body = next.unknown(LINEAGE).ok_or(mismatch.clone())?;
+    let record = Lineage::decode_for(&body.0, Some(target)).map_err(|_| mismatch.clone())?;
+    let f = &record.fields;
+    if f.old_space != id
+        || f.old_last_epoch != old.epoch().as_u64()
+        || f.old_protocol_version != crate::PROTOCOL_VERSION
+        || f.old_suite != u16::from(old.ciphersuite())
+        || old.ciphersuite() != crate::GOTTHARD_SUITE
+        || f.old_epoch_authenticator.as_slice() != old.epoch_authenticator().as_slice()
+        || record.prev_lineage != old.extensions().unknown(LINEAGE).map(|b| b.0.as_slice())
+    {
+        return Err(mismatch);
+    }
+    // The authenticated predecessor suite above selects the pinned hash used by
+    // old_key_commitment. The proposal's successor suite cannot select it.
+    let history = HistoryKey::current(old, id, crypto)?;
+    if old_key_commitment(&history, crypto)? != f.old_key_commitment {
+        return Err(mismatch);
+    }
+    limits::group_leaves(old.members().take(crate::MAX_GROUP_LEAVES + 1).count())?;
+    if !old.export_ratchet_tree().leaves().all(supports_lineage) {
+        return Err(CoreError::MigrationRejected);
+    }
+    Ok(())
+}
+
+/// Called by the space admission hook with local evidence for this predecessor.
+/// An authenticated difference in the migrator's inventory is advisory only.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "used by space migration admission")
+)]
+pub(crate) fn advise_local_claims(
+    proposal: &ReInitProposal,
+    local: &crate::history::lineage_index::LineageSeals,
+    author_table_hash: [u8; 32],
+    sink: &mut dyn crate::SecurityEventSink,
+) -> Result<(), CoreError> {
+    let body = proposal
+        .extensions()
+        .unknown(crate::space::LINEAGE)
+        .ok_or(CoreError::SuccessorForkDetected)?;
+    let record = crate::history::bridge::Lineage::decode_exact(&body.0)?;
+    let f = record.fields;
+    if (f.old_space, f.old_last_epoch) != (local.space(), local.cutoff()) {
+        return Err(CoreError::AuthoredIndexMismatch);
+    }
+    if f.lineage_root != local.ordinary().root()
+        || f.lineage_count != local.ordinary().count()
+        || f.held_root != local.held().root()
+        || f.author_table_hash != author_table_hash
+    {
+        sink.emit(crate::SecurityEvent::LineageMismatch {
+            space: local.space(),
+            epoch: local.cutoff(),
+        });
+    }
+    Ok(())
+}
+
+fn supports_lineage(leaf: &LeafNode) -> bool {
+    leaf.capabilities()
+        .extensions()
+        .contains(&ExtensionType::Unknown(crate::space::LINEAGE))
+}
+
 fn check<'a>(
     p: &impl OpenMlsProvider,
     old: &MlsGroup,
     staged: &'a StagedCommit,
     sender: &Member,
-    admit: impl FnOnce(&MlsGroup, &Member, &ReInitProposal) -> Result<(), CoreError>,
 ) -> Result<&'a ReInitProposal, CoreError> {
     let proposal = staged
         .reinit_proposal()
@@ -92,7 +193,7 @@ fn check<'a>(
     crate::check_suite(proposal.ciphersuite())?;
     available(p, proposal.group_id())?;
     wire::check_staged_commit_tree(staged, old, p.crypto())?;
-    admit(old, sender, proposal)?;
+    check_space_lineage(old, proposal, p.crypto())?;
     Ok(proposal)
 }
 
@@ -100,19 +201,22 @@ fn check<'a>(
     not(test),
     allow(dead_code, reason = "private integration point for the history bridge")
 )]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage<P: OpenMlsProvider>(
     p: &P,
+    authority: &dyn MigrateAuthority,
+    history: MigrationHistory<'_>,
     old: &mut MlsGroup,
     device: &crate::device::Device,
     target: GroupId,
     suite: Ciphersuite,
-    ext: Extensions<GroupContext>,
+    mut ext: Extensions<GroupContext>,
     admit: impl FnOnce(&MlsGroup, &Member, &ReInitProposal) -> Result<(), CoreError>,
 ) -> Result<Vec<u8>, CoreError>
 where
     P::StorageProvider: AccountReceiveStorage<P>,
 {
-    let (next, wire) = transaction(p, |tx| {
+    let (next, wire, proposal, seals) = transaction(p, |tx| {
         let mut g = current(tx, old)?;
         if g.pending_commit().is_some() || g.pending_proposals().next().is_some() {
             return Err(CoreError::MigrationRejected);
@@ -127,48 +231,92 @@ where
         {
             return Err(CoreError::MigrationRejected);
         }
+        authorize(authority, &g, &sender)?;
+        let seals = history.freeze(&g, tx.crypto())?;
+        if let Some(seals) = &seals {
+            bind_seals(&mut ext, seals)?;
+        }
         let proposal = ReInitProposal::new(target, ProtocolVersion::Mls10, suite, ext);
         let bundle = g
             .commit_builder()
-            .add_proposal(Proposal::re_init(proposal))
+            .add_proposal(Proposal::re_init(proposal.clone()))
             .load_psks(tx.storage())
             .map_err(mls)?
             .build(tx.rand(), tx.crypto(), device.signer(), |_| true)
             .map_err(mls)?
             .stage_commit(tx)
             .map_err(mls)?;
-        check(
+        let staged_proposal = check(
             tx,
             &g,
             g.pending_commit().ok_or(CoreError::MigrationRejected)?,
             &sender,
-            admit,
         )?;
+        admit(&g, &sender, staged_proposal)?;
         let wire = encode(&bundle.into_commit())?;
         if wire::protocol(&wire)?.wire_format() != WireFormat::PrivateMessage {
             return Err(CoreError::MigrationRejected);
         }
-        Ok((g, wire))
+        Ok((g, wire, proposal, seals))
     })?;
+    history.install(proposal, seals, None);
     *old = next;
     Ok(wire)
 }
 
-/// The handles contain the authenticated proposal and predecessor identity. The
-/// resumption PSK remains in the suspended group's MLS storage.
+type SharedTable = Arc<std::sync::Mutex<crate::store::lineage::LineageTable>>;
+
+struct BindingWrite<'a> {
+    guard: std::sync::MutexGuard<'a, crate::store::lineage::LineageTable>,
+    next: crate::store::lineage::LineageTable,
+}
+
+impl BindingWrite<'_> {
+    fn publish(write: Option<Self>) {
+        if let Some(mut write) = write {
+            *write.guard = write.next;
+        }
+    }
+}
+
+/// The resumption PSK remains in the suspended group's MLS storage.
 pub(crate) struct Pending {
+    table: Option<SharedTable>,
+    local_seals: Option<Arc<LineageSeals>>,
     proposal: ReInitProposal,
     predecessor: GroupId,
     last_epoch: u64,
     last_authenticator: Vec<u8>,
-    suspended_authenticator: Vec<u8>,
+    suspended_authenticator: [u8; 32],
     committer: Member,
     own: LeafNodeIndex,
-    // T6 persists this digest with the successor binding for replay after restart.
+    // Account migration also uses this handle before it has space bindings.
     accepted_welcome: Option<Vec<u8>>,
 }
 
 impl Pending {
+    // Lock after application admission, in MLS transaction -> table order.
+    // Return the locked candidate so a backend commit failure drops it intact.
+    fn prepare_binding(
+        &self,
+        group: &MlsGroup,
+        digest: Option<&[u8]>,
+    ) -> Result<Option<BindingWrite<'_>>, CoreError> {
+        let Some(table) = &self.table else {
+            return Ok(None);
+        };
+        let guard = table.lock().map_err(mls)?;
+        let mut next = guard.clone();
+        next.record_successor(group)?;
+        if let Some(digest) = digest {
+            next.accepted_welcomes.insert(
+                SpaceId::from_group_id(&self.predecessor)?,
+                digest.try_into().map_err(mls)?,
+            );
+        }
+        Ok(Some(BindingWrite { guard, next }))
+    }
+
     /// Authenticated inputs needed to persist the predecessor edge in section 8.
     #[cfg_attr(
         not(test),
@@ -183,13 +331,21 @@ impl Pending {
         )
     }
 
-    fn capture(old: &MlsGroup, committer: Member, proposal: ReInitProposal) -> Self {
+    fn capture(
+        old: &MlsGroup,
+        committer: Member,
+        proposal: ReInitProposal,
+        local_seals: Option<Arc<LineageSeals>>,
+        table: Option<SharedTable>,
+    ) -> Self {
         Self {
+            table,
+            local_seals,
             proposal,
             predecessor: old.group_id().clone(),
             last_epoch: old.epoch().as_u64(),
             last_authenticator: old.epoch_authenticator().as_slice().to_vec(),
-            suspended_authenticator: Vec::new(),
+            suspended_authenticator: [0; 32],
             committer,
             own: old.own_leaf_index(),
             accepted_welcome: None,
@@ -199,17 +355,84 @@ impl Pending {
         if g.is_active() || self.last_epoch.checked_add(1) != Some(g.epoch().as_u64()) {
             return Err(CoreError::MigrationRejected);
         }
-        self.suspended_authenticator
-            .extend_from_slice(g.epoch_authenticator().as_slice());
+        self.suspended_authenticator =
+            g.epoch_authenticator().as_slice().try_into().map_err(mls)?;
         Ok((self, g))
     }
-    fn check_successor(&self, group: &MlsGroup) -> Result<(), CoreError> {
-        if group.epoch().as_u64() != 1
-            || group.extensions() != self.proposal.extensions()
-            || group.group_id() != self.proposal.group_id()
-            || group.ciphersuite() != self.proposal.ciphersuite()
+    fn suspension(&self) -> Suspension {
+        Suspension {
+            authenticator: self.suspended_authenticator,
+            committer: self.committer.index,
+        }
+    }
+
+    /// Reattach to the exact authenticated commit after importing the sealed generation.
+    #[cfg_attr(not(test), allow(dead_code, reason = "platform migration integration"))]
+    pub(crate) fn from_suspended(
+        account: &crate::account::Account,
+        group: &MlsGroup,
+    ) -> Result<Self, CoreError> {
+        let id = SpaceId::from_group_id(group.group_id())?;
+        let frozen = account
+            .frozen_lineages
+            .get(&id)
+            .ok_or(CoreError::MigrationRejected)?;
+        let stamp = frozen.suspension.ok_or(CoreError::MigrationRejected)?;
+        if !frozen.matches_suspension(group)
+            || account.lineage.lock().map_err(mls)?.successor(id).is_some()
         {
             return Err(CoreError::MigrationRejected);
+        }
+        let committer = group
+            .member_at(stamp.committer)
+            .ok_or(CoreError::NotInRoster)?;
+        Ok(Self {
+            table: Some(account.lineage.clone()),
+            local_seals: Some(frozen.seals.clone()),
+            proposal: frozen.proposal.clone(),
+            predecessor: group.group_id().clone(),
+            last_epoch: frozen.seals.cutoff(),
+            last_authenticator: frozen.old_authenticator.clone(),
+            suspended_authenticator: stamp.authenticator,
+            committer,
+            own: group.own_leaf_index(),
+            accepted_welcome: None,
+        })
+    }
+
+    fn check_successor(&self, group: &MlsGroup) -> Result<(), CoreError> {
+        self.check_parameters(
+            group.group_id(),
+            group.epoch(),
+            group.ciphersuite(),
+            group.extensions(),
+        )
+    }
+
+    fn check_parameters(
+        &self,
+        id: &GroupId,
+        epoch: GroupEpoch,
+        suite: Ciphersuite,
+        extensions: &Extensions<GroupContext>,
+    ) -> Result<(), CoreError> {
+        if epoch.as_u64() != 1
+            || extensions != self.proposal.extensions()
+            || id != self.proposal.group_id()
+            || suite != self.proposal.ciphersuite()
+        {
+            return Err(
+                if self
+                    .proposal
+                    .extensions()
+                    .unknown(crate::space::LINEAGE)
+                    .is_some()
+                {
+                    CoreError::SuccessorForkDetected
+                } else {
+                    CoreError::MigrationRejected
+                },
+            );
         }
         Ok(())
     }
@@ -236,6 +459,8 @@ impl Pending {
 )]
 pub(crate) fn confirm<P: OpenMlsProvider>(
     p: &P,
+    authority: &dyn MigrateAuthority,
+    history: MigrationHistory<'_>,
     old: &mut MlsGroup,
     admit: impl FnOnce(&MlsGroup, &Member, &ReInitProposal) -> Result<(), CoreError>,
 ) -> Result<Pending, CoreError>
@@ -247,17 +472,25 @@ where
         let sender = g
             .member_at(g.own_leaf_index())
             .ok_or(CoreError::NotInRoster)?;
+        authorize(authority, &g, &sender)?;
         let staged = g.pending_commit().ok_or(CoreError::MigrationRejected)?;
         // Confirm exactly the pending commit held by the caller, even if another
         // handle cleared and replaced it at the same predecessor epoch.
         if old.pending_commit().map(|s| s.group_context()) != Some(staged.group_context()) {
             return Err(CoreError::MigrationRejected);
         }
-        let proposal = check(tx, &g, staged, &sender, admit)?.clone();
-        let pending = Pending::capture(&g, sender, proposal);
+        let proposal = check(tx, &g, staged, &sender)?.clone();
+        let seals = history.confirmed(&g, &proposal)?;
+        admit(&g, &sender, &proposal)?;
+        let pending = Pending::capture(&g, sender, proposal, seals, history.table());
         g.merge_pending_commit(tx).map_err(mls)?;
         pending.finish(g)
     })?;
+    history.install(
+        pending.proposal.clone(),
+        pending.local_seals.clone(),
+        Some(pending.suspension()),
+    );
     *old = next;
     Ok(pending)
 }
@@ -277,9 +510,16 @@ fn receive_error<E>(error: ProcessMessageError<E>) -> CoreError {
 )]
 pub(crate) fn receive<P: OpenMlsProvider>(
     p: &P,
+    authority: &dyn MigrateAuthority,
+    history: MigrationHistory<'_>,
     old: &mut MlsGroup,
     bytes: &[u8],
-    admit: impl FnOnce(&MlsGroup, &Member, &ReInitProposal) -> Result<(), CoreError>,
+    admit: impl FnOnce(
+        &MlsGroup,
+        &Member,
+        &ReInitProposal,
+        Option<&LineageSeals>,
+    ) -> Result<(), CoreError>,
 ) -> Result<Pending, CoreError>
 where
     P::StorageProvider: AccountReceiveStorage<P>,
@@ -295,9 +535,17 @@ where
     }
     let (pending, next) = transaction(p, |tx| {
         let mut g = current(tx, old)?;
-        if g.pending_commit().is_some() {
-            return Err(CoreError::MigrationRejected);
+        if let Some(staged) = g.pending_commit() {
+            let local = staged
+                .reinit_proposal()
+                .ok_or(CoreError::MigrationRejected)?;
+            history
+                .confirmed(&g, local)?
+                .ok_or(CoreError::MigrationRejected)?;
+            g.clear_pending_commit(tx.storage()).map_err(mls)?;
         }
+        // MLS authenticates the committer before the authority lookup. A denial
+        // rolls back this in-memory staging and its storage transaction.
         let msg = g.process_message(tx, msg).map_err(receive_error)?;
         let Sender::Member(index) = *msg.sender() else {
             return Err(CoreError::MigrationRejected);
@@ -306,11 +554,19 @@ where
         let ProcessedMessageContent::StagedCommitMessage(staged) = msg.into_content() else {
             return Err(CoreError::MigrationRejected);
         };
-        let proposal = check(tx, &g, &staged, &sender, admit)?.clone();
-        let pending = Pending::capture(&g, sender, proposal);
+        authorize(authority, &g, &sender)?;
+        let proposal = check(tx, &g, &staged, &sender)?.clone();
+        let seals = history.receiver_seals(&g, tx.crypto())?;
+        admit(&g, &sender, &proposal, seals.as_deref())?;
+        let pending = Pending::capture(&g, sender, proposal, seals, history.table());
         g.merge_staged_commit(tx, *staged).map_err(mls)?;
         pending.finish(g)
     })?;
+    history.install(
+        pending.proposal.clone(),
+        pending.local_seals.clone(),
+        Some(pending.suspension()),
+    );
     *old = next;
     Ok(pending)
 }
@@ -337,7 +593,7 @@ impl Pending {
             return Err(CoreError::MigrationRejected);
         }
         limits::group_leaves(kps.len().checked_add(1).ok_or(CoreError::Codec)?)?;
-        transaction(p, |tx| {
+        let (result, binding) = transaction(p, |tx| {
             let old = self.suspended(tx)?;
             // OpenMLS checks credential multisets on the recipient side. Bind
             // each signature key as well, including before the creator adopts.
@@ -350,6 +606,15 @@ impl Pending {
             for kp in &kps {
                 crate::account::check_package(kp)?;
                 let leaf = kp.leaf_node();
+                if self
+                    .proposal
+                    .extensions()
+                    .unknown(crate::space::LINEAGE)
+                    .is_some()
+                    && !supports_lineage(leaf)
+                {
+                    return Err(CoreError::MigrationRejected);
+                }
                 crate::device::identity_of(leaf.credential())?;
                 offered.push((
                     leaf.credential().serialized_content().to_vec(),
@@ -365,8 +630,6 @@ impl Pending {
                 .reinit_info(self.proposal.clone())
                 .ok_or(CoreError::MigrationRejected)?;
             let (mut new, bundle) = MlsGroup::builder()
-                // T3 adds Lineage (0xF0A3) to these leaf capabilities and to the
-                // required capabilities checked in the negotiated extensions.
                 .with_capabilities(crate::space::capabilities())
                 .with_wire_format_policy(old.configuration().wire_format_policy())
                 .use_ratchet_tree_extension(true)
@@ -377,8 +640,11 @@ impl Pending {
             new.merge_pending_commit(tx).map_err(mls)?;
             self.check_successor(&new)?;
             admit(&new)?;
-            Ok((new, wire))
-        })
+            let binding = self.prepare_binding(&new, None)?;
+            Ok(((new, wire), binding))
+        })?;
+        BindingWrite::publish(binding);
+        Ok(result)
     }
 
     #[cfg_attr(
@@ -398,7 +664,10 @@ impl Pending {
             return Err(CoreError::MigrationRejected);
         }
         limits::wire(bytes.len())?;
-        let digest = p.crypto().hash(HashType::Sha2_256, bytes).map_err(mls)?;
+        let digest = p
+            .crypto()
+            .hash(crate::GOTTHARD_SUITE.hash_algorithm(), bytes)
+            .map_err(mls)?;
         if let Some(accepted) = &self.accepted_welcome {
             return if accepted == &digest {
                 Ok(None)
@@ -407,7 +676,7 @@ impl Pending {
             };
         }
         let welcome = wire::decode_welcome(bytes, crate::MAX_GROUP_LEAVES)?;
-        let group = transaction(p, |tx| {
+        let (group, binding) = transaction(p, |tx| {
             let old = self.suspended(tx)?;
             let info = old
                 .reinit_info(self.proposal.clone())
@@ -440,11 +709,23 @@ impl Pending {
             if expected != actual {
                 return Err(CoreError::MigrationRejected);
             }
+            let ctx = staged.group_context();
+            if ctx.protocol_version() != self.proposal.version() {
+                return Err(CoreError::MigrationRejected);
+            }
+            self.check_parameters(
+                ctx.group_id(),
+                ctx.epoch(),
+                ctx.ciphersuite(),
+                ctx.extensions(),
+            )?;
             admit(&staged)?;
             let new = staged.into_group(tx).map_err(mls)?;
             self.check_successor(&new)?;
-            Ok(new)
+            let binding = self.prepare_binding(&new, Some(&digest))?;
+            Ok((new, binding))
         })?;
+        BindingWrite::publish(binding);
         self.accepted_welcome = Some(digest);
         Ok(Some(group))
     }

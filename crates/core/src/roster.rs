@@ -3,6 +3,7 @@ mod admin;
 mod decode;
 mod escrow;
 mod state;
+pub use state::HistoricalAuthorKey;
 mod veto;
 use crate::clock::{ElapsedClock, Observation};
 pub use crate::clock::{TimeSample, REBOOT_CREDIT_CAP_SECS};
@@ -65,6 +66,11 @@ pub enum TenantHistoryRelease {
 pub struct TenantRecoveryPolicy {
     pub account_access: TenantAccountAccess,
     pub history: TenantHistoryRelease,
+    /// The tenant admin set this person's devices accept (T11b r1, I1): its version and the
+    /// SHA-256 of its signed input. Only a device-signed (sensitive) roster change moves it, so
+    /// a holder of the tenant key alone cannot add an admin. Version 0 with a zero hash: none.
+    pub admin_set_version: u64,
+    pub admin_set_hash: [u8; 32],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsSize)]
@@ -270,7 +276,11 @@ impl DeviceRoster {
         }
         for seal in &self.removals {
             crate::account::check_ed25519_key(&seal.signature_key)?;
-            if self.devices.iter().any(|d| d.device == seal.device) {
+            if self
+                .devices
+                .iter()
+                .any(|d| d.device == seal.device && d.signature_key == seal.signature_key)
+            {
                 return Err(CoreError::Codec);
             }
         }
@@ -451,6 +461,18 @@ impl SignedRoster {
             }
         }
         for seal in &next.removals {
+            if next
+                .devices
+                .iter()
+                .any(|member| member.device == seal.device)
+                && (self.signer_kind != SignerKind::Device
+                    || self.signer_key != seal.signature_key
+                    || !parent.roster.devices.iter().any(|member| {
+                        member.device == seal.device && member.signature_key == seal.signature_key
+                    }))
+            {
+                return Err(CoreError::Codec);
+            }
             if self.signer_kind == SignerKind::Recovery {
                 if seal.authored_root.is_some() || seal.authored_count != 0 {
                     return Err(CoreError::Codec);
@@ -639,6 +661,18 @@ pub struct RosterView {
     pending: Option<Pending>,
     // Conflicting roster hashes already reported or just cancelled (S0a A7).
     quiet_forks: VecDeque<[u8; 32]>,
+    // The latest tenant roster this view installed at once (GOT-42 G4), for the tenant
+    // history gate (T11b).
+    tenant_install: Option<TenantInstall>,
+}
+
+/// A tenant-immediate install: its version, the local observation at install, and whether a
+/// parent device has denied its history release.
+#[derive(Clone, Copy)]
+pub(crate) struct TenantInstall {
+    pub(crate) version: u64,
+    pub(crate) installed: Observation,
+    pub(crate) denied: bool,
 }
 
 impl RosterView {
@@ -777,6 +811,7 @@ impl RosterView {
             clock: None,
             pending: None,
             quiet_forks: VecDeque::new(),
+            tenant_install: None,
         })
     }
 
@@ -1395,6 +1430,11 @@ impl RosterView {
             // matured recovery, gives the new devices a full cool-off from now.
             self.pending = None;
             self.install(next, now, false);
+            self.tenant_install = Some(TenantInstall {
+                version: self.current.roster.version,
+                installed: now,
+                denied: false,
+            });
             return Ok(RosterChange::Applied);
         }
         if delayed && next.reason == ChangeReason::Expiry {
@@ -1500,6 +1540,8 @@ mod tenant_tests {
                     signature_key: tenant.public_key().to_vec(),
                     threshold: 1,
                     tenant_policy: Some(TenantRecoveryPolicy {
+                        admin_set_version: 0,
+                        admin_set_hash: [0; 32],
                         account_access: access,
                         history: TenantHistoryRelease::AfterDelay,
                     }),

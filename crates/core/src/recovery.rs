@@ -28,7 +28,7 @@ use zeroize::{Zeroize, Zeroizing};
 mod escrow;
 pub use escrow::{
     check_escrow_usable, open_released_history_seal, open_released_history_seal_with_keypair,
-    EscrowRequest, EscrowState,
+    open_tenant_history_seal, EscrowRequest, EscrowState,
 };
 
 /// Which R1 tier a [`RecoverySeal`] carries (spec/02 "R1: immediate and history tiers").
@@ -925,6 +925,11 @@ pub fn complete_recovery_with_events(
         .with_config(config)
         .build_group(p, gi, new_device.credential_with_key())
         .map_err(mls)?
+        .leaf_node_parameters(
+            LeafNodeParameters::builder()
+                .with_capabilities(crate::space::capabilities())
+                .build(),
+        )
         .load_psks(p.storage())
         .map_err(mls)?
         .build(p.rand(), p.crypto(), new_device.signer(), |_| true)

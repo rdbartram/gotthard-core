@@ -779,6 +779,8 @@ fn roster_cases(v: &mut Vectors) {
         signature_key: tenant_pk,
         threshold: 1,
         tenant_policy: Some(TenantRecoveryPolicy {
+            admin_set_version: 0,
+            admin_set_hash: [0; 32],
             account_access: TenantAccountAccess::Immediate,
             history: TenantHistoryRelease::TwoAdminsImmediate,
         }),
@@ -1069,7 +1071,21 @@ fn state_store() {
                 .unwrap(),
         );
         let sections = Vec::<(u16, Vec<u8>)>::tls_deserialize_exact(&plaintext).unwrap();
-        state::envelope(v, device, &DeviceSnapshot { sections });
+        state::envelope(v, device, &DeviceSnapshot::from_sections(sections));
+        let p = SeededProvider::new("section_six");
+        let account = unhex(&v.field("authored_index", "account", ""));
+        let hash: [u8; 32] = unhex(&v.field("authored_index", "object_hash", ""))
+            .try_into()
+            .unwrap();
+        let mut frontier = gotthard_core::frontier::FrontierAccumulator::default();
+        frontier.append(hash, p.crypto()).unwrap();
+        let mut bytes = 1u32.to_be_bytes().to_vec();
+        bytes.extend(account);
+        bytes.extend(device.0);
+        bytes.extend(1u64.to_be_bytes());
+        bytes.push(32);
+        bytes.extend(frontier.root(p.crypto()).unwrap());
+        v.bytes("authored_index", "section", &bytes);
     });
 }
 
@@ -1091,6 +1107,27 @@ fn label_cases(v: &mut Vectors) {
         v.bytes(label, "okm", output.as_slice());
         v.text(label, "expect", "ok");
     }
+    let new_space = SpaceId([0x33; 32]);
+    let old = HistoryKey::from_bytes(SpaceId([0x11; 32]), 7, secret);
+    use gotthard_core::history::bridge::{
+        author_table_prefix, commitment_info, old_key_commitment, wrap_info,
+    };
+    v.bytes(
+        "bridge",
+        "commit_info",
+        &commitment_info(old.space, old.epoch).unwrap(),
+    );
+    v.bytes(
+        "bridge",
+        "commitment",
+        &old_key_commitment(&old, p.crypto()).unwrap(),
+    );
+    v.bytes(
+        "bridge",
+        "wrap_info",
+        &wrap_info(new_space, old.space, old.epoch).unwrap(),
+    );
+    v.bytes("bridge", "authors_prefix", &author_table_prefix(2).unwrap());
     // A valid GCM ciphertext made with the wrong KDF domain must be refused by
     // the real item opener, even when every other byte including the AAD and author signature matches.
     let history = HistoryKey::from_bytes(SpaceId(p.draw()), 1, secret);
@@ -1231,6 +1268,7 @@ fn author_cases(v: &mut Vectors) {
         ("chunked_object", SignedKind::ChunkedObject),
         ("history_wrap", SignedKind::HistoryWrap),
         ("archive_entry", SignedKind::ArchiveEntry),
+        ("history_bridge", SignedKind::HistoryBridge),
     ] {
         let aad = format!("gotthard kat {case} aad");
         let input = encode_author_sig_input(kind, aad.as_bytes(), ct_hash, author).unwrap();
@@ -1264,6 +1302,22 @@ fn author_cases(v: &mut Vectors) {
             &mut VecSink::default(),
         )
         .unwrap();
+        if kind == SignedKind::HistoryBridge {
+            v.error(
+                "bridge_as_wrap",
+                verify_object(
+                    SignedKind::HistoryWrap,
+                    aad.as_bytes(),
+                    ct_hash,
+                    &frozen,
+                    &mut view,
+                    now,
+                    p.crypto(),
+                    &mut VecSink::default(),
+                ),
+                CoreError::AuthorSignatureInvalid,
+            );
+        }
         if kind == SignedKind::Item {
             let mut bad = frozen.clone();
             bad.sig[0] ^= 1;
@@ -1369,6 +1423,8 @@ fn admin_approval_cases(v: &mut Vectors) {
     v.bytes(case, "tenant_public_key", tenant.public());
     v.bytes(case, "signed_input", &set_input);
     v.bytes(case, "signature", &signed_set.signature);
+    // The value a device-signed roster's tenant policy names (T11b r1, I1).
+    v.bytes(case, "set_hash", &set.hash(p.crypto()).unwrap());
     assert_eq!(
         signed_set.verify(&unhex(RECOVERY_PUBLIC), p.crypto()),
         Ok(&set)
@@ -1599,9 +1655,84 @@ fn generate_history_wrap() {
     Vectors::write("history_wrap", history_cases);
 }
 
+#[cfg(feature = "kat-gen")]
+#[test]
+#[ignore = "explicitly replaces the C3 domain and author signature vectors"]
+fn generate_history_bridge_domains() {
+    Vectors::write("labels", label_cases);
+    Vectors::write("author_sig", author_cases);
+}
+
+#[cfg(feature = "kat-gen")]
+#[test]
+#[ignore = "explicitly replaces the reviewed history bridge vectors"]
+fn generate_history_bridge() {
+    Vectors::write("history_bridge", history_bridge_cases);
+}
+
+#[path = "kat_support/bridge.rs"]
+mod bridge_kat;
+
+fn history_bridge_cases(v: &mut Vectors) {
+    bridge_kat::cases(v);
+    use author_table::{
+        author_table_digest, author_table_spool_size, encode_author_page, AuthorTableEntry,
+    };
+    let p = SeededProvider::new("history_bridge");
+    let entries = [
+        AuthorTableEntry {
+            account: AccountId([1; 32]),
+            first_epoch: 0,
+            last_epoch: 3,
+        },
+        AuthorTableEntry {
+            account: AccountId([1; 32]),
+            first_epoch: 5,
+            last_epoch: 5,
+        },
+        AuthorTableEntry {
+            account: AccountId([2; 32]),
+            first_epoch: 2,
+            last_epoch: 7,
+        },
+    ];
+    let pages = [
+        encode_author_page(0, &entries[..1]).unwrap(),
+        encode_author_page(1, &entries[1..]).unwrap(),
+    ];
+    let mut spool = vec![0; author_table_spool_size(entries.len()).unwrap()];
+    let digest = author_table_digest(&pages, 7, &mut spool, p.crypto()).unwrap();
+    v.bytes("author_table", "page_0", &pages[0]);
+    v.bytes("author_table", "page_1", &pages[1]);
+    v.bytes("author_table", "hash", &digest);
+    let empty = encode_author_page(0, &[]).unwrap();
+    let digest = author_table_digest([&empty], 7, &mut spool, p.crypto()).unwrap();
+    v.bytes("empty_author_table", "page_0", &empty);
+    v.bytes("empty_author_table", "hash", &digest);
+    for (case, ordinary, held) in [
+        (
+            "sorted",
+            &[[1u8; 32], [3; 32], [7; 32]][..],
+            &[[4u8; 32], [9; 32]][..],
+        ),
+        ("empty", &[][..], &[][..]),
+    ] {
+        for (name, hashes) in [("ordinary", ordinary), ("held", held)] {
+            let manifest = gotthard_core::frontier::build(hashes, p.crypto()).unwrap();
+            v.bytes(case, &format!("{name}_hashes"), hashes.as_flattened());
+            v.bytes(case, &format!("{name}_root"), &manifest.root());
+            v.bytes(
+                case,
+                &format!("{name}_count"),
+                &manifest.count().to_be_bytes(),
+            );
+        }
+    }
+}
+
 fixtures! {
     item_seal => item_cases, history_wrap => history_cases,
-    removal_manifest => removal_manifest_cases, roster_sign => roster_cases, pending_veto => pending_veto_cases, labels => label_cases,
+    history_bridge => history_bridge_cases, removal_manifest => removal_manifest_cases, roster_sign => roster_cases, pending_veto => pending_veto_cases, labels => label_cases,
     chunked_item => chunked::cases, heartbeat => heartbeat_frame::cases,
     author_sig => author_cases, admin_approval => admin_approval_cases,
     space_policy => space_policy_cases

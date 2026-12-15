@@ -514,7 +514,7 @@ pub fn seal_object(
         .map_err(|_| CoreError::Codec)?;
 
     let mut read_buf = Zeroizing::new(vec![0u8; CHUNK_BYTES]);
-    let mut leaves = ChunkLeaves(Vec::with_capacity(total_chunks as usize));
+    let mut leaves = ChunkLeaves::with_capacity(total_chunks as usize);
     let mut sealed_bytes: u64 = 0;
 
     for i in 0..total_chunks {
@@ -568,7 +568,9 @@ pub fn seal_object(
                 .map_err(|_| CoreError::Mls("chunk encryption failed"))?
         };
 
-        leaves.0.push(ciphertext_hash(&nonce, &ct, p.crypto())?);
+        leaves
+            .values
+            .push(ciphertext_hash(&nonce, &ct, p.crypto())?);
         let record = ChunkRecord { ct };
         record
             .tls_serialize(&mut output)
@@ -610,8 +612,32 @@ pub fn seal_object(
 /// the ordered leaf pages and detached signature. The reader authenticates their root before
 /// key lookup, compares each record with its signed leaf before decrypting, and recomputes
 /// the root from the records as it consumes the stream in one pass.
+/// For retirement coverage, pass [`Account::lineage_sink`](crate::account::Account::lineage_sink).
+/// A plain event sink leaves the device’s lineage index untouched.
 #[allow(clippy::too_many_arguments)]
 pub fn open_object(
+    expected: &TrustedItemRef,
+    input: impl Read,
+    output: impl Write,
+    leaves: &ChunkLeaves,
+    author: &AuthorSig,
+    dir: &mut crate::authorship::SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+    now: TimeSample,
+    sink: &mut dyn SecurityEventSink,
+    chain: &HistoryChain,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<ChunkDescriptor, CoreError> {
+    open_object_with_receipt(
+        expected, input, output, leaves, author, dir, now, sink, chain, crypto,
+    )
+    .map(|(desc, _)| desc)
+}
+
+/// Issue a receipt after validating the complete signed stream through EOF.
+/// For retirement coverage, pass [`Account::lineage_sink`](crate::account::Account::lineage_sink).
+/// A plain event sink leaves the device’s lineage index untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn open_object_with_receipt(
     expected: &TrustedItemRef,
     mut input: impl Read,
     mut output: impl Write,
@@ -622,7 +648,7 @@ pub fn open_object(
     sink: &mut dyn SecurityEventSink,
     chain: &HistoryChain,
     crypto: &impl OpenMlsCrypto,
-) -> Result<ChunkDescriptor, CoreError> {
+) -> Result<(ChunkDescriptor, crate::authorship::AcceptedObject), CoreError> {
     if !matches!(expected.format, ItemFormat::Chunked { .. }) {
         return Err(CoreError::ItemOpenFailed);
     }
@@ -631,20 +657,39 @@ pub fn open_object(
     let desc: ChunkDescriptor = decode_exact(&desc_bytes)?;
     validate_descriptor(&desc, expected)?;
 
-    let root = leaves.verify_author(&desc, author, dir, now, crypto, sink)?;
-    let (chunk_key, aad) = prepare_read_key(&desc, expected, chain, crypto)?;
+    let (root, status) = leaves.classify_author(&desc, author, dir, now, crypto, sink)?;
+    let held = matches!(&status, crate::authorship::AuthorVerification::Held(_));
+    // With a tracking reader a held object gets a receipt only for a complete,
+    // matching ciphertext stream. It never requests a key or writes plaintext.
+    if held && sink.lineage_observer().is_none() {
+        return Err(CoreError::AuthorRemovedUnsealed);
+    }
+    let (verified, decrypt) = match status {
+        crate::authorship::AuthorVerification::Held(author) => (author, None),
+        other => (
+            crate::authorship::resolve_coverage(
+                other,
+                &mut dir.at(desc.header.space, desc.header.epoch),
+                None,
+                crypto,
+            )?,
+            Some(prepare_read_key(&desc, expected, chain, crypto)?),
+        ),
+    };
     let mut i = 0;
     let actual_root = commitment::fold_tree(
-        leaves.0.len(),
+        leaves.values.len(),
         &mut || {
             let is_last = i + 1 == desc.header.total_chunks;
             let ct = read_bounded_record_ct(&mut input, is_last)?;
             let hash = ciphertext_hash(&make_nonce(&desc.prefix, i, is_last), &ct, crypto)?;
-            if hash != leaves.0[i as usize] {
+            if hash != leaves.values[i as usize] {
                 return Err(CoreError::ItemOpenFailed);
             }
-            let plaintext = decrypt_chunk_ct(&chunk_key, &desc, &aad, i, &ct, crypto)?;
-            output.write_all(&plaintext).map_err(|_| CoreError::Codec)?;
+            if let Some((chunk_key, aad)) = &decrypt {
+                let plaintext = decrypt_chunk_ct(chunk_key, &desc, aad, i, &ct, crypto)?;
+                output.write_all(&plaintext).map_err(|_| CoreError::Codec)?;
+            }
             i += 1;
             Ok(hash)
         },
@@ -658,12 +703,29 @@ pub fn open_object(
         return Err(CoreError::ItemOpenFailed);
     }
 
-    Ok(desc)
+    let status = if held {
+        crate::history::lineage_index::Observation::Held
+    } else {
+        crate::history::lineage_index::Observation::Accepted
+    };
+    crate::history::lineage_index::observe(
+        sink,
+        desc.header.space,
+        desc.header.epoch..=desc.header.epoch,
+        verified.object_hash,
+        status,
+    )?;
+    if held {
+        return Err(CoreError::AuthorRemovedUnsealed);
+    }
+    Ok((desc, crate::authorship::AcceptedObject(verified)))
 }
 
 impl ChunkLeaves {
     /// Authenticate the ordered leaf hashes and descriptor before requesting historical keys.
     /// Returns the authenticated chunk root.
+    /// Partial reads and signature preflight cannot record a complete-object receipt.
+    /// Use [`open_object`] with [`Account::lineage_sink`](crate::account::Account::lineage_sink) for retirement coverage.
     pub fn verify_author(
         &self,
         desc: &ChunkDescriptor,
@@ -673,7 +735,26 @@ impl ChunkLeaves {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<[u8; 32], CoreError> {
-        if self.0.len() != desc.header.total_chunks as usize {
+        let (root, status) = self.classify_author(desc, author, dir, now, crypto, sink)?;
+        crate::authorship::resolve_coverage(
+            status,
+            &mut dir.at(desc.header.space, desc.header.epoch),
+            None,
+            crypto,
+        )?;
+        Ok(root)
+    }
+
+    fn classify_author(
+        &self,
+        desc: &ChunkDescriptor,
+        author: &AuthorSig,
+        dir: &mut crate::authorship::SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<([u8; 32], crate::authorship::AuthorVerification), CoreError> {
+        if self.values.len() != desc.header.total_chunks as usize {
             return Err(CoreError::ItemOpenFailed);
         }
         let root = self.root(crypto)?;
@@ -681,7 +762,7 @@ impl ChunkLeaves {
             descriptor: *desc,
             root,
         };
-        verify_object(
+        let verified = crate::authorship::verify_object_or_hold(
             SignedKind::ChunkedObject,
             &encode(&commitment)?,
             root,
@@ -691,7 +772,7 @@ impl ChunkLeaves {
             crypto,
             sink,
         )?;
-        Ok(root)
+        Ok((root, verified))
     }
 }
 
@@ -701,6 +782,8 @@ impl ChunkLeaves {
 /// suite, count bounds, trusted reference (including `object_id`), and `chunk_index` before
 /// key lookup or allocation. Rejects trailing bytes in `record_bytes`. The proof and the
 /// author's signature on the resulting commitment must verify before key lookup and AEAD.
+/// Partial reads and signature preflight cannot record a complete-object receipt.
+/// Use [`open_object`] with [`Account::lineage_sink`](crate::account::Account::lineage_sink) for retirement coverage.
 #[allow(clippy::too_many_arguments)]
 pub fn open_chunk(
     descriptor: &ChunkDescriptor,
@@ -747,6 +830,8 @@ pub fn open_chunk(
 /// Requires `expected.format` to be [`ItemFormat::Chunked`] and validates the descriptor and
 /// `chunk_index` before seeking. The selected record undergoes the same proof and signature
 /// verification as [`open_chunk`] before key lookup and AEAD.
+/// Partial reads and signature preflight cannot record a complete-object receipt.
+/// Use [`open_object`] with [`Account::lineage_sink`](crate::account::Account::lineage_sink) for retirement coverage.
 #[allow(clippy::too_many_arguments)]
 pub fn open_chunk_at(
     expected: &TrustedItemRef,

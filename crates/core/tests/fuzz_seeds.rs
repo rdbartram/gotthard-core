@@ -172,6 +172,108 @@ fn generate_signed_wrap_seed() {
 }
 
 #[test]
+#[ignore = "explicitly regenerates the sealed snapshot seed"]
+fn generate_sealed_state_seed() {
+    let base = seeds_dir();
+    let (alice, _) = TestClient::first_device(&mut HonestServer::default(), sample(1000));
+    // sealed_state (valid header for FIXED_DEVICE, wrapped under SeedKeyStore)
+    let mut seed_ks = SeedKeyStore::new();
+    let mut seed_store = StateStore::new(&mut seed_ks, FIXED_DEVICE);
+    let mut snap = alice.account.snapshot(vec![1, 2, 3]).unwrap();
+    snap.sections[2].1 = vec![[0x10u8; 32], [0x20; 32]]
+        .tls_serialize_detached()
+        .unwrap();
+    let sealed_state_bytes = seed_store.seal(None, &snap, &alice.p).unwrap();
+    let sealed_state_dir = base.join("sealed_state");
+    std::fs::create_dir_all(&sealed_state_dir).unwrap();
+    std::fs::write(
+        sealed_state_dir.join("valid_state.bin"),
+        &sealed_state_bytes,
+    )
+    .unwrap();
+}
+
+#[test]
+#[ignore = "explicitly regenerates the complete snapshot seed"]
+fn generate_snapshot_sections_seed() {
+    let base = seeds_dir();
+    // The complete snapshot, including a heartbeat sender, an active space and a signed veto.
+    let mut server2 = HonestServer::default();
+    let (mut multi, _) = TestClient::first_device(&mut server2, sample(1_000));
+    let mut second = multi.add_own_device(&mut server2, sample(1_100));
+    let hb = second.account.heartbeat(&second.p, sample(1_150)).unwrap();
+    multi.account.process(&multi.p, &hb, sample(1_160)).unwrap();
+    let at = sample(1_200 + gotthard_core::DEVICE_EXPIRY_SECS);
+    let mut sink = VecSink::default();
+    let expiry_proposal = multi
+        .account
+        .propose_expiry(&multi.p, second.device.id, at, &mut sink)
+        .unwrap();
+    let expiry_hash = expiry_proposal.hash(multi.p.crypto()).unwrap();
+    multi
+        .account
+        .roster()
+        .deny_pending(
+            expiry_hash,
+            multi.device.signer(),
+            at,
+            multi.p.crypto(),
+            &mut sink,
+        )
+        .unwrap();
+    multi.account.roster().effective(TimeSample {
+        wall_secs: 1_200,
+        mono_secs: 200,
+        boot_id: [2; 16],
+    });
+    let space2 =
+        Space::create(&multi.p, &multi.device, SpaceRule::default(), sample(1_200)).unwrap();
+    let mut snap2 = multi
+        .account
+        .snapshot_with_spaces(vec![0xDE, 0xAD, 0xBE, 0xEF], &[&space2])
+        .unwrap();
+    // The standalone parser corpus has no protected side-store backend.
+    // Represent a device with no indexed objects, alongside its signed veto.
+    snap2.sections[5].1 = 0u32.to_be_bytes().to_vec();
+    snap2.sections[2].1 = vec![[0x11u8; 32], [0x22; 32]]
+        .tls_serialize_detached()
+        .unwrap();
+    let sections_dir = base.join("snapshot_sections");
+    std::fs::create_dir_all(&sections_dir).unwrap();
+    std::fs::write(
+        sections_dir.join("valid_scoped.bin"),
+        snap2.sections.tls_serialize_detached().unwrap(),
+    )
+    .unwrap();
+    // The envelope fixture below deliberately uses opaque dummy MLS bytes.
+    // Its canonical empty table exercises that format without an inventory loader.
+    snap2.sections[7].1 = vec![0];
+    std::fs::write(
+        sections_dir.join("valid_snapshot.bin"),
+        snap2.sections.tls_serialize_detached().unwrap(),
+    )
+    .unwrap();
+    // T11b r1 (review m3): the same snapshot with a roster view that holds a tenant-immediate
+    // install, so section 2 carries its trailing optional field (and a zero matured count).
+    let mut snap3 = DeviceSnapshot::from_sections(snap2.sections.clone());
+    let view_state = tenant_installed_view(&multi.p).encode_state().unwrap();
+    for (tag, bytes) in &mut snap3.sections {
+        if *tag == gotthard_core::store::ROSTER_VIEW {
+            *bytes = view_state.clone();
+        }
+        // The donor account's saved vetoes and activity belong to its own roster: none here.
+        if *tag == gotthard_core::store::PENDING_VETO_STATE {
+            *bytes = vec![0, 0, 0, 0, 0]; // no vetoes, no seen ids, no activity groups
+        }
+    }
+    std::fs::write(
+        sections_dir.join("tenant_install.bin"),
+        snap3.sections.tls_serialize_detached().unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
 #[ignore = "run manually to regenerate fuzz/seeds fixtures"]
 fn generate_fuzz_seeds() {
     let base = seeds_dir();
@@ -277,70 +379,8 @@ fn generate_fuzz_seeds() {
     std::fs::create_dir_all(&welcome_dir).unwrap();
     std::fs::write(welcome_dir.join("valid_welcome.bin"), &welcome).unwrap();
 
-    // sealed_state (valid header for FIXED_DEVICE, wrapped under SeedKeyStore)
-    let mut seed_ks = SeedKeyStore::new();
-    let mut seed_store = StateStore::new(&mut seed_ks, FIXED_DEVICE);
-    let mut snap = alice.account.snapshot(vec![1, 2, 3]).unwrap();
-    snap.sections[2].1 = vec![[0x10u8; 32], [0x20; 32]]
-        .tls_serialize_detached()
-        .unwrap();
-    let sealed_state_bytes = seed_store.seal(None, &snap, &alice.p).unwrap();
-    let sealed_state_dir = base.join("sealed_state");
-    std::fs::create_dir_all(&sealed_state_dir).unwrap();
-    std::fs::write(
-        sealed_state_dir.join("valid_state.bin"),
-        &sealed_state_bytes,
-    )
-    .unwrap();
-
-    // All five sections, including a heartbeat sender, an active space and a signed veto.
-    let mut server2 = HonestServer::default();
-    let (mut multi, _) = TestClient::first_device(&mut server2, sample(1_000));
-    let mut second = multi.add_own_device(&mut server2, sample(1_100));
-    let hb = second.account.heartbeat(&second.p, sample(1_150)).unwrap();
-    multi.account.process(&multi.p, &hb, sample(1_160)).unwrap();
-    let at = sample(1_200 + gotthard_core::DEVICE_EXPIRY_SECS);
-    let mut sink = VecSink::default();
-    let expiry_proposal = multi
-        .account
-        .propose_expiry(
-            &multi.p,
-            second.device.id,
-            &Default::default(),
-            at,
-            &mut sink,
-        )
-        .unwrap();
-    let expiry_hash = expiry_proposal.hash(multi.p.crypto()).unwrap();
-    multi
-        .account
-        .roster()
-        .deny_pending(
-            expiry_hash,
-            multi.device.signer(),
-            at,
-            multi.p.crypto(),
-            &mut sink,
-        )
-        .unwrap();
-    multi.account.roster().effective(TimeSample {
-        wall_secs: 1_200,
-        mono_secs: 200,
-        boot_id: [2; 16],
-    });
-    let space2 =
-        Space::create(&multi.p, &multi.device, SpaceRule::default(), sample(1_200)).unwrap();
-    let mut snap2 = multi
-        .account
-        .snapshot_with_spaces(vec![0xDE, 0xAD, 0xBE, 0xEF], &[&space2])
-        .unwrap();
-    snap2.sections[2].1 = vec![[0x11u8; 32], [0x22; 32]]
-        .tls_serialize_detached()
-        .unwrap();
-    let sections_bytes = snap2.sections.tls_serialize_detached().unwrap();
-    let sections_dir = base.join("snapshot_sections");
-    std::fs::create_dir_all(&sections_dir).unwrap();
-    std::fs::write(sections_dir.join("valid_snapshot.bin"), &sections_bytes).unwrap();
+    generate_sealed_state_seed();
+    generate_snapshot_sections_seed();
 
     // author_sig
     let (author_sig, _) = sign_object(
@@ -466,9 +506,8 @@ fn committed_fuzz_seeds_are_valid() {
 
     // snapshot_sections
     let sections_wire = std::fs::read(base.join("snapshot_sections/valid_snapshot.bin")).unwrap();
-    let snapshot = DeviceSnapshot {
-        sections: gotthard_core::decode_exact(&sections_wire).unwrap(),
-    };
+    let snapshot =
+        DeviceSnapshot::from_sections(gotthard_core::decode_exact(&sections_wire).unwrap());
     let envelope = store.seal(None, &snapshot, &p).unwrap();
     let restored = store
         .open(&envelope, crypto, &mut VecSink::default())
@@ -482,6 +521,21 @@ fn committed_fuzz_seeds_are_valid() {
             .collect::<Vec<_>>(),
         [[0x11; 32], [0x22; 32]]
     );
+
+    // snapshot_sections with a tenant install (T11b r1, review m3)
+    let tenant_wire = std::fs::read(base.join("snapshot_sections/tenant_install.bin")).unwrap();
+    let tenant_snapshot =
+        DeviceSnapshot::from_sections(gotthard_core::decode_exact(&tenant_wire).unwrap());
+    assert_eq!(
+        tenant_snapshot.sections.tls_serialize_detached().unwrap(),
+        tenant_wire
+    );
+    let mut tenant_ks = InMemoryKeyStore::new().unwrap();
+    let mut tenant_store = StateStore::new(&mut tenant_ks, FIXED_DEVICE);
+    let envelope = tenant_store.seal(None, &tenant_snapshot, &p).unwrap();
+    tenant_store
+        .open(&envelope, crypto, &mut VecSink::default())
+        .unwrap();
 
     // author_sig
     let author_sig_wire = std::fs::read(base.join("author_sig/valid_author_sig.bin")).unwrap();
@@ -500,4 +554,70 @@ fn committed_fuzz_seeds_are_valid() {
         policy_wire
     );
     assert_eq!(decoded_policy, space_policy_seed());
+}
+
+/// A roster view that installed a tenant-signed roster at once (GOT-42 G4, T11b).
+fn tenant_installed_view(p: &Provider) -> RosterView {
+    use gotthard_core::roster::*;
+    let account = AccountId::random(p.rand()).unwrap();
+    let make = || Device::generate(p, account).unwrap();
+    let (a, b, fresh, user, tenant) = (make(), make(), make(), make(), make());
+    let entry = |d: &Device| RosterEntry {
+        device: d.id,
+        signature_key: d.public_key().to_vec(),
+        added_at: 1_000,
+    };
+    let genesis = DeviceRoster {
+        version_tag: gotthard_core::PROTOCOL_VERSION,
+        account,
+        version: 0,
+        prev: [0; 32],
+        devices: vec![entry(&a), entry(&b)],
+        recovery_signers: vec![
+            RecoverySigner {
+                kind: RecoverySignerKind::UserRecovery,
+                signature_key: user.public_key().to_vec(),
+                threshold: 1,
+                tenant_policy: None,
+            },
+            RecoverySigner {
+                kind: RecoverySignerKind::TenantRecovery,
+                signature_key: tenant.public_key().to_vec(),
+                threshold: 1,
+                tenant_policy: Some(TenantRecoveryPolicy {
+                    account_access: TenantAccountAccess::Immediate,
+                    history: TenantHistoryRelease::TwoAdminsImmediate,
+                    admin_set_version: 1,
+                    admin_set_hash: [0x5a; 32],
+                }),
+            },
+        ],
+        recovery_seal_key: vec![1; 1216],
+        tenant_seal_key: Some(vec![2; 1216]),
+        recovery_mode: Default::default(),
+        removals: Vec::new(),
+    }
+    .sign(a.signer(), SignerKind::Device)
+    .unwrap();
+    let mut next = genesis.roster.clone();
+    next.version = 1;
+    next.prev = genesis.hash(p.crypto()).unwrap();
+    next.devices = vec![entry(&fresh)];
+    let mut removals: Vec<RemovalSeal> = genesis
+        .roster
+        .devices
+        .iter()
+        .map(RemovalSeal::unsealed)
+        .collect();
+    removals.sort_by_key(|r| r.device);
+    next.removals = removals;
+    let installed = next.sign(tenant.signer(), SignerKind::Recovery).unwrap();
+    let mut view = RosterView::genesis(genesis, p.crypto()).unwrap();
+    view.effective(sample(1_000));
+    let mut sink = VecSink::default();
+    assert_eq!(
+        view.apply_with_events(installed, sample(1_001), p.crypto(), &mut sink),
+        Ok(RosterChange::Applied)
+    );
+    view
 }

@@ -83,13 +83,15 @@ Use `Account::snapshot_with_spaces` and `from_restored_with_spaces` for a device
 
 For each device of each member account, the `ObjectHash`es of objects this device has accepted, so that it can build a removal seal ([02](02-device-group.md#removal-seals-got-42-g5)).
 
-- **Encoding in section 6.** A uint32 count of authors. For each author, in ascending order: `(account[32], device[16])`, a `uint64 count`, and the accumulator peaks (at most 64 × 32 bytes; [02](02-device-group.md#removal-seals-got-42-g5)). The section stays small however many objects exist.
+- **Encoding in section 6.** A uint32 count of authors. For each author, in ascending order: `(account[32], device[16])`, the `IndexState` with its `uint64 count` and TLS `opaque peaks<V>` (exactly one 32-byte peak per set bit of the count, at most 64 × 32 bytes; [02](02-device-group.md#removal-seals-got-42-g5)). When a peer commitment has been accepted, append a uint8 peer count (at most 32), then for each peer in ascending device ID order its 32-byte signing key, its uint64 lifetime (zero for the first key), and its `IndexCommitment` (device, root, count). When a local account device ID changes signing key or is re-added, keep the original index and store a separate index for the new lifetime. After the peer records encode a nonzero uint32 count of additional lifetimes, each `(account, device, first roster version: uint64, IndexState)` sorted by that triple. An object is indexed in the lifetime of its signing roster version, including a late read. Omit the lifetime table when empty. A zero peer count is valid only when followed by this table. Omit the entire suffix when both tables are empty. Restore these authenticated observations with the index and use them only for the matching roster device and key. The section stays small however many objects exist.
 - **The values themselves** are kept in an append-only sealed **side store** that the platform supplies, in acceptance order and deduplicated. It is sealed like the snapshot, but stored outside it and so not subject to `MAX_SNAPSHOT_BYTES`.
   - On open, the core recomputes each author's peaks from the side store and requires them to equal section 6. A mismatch is treated as rollback, like `StateRollbackRefused`.
   - Building a removal seal reads the side store and checks it against the peaks.
   - **Q2.16 ruling 2026-12-15.** The side store is also escrowed incrementally into the account archive (`AuthoredIndexArchive`, [02](02-device-group.md#account-archive-entries)). Every history-tier recovery seal commits to each device's index root and count (`RecoveryHistoryPayload.index_roots`). After a recovery, a removal seal for a dropped device is built only from escrowed entries that reproduce the root committed in the seal that was opened. Otherwise the build fails with `RemovalSealNotEscrowed`.
 - **No cap** (GOT-42 O3, decided 2026-12-14). Entries are never dropped or truncated, so a removal seal always covers every object this device accepted from that author.
 - The roster view (section 2) also carries each `RemovalSeal` and the tenant `TenantRecoveryPolicy`.
+
+An empty section 6 encodes as the four-byte author count `00 00 00 00`. Before releasing a nonempty restored index or advancing a pending snapshot counter, validate its side-store values against every recorded frontier.
 
 ### Escrow (GOT-42)
 
@@ -110,9 +112,9 @@ EscrowSection =
 
 The account of the request is the restored roster's account. A body of any other length gives `Codec`. A share is stored only for the request's `account_epoch`; another epoch gives `RecoveryKeyMismatch`. The section is cleared (`present = 0`) once the history tier has been opened and the keys installed. A restored device re-checks local effectiveness before it uses a stored share ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)).
 
-The client stores no `AdminApproval`s and no tenant admin set: approvals are checked by the server's release rule only ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)).
+The client stores no `AdminApproval`s and no tenant admin set; the tenant gate checks the ones supplied at open time ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)).
 
-**Section 6 until the authored index is implemented.** The only valid body is the empty index, a uint32 count of 0 (`00 00 00 00`). Any other body gives `Codec`. The encoding above then applies unchanged.
+Section 2 ends with two optional trailing fields, in order: the uint16-counted matured versions, then the tenant install (GOT-42 T11b): `uint64 version`, the local observation (`uint64 wall`, `uint64 elapsed`) and `uint8 denied` (0 or 1). With a tenant install and no matured versions the count is 0; a zero count with nothing after it is invalid. The version must name a roster the view installed as tenant-immediate, and the observation must not be ahead of the roster clock.
 
 ### Lineage
 
@@ -132,6 +134,22 @@ Use the [Lineage codec](01-history-keys.md#encoding-and-opening). A present succ
 Restore the entire table against the authenticated MLS inventory, including successor extensions and the live suite/version floors, before installing or returning state. Commit adoption, bindings and retirement with the same rollback-protected snapshot generation as the MLS state. Persist the table even when empty. Recovery from an interrupted save preserves either the old complete generation or the new complete generation under the save/open rules below. Replaying a transition cannot overwrite a conflicting binding.
 
 For the local pre-acceptance exception, freeze the accepting device's authenticated index checkpoint at retirement with that transition. Use its sealed side store and the pre-retirement checkpoint to verify acceptance of the exact (space, ObjectHash) by this device. Pin the checkpoint and the distinction between accepted and still held to the device's rollback-protected generation. Retain that provenance across restart. If the checkpoint is missing, cannot be verified, or came from another device, require ordinary retired-read evidence. A later receipt cannot establish earlier acceptance. Do not infer acceptance from cached plaintext, possession of an old key or an imported archive.
+
+**Draft for Ryan’s approval — local transition evidence (C3 T6).** Append the following three TLS byte-length vectors to the section 8 entries vector whenever any of the three contains a record. Omit all three when empty. Each vector orders records by strictly increasing space ID. Integers and IDs use the encodings above.
+
+| Vector | Record fields in wire order |
+|---|---|
+| Live evidence | Space ID, uint64 reachability floor, 32-byte current epoch authenticator, then a vector of (32-byte ObjectHash, uint64 first epoch, uint64 last epoch, uint8 disposition). Order observations by unique ObjectHash and require first epoch ≤ last epoch ≤ the inventory group epoch. Disposition 0 means accepted, 1 means held. |
+| Frozen transitions | Predecessor ID, uint64 cutoff epoch, 32-byte predecessor epoch authenticator, a byte vector containing the exact MLS ReInit proposal, then (uint64 count, 32-byte root) for each of the ordinary and held local partitions in that order. |
+| Accepted Welcomes | Predecessor ID followed by the 32-byte suite hash of the exact accepted Welcome. |
+
+After the three vectors, append one TLS byte-length vector when a frozen record has merged its ReInit. Each row is a frozen predecessor ID, the authenticated committer's uint32 MLS leaf index and the 32-byte suspended epoch authenticator. Omit the vector when empty. Require strictly ascending unique IDs with a corresponding frozen record. While awaiting the Welcome, the imported predecessor must be inactive at exactly cutoff + 1 with that authenticator, its retained local identity, the recorded committer present and no successor edge. Use the committer's authenticated credential and signature key to verify the Welcome on resume. A staged record alone cannot establish suspension.
+
+A nonempty section 8 requires an isolated platform import of section 1. Verify the complete inventory, live epoch authenticators and successor extensions before committing the counter. The ordinary open accepts the canonical empty section. For a valid nonempty section it returns `StateInventoryRequired` before advancing the counter.
+
+A late joiner may persist its authenticated live successor while waiting for a bridge. The successor extension alone grants no historical lookup. Record the predecessor edge after the signed bridge opens and its old-key commitment verifies. An embedded earlier extension can terminate the known chain until its own bridge verifies. Later saves must preserve each recorded edge and its exact extension bytes.
+
+Write the freeze marker, both partition commitments and the MLS export in one generation. Protect the ordered hashes in immutable side-store pages of up to 64 hashes keyed by device, space, cutoff, partition, count, root and first index. Verify counts, order, disjointness and roots before releasing a generation or advancing its counter. The aggregate frozen hash payload reconstructed on open is bounded by the snapshot byte limit. Reopening a staged parent permits confirmation of the exact proposal. Clearing MLS pending state alone preserves the freeze. An authenticated commit winning the same parent supersedes the abandoned transition. An ordinary winner clears the freeze on capture or subsequent migration admission. Its in-memory witness expires on restart, so clearing MLS pending state alone cannot establish abandonment. A competing ReInit winner retains both frozen local partitions and binds them to its authenticated proposal. While the successor Welcome is outstanding, retain the suspended predecessor and its freeze across saves. Other spaces and the account can advance normally. A suspended predecessor cannot resume ordinary traffic. A receiver that reopens before processing the ReInit uses its saved floor and scoped observations. After adoption, an exact Welcome replay is idempotent and a different Welcome for the same binding is a fork.
 
 **Pre-C3 version-2 snapshots.** Restore always requires all eight mandatory sections (1–8); seven-section v2 snapshots have no upgrade path and are refused, requiring a fresh authenticated bootstrap.
 
@@ -186,7 +204,7 @@ struct {
 
 ## Save and open
 
-Construct one `StateStore::new(&mut keystore, device)` per device namespace. Its public operations are `seal(prev, snapshot, provider)`, `commit(counter)` and `open(bytes, crypto, sink)`. Each requires mutable access to the store. The constructor borrows the platform handle exclusively for the store's lifetime.
+Construct one `StateStore::new(&mut keystore, device)` per device namespace. Use `seal_with_inventory` and `open_with_inventory` for migration evidence. Their platform loader imports the supplied section 1 bytes into isolated storage. Saving an empty lineage section also supports `seal(prev, snapshot, provider)`. Each requires mutable access to the store. The constructor borrows the platform handle exclusively for the store's lifetime.
 
 1. Acquire a per-device seal lock before reading the persisted record. Hold it through snapshot capture, sealing, durable replacement and counter commit. Opens can also advance the counter and must take the same lock. Share this lock across processes and across any distinct platform handles for the same namespace. In a process sharing one store, hold exclusive access for the whole sequence.
 2. Quiesce writes and capture the MLS bytes, corresponding roster, outstanding IDs, pending vetoes and observations, and freshness and maintenance timers for all groups together. Pass the currently persisted bytes as `Some(prev)` to `seal`. Pass `None` only on first creation, when the record is absent and the trusted counter is zero. Surface storage read errors. The platform is responsible for distinguishing an absent record from an unreadable one.

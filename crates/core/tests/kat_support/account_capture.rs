@@ -9,6 +9,20 @@ use tls_codec::Serialize;
 #[path = "state.rs"]
 mod state;
 
+pub(crate) fn roundtrip_snapshot(
+    snapshot: &crate::store::DeviceSnapshot,
+    device: DeviceId,
+) -> crate::store::RestoredState {
+    let p = SeededProvider::new("migration_restore");
+    let mut ks = state::FixtureKeyStore::new(&p);
+    let mut store = crate::store::StateStore::new(&mut ks, device);
+    let sealed = store.seal(None, snapshot, &p).unwrap();
+    store.commit(1).unwrap();
+    store
+        .open(&sealed, p.crypto(), &mut crate::VecSink::default())
+        .unwrap()
+}
+
 fn cases(v: &mut Vectors) {
     let p = SeededProvider::new("state_account");
     let account = AccountId(p.draw());
@@ -44,6 +58,33 @@ fn cases(v: &mut Vectors) {
     let again = account.snapshot(b"opaque MLS storage".to_vec()).unwrap();
     assert!(again.sections == capture.sections);
     account.cancel_pairing(&offer).unwrap();
+
+    let key = account.current_history_key().unwrap();
+    account
+        .seal_item(
+            key,
+            crate::ItemId([0x31; 16]),
+            1,
+            crate::item::ContentType::Mail,
+            b"section six",
+            &p,
+        )
+        .unwrap();
+    let manifest = account
+        .removal_manifest(device.account, device.id, p.crypto())
+        .unwrap();
+    let hash = manifest
+        .pages(device.account, device.id)
+        .next()
+        .unwrap()
+        .hashes[0];
+    v.bytes("authored_index", "object_hash", &hash);
+    v.bytes("authored_index", "account", &device.account.0);
+    v.bytes(
+        "authored_index",
+        "section",
+        &account.snapshot(Vec::new()).unwrap().sections[5].1,
+    );
 }
 
 #[test]

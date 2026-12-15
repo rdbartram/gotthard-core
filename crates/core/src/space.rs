@@ -24,12 +24,16 @@ use openmls_libcrux_crypto::Provider;
 use std::collections::{BTreeMap, BTreeSet};
 use tls_codec::Serialize;
 
-const RULE: u16 = 0xF0A1;
+pub(crate) const LINEAGE: u16 = 0xF0A3;
+pub(crate) const RULE: u16 = 0xF0A1;
 pub(crate) fn capabilities() -> Capabilities {
     Capabilities::builder()
         .ciphersuites(vec![GOTTHARD_SUITE])
         .credentials(vec![CredentialType::Basic])
-        .extensions(vec![ExtensionType::Unknown(RULE)])
+        .extensions(vec![
+            ExtensionType::Unknown(RULE),
+            ExtensionType::Unknown(LINEAGE),
+        ])
         .build()
 }
 
@@ -47,23 +51,52 @@ pub struct SpaceRule {
 
 impl SpaceRule {
     fn extensions(self) -> Result<Extensions<GroupContext>, CoreError> {
+        self.with_lineage(None)
+    }
+
+    fn with_lineage(
+        self,
+        lineage: Option<&UnknownExtension>,
+    ) -> Result<Extensions<GroupContext>, CoreError> {
         let byte = match self.history_for_new_people {
             HistoryAccess::Allow => 1,
             HistoryAccess::Deny => 0,
         };
-        Extensions::from_vec(vec![
+        let mut entries = vec![Extension::Unknown(RULE, UnknownExtension(vec![byte]))];
+        let mut required = vec![ExtensionType::Unknown(RULE)];
+        if let Some(body) = lineage {
+            required.push(ExtensionType::Unknown(LINEAGE));
+            entries.push(Extension::Unknown(LINEAGE, body.clone()));
+        }
+        entries.insert(
+            0,
             Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
-                &[ExtensionType::Unknown(RULE)],
+                &required,
                 &[],
                 &[],
             )),
-            Extension::Unknown(RULE, UnknownExtension(vec![byte])),
-        ])
-        .map_err(mls)
+        );
+        Extensions::from_vec(entries).map_err(mls)
     }
-    pub(crate) fn read(ctx: &Extensions<GroupContext>) -> Result<Self, CoreError> {
-        if ctx.iter().take(3).count() != 2 {
+
+    pub(crate) fn ordinary(
+        old: &Extensions<GroupContext>,
+        next: &Extensions<GroupContext>,
+        id: SpaceId,
+    ) -> Result<Self, CoreError> {
+        if old.unknown(LINEAGE) != next.unknown(LINEAGE) {
+            return Err(CoreError::SuccessorForkDetected);
+        }
+        Self::read(next, id)
+    }
+
+    pub(crate) fn read(ctx: &Extensions<GroupContext>, id: SpaceId) -> Result<Self, CoreError> {
+        let lineage = ctx.unknown(LINEAGE);
+        if ctx.iter().count() != 2 + usize::from(lineage.is_some()) {
             return Err(CoreError::Codec);
+        }
+        if let Some(body) = lineage {
+            crate::history::bridge::Lineage::decode_for(&body.0, Some(id))?;
         }
         let ext = ctx.unknown(RULE).ok_or(CoreError::Codec)?;
         let history_for_new_people = match ext.0.as_slice() {
@@ -76,7 +109,7 @@ impl SpaceRule {
         };
         // Check the complete set, including RequiredCapabilities. Only the
         // rule byte may vary, even when MLS supports additional extensions.
-        let allowed = rule.extensions()?;
+        let allowed = rule.with_lineage(lineage)?;
         if !allowed
             .iter()
             .all(|expected| ctx.iter().any(|ext| ext == expected))
@@ -119,6 +152,17 @@ pub struct Space {
     rule: SpaceRule,
     history: HistoryChain,
     pending_history_key: Option<HistoryKey>,
+    pub(crate) lineage_floor: Option<u64>,
+    // This process-local witness fails closed on restart. The freeze and MLS
+    // state share one generation. Once an ordinary commit wins, keep its witness until
+    // the account clears the abandoned transition or captures its next generation.
+    watched: std::sync::Mutex<Option<WatchedParent>>,
+}
+
+struct WatchedParent {
+    epoch: u64,
+    authenticator: Vec<u8>,
+    ordinary_won: bool,
 }
 
 fn mls<E>(_: E) -> CoreError {
@@ -157,6 +201,8 @@ impl Space {
         history.insert(h0);
         Ok(Self {
             freshness: Freshness::new(now),
+            watched: Default::default(),
+            lineage_floor: Some(0),
             own_account: device.account,
             signer: device.shared_signer(),
             activity: GroupActivity::new(&group, now),
@@ -168,9 +214,97 @@ impl Space {
         })
     }
 
+    pub(crate) fn watch_transition(&self, frozen: &crate::migration::FrozenLineage) {
+        *self.watched.lock().unwrap_or_else(|p| p.into_inner()) = Some(WatchedParent {
+            epoch: frozen.seals.cutoff(),
+            authenticator: frozen.old_authenticator.clone(),
+            ordinary_won: false,
+        });
+    }
+
+    pub(crate) fn ordinary_won(&self, frozen: &crate::migration::FrozenLineage) -> bool {
+        self.group.is_active()
+            && self
+                .watched
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .is_some_and(|w| {
+                    w.ordinary_won
+                        && w.epoch == frozen.seals.cutoff()
+                        && w.authenticator == frozen.old_authenticator
+                })
+    }
+
+    fn observe_ordinary_merge(&mut self, epoch: u64, authenticator: &[u8]) {
+        if let Some(w) = self.watched.get_mut().unwrap_or_else(|p| p.into_inner()) {
+            if w.epoch == epoch && w.authenticator == authenticator && self.group.is_active() {
+                w.ordinary_won = true;
+            }
+        }
+    }
+
+    pub(crate) fn mls_group(&self) -> &MlsGroup {
+        &self.group
+    }
+
+    pub(crate) fn lineage_floor(
+        &self,
+        account: AccountId,
+        device: DeviceId,
+        key: &[u8],
+    ) -> Result<u64, CoreError> {
+        Self::check_local_member(&self.group, account, device, key)?;
+        self.lineage_floor.ok_or(CoreError::AuthoredIndexMismatch)
+    }
+
+    fn lineage_break(&self, rule: SpaceRule, events: &[SpaceEvent]) -> bool {
+        (self.rule.history_for_new_people == HistoryAccess::Deny
+            || rule.history_for_new_people == HistoryAccess::Deny)
+            && events
+                .iter()
+                .any(|e| matches!(e, SpaceEvent::PersonAdded(_)))
+    }
+
+    // Native migration commits update a separate MLS handle. While waiting for
+    // a Welcome, capture the authenticated suspended epoch, even if the platform
+    // still holds the predecessor Space from immediately before that commit.
+    pub(crate) fn snapshot_epoch(
+        &self,
+        frozen: Option<&crate::migration::FrozenLineage>,
+    ) -> Result<(u64, [u8; 32]), CoreError> {
+        if let Some((record, stamp)) = frozen.and_then(|r| Some((r, r.suspension?))) {
+            if !record.matches_suspension(&self.group)
+                && (!self.group.is_active()
+                    || self.epoch() != record.seals.cutoff()
+                    || self.epoch_authenticator() != record.old_authenticator)
+            {
+                return Err(CoreError::SuccessorForkDetected);
+            }
+            return Ok((
+                record
+                    .seals
+                    .cutoff()
+                    .checked_add(1)
+                    .ok_or(CoreError::Codec)?,
+                stamp.authenticator,
+            ));
+        }
+        if !self.group.is_active() {
+            return Err(CoreError::MigrationRejected);
+        }
+        Ok((
+            self.epoch(),
+            self.epoch_authenticator()
+                .try_into()
+                .map_err(|_| CoreError::Codec)?,
+        ))
+    }
+
     pub(crate) fn encode_freshness(
         &self,
         out: &mut Vec<u8>,
+        epoch: u64,
         account: AccountId,
         device: DeviceId,
     ) -> Result<(), CoreError> {
@@ -179,7 +313,7 @@ impl Space {
             return Err(CoreError::NotInRoster);
         }
         self.freshness
-            .encode_group(out, self.id, self.epoch(), crate::MAX_GROUP_LEAVES)
+            .encode_group(out, self.id, epoch, crate::MAX_GROUP_LEAVES)
     }
 
     pub(crate) fn from_saved_group(
@@ -187,20 +321,29 @@ impl Space {
         device: &Device,
         saved: crate::freshness::SavedGroup,
         timers: crate::maintenance::SavedActivity,
+        frozen: Option<&crate::migration::FrozenLineage>,
     ) -> Result<Self, CoreError> {
         let id = saved.id;
         let group = MlsGroup::load(p.storage(), &GroupId::from_slice(&id.0))
             .map_err(mls)?
             .ok_or(CoreError::Codec)?;
         crate::check_suite(group.ciphersuite())?;
-        Self::check_local_member(&group, device.account, device.id, device.public_key())?;
+        let suspended = frozen.is_some_and(|r| r.matches_suspension(&group));
+        if !group.is_active() && !suspended {
+            return Err(CoreError::MigrationRejected);
+        }
+        Self::check_local_identity(&group, device.account, device.id, device.public_key())?;
         MembershipBudget::retained(&group, &BTreeSet::new())?;
-        let rule = SpaceRule::read(group.extensions())?;
+        let rule = SpaceRule::read(group.extensions(), id)?;
         let freshness = saved.into_freshness(&group)?;
         let mut history = HistoryChain::new();
-        history.insert(HistoryKey::current(&group, id, p.crypto())?);
+        if !suspended {
+            history.insert(HistoryKey::current(&group, id, p.crypto())?);
+        }
         Ok(Self {
             activity: timers.bind(&group)?,
+            watched: Default::default(),
+            lineage_floor: None,
             own_account: device.account,
             group,
             id,
@@ -237,20 +380,32 @@ impl Space {
         account: AccountId,
         device: DeviceId,
         key: &[u8],
+        epoch: (u64, [u8; 32]),
     ) -> Result<(), CoreError> {
-        Self::check_local_member(&self.group, account, device, key)?;
-        self.activity.encode(out, &self.group)
+        Self::check_local_identity(&self.group, account, device, key)?;
+        self.activity.encode_at(out, self.id, epoch.0, &epoch.1)
     }
 
-    fn check_local_member(
+    pub(crate) fn check_local_member(
+        group: &MlsGroup,
+        account: AccountId,
+        device: DeviceId,
+        key: &[u8],
+    ) -> Result<(), CoreError> {
+        if !group.is_active() {
+            return Err(CoreError::NotInRoster);
+        }
+        Self::check_local_identity(group, account, device, key)
+    }
+
+    fn check_local_identity(
         group: &MlsGroup,
         account: AccountId,
         device: DeviceId,
         key: &[u8],
     ) -> Result<(), CoreError> {
         let own = group.own_leaf().ok_or(CoreError::NotInRoster)?;
-        if !group.is_active()
-            || identity_of(own.credential())? != (account, device)
+        if identity_of(own.credential())? != (account, device)
             || own.signature_key().as_slice() != key
         {
             return Err(CoreError::NotInRoster);
@@ -274,8 +429,7 @@ impl Space {
         p: &impl OpenMlsProvider,
         device: &Device,
         target: LeafNodeIndex,
-        owner: &mut RosterView,
-        index: &crate::frontier::FrontierAccumulator,
+        owner: &mut crate::account::Account,
         now: TimeSample,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<crate::roster::SignedRoster, CoreError> {
@@ -286,6 +440,9 @@ impl Space {
         let own = self.group.own_leaf().ok_or(CoreError::NotInRoster)?;
         let member = self.group.member_at(target).ok_or(CoreError::NotInRoster)?;
         let (account, id) = identity_of(&member.credential)?;
+        owner.roster().effective(now);
+        let index = owner.authored_frontier(account, id)?;
+        let owner = owner.roster();
         let roster = owner.effective(now);
         if device.account != account
             || roster.account != account
@@ -299,7 +456,7 @@ impl Space {
             id,
             device.signer(),
             (self.id, seen),
-            index,
+            &index,
             now,
             p.crypto(),
             sink,
@@ -474,7 +631,7 @@ impl Space {
         let recovery = expected.is_some();
         let gi = crate::wire::decode_group_info(group_info, crate::MAX_GROUP_LEAVES)?;
         let id = SpaceId::from_group_id(gi.group_id())?;
-        let rule = SpaceRule::read(gi.group_context().extensions())?;
+        let rule = SpaceRule::read(gi.group_context().extensions(), id)?;
 
         let denied = AdmissionDenied(ExternalJoinNotAllowed);
         if let Some((expected_space, expected_epoch)) = expected {
@@ -566,6 +723,8 @@ impl Space {
             Self {
                 freshness: Freshness::new(now),
                 activity: GroupActivity::new(&group, now),
+                watched: Default::default(),
+                lineage_floor: Some(group.epoch().as_u64()),
                 own_account: device.account,
                 signer: device.shared_signer(),
                 group,
@@ -588,7 +747,7 @@ impl Space {
         let (staged, kp_guard) = crate::wire::stage_welcome(p, welcome, crate::MAX_GROUP_LEAVES)?;
         let result = (|| {
             let id = SpaceId::from_group_id(staged.group_context().group_id())?;
-            let rule = SpaceRule::read(staged.group_context().extensions())?;
+            let rule = SpaceRule::read(staged.group_context().extensions(), id)?;
             let mut devices = BTreeMap::<AccountId, BTreeSet<DeviceId>>::new();
             let mut own = false;
             for m in staged.members() {
@@ -620,11 +779,25 @@ impl Space {
                 return Err(err);
             }
         };
+        Self::from_admitted_group(group, id, rule, device, now, p)
+    }
+
+    pub(crate) fn from_admitted_group(
+        group: MlsGroup,
+        id: SpaceId,
+        rule: SpaceRule,
+        device: &Device,
+        now: TimeSample,
+        p: &impl OpenMlsProvider,
+    ) -> Result<Self, CoreError> {
+        Self::check_local_member(&group, device.account, device.id, device.public_key())?;
         let h = HistoryKey::current(&group, id, p.crypto())?;
         let mut history = HistoryChain::new();
         history.insert(h);
         Ok(Self {
             freshness: Freshness::new(now),
+            watched: Default::default(),
+            lineage_floor: Some(group.epoch().as_u64()),
             own_account: device.account,
             signer: device.shared_signer(),
             activity: GroupActivity::new(&group, now),
@@ -845,10 +1018,9 @@ impl Space {
             Some(k) => k.clone(),
             None => HistoryKey::current(&self.group, self.id, p.crypto())?,
         };
-        let mut existing_accounts = BTreeSet::new();
-        for m in self.group.members() {
-            existing_accounts.insert(identity_of(&m.credential)?.0);
-        }
+        let rule_update = rule
+            .map(|new| new.with_lineage(self.group.extensions().unknown(LINEAGE)))
+            .transpose()?;
         let mut builder = self
             .group
             .commit_builder()
@@ -856,9 +1028,9 @@ impl Space {
             .propose_adds(add)
             .propose_removals(remove)
             .force_self_update(true);
-        if let Some(rule) = rule {
+        if let Some(update) = rule_update {
             builder = builder
-                .propose_group_context_extensions(rule.extensions()?)
+                .propose_group_context_extensions(update)
                 .map_err(mls)?;
         }
         let bundle = builder
@@ -872,21 +1044,12 @@ impl Space {
             let staged = self.group.pending_commit().ok_or_else(|| mls(()))?;
             let next_epoch = staged.group_context().epoch().as_u64();
             let h_next = HistoryKey::from_staged(staged, self.id, next_epoch, p.crypto())?;
-            let mut adds_new_person = false;
-            for q in staged.add_proposals() {
-                let owner = identity_of(q.add_proposal().key_package().leaf_node().credential())?.0;
-                if !existing_accounts.contains(&owner) {
-                    adds_new_person = true;
-                    break;
-                }
-            }
-            let staged_rule = SpaceRule::read(staged.group_context().extensions())?;
-            // TODO(m1): receivers do not yet record Deny break epochs; before any Q1.2
-            // wrap-repair path is added, compute and persist break epochs in process_with_events
-            // so repair refuses to bridge a Deny join edge.
-            let deny_join = adds_new_person
-                && (self.rule.history_for_new_people == HistoryAccess::Deny
-                    || staged_rule.history_for_new_people == HistoryAccess::Deny);
+            let staged_rule = SpaceRule::ordinary(
+                self.group.extensions(),
+                staged.group_context().extensions(),
+                self.id,
+            )?;
+            let deny_join = self.lineage_break(staged_rule, &self.events(staged, staged_rule)?);
             let history_wrap = if deny_join {
                 None
             } else {
@@ -930,10 +1093,24 @@ impl Space {
                 return Err(CoreError::HistoryWrapInvalid);
             }
         }
+        let rule = SpaceRule::ordinary(
+            self.group.extensions(),
+            pending.group_context().extensions(),
+            self.id,
+        )?;
+        let deny_break = self.lineage_break(rule, &self.events(pending, rule)?);
+        let parent = (self.epoch(), self.epoch_authenticator().to_vec());
+        let ordinary = pending.reinit_proposal().is_none();
         self.group.merge_pending_commit(p).map_err(mls)?;
+        if ordinary {
+            self.observe_ordinary_merge(parent.0, &parent.1);
+        }
+        if deny_break {
+            self.lineage_floor = Some(pending_epoch);
+        }
         self.activity.reconcile(&self.group, &removed, refreshed);
         self.freshness.forget_removed(removed);
-        self.rule = SpaceRule::read(self.group.extensions())?;
+        self.rule = SpaceRule::read(self.group.extensions(), self.id)?;
         let key = match self.pending_history_key.take() {
             Some(k) => k,
             None => HistoryKey::current(&self.group, self.id, p.crypto())?,
@@ -1028,8 +1205,13 @@ impl Space {
                 }
                 crate::wire::check_staged_commit_tree(&commit, &trial, p.crypto())?;
                 admit(&commit, &self.group, dir, now)?;
-                let rule = SpaceRule::read(commit.group_context().extensions())?;
+                let rule = SpaceRule::ordinary(
+                    self.group.extensions(),
+                    commit.group_context().extensions(),
+                    self.id,
+                )?;
                 let mut events = self.events(&commit, rule)?;
+                let deny_break = self.lineage_break(rule, &events);
                 let removals = if let Some(path) = commit.update_path_leaf_node() {
                     let (_, by) = identity_of(path.credential())?;
                     self.removal_events(
@@ -1054,6 +1236,8 @@ impl Space {
                     )?)
                 };
                 let (removed, refreshed) = changes(&self.group, &commit, false);
+                let parent = (self.epoch(), self.epoch_authenticator().to_vec());
+                let ordinary = commit.reinit_proposal().is_none();
                 trial.merge_staged_commit(p, *commit).map_err(mls)?;
                 self.activity.observe(now);
                 if let Some((member, _)) = &sender {
@@ -1062,6 +1246,12 @@ impl Space {
                 self.activity.reconcile(&trial, &removed, refreshed);
                 self.freshness.forget_removed(removed);
                 self.group = trial;
+                if ordinary {
+                    self.observe_ordinary_merge(parent.0, &parent.1);
+                }
+                if deny_break {
+                    self.lineage_floor = Some(self.epoch());
+                }
                 self.freshness.progress(now);
                 self.rule = rule;
                 self.pending_history_key = None;
@@ -1229,16 +1419,23 @@ mod rule_tests {
         let valid = SpaceRule::default().extensions().unwrap();
         let mut entries: Vec<_> = valid.iter().cloned().collect();
         entries.reverse();
-        SpaceRule::read(&Extensions::from_vec(entries.clone()).unwrap()).unwrap();
+        SpaceRule::read(
+            &Extensions::from_vec(entries.clone()).unwrap(),
+            SpaceId([0; 32]),
+        )
+        .unwrap();
         entries.push(Extension::Unknown(RULE + 1, UnknownExtension(vec![1])));
         assert_eq!(
-            SpaceRule::read(&Extensions::from_vec(entries).unwrap()),
+            SpaceRule::read(&Extensions::from_vec(entries).unwrap(), SpaceId([0; 32])),
             Err(CoreError::Codec)
         );
         let missing =
             Extensions::from_vec(vec![Extension::Unknown(RULE, UnknownExtension(vec![1]))])
                 .unwrap();
-        assert_eq!(SpaceRule::read(&missing), Err(CoreError::Codec));
+        assert_eq!(
+            SpaceRule::read(&missing, SpaceId([0; 32])),
+            Err(CoreError::Codec)
+        );
     }
 }
 

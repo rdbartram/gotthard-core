@@ -42,6 +42,9 @@ use std::{
 };
 
 const T: u64 = 100_000;
+// AGY-01 / RUSTSEC-2026-0331, two layers (GOT-41 T1 r1, I1): the end-to-end tests below send
+// real signed messages with a 1-byte parent key through the public paths; the unit tests in
+// wire::parent_key_tests check each call site of check_parent_node.
 const HYBRID_LEN: usize = 1184 + 32;
 
 fn allow() -> SpaceRule {
@@ -388,24 +391,30 @@ fn build_short_parent_commit_and_group_info(
     sender_device: &Device,
     group_id: SpaceId,
 ) -> (Vec<u8>, Vec<u8>) {
-    // OpenMLS derives UpdatePath parent keys via rayon par_iter, so target_call
-    // 1 or 2 may land on Parent 1 or Parent 3 depending on thread scheduling.
-    // Retry on a cloned provider until Parent 1 is the 1-byte node and Parent 3
-    // is the 1216-byte node (usually succeeds on attempt 0).
-    for attempt in 0..32 {
-        let target_call = if attempt % 2 == 0 { 1 } else { 2 };
+    // OpenMLS derives UpdatePath parent keys with a rayon par_iter. On a one-thread pool
+    // the derivations run in path order, so the substituted call always lands on the same
+    // node (GOT-41 T1 r1, I1): the first derivation is Parent 1, below leaf 4's LCA, and it
+    // gets the 1-byte key. No retry: if OpenMLS changes the order the test fails loudly.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    {
+        const PARENT_1_DERIVATION: usize = 0;
         let cloned = clone_provider(sender_provider);
         let mut group = MlsGroup::load(cloned.storage(), &GroupId::from_slice(&group_id.0))
             .unwrap()
             .unwrap();
-        let poison = PoisonProvider::new(&cloned, target_call);
-        let Ok(bundle) = group.self_update(
-            &poison,
-            sender_device.signer(),
-            LeafNodeParameters::default(),
-        ) else {
-            continue;
-        };
+        let poison = PoisonProvider::new(&cloned, PARENT_1_DERIVATION);
+        let bundle = pool
+            .install(|| {
+                group.self_update(
+                    &poison,
+                    sender_device.signer(),
+                    LeafNodeParameters::default(),
+                )
+            })
+            .unwrap();
         let commit_bytes = bundle.into_commit().tls_serialize_detached().unwrap();
         group.merge_pending_commit(&cloned).unwrap();
         let tree = group.export_ratchet_tree();
@@ -420,7 +429,7 @@ fn build_short_parent_commit_and_group_info(
             return (commit_bytes, gi);
         }
     }
-    panic!("failed to position 1-byte key on Parent 1 within 32 attempts");
+    panic!("the one-thread derivation order no longer puts the 1-byte key on Parent 1");
 }
 
 // ---------------------------------------------------------------------------
@@ -600,29 +609,34 @@ fn agy01_short_parent_node_in_ratchet_tree_rejected_without_panic() {
     // Also test a 3+ leaf Welcome whose encrypted ratchet tree carries a 1-byte ParentNode key.
     let (mut dave, _) = TestClient::first_device(&mut server, sample(T));
     let dave_kp = dave.device.key_package(&dave.p).unwrap();
-    let mut poisoned_welcome = None;
-    for attempt in 0..32 {
-        let target_call = if attempt % 2 == 0 { 1 } else { 2 };
-        let cloned = clone_provider(&alice.p);
-        let mut group = MlsGroup::load(cloned.storage(), &GroupId::from_slice(&space_id.0))
-            .unwrap()
-            .unwrap();
-        let poison = PoisonProvider::new(&cloned, target_call);
-        let Ok((_, welcome, _)) = group.add_members(
-            &poison,
-            alice.device.signer(),
-            std::slice::from_ref(&dave_kp),
-        ) else {
-            continue;
-        };
-        group.merge_pending_commit(&cloned).unwrap();
-        let tree = group.export_ratchet_tree();
-        if tree.parents().any(|p| parent_key_len(p) == 1) {
-            poisoned_welcome = Some(welcome.tls_serialize_detached().unwrap());
-            break;
-        }
-    }
-    let poisoned_welcome = poisoned_welcome.expect("must build Welcome with 1-byte ParentNode key");
+    // Deterministic (GOT-41 T1 r1, I1): one-thread pool, first parent derivation poisoned.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let cloned = clone_provider(&alice.p);
+    let mut group = MlsGroup::load(cloned.storage(), &GroupId::from_slice(&space_id.0))
+        .unwrap()
+        .unwrap();
+    let poison = PoisonProvider::new(&cloned, 0);
+    let (_, welcome, _) = pool
+        .install(|| {
+            group.add_members(
+                &poison,
+                alice.device.signer(),
+                std::slice::from_ref(&dave_kp),
+            )
+        })
+        .unwrap();
+    group.merge_pending_commit(&cloned).unwrap();
+    assert!(
+        group
+            .export_ratchet_tree()
+            .parents()
+            .any(|p| parent_key_len(p) == 1),
+        "the Welcome's tree must carry a 1-byte ParentNode key"
+    );
+    let poisoned_welcome = welcome.tls_serialize_detached().unwrap();
     let mut dave_dir = BTreeMap::from([
         (alice.device.account, alice.account.roster().clone()),
         (bob.device.account, bob.account.roster().clone()),
@@ -1251,17 +1265,20 @@ fn m1_group_info_signer_leaf_policy_normal_and_recovery() {
         .unwrap();
     let gi_blank_leaf0_d2_signer = rejoined_s_rec.export_group_info(&d2.p, &d2.device).unwrap();
 
-    // Advance one more roster version via ordinary pairing: v1 ([d2]) -> v2 ([d2, d3], Device).
+    // Let the recovered device's sensitive index backfill mature on both local
+    // clocks before pairing. The extra roster edge keeps the post-update
+    // signer restriction under test.
     let t2 = clocks(
-        t1_done.wall_secs + NEW_DEVICE_COOL_OFF_SECS + 10,
-        t1_done.mono_secs + NEW_DEVICE_COOL_OFF_SECS + 10,
+        t1_done.wall_secs + RECOVERY_DELAY_SECS + 10,
+        t1_done.mono_secs + RECOVERY_DELAY_SECS + 10,
         10,
     );
-    let d3 = d2.add_own_device(&mut server, t2);
+    d2.sync(&mut server, t2).unwrap();
+    let d3 = d2.try_add_own_device(&mut server, t2).unwrap();
     let d3_p_blank = clone_provider(&d3.p);
     let mut dir_v2 = BTreeMap::from([(account, d2.account.roster().clone())]);
 
-    // Normal rejoin accepts a GroupInfo whose SIGNER (d2, leaf 1) is in the current roster (v2)
+    // Normal rejoin accepts a GroupInfo whose SIGNER (d2, leaf 1) is in the current roster
     // while a non-signer leaf (d1, leaf 0) matches only trusted roster history (v0).
     let (d3_joined, _) =
         Space::rejoin_external(&d3.p, &d3.device, &gi_d2_signer_d1_history, &mut dir_v2, t2)
@@ -1281,7 +1298,7 @@ fn m1_group_info_signer_leaf_policy_normal_and_recovery() {
     .expect("normal rejoin must preserve signer leaf index across blank slots");
     assert_eq!(d3_joined_blank.id(), s_rec.id());
 
-    // (c) Recovery-rejoin after one more roster update (v2 installed by Device) -> rejected.
+    // (c) Recovery-rejoin after one more roster device-signed update -> rejected.
     assert_eq!(
         Space::rejoin_external_for_recovery(
             &d2.p,
@@ -1296,9 +1313,9 @@ fn m1_group_info_signer_leaf_policy_normal_and_recovery() {
         Some(CoreError::AdmissionDenied(AdmissionReason::KeyNotInRoster))
     );
 
-    // Also verify that even a signer in the IMMEDIATE predecessor (v2) is rejected by
-    // rejoin_external_for_recovery when the current roster (v3) was NOT installed by Recovery:
-    // d3 exports a GroupInfo at v2, then d2 revokes d3 -> v3 ([d2], SignerKind::Device).
+    // Also verify that even a signer in the IMMEDIATE predecessor is rejected by
+    // rejoin_external_for_recovery when the current roster was NOT installed by Recovery:
+    // d3 exports a GroupInfo before d2 revokes d3 ([d2], SignerKind::Device).
     let s_d3 = Space::create(&d3.p, &d3.device, allow(), t2).unwrap();
     let gi_d3_v2 = s_d3.export_group_info(&d3.p, &d3.device).unwrap();
     let t3 = clocks(
@@ -2595,3 +2612,30 @@ fn space_policy_input_hardening() {
 
 #[path = "support/removals.rs"]
 mod removal_fixture;
+
+#[test]
+fn lineage_decoder_rejects_incomplete_or_noncanonical_records() {
+    use gotthard_core::history::bridge::Lineage;
+    // 212 fixed bytes followed by the optional predecessor discriminant.
+    let mut record = vec![0; 213];
+    assert_eq!(
+        Lineage::decode_exact(&record).unwrap().encode().unwrap(),
+        record
+    );
+    for length in 0..record.len() {
+        assert_eq!(
+            Lineage::decode_exact(&record[..length]).err(),
+            Some(CoreError::Codec)
+        );
+    }
+    let end = record.len() - 1;
+    record[end] = 2;
+    assert_eq!(Lineage::decode_exact(&record).err(), Some(CoreError::Codec));
+    record[end] = 1;
+    record.extend_from_slice(&[0x40, 0]);
+    assert_eq!(Lineage::decode_exact(&record).err(), Some(CoreError::Codec));
+    assert_eq!(
+        Lineage::decode_exact(&vec![0; 4097]).err(),
+        Some(CoreError::Codec)
+    );
+}

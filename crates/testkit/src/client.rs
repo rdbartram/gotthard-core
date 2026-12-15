@@ -6,11 +6,11 @@ use crate::DeliveryServer;
 use gotthard_core::{
     account::{seal_key_package, Account, AccountEvent, PairingOffer},
     authorship::{
-        AuthorDirectory, AuthorRef, AuthorSig, AuthorStatus, RemovalProofs, SpaceAuthorDirectory,
+        AuthorDirectory, AuthorSig, AuthorStatus, RemovalProofs, SpaceAuthorDirectory,
         SpaceMembershipInterval,
     },
     chunked::{
-        open_object, seal_object, validate_descriptor, ChunkDescriptor, ChunkLeaves, ItemFormat,
+        open_object_with_receipt, validate_descriptor, ChunkDescriptor, ChunkLeaves, ItemFormat,
         TrustedItemRef, DESCRIPTOR_WIRE_LEN,
     },
     decode_exact,
@@ -20,7 +20,7 @@ use gotthard_core::{
         wrap, ArchiveEntry, HistoryKey, HistoryWalker, WalkStep, WrapVerification,
         WrappedHistoryKey,
     },
-    item::{open_item_with_ref, seal_item, ContentType, SealedItem},
+    item::{open_item_with_receipt, ContentType, SealedItem},
     policy::RosterDirectory,
     recovery::{
         complete_recovery, is_single_account_group_info, observe_recovery, open_immediate_seal,
@@ -40,6 +40,11 @@ use openmls_libcrux_crypto::Provider;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub struct TestClient {
+    index_cursor: std::cell::RefCell<gotthard_core::account::IndexArchiveCursor>,
+    recovery_index: Option<gotthard_core::account::ReleasedIndex>,
+    recovery_checkpoint: Option<HistoryKey>,
+    recovery_backfill: Option<[u8; 32]>,
+    personal_archive_epochs: BTreeSet<(SpaceId, u64)>,
     pub spaces: BTreeMap<SpaceId, Space>,
     /// Membership intervals from locally observed MLS epochs and independently trusted fixtures.
     pub historical_membership: Vec<SpaceMembershipInterval>,
@@ -130,6 +135,16 @@ pub fn recovery_history_seal_blob_key(account: AccountId) -> Vec<u8> {
     format!("recovery_seal_history/{}", hex(&account.0)).into_bytes()
 }
 
+/// Blob key for the tenant seal's immediate tier: `tenant_seal/<account id>` (GOT-42 T11).
+pub fn tenant_seal_blob_key(account: AccountId) -> Vec<u8> {
+    format!("tenant_seal/{}", hex(&account.0)).into_bytes()
+}
+
+/// Blob key for the tenant seal's history tier: `tenant_seal_history/<account id>`.
+pub fn tenant_history_seal_blob_key(account: AccountId) -> Vec<u8> {
+    format!("tenant_seal_history/{}", hex(&account.0)).into_bytes()
+}
+
 /// Blob key for a sealed item: `item/<space id>/<item id>`.
 pub fn item_blob_key(space: SpaceId, item: ItemId) -> Vec<u8> {
     format!("item/{}/{}", hex(&space.0), hex(&item.0)).into_bytes()
@@ -178,6 +193,43 @@ fn broadcast_veto(
     );
     s.put_blob(key.into_bytes(), bytes(message)?);
     Ok(())
+}
+
+/// Post a parent device's tenant history deny ([`RosterView::deny_tenant_history`]) on the
+/// pending-veto channel, where the server's release rule and the tenant seal opener read it.
+pub fn post_tenant_history_deny(
+    s: &mut dyn DeliveryServer,
+    message: &PendingVetoMessage,
+) -> Result<(), CoreError> {
+    broadcast_veto(s, message)
+}
+
+/// Hand the opener's view every tenant history deny the server holds for the tenant roster
+/// it installed at once (T11b r1). Each is checked by
+/// [`RosterView::receive_tenant_history_deny`]; one that does not name that roster or does
+/// not verify against its parent is skipped, so a server can only add valid denies. Returns
+/// how many were recorded.
+pub fn deliver_tenant_history_denies(
+    s: &mut dyn DeliveryServer,
+    view: &mut RosterView,
+    account: AccountId,
+    recipient: DeviceId,
+    crypto: &impl OpenMlsCrypto,
+) -> usize {
+    let prefix = format!("pending-veto/{}/", hex(&account.0));
+    let mut recorded = 0;
+    for key in s.list_blobs_for(prefix.as_bytes(), recipient) {
+        let Some(wire) = s.get_blob_for(&key, recipient) else {
+            continue;
+        };
+        let Ok(message) = decode_exact::<PendingVetoMessage>(&wire) else {
+            continue;
+        };
+        if view.receive_tenant_history_deny(&message, crypto).is_ok() {
+            recorded += 1;
+        }
+    }
+    recorded
 }
 
 /// Errors that identify an unauthenticated, malformed, or inapplicable remote veto blob.
@@ -237,6 +289,21 @@ fn record_membership(
     Ok(())
 }
 
+fn load_index_archives(
+    s: &mut dyn DeliveryServer,
+    account: AccountId,
+    recipient: DeviceId,
+) -> impl Iterator<Item = ArchiveEntry> + '_ {
+    let prefix = format!("authored-index/{}/", hex(&account.0));
+    s.list_blobs_for(prefix.as_bytes(), recipient)
+        .into_iter()
+        .filter_map(move |key| {
+            let raw = s.get_blob_for(&key, recipient)?;
+            let entry: ArchiveEntry = decode_exact(&raw).ok()?;
+            (entry.author.account == account && entry.space == SpaceId([0; 32])).then_some(entry)
+        })
+}
+
 fn load_archives(
     s: &mut dyn DeliveryServer,
     account: AccountId,
@@ -268,10 +335,11 @@ fn unwrap_chain_paginated(
     down_to: u64,
     crypto: &impl OpenMlsCrypto,
     verification: &mut WrapVerification<'_, impl AuthorDirectory>,
+    receipts: &mut Vec<gotthard_core::authorship::AcceptedObject>,
 ) -> Result<Vec<HistoryKey>, CoreError> {
     let mut walker = HistoryWalker::new(newest.clone(), wraps, down_to)?;
     let mut out = vec![newest.clone()];
-    while let Some(page) = walker.next_page(crypto, verification)? {
+    while let Some(page) = walker.next_page_observing(crypto, verification, |r| receipts.push(r))? {
         out.extend(page);
     }
     Ok(out)
@@ -287,6 +355,7 @@ fn unwrap_space_history(
     down_to: u64,
     crypto: &impl OpenMlsCrypto,
     verification: &mut WrapVerification<'_, impl AuthorDirectory>,
+    receipts: &mut Vec<gotthard_core::authorship::AcceptedObject>,
 ) -> Result<(), CoreError> {
     if start_epoch <= down_to {
         return Ok(());
@@ -295,7 +364,10 @@ fn unwrap_space_history(
         return Ok(());
     };
     let mut walker = HistoryWalker::new(start_key, wraps, down_to)?;
-    while walker.next_page_into(space.history_mut(), crypto, verification)? == WalkStep::More {}
+    while walker.next_page_into_observing(space.history_mut(), crypto, verification, |r| {
+        receipts.push(r)
+    })? == WalkStep::More
+    {}
     Ok(())
 }
 
@@ -320,7 +392,7 @@ impl TestClient {
         let (account, first) = Account::create(&p, &device, public, seal, None, now)?;
         s.publish_roster(id, bytes(&first)?);
         s.publish_key_package(device.id, bytes(&device.key_package(&p)?)?);
-        let client = Self {
+        let mut client = Self {
             p,
             device,
             account,
@@ -328,6 +400,11 @@ impl TestClient {
             spaces: BTreeMap::new(),
             historical_membership: Vec::new(),
             removal_proofs: RemovalProofs::new(),
+            recovery_index: None,
+            recovery_checkpoint: None,
+            recovery_backfill: None,
+            personal_archive_epochs: BTreeSet::new(),
+            index_cursor: Default::default(),
             archived_space_keys: BTreeMap::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),
@@ -337,6 +414,23 @@ impl TestClient {
         };
         client.publish_account_recovery_state(s)?;
         Ok((client, code))
+    }
+
+    pub fn revoke_device(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        target: DeviceId,
+        now: TimeSample,
+    ) -> Result<SignedRoster, CoreError> {
+        let mut events = VecSink::default();
+        let result = self
+            .account
+            .propose_revoke(target, now, self.p.crypto(), &mut events);
+        self.last_security_events.extend(events.0);
+        let (proposal, manifest) = result?;
+        crate::server::publish_removal_manifest(s, self.device.account, target, &manifest)?;
+        s.publish_roster(self.device.account, bytes(&proposal)?);
+        Ok(proposal)
     }
 
     /// Convenience for an honest test fixture. Use `try_add_own_device`
@@ -410,15 +504,24 @@ impl TestClient {
                     newest.epoch,
                 )];
                 let mut events = VecSink::default();
+                let mut tracked = account.lineage_sink(&mut events);
                 let mut verification = WrapVerification {
                     authors: SpaceAuthorDirectory {
                         rosters: account.roster(),
                         membership: &membership,
                     },
                     now,
-                    sink: &mut events,
+                    sink: &mut tracked,
                 };
-                match unwrap_chain_paginated(&newest, &wraps, 0, p.crypto(), &mut verification) {
+                let mut receipts = Vec::new();
+                match unwrap_chain_paginated(
+                    &newest,
+                    &wraps,
+                    0,
+                    p.crypto(),
+                    &mut verification,
+                    &mut receipts,
+                ) {
                     Ok(recovered) => account.history_mut().extend(recovered),
                     Err(CoreError::HistoryGap { epoch }) => {
                         if epoch < newest.epoch {
@@ -428,11 +531,15 @@ impl TestClient {
                                 epoch + 1,
                                 p.crypto(),
                                 &mut verification,
+                                &mut receipts,
                             )?;
                             account.history_mut().extend(partial);
                         }
                     }
                     Err(e) => return Err(e),
+                }
+                for receipt in receipts {
+                    account.record_accepted(receipt, p.crypto())?;
                 }
             }
         }
@@ -446,6 +553,11 @@ impl TestClient {
             spaces: BTreeMap::new(),
             historical_membership: Vec::new(),
             removal_proofs: RemovalProofs::new(),
+            recovery_index: None,
+            recovery_checkpoint: None,
+            recovery_backfill: None,
+            personal_archive_epochs: BTreeSet::new(),
+            index_cursor: Default::default(),
             archived_space_keys: BTreeMap::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),
@@ -972,14 +1084,218 @@ impl TestClient {
             }
         }
         self.retry_pending_vetoes(s)?;
+        self.restore_released_history(s, now, sink)?;
         if let Some(err) = deferred_err {
             return Err(err);
         }
         Ok(())
     }
 
+    /// Commit an account epoch and upload its immutable history tier, including
+    /// the current accepted-object frontier. An earlier epoch's share stays immutable.
+    pub fn checkpoint_history(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+    ) -> Result<u64, CoreError> {
+        self.now = now;
+        let update = self.account.self_update(&self.p, now)?;
+        self.cursor = s.post(self.account.id().0, update.commit);
+        let wire = bytes(&update.history_wrap)?;
+        s.put_blob(
+            wrap_blob_key(
+                self.account.id(),
+                update.history_wrap.to_epoch,
+                &wire,
+                self.p.crypto(),
+            )?,
+            wire,
+        );
+        self.publish_account_recovery_state(s)
+    }
+
+    fn restore_released_history(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+        sink: &mut dyn gotthard_core::SecurityEventSink,
+    ) -> Result<(), CoreError> {
+        let Some(key) = &self.recovery_checkpoint else {
+            return Ok(());
+        };
+        if let Some(released) = &self.recovery_index {
+            let entries = load_index_archives(s, self.device.account, self.device.id);
+            let update = match self.account.propose_released_removals(
+                released,
+                entries,
+                &[],
+                now,
+                self.p.crypto(),
+                sink,
+            ) {
+                Ok(update) => update,
+                Err(CoreError::RemovalSealNotEscrowed) => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            for (device, manifest) in &update.manifests {
+                crate::server::publish_removal_manifest(s, self.device.account, *device, manifest)?;
+            }
+            self.recovery_backfill = Some(update.roster.hash(self.p.crypto())?);
+            s.publish_roster(self.device.account, bytes(&update.roster)?);
+            self.recovery_index = None;
+        }
+        let view = self.account.roster();
+        view.effective_with_events(now, self.p.crypto(), sink);
+        let Some(expected) = self.recovery_backfill else {
+            return Ok(());
+        };
+        let mut installed = false;
+        for roster in view.history() {
+            if roster.hash(self.p.crypto())? == expected {
+                installed = true;
+                break;
+            }
+        }
+        if !installed {
+            return Ok(());
+        }
+        let account_group = self.account.id();
+        let entries = load_archives(s, self.device.account)?;
+        let oldest = entries
+            .iter()
+            .map(|e| e.account_epoch)
+            .min()
+            .unwrap_or(key.epoch)
+            .min(key.epoch);
+        let wraps = load_wraps(s, account_group)?;
+        let membership = [account_membership(
+            account_group,
+            self.device.account,
+            self.account.epoch(),
+        )];
+        let mut tracked = self.account.lineage_sink(sink);
+        let mut directory = Directory::new(s, &self.p, self.device.id, now);
+        directory.own = Some((self.device.account, self.account.roster()));
+        let mut receipts = Vec::new();
+        let keys = unwrap_chain_paginated(
+            key,
+            &wraps,
+            oldest,
+            self.p.crypto(),
+            &mut WrapVerification {
+                authors: SpaceAuthorDirectory {
+                    rosters: &mut directory,
+                    membership: &membership,
+                },
+                now,
+                sink: &mut tracked,
+            },
+            &mut receipts,
+        )?;
+        self.account.history_mut().extend(keys);
+        for receipt in receipts {
+            self.account.record_accepted(receipt, self.p.crypto())?;
+        }
+        let mut opened = BTreeMap::new();
+        let mut complete = true;
+        for entry in entries {
+            let mut source = Directory::new(s, &self.p, self.device.id, now);
+            let (key, info) = match self.account.open_archived_space_with_proof_source(
+                &entry,
+                &mut source,
+                now,
+                self.p.crypto(),
+                sink,
+            ) {
+                Ok(pair) => pair,
+                Err(
+                    CoreError::AuthorNotCovered
+                    | CoreError::AuthorRemovedUnsealed
+                    | CoreError::HistoryGap { .. },
+                ) => {
+                    complete = false;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            let accounts = group_info_accounts(&info, key.space, key.epoch)?;
+            if !accounts.contains(&self.device.account) {
+                return Err(CoreError::NotInRoster);
+            }
+            if let Some((prior, _)) = opened.insert((key.space, key.epoch), (key.clone(), accounts))
+            {
+                if prior.as_bytes() != key.as_bytes() {
+                    return Err(CoreError::HistoryWrapInvalid);
+                }
+            }
+        }
+        for ((space, epoch), (key, accounts)) in opened {
+            if accounts.len() == 1 {
+                self.personal_archive_epochs.insert((space, epoch));
+            }
+            for account in accounts {
+                if !self.historical_membership.iter().any(|m| {
+                    m.space == space
+                        && m.account == account
+                        && m.first_epoch <= epoch
+                        && epoch <= m.last_epoch
+                }) {
+                    self.historical_membership.push(SpaceMembershipInterval {
+                        space,
+                        account,
+                        first_epoch: epoch,
+                        last_epoch: epoch,
+                    });
+                }
+            }
+            if let Some(joined) = self.spaces.get_mut(&space) {
+                joined.history_mut().insert(key);
+            } else {
+                let keys = self.archived_space_keys.entry(space).or_default();
+                if !keys.iter().any(|k| k.epoch == epoch) {
+                    keys.push(key);
+                }
+            }
+        }
+        if complete {
+            self.recovery_checkpoint = None;
+        }
+        Ok(())
+    }
+
     /// Upload both seal tiers and the escrow share; returns the sealed account epoch.
-    fn publish_account_recovery_state(&self, s: &mut dyn DeliveryServer) -> Result<u64, CoreError> {
+    fn publish_account_recovery_state(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+    ) -> Result<u64, CoreError> {
+        // Include a complete checkpoint encrypted under this tier's own H_acct.
+        // A recovering reader cannot open older wraps until it proves their coverage.
+        *self.index_cursor.borrow_mut() = Default::default();
+        self.flush_index_archives(s)?;
+        for entry in load_index_archives(s, self.device.account, self.device.id) {
+            if entry.author.device != self.device.id {
+                match self.account.observe_peer_index(
+                    &entry,
+                    self.now,
+                    self.p.crypto(),
+                    &mut VecSink::default(),
+                ) {
+                    Ok(())
+                    | Err(
+                        CoreError::AuthorUnknown
+                        | CoreError::AuthorSignatureInvalid
+                        | CoreError::AuthoredIndexMismatch
+                        | CoreError::RemovalSealNotEscrowed
+                        | CoreError::HistoryGap { .. }
+                        | CoreError::HistoryWrapInvalid
+                        | CoreError::Codec
+                        | CoreError::UnsupportedVersion(_)
+                        | CoreError::LimitExceeded { .. },
+                    ) => (),
+                    Err(err) => return Err(err),
+                }
+            }
+        }
         let seals = self.account.seal_recovery(&self.p)?;
         s.put_blob(
             recovery_seal_blob_key(self.device.account),
@@ -994,6 +1310,22 @@ impl TestClient {
             seals.escrow.account_epoch,
             seals.escrow.share.to_vec(),
         );
+        // The tenant seal, when tenant recovery is on, with its own share (T11 m3).
+        if let Some(tenant) = self.account.seal_tenant_recovery(&self.p)? {
+            s.put_blob(
+                tenant_seal_blob_key(self.device.account),
+                bytes(&tenant.immediate)?,
+            );
+            s.put_blob(
+                tenant_history_seal_blob_key(self.device.account),
+                bytes(&tenant.history)?,
+            );
+            s.tenant_escrow_upload(
+                tenant.escrow.account,
+                tenant.escrow.account_epoch,
+                tenant.escrow.share.to_vec(),
+            );
+        }
         Ok(seals.escrow.account_epoch)
     }
 
@@ -1017,6 +1349,26 @@ impl TestClient {
             archive_blob_key(self.device.account, space.id(), space.epoch()),
             bytes(&entry)?,
         );
+        self.flush_index_archives(s)
+    }
+
+    fn flush_index_archives(&self, s: &mut dyn DeliveryServer) -> Result<(), CoreError> {
+        let mut cursor = self.index_cursor.borrow_mut();
+        while let Some((entry, next)) = self.account.next_index_archive(&self.p, &cursor)? {
+            let wire = bytes(&entry)?;
+            let hash = self
+                .p
+                .crypto()
+                .hash(GOTTHARD_SUITE.hash_algorithm(), &wire)
+                .map_err(|_| CoreError::Codec)?;
+            let key = format!(
+                "authored-index/{}/{}",
+                hex(&self.device.account.0),
+                hex(&hash)
+            );
+            s.put_blob(key.into_bytes(), wire);
+            *cursor = next;
+        }
         Ok(())
     }
 
@@ -1075,6 +1427,7 @@ impl TestClient {
         };
         let welcome = result.welcome.ok_or(CoreError::Codec)?;
         if let Some(wrap) = &result.history_wrap {
+            self.account.record_published_wrap(wrap, self.p.crypto())?;
             let wrap_bytes = bytes(wrap)?;
             s.put_blob(
                 wrap_blob_key(id, wrap.to_epoch, &wrap_bytes, self.p.crypto())?,
@@ -1106,6 +1459,7 @@ impl TestClient {
             commit
         };
         if let Some(wrap) = &result.history_wrap {
+            self.account.record_published_wrap(wrap, self.p.crypto())?;
             let wrap_bytes = bytes(wrap)?;
             s.put_blob(
                 wrap_blob_key(id, wrap.to_epoch, &wrap_bytes, self.p.crypto())?,
@@ -1134,6 +1488,7 @@ impl TestClient {
             )?
         };
         if let Some(wrap) = &result.history_wrap {
+            self.account.record_published_wrap(wrap, self.p.crypto())?;
             let wrap_bytes = bytes(wrap)?;
             s.put_blob(
                 wrap_blob_key(id, wrap.to_epoch, &wrap_bytes, self.p.crypto())?,
@@ -1156,14 +1511,10 @@ impl TestClient {
         let sp = self.spaces.get(&space).ok_or(CoreError::NotInRoster)?;
         let key = sp.current_history_key().ok_or(CoreError::ItemOpenFailed)?;
         let item = ItemId::random(self.p.rand())?;
-        let roster_version = self.account.roster().effective(self.now).version;
-        let author = AuthorRef {
-            account: self.device.account,
-            device: self.device.id,
-            roster_version,
-        };
-        let sealed = seal_item(key, item, 1, ct, pt, self.device.signer(), author, &self.p)?;
+        self.account.roster().effective(self.now);
+        let sealed = self.account.seal_item(key, item, 1, ct, pt, &self.p)?;
         s.put_blob(item_blob_key(space, item), bytes(&sealed)?);
+        self.flush_index_archives(s)?;
         Ok(item)
     }
 
@@ -1196,7 +1547,7 @@ impl TestClient {
     }
 
     /// Fetch `item/<space>/<item>`, require the authenticated `expected_item_version`, unwrap
-    /// earlier history keys if needed, and open the item through [`open_item_with_ref`].
+    /// earlier history keys if needed, and open the item through [`gotthard_core::item::open_item_with_ref`].
     pub fn read_item_version(
         &mut self,
         s: &mut dyn DeliveryServer,
@@ -1217,7 +1568,7 @@ impl TestClient {
 
     /// Fetch `item/<space>/<item>`, validate the header against an authenticated single-shot
     /// [`TrustedItemRef`] before touching history wraps, unwrap earlier history keys if needed,
-    /// and open the item through [`open_item_with_ref`].
+    /// and open the item through [`gotthard_core::item::open_item_with_ref`].
     pub fn read_item_with_ref(
         &mut self,
         s: &mut dyn DeliveryServer,
@@ -1255,9 +1606,11 @@ impl TestClient {
         let mut membership = sp.membership_at_current_epoch()?;
         membership.extend_from_slice(&self.historical_membership);
         membership.extend_from_slice(supplied_membership);
+        let mut events = VecSink::default();
+        let mut tracked = self.account.lineage_sink(&mut events);
         let mut dir = Directory::new(s, &self.p, self.device.id, self.now);
         dir.own = Some((self.device.account, self.account.roster()));
-        let mut events = VecSink::default();
+        let mut receipts = Vec::new();
         let result = unwrap_space_history(
             sp,
             &wraps,
@@ -1270,16 +1623,20 @@ impl TestClient {
                     membership: &membership,
                 },
                 now: self.now,
-                sink: &mut events,
+                sink: &mut tracked,
             },
+            &mut receipts,
         );
+        for receipt in receipts {
+            self.account.record_accepted(receipt, self.p.crypto())?;
+        }
         self.last_security_events.extend(events.0);
         result
     }
 
     /// Fetch `item/<space>/<item>`, validate the header against an authenticated single-shot
     /// [`TrustedItemRef`] before touching history wraps, unwrap earlier history keys if needed,
-    /// and open the item through [`open_item_with_ref`] with explicit membership intervals.
+    /// and open the item through [`gotthard_core::item::open_item_with_ref`] with explicit membership intervals.
     pub fn read_item_with_membership(
         &mut self,
         s: &mut dyn DeliveryServer,
@@ -1310,11 +1667,15 @@ impl TestClient {
         sealed: &SealedItem,
         expected: &TrustedItemRef,
     ) -> Result<Vec<u8>, CoreError> {
-        if !self.spaces.contains_key(&expected.space) {
+        let mut membership = self.space_membership(expected.space);
+        if let Some(space) = self.spaces.get(&expected.space) {
+            membership.extend(space.membership_at_current_epoch()?);
+        } else if !self
+            .personal_archive_epochs
+            .contains(&(expected.space, expected.epoch))
+        {
             return Err(CoreError::NotInRoster);
         }
-        let mut membership = self.space_membership(expected.space);
-        membership.extend(self.spaces[&expected.space].membership_at_current_epoch()?);
         self.open_decoded_item_with_membership(s, sealed, expected, &membership)
     }
 
@@ -1340,9 +1701,10 @@ impl TestClient {
         {
             return Err(CoreError::ItemOpenFailed);
         }
+        let mut events = VecSink::default();
+        let mut tracked = self.account.lineage_sink(&mut events);
         let mut lookup = Directory::new(s, &self.p, self.device.id, self.now);
         lookup.own = Some((self.device.account, self.account.roster()));
-        let mut events = VecSink::default();
         let verified = sealed.verify_author(
             &mut SpaceAuthorDirectory {
                 rosters: &mut lookup.with_proofs(&self.removal_proofs),
@@ -1350,36 +1712,56 @@ impl TestClient {
             },
             self.now,
             self.p.crypto(),
-            &mut events,
+            &mut tracked,
         );
         self.last_security_events.extend(events.0);
         verified?;
-        self.fetch_item_history(s, expected.space, expected.epoch, membership)?;
-        let sp = self
+        // A covered account archive permits a historical read even when the
+        // device has not joined the live space. It grants no MLS membership.
+        let mut archived = gotthard_core::history::HistoryChain::new();
+        if self.spaces.contains_key(&expected.space) {
+            self.fetch_item_history(s, expected.space, expected.epoch, membership)?;
+        } else {
+            if !self
+                .personal_archive_epochs
+                .contains(&(expected.space, expected.epoch))
+            {
+                return Err(CoreError::NotInRoster);
+            }
+            let key = self
+                .archived_space_keys
+                .get(&expected.space)
+                .and_then(|keys| keys.iter().find(|key| key.epoch == expected.epoch))
+                .ok_or(CoreError::NotInRoster)?;
+            archived.insert(key.clone());
+        }
+        let history = self
             .spaces
             .get(&expected.space)
-            .ok_or(CoreError::ItemOpenFailed)?;
+            .map_or(&archived, Space::history);
+        let mut sink = VecSink::default();
+        let mut tracked = self.account.lineage_sink(&mut sink);
         let mut dir = Directory::new(s, &self.p, self.device.id, self.now);
         dir.own = Some((self.device.account, self.account.roster()));
         let mut author_dir = SpaceAuthorDirectory {
             rosters: &mut dir.with_proofs(&self.removal_proofs),
             membership,
         };
-        let mut sink = VecSink::default();
-        let opened = open_item_with_ref(
+        let opened = open_item_with_receipt(
             sealed,
             expected,
-            sp.history(),
+            history,
             &mut author_dir,
             self.now,
             self.p.crypto(),
-            &mut sink,
-        )
-        .map(|pt| pt.to_vec());
+            &mut tracked,
+        );
         if !sink.0.is_empty() {
             self.last_security_events.extend(sink.0);
         }
-        opened
+        let (plaintext, receipt) = opened?;
+        self.account.record_accepted(receipt, self.p.crypto())?;
+        Ok(plaintext.to_vec())
     }
 
     /// Seal `pt` as a chunked object under the space's current history key and store it at `chunked/<space>/<item>`.
@@ -1395,29 +1777,13 @@ impl TestClient {
         let item = ItemId::random(self.p.rand())?;
         let mut wire = Vec::new();
         let mut sink = VecSink::default();
-        let roster_version = self
-            .account
+        self.account
             .roster()
-            .effective_with_events(self.now, self.p.crypto(), &mut sink)
-            .version;
+            .effective_with_events(self.now, self.p.crypto(), &mut sink);
         self.last_security_events.extend(sink.0);
-        let author = AuthorRef {
-            account: self.device.account,
-            device: self.device.id,
-            roster_version,
-        };
-        let sealed = seal_object(
-            key,
-            item,
-            1,
-            ct,
-            pt.len() as u64,
-            pt,
-            &mut wire,
-            self.device.signer(),
-            author,
-            &self.p,
-        )?;
+        let sealed =
+            self.account
+                .seal_chunks(key, item, 1, ct, pt.len() as u64, pt, &mut wire, &self.p)?;
         let desc = sealed.commitment.descriptor;
         let side = format!("chunked-auth/{}", hex(&desc.header.object_id.0));
         let signature = sealed
@@ -1429,6 +1795,7 @@ impl TestClient {
             s.put_blob(format!("{side}/leaves/{index}").into_bytes(), page.to_vec());
         }
         s.put_blob(chunked_blob_key(space, item), wire);
+        self.flush_index_archives(s)?;
         Ok(desc.trusted_ref(ct))
     }
 
@@ -1467,9 +1834,10 @@ impl TestClient {
             .collect::<Result<Vec<_>, _>>()?;
         let leaves =
             ChunkLeaves::from_pages(desc.header.total_chunks, pages.iter().map(Vec::as_slice))?;
+        let mut events = VecSink::default();
+        let mut tracked = self.account.lineage_sink(&mut events);
         let mut lookup = Directory::new(s, &self.p, self.device.id, self.now);
         lookup.own = Some((self.device.account, self.account.roster()));
-        let mut events = VecSink::default();
         let verified = leaves.verify_author(
             &desc,
             &sig,
@@ -1479,25 +1847,24 @@ impl TestClient {
             },
             self.now,
             self.p.crypto(),
-            &mut events,
+            &mut tracked,
         );
         self.last_security_events.extend(events.0);
-        verified?;
-        self.fetch_item_history(s, expected.space, expected.epoch, membership)?;
+        match verified {
+            Ok(_) => self.fetch_item_history(s, expected.space, expected.epoch, membership)?,
+            Err(CoreError::AuthorRemovedUnsealed) => (),
+            Err(err) => return Err(err),
+        }
         let sp = self
             .spaces
             .get(&expected.space)
             .ok_or(CoreError::ItemOpenFailed)?;
-        let mut remote;
-        let dir = if sig.account == self.device.account {
-            self.account.roster()
-        } else {
-            remote = load_roster(s, &self.p, sig.account, self.device.id, self.now)?;
-            &mut remote
-        };
-        let mut out = Vec::new();
         let mut sink = VecSink::default();
-        let opened = open_object(
+        let mut tracked = self.account.lineage_sink(&mut sink);
+        let mut dir = Directory::new(s, &self.p, self.device.id, self.now);
+        dir.own = Some((self.device.account, self.account.roster()));
+        let mut out = Vec::new();
+        let opened = open_object_with_receipt(
             expected,
             &raw[..],
             &mut out,
@@ -1508,12 +1875,13 @@ impl TestClient {
                 membership,
             },
             self.now,
-            &mut sink,
+            &mut tracked,
             sp.history(),
             self.p.crypto(),
         );
         self.last_security_events.extend(sink.0);
-        opened?;
+        let (_, receipt) = opened?;
+        self.account.record_accepted(receipt, self.p.crypto())?;
         Ok(out)
     }
 
@@ -1566,6 +1934,7 @@ impl TestClient {
         };
         if let Some(result) = maybe_commit {
             if let Some(wrap) = &result.history_wrap {
+                self.account.record_published_wrap(wrap, self.p.crypto())?;
                 let wrap_bytes = bytes(wrap)?;
                 s.put_blob(
                     wrap_blob_key(id, wrap.to_epoch, &wrap_bytes, self.p.crypto())?,
@@ -1666,7 +2035,7 @@ impl TestClient {
         account_grp.store_released_share(request.account_epoch, &share)?;
         // Client gate: the share is used only once this device's own view shows the recovery
         // roster as effective on both clocks; emits EscrowReleased.
-        let (h_acct_prev, _index_roots) = account_grp.open_escrowed_history(
+        let released = account_grp.open_escrowed_index(
             code,
             &history_seal,
             &immediate,
@@ -1675,6 +2044,7 @@ impl TestClient {
             &mut sink,
         )?;
 
+        let h_acct_prev = released.history_key().clone();
         // Only walk old account wraps when an archive actually needs an older key.
         let entries = load_archives(s, account)?;
         let oldest_required = entries
@@ -1689,25 +2059,35 @@ impl TestClient {
             account,
             account_grp.epoch(),
         )];
+        let mut tracked = account_grp.lineage_sink(&mut sink);
         let mut verification = WrapVerification {
             authors: SpaceAuthorDirectory {
                 rosters: account_grp.roster(),
                 membership: &membership,
             },
             now: complete,
-            sink: &mut sink,
+            sink: &mut tracked,
         };
-        let recovered_acct = unwrap_chain_paginated(
+        let mut receipts = Vec::new();
+        let recovered_acct = match unwrap_chain_paginated(
             &h_acct_prev,
             &acct_wraps,
             oldest_required,
             p.crypto(),
             &mut verification,
-        )?;
+            &mut receipts,
+        ) {
+            Ok(keys) => keys,
+            Err(CoreError::AuthorRemovedUnsealed) => vec![h_acct_prev.clone()],
+            Err(err) => return Err(err),
+        };
+        for receipt in receipts {
+            account_grp.record_accepted(receipt, p.crypto())?;
+        }
         account_grp.history_mut().extend(recovered_acct);
         // Open verified account archive entries; hold (fail closed, do not open or rejoin)
-        // unsealed pre-loss entries from devices dropped by recovery until T6b installs
-        // post-release escrowed-index removal seals.
+        // unsealed pre-loss entries from devices dropped by recovery until their
+        // escrow-derived removal seals mature locally.
         let mut all_archives = Vec::new();
         let mut openable_entries = Vec::new();
         for entry in &entries {
@@ -1740,6 +2120,7 @@ impl TestClient {
                 account_grp.history().get(account_grp.id(), ep),
             ) {
                 let w = wrap(older, newer, &p, device.signer(), account_grp.author_ref())?;
+                account_grp.record_published_wrap(&w, p.crypto())?;
                 let wrap_bytes = bytes(&w)?;
                 s.put_blob(
                     wrap_blob_key(account_grp.id(), ep, &wrap_bytes, p.crypto())?,
@@ -1764,6 +2145,11 @@ impl TestClient {
             spaces: BTreeMap::new(),
             historical_membership: Vec::new(),
             removal_proofs: RemovalProofs::new(),
+            recovery_index: None,
+            recovery_checkpoint: None,
+            recovery_backfill: None,
+            personal_archive_epochs: BTreeSet::new(),
+            index_cursor: Default::default(),
             archived_space_keys: BTreeMap::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),
@@ -1771,6 +2157,8 @@ impl TestClient {
             last_security_events: Vec::new(),
             now: complete,
         };
+        client.recovery_index = Some(released);
+        client.recovery_checkpoint = Some(h_acct_prev);
         for (space_id, epoch, accounts) in archived_membership {
             client
                 .historical_membership
@@ -1805,6 +2193,9 @@ impl TestClient {
                             client.device.signer(),
                             client.account.author_ref(),
                         )?;
+                        client
+                            .account
+                            .record_published_wrap(&w, client.p.crypto())?;
                         let wrap_bytes = bytes(&w)?;
                         s.put_blob(
                             wrap_blob_key(space_id, h_ext.epoch, &wrap_bytes, client.p.crypto())?,
@@ -1820,6 +2211,8 @@ impl TestClient {
                 if (0..latest_key.epoch).any(|epoch| space.history().get(space_id, epoch).is_none())
                 {
                     let membership = space.membership_at_current_epoch()?;
+                    let mut receipts = Vec::new();
+                    let mut tracked = client.account.lineage_sink(&mut sink);
                     unwrap_space_history(
                         &mut space,
                         &wraps,
@@ -1832,9 +2225,13 @@ impl TestClient {
                                 membership: &membership,
                             },
                             now: complete,
-                            sink: &mut sink,
+                            sink: &mut tracked,
                         },
+                        &mut receipts,
                     )?;
+                    for receipt in receipts {
+                        client.account.record_accepted(receipt, client.p.crypto())?;
+                    }
                 }
                 s.post(space_id.0, ext_commit);
 
@@ -1849,6 +2246,9 @@ impl TestClient {
                     complete,
                 )? {
                     if let Some(wrap) = &rm.history_wrap {
+                        client
+                            .account
+                            .record_published_wrap(wrap, client.p.crypto())?;
                         let wrap_bytes = bytes(wrap)?;
                         s.put_blob(
                             wrap_blob_key(space_id, wrap.to_epoch, &wrap_bytes, client.p.crypto())?,
@@ -1876,6 +2276,7 @@ impl TestClient {
         // shares for every older seal (honest-server behaviour).
         let sealed_epoch = client.publish_account_recovery_state(s)?;
         s.escrow_delete_before(account, sealed_epoch);
+        client.restore_released_history(s, complete, &mut sink)?;
         client.last_security_events = sink.0;
         Ok((client, new_code))
     }
@@ -2040,6 +2441,20 @@ impl RosterDirectory for Directory<'_> {
 }
 
 impl AuthorDirectory for Directory<'_> {
+    fn fetch_removal_proof(
+        &mut self,
+        author: &gotthard_core::authorship::VerifiedAuthor,
+        seal: &gotthard_core::authorship::RemovalSealRef,
+    ) -> Option<gotthard_core::frontier::AccumulatorProof> {
+        crate::server::fetch_removal_proof(
+            self.server,
+            self.recipient,
+            author,
+            seal,
+            self.p.crypto(),
+        )
+    }
+
     fn status(
         &mut self,
         account: AccountId,
@@ -2139,8 +2554,7 @@ mod tests {
                 &a.p,
                 &a.device,
                 stale[0],
-                a.account.roster(),
-                &Default::default(),
+                &mut a.account,
                 later,
                 &mut VecSink::default(),
             )
