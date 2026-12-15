@@ -1,4 +1,5 @@
 //! Per-person MLS account group and in-person device approval (spec 02).
+use crate::authorship::{AuthorDirectory, RemovalProofs};
 use crate::device::SignatureKeyPair;
 use crate::freshness::Freshness;
 pub use crate::trial::AccountReceiveStorage;
@@ -232,6 +233,7 @@ impl Account {
             kind: RecoverySignerKind::UserRecovery,
             signature_key: recovery_public,
             threshold: 1,
+            tenant_policy: None,
         }];
         let tenant_seal_key = tenant.map(|(signer, key)| {
             recovery_signers.push(signer);
@@ -251,6 +253,7 @@ impl Account {
             recovery_seal_key,
             tenant_seal_key,
             recovery_mode: Default::default(),
+            removals: Vec::new(),
         }
         .sign(device.signer(), SignerKind::Device)?;
         let mut roster = RosterView::genesis(first.clone(), p.crypto())?;
@@ -504,10 +507,12 @@ impl Account {
             .collect()
     }
 
+    /// Supply the complete locally accepted authored index for the target device.
     pub fn propose_expiry(
         &mut self,
         p: &impl OpenMlsProvider,
         device: DeviceId,
+        index: &crate::frontier::FrontierAccumulator,
         now: TimeSample,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<SignedRoster, CoreError> {
@@ -522,8 +527,15 @@ impl Account {
             .activity
             .stale_since(member.index, now)
             .ok_or(CoreError::NotInRoster)?;
-        self.roster
-            .propose_expiry(device, &self.signer, (self.id, seen), now, p.crypto(), sink)
+        self.roster.propose_expiry(
+            device,
+            &self.signer,
+            (self.id, seen),
+            index,
+            now,
+            p.crypto(),
+            sink,
+        )
     }
 
     /// An optional MLS Update for a peer to commit. Sending does not reset the timer.
@@ -676,6 +688,18 @@ impl Account {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<Vec<(SpaceId, HistoryKey, Vec<u8>)>, CoreError> {
+        self.open_all_archives_with_proofs(entries, &RemovalProofs::new(), now, crypto, sink)
+    }
+
+    /// Supply untrusted coverage proofs for entries signed by removed devices.
+    pub fn open_all_archives_with_proofs(
+        &mut self,
+        entries: &[ArchiveEntry],
+        proofs: &RemovalProofs,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<Vec<(SpaceId, HistoryKey, Vec<u8>)>, CoreError> {
         limits::history_walk(entries.len())?;
         let account_id = self.roster.tip().roster.account;
         let mut out = Vec::with_capacity(entries.len());
@@ -686,7 +710,7 @@ impl Account {
                 self.id,
                 &self.history,
                 entry,
-                &mut self.roster,
+                &mut self.roster.with_proofs(proofs),
                 now,
                 sink,
             )?;
@@ -708,7 +732,19 @@ impl Account {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<Vec<(SpaceId, HistoryKey, Vec<u8>)>, CoreError> {
-        let opened = self.open_all_archives(entries, now, crypto, sink)?;
+        self.archives_to_rejoin_with_proofs(entries, &RemovalProofs::new(), now, crypto, sink)
+    }
+
+    /// Supply untrusted coverage proofs for entries signed by removed devices.
+    pub fn archives_to_rejoin_with_proofs(
+        &mut self,
+        entries: &[ArchiveEntry],
+        proofs: &RemovalProofs,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<Vec<(SpaceId, HistoryKey, Vec<u8>)>, CoreError> {
+        let opened = self.open_all_archives_with_proofs(entries, proofs, now, crypto, sink)?;
         let mut latest: std::collections::BTreeMap<SpaceId, (HistoryKey, Vec<u8>)> =
             std::collections::BTreeMap::new();
         for (space, key, group_info) in opened {
@@ -810,6 +846,33 @@ impl Account {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<(HistoryKey, Vec<u8>), CoreError> {
+        self.open_archive_with_proofs(
+            e,
+            expected_account,
+            expected_account_epoch,
+            expected_space,
+            expected_space_epoch,
+            &RemovalProofs::new(),
+            now,
+            crypto,
+            sink,
+        )
+    }
+
+    /// Supply untrusted coverage proofs for entries signed by removed devices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_archive_with_proofs(
+        &mut self,
+        e: &ArchiveEntry,
+        expected_account: AccountId,
+        expected_account_epoch: u64,
+        expected_space: SpaceId,
+        expected_space_epoch: u64,
+        proofs: &RemovalProofs,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<(HistoryKey, Vec<u8>), CoreError> {
         let account_id = self.roster.tip().roster.account;
         if expected_account != account_id
             || e.account_epoch != expected_account_epoch
@@ -824,7 +887,7 @@ impl Account {
             self.id,
             &self.history,
             e,
-            &mut self.roster,
+            &mut self.roster.with_proofs(proofs),
             now,
             sink,
         )
@@ -882,6 +945,7 @@ impl Account {
         })?;
         let mut candidate = self.roster.clone();
         let mut next = candidate.effective(now).clone();
+        next.removals.clear();
         let own = self.group.own_leaf().ok_or(CoreError::NotInRoster)?;
         if own.signature_key().as_slice() != self.signer.public()
             || identity_of(own.credential())? != (next.account, self.own_device)

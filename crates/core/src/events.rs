@@ -59,6 +59,14 @@ pub enum SecurityEvent {
     },
     /// A pending recovery-signed roster became effective.
     RecoveryCompleted { account: AccountId },
+    /// A tenant-signed roster was applied at once under a `TenantRecoveryPolicy` with
+    /// immediate account access (GOT-42 G4, spec/03). This is the notice to the person's
+    /// devices. `admin_approvals` is the number of admin approvals this device holds for it;
+    /// devices do not receive approvals before T11, so it is 0 for now.
+    TenantRecoveryApplied {
+        account: AccountId,
+        admin_approvals: u8,
+    },
     /// The device opened an R1 history tier with a released escrow share, after its own view
     /// showed the recovery roster as effective on both clocks (spec/02 R1, GOT-42 T9).
     EscrowReleased {

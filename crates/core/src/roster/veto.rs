@@ -29,7 +29,7 @@ impl PendingVeto {
         Self::with_key(proposal_hash, device.id, device.signer())
     }
 
-    fn with_key(
+    pub(super) fn with_key(
         proposal_hash: [u8; 32],
         signer_device: DeviceId,
         key: &SignatureKeyPair,
@@ -55,9 +55,10 @@ impl PendingVetoMessage {
     /// and verify the veto signature against the signer's key in `parent`.
     /// Returns `Some(target)` when `proposal` is an expiry, or `None` for recovery
     /// and sensitive device-change proposals.
-    pub(super) fn verify(
+    pub(super) fn verify<'a>(
         &self,
-        parent: &SignedRoster,
+        parent: &'a SignedRoster,
+        ancestors: impl DoubleEndedIterator<Item = &'a SignedRoster> + Clone,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<Option<DeviceId>, CoreError> {
         if parent.roster.version.checked_add(1) != Some(self.proposal.roster.version) {
@@ -68,7 +69,7 @@ impl PendingVetoMessage {
         {
             return Err(CoreError::PendingVetoInvalid);
         }
-        self.proposal.verify_child(parent, crypto)?;
+        self.proposal.verify_child(parent, ancestors, crypto)?;
         if !self.proposal.is_potentially_delayed(&parent.roster) {
             return Err(CoreError::PendingVetoInvalid);
         }
@@ -168,7 +169,7 @@ impl RosterView {
         let veto = PendingVeto::with_key(proposal.hash(crypto)?, device, signer)?;
         let message = PendingVetoMessage { proposal, veto };
         // Apply the same authorization and signature checks before any local cancellation.
-        message.verify(&self.current, crypto)?;
+        message.verify(&self.current, self.history.iter(), crypto)?;
         self.record_veto(&message)?;
         Ok(message)
     }
@@ -225,7 +226,13 @@ impl RosterView {
         let parent = self
             .effective_version(parent_version)
             .ok_or(CoreError::RosterChainMissing)?;
-        let expiry_target = message.verify(parent, crypto)?;
+        let expiry_target = message.verify(
+            parent,
+            self.history
+                .iter()
+                .take(usize::try_from(parent_version).map_err(|_| CoreError::Codec)?),
+            crypto,
+        )?;
         let account = parent.roster.account;
         if let Some(installed) = self.effective_version(version) {
             if installed == &message.proposal {

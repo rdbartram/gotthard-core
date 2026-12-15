@@ -1114,10 +1114,12 @@ fn agy12_small_order_ed25519_keys_rejected() {
                 kind: RecoverySignerKind::UserRecovery,
                 signature_key: rec_pk.clone(),
                 threshold: 1,
+                tenant_policy: None,
             }],
             recovery_seal_key: seal_pk.clone(),
             tenant_seal_key: None,
             recovery_mode: Default::default(),
+            removals: Vec::new(),
         };
         let forged_genesis = SignedRoster {
             roster: roster_weak_dev,
@@ -1148,10 +1150,12 @@ fn agy12_small_order_ed25519_keys_rejected() {
                 kind: RecoverySignerKind::UserRecovery,
                 signature_key: weak.to_vec(),
                 threshold: 1,
+                tenant_policy: None,
             }],
             recovery_seal_key: seal_pk.clone(),
             tenant_seal_key: None,
             recovery_mode: Default::default(),
+            removals: Vec::new(),
         };
         let signed_weak_rec = roster_weak_rec
             .sign(real_dev.signer(), SignerKind::Device)
@@ -1325,6 +1329,8 @@ fn m1_group_info_signer_leaf_policy_normal_and_recovery() {
         .unwrap()
         .hash(d2.p.crypto())
         .unwrap();
+    next_v3.removals =
+        removal_fixture::empty_index_drops(&next_v3, |e| e.device != d2.device.id, d2.p.crypto());
     next_v3.devices.retain(|entry| entry.device == d2.device.id);
     let signed_v3 = next_v3
         .sign(d2.device.signer(), SignerKind::Device)
@@ -2383,3 +2389,6 @@ fn m2_key_package_restore_failure_propagates_error() {
         Some(CoreError::Mls("key package restore failed"))
     );
 }
+
+#[path = "support/removals.rs"]
+mod removal_fixture;

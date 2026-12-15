@@ -3,7 +3,7 @@
 use crate::{
     account::{check_members, entry_for, Account, HYBRID_LEN},
     check_version, decode_exact,
-    device::{identity_of, Device},
+    device::{identity_of, Device, SignatureKeyPair},
     events::{NoopSink, SecurityEventSink},
     generate_recovery_key,
     history::{HistoryChain, HistoryKey, HISTORY_KEY_LEN},
@@ -627,6 +627,7 @@ pub fn start_recovery(
         kind: RecoverySignerKind::UserRecovery,
         signature_key: new_recovery_pk,
         threshold: 1,
+        tenant_policy: None,
     }];
     for r in &tip.roster.recovery_signers {
         if r.kind == RecoverySignerKind::TenantRecovery {
@@ -639,6 +640,14 @@ pub fn start_recovery(
         .version
         .checked_add(1)
         .ok_or(CoreError::RosterChainMissing)?;
+    let mut removals: Vec<_> = tip
+        .roster
+        .devices
+        .iter()
+        .filter(|d| d.device != new_device.id)
+        .map(crate::roster::RemovalSeal::unsealed)
+        .collect();
+    removals.sort_by_key(|s| s.device);
     let next = DeviceRoster {
         version_tag: PROTOCOL_VERSION,
         account,
@@ -653,9 +662,89 @@ pub fn start_recovery(
         recovery_seal_key: new_seal_pk,
         tenant_seal_key: tip.roster.tenant_seal_key.clone(),
         recovery_mode: Default::default(),
+        removals,
     };
     let signed = next.sign(&recovery_signer, SignerKind::Recovery)?;
     Ok((signed, new_code))
+}
+
+/// Business admin recovery, step 4 (spec/03, GOT-42 G4): the admin device builds roster `n+1`
+/// from the person's latest effective roster with `devices = [new_device]`, keeping every
+/// recovery signer (and so the tenant policy) and both seal keys, and signs it with the tenant
+/// recovery key. Keeping them is what lets an `immediate` policy apply it at once; a roster
+/// that changes them stays a delayed recovery.
+///
+/// `tenant_signer` must be the `tenant_recovery` signer of the tip, else
+/// [`CoreError::RosterUnauthorisedSigner`]. The admin writes the change-log entry before
+/// calling this; the pairing that delivered `new_device` is the caller's.
+pub fn start_tenant_recovery(
+    p: &impl OpenMlsProvider,
+    tenant_signer: &SignatureKeyPair,
+    chain: &[SignedRoster],
+    new_device: &Device,
+    now: TimeSample,
+) -> Result<SignedRoster, CoreError> {
+    let view = RosterView::from_history(chain, now, p.crypto())?;
+    let tip = view.tip();
+    let account = tip.roster.account;
+    if new_device.account != account {
+        return Err(CoreError::AdmissionDenied(AdmissionReason::UnknownAccount));
+    }
+    if !tip.roster.recovery_signers.iter().any(|r| {
+        r.kind == RecoverySignerKind::TenantRecovery && r.signature_key == tenant_signer.public()
+    }) {
+        return Err(CoreError::RosterUnauthorisedSigner);
+    }
+    let mut next = tip.roster.clone();
+    next.version = next
+        .version
+        .checked_add(1)
+        .ok_or(CoreError::RosterChainMissing)?;
+    next.prev = tip.hash(p.crypto())?;
+    next.devices = vec![RosterEntry {
+        device: new_device.id,
+        signature_key: new_device.public_key().to_vec(),
+        added_at: now.wall_secs,
+    }];
+    // T6: every dropped device gets an unsealed removal seal, sorted by device.
+    let mut removals: Vec<_> = tip
+        .roster
+        .devices
+        .iter()
+        .filter(|d| d.device != new_device.id)
+        .map(crate::roster::RemovalSeal::unsealed)
+        .collect();
+    removals.sort_by_key(|s| s.device);
+    next.removals = removals;
+    next.sign(tenant_signer, SignerKind::Recovery)
+}
+
+/// Observe a tenant-signed recovery roster on the new device (GOT-42 G4). Under an `immediate`
+/// policy of the effective parent it is installed at once (`TenantRecoveryApplied`); otherwise
+/// it is pending as any recovery. Then call [`complete_recovery`] as for a code recovery.
+pub fn observe_tenant_recovery(
+    chain: &[SignedRoster],
+    proposal: SignedRoster,
+    now: TimeSample,
+    crypto: &impl OpenMlsCrypto,
+    sink: &mut dyn SecurityEventSink,
+) -> Result<RosterView, CoreError> {
+    let mut view = RosterView::from_history(chain, now, crypto)?;
+    let parent = view.tip().roster.clone();
+    if proposal.signer_kind != SignerKind::Recovery
+        || !parent.recovery_signers.iter().any(|r| {
+            r.kind == RecoverySignerKind::TenantRecovery && r.signature_key == proposal.signer_key
+        })
+    {
+        return Err(CoreError::RosterUnauthorisedSigner);
+    }
+    match view.apply_with_events(proposal.clone(), now, crypto, sink)? {
+        RosterChange::PendingRecovery { .. } => Ok(view),
+        RosterChange::Applied if view.tip() == &proposal => Ok(view),
+        RosterChange::BroadcastPendingVeto(_) => Err(CoreError::PendingVetoed),
+        RosterChange::RecoveryCancelled => Err(CoreError::RecoveryCancelled),
+        RosterChange::Applied | RosterChange::AppliedDespiteVeto => Err(CoreError::RosterFork),
+    }
 }
 
 /// Build a local [`RosterView`] from the settled `chain` and observe `proposal` at `now`,

@@ -1,16 +1,18 @@
 //! Byte-level interoperability checks. Normal runs only read the reviewed fixtures.
 mod kat_support;
 use gotthard_core::{
-    account::Account,
+    authorship::{
+        ciphertext_hash, sign_object, AuthorRef, SignedKind, SpaceAuthorDirectory,
+        SpaceMembershipInterval,
+    },
     decode_exact,
-    device::Device,
     history::*,
     item::*,
     labels,
     recovery::*,
     roster::{PendingVeto, PendingVetoMessage, RosterView, SignedRoster},
-    AccountId, CoreError, DeviceId, ItemId, RecoveryCode, SpaceId, GOTTHARD_SUITE,
-    MAX_SINGLE_ITEM_BYTES, PROTOCOL_VERSION,
+    AccountId, CoreError, DeviceId, ItemId, RecoveryCode, SpaceId, TimeSample, VecSink,
+    GOTTHARD_SUITE, MAX_SINGLE_ITEM_BYTES, PROTOCOL_VERSION,
 };
 use kat_support::{
     identity::{Identity, RECOVERY_PUBLIC},
@@ -29,14 +31,42 @@ fn info(label: &str, context: &[u8]) -> Vec<u8> {
 
 fn item_cases(v: &mut Vectors) {
     let p = SeededProvider::new("item_seal");
+    let id = Identity::new();
+    let account = AccountId(p.draw());
+    let device = DeviceId(p.draw());
+    let author = AuthorRef {
+        account,
+        device,
+        roster_version: 0,
+    };
+    let mut roster = RosterView::genesis(id.roster(&p, account, device), p.crypto()).unwrap();
+    let now = TimeSample {
+        wall_secs: 1_700_000_000,
+        mono_secs: 1,
+        boot_id: [1; 16],
+    };
+    let mut sink = VecSink::default();
+
     let space = SpaceId(p.draw());
     let item = ItemId(p.draw());
     let key = HistoryKey::from_bytes(space, 7, p.draw());
+    let membership = [SpaceMembershipInterval {
+        space,
+        account,
+        first_epoch: key.epoch,
+        last_epoch: key.epoch,
+    }];
+    let mut dir = SpaceAuthorDirectory {
+        rosters: &mut roster,
+        membership: &membership,
+    };
     let mut chain = HistoryChain::new();
     chain.insert(key.clone());
     v.bytes("inputs", "history_key", key.as_bytes());
     v.bytes("inputs", "space_id", &space.0);
     v.bytes("inputs", "item_id", &item.0);
+    v.bytes("inputs", "author_account", &account.0);
+    v.bytes("inputs", "author_device", &device.0);
     for (i, size) in [0, 255, 256, 1024, 4096, 16384, 65536, MAX_SINGLE_ITEM_BYTES]
         .into_iter()
         .enumerate()
@@ -60,6 +90,8 @@ fn item_cases(v: &mut Vectors) {
             0x01020304 + i as u32,
             ContentType::File,
             &pt,
+            &id.signer,
+            author,
             &p,
         )
         .unwrap();
@@ -80,7 +112,17 @@ fn item_cases(v: &mut Vectors) {
             v.bytes(&case, "plaintext", &pt);
             decode_exact(&v.sealed(&case, &wire(&sealed))).unwrap()
         };
-        let opened = open_item(&checked, space, item, &chain, p.crypto()).unwrap();
+        let opened = open_item(
+            &checked,
+            space,
+            item,
+            &chain,
+            &mut dir,
+            now,
+            p.crypto(),
+            &mut sink,
+        )
+        .unwrap();
         assert!(opened.as_slice() == pt);
         if size == 255 {
             let mut corrupt = sealed.clone();
@@ -88,8 +130,17 @@ fn item_cases(v: &mut Vectors) {
             let bad = decode_exact(&v.sealed("tag_bit", &wire(&corrupt))).unwrap();
             v.error(
                 "tag_bit",
-                open_item(&bad, space, item, &chain, p.crypto()),
-                CoreError::ItemOpenFailed,
+                open_item(
+                    &bad,
+                    space,
+                    item,
+                    &chain,
+                    &mut dir,
+                    now,
+                    p.crypto(),
+                    &mut sink,
+                ),
+                CoreError::AuthorSignatureInvalid,
             );
             let mut other = space;
             other.0[0] ^= 1;
@@ -97,7 +148,16 @@ fn item_cases(v: &mut Vectors) {
             let bad = decode_exact(&v.sealed("wrong_space", &wire(&sealed))).unwrap();
             v.error(
                 "wrong_space",
-                open_item(&bad, other, item, &chain, p.crypto()),
+                open_item(
+                    &bad,
+                    other,
+                    item,
+                    &chain,
+                    &mut dir,
+                    now,
+                    p.crypto(),
+                    &mut sink,
+                ),
                 CoreError::ItemOpenFailed,
             );
             let mut wrong = sealed;
@@ -105,8 +165,17 @@ fn item_cases(v: &mut Vectors) {
             let frozen = decode_exact(&v.sealed("wrong_item_version", &wire(&wrong))).unwrap();
             v.error(
                 "wrong_item_version",
-                open_item(&frozen, space, item, &chain, p.crypto()),
-                CoreError::ItemOpenFailed,
+                open_item(
+                    &frozen,
+                    space,
+                    item,
+                    &chain,
+                    &mut dir,
+                    now,
+                    p.crypto(),
+                    &mut sink,
+                ),
+                CoreError::AuthorSignatureInvalid,
             );
         }
     }
@@ -212,34 +281,23 @@ fn history_cases(v: &mut Vectors) {
 }
 
 fn archive_cases(v: &mut Vectors) {
+    use gotthard_core::authorship::{ciphertext_hash, verify_object, SignedKind};
+    use gotthard_core::roster::RosterView;
+
+    // The library KAT (`account_capture::archive_entry_capture`) rebuilds and opens these
+    // entries from a live `Account` using the published RFC 8032 device key. Here the
+    // integration target independently checks the frozen wire fields, AAD/info encoding,
+    // authorship signature verification, and AEAD tamper rejection.
     let p = SeededProvider::new("archive_entry");
     let id = AccountId(p.draw());
     let space = SpaceId(p.draw());
     let space_key = HistoryKey::from_bytes(space, 17, p.draw());
-    let account_secret = p.draw();
+    let account_secret: [u8; 32] = p.draw();
     let group_info = b"archive fixture group info";
-    // Create a live public Account, then install our known epoch key. None of the
-    // temporary MLS credentials or MLS-generated exporter bytes enter the vector.
     let setup = SeededProvider::new("archive_account_setup");
-    let device = Device::generate(&setup, id).unwrap();
+    let device_id = DeviceId(setup.draw());
     let identity = Identity::new();
-    let (mut account, _) = Account::create(
-        &setup,
-        &device,
-        unhex(RECOVERY_PUBLIC),
-        identity
-            .code
-            .seal_keypair(id, setup.crypto())
-            .unwrap()
-            .public,
-        None,
-        gotthard_testkit::sample(1),
-    )
-    .unwrap();
-    let epoch = account.epoch();
-    let key = HistoryKey::from_bytes(account.id(), epoch, account_secret);
-    account.history_mut().insert(key);
-    let entry = account.seal_archive(&p, &space_key, group_info).unwrap();
+    let epoch = 0u64;
     let aad = [
         &PROTOCOL_VERSION.to_be_bytes()[..],
         &id.0,
@@ -257,33 +315,108 @@ fn archive_cases(v: &mut Vectors) {
     v.bytes(case, "group_info", group_info);
     v.bytes(case, "info", &info(labels::ACCOUNT_ARCHIVE, &aad));
     v.bytes(case, "aad", &aad);
-    v.bytes(case, "nonce", &entry.nonce);
+    v.bytes(case, "author_public_key", identity.signer.public());
+
+    let frozen: ArchiveEntry = decode_exact(&unhex(&v.field(case, "wire", ""))).unwrap();
+    assert_eq!(frozen.version_tag, PROTOCOL_VERSION);
+    assert_eq!(
+        (frozen.space, frozen.space_epoch, frozen.account_epoch),
+        (space, space_key.epoch, epoch)
+    );
+    v.bytes(case, "nonce", &frozen.nonce);
+    v.bytes(case, "author_signature", &wire(&frozen.author));
+
+    let now = gotthard_testkit::sample(1_700_000_000);
+    let mut roster = RosterView::genesis(identity.roster(&p, id, device_id), p.crypto()).unwrap();
     let mut sink = gotthard_core::VecSink::default();
-    let mut open = |e: &ArchiveEntry| {
-        account.open_archive(
-            e,
-            id,
-            epoch,
-            space,
-            space_key.epoch,
-            gotthard_testkit::sample(1),
+    let ct_hash = ciphertext_hash(&frozen.nonce, &frozen.ct, p.crypto()).unwrap();
+    verify_object(
+        SignedKind::ArchiveEntry,
+        &aad,
+        ct_hash,
+        &frozen.author,
+        &mut roster,
+        now,
+        p.crypto(),
+        &mut sink,
+    )
+    .unwrap();
+
+    let k_arch = p
+        .crypto()
+        .hkdf_expand(
+            GOTTHARD_SUITE.hash_algorithm(),
+            &account_secret,
+            &info(labels::ACCOUNT_ARCHIVE, &aad),
+            GOTTHARD_SUITE.aead_key_length(),
+        )
+        .unwrap();
+    let opened_pt = p
+        .crypto()
+        .aead_decrypt(
+            GOTTHARD_SUITE.aead_algorithm(),
+            k_arch.as_slice(),
+            &frozen.ct,
+            &frozen.nonce,
+            &aad,
+        )
+        .unwrap();
+    let expected_pt = [
+        space.0.as_slice(),
+        &space_key.epoch.to_be_bytes(),
+        space_key.as_bytes(),
+        &wire(&VLByteSlice(group_info)),
+    ]
+    .concat();
+    assert_eq!(opened_pt, expected_pt);
+
+    // Tampering ciphertext fails verify-before-decrypt with AuthorSignatureInvalid.
+    let wrong: ArchiveEntry = decode_exact(&unhex(&v.field("ciphertext_bit", "wire", ""))).unwrap();
+    assert_eq!(
+        verify_object(
+            SignedKind::ArchiveEntry,
+            &aad,
+            ciphertext_hash(&wrong.nonce, &wrong.ct, p.crypto()).unwrap(),
+            &wrong.author,
+            &mut roster,
+            now,
             p.crypto(),
             &mut sink,
-        )
-    };
-    let mut frozen = decode_exact(&v.sealed(case, &wire(&entry))).unwrap();
-    let (opened, gi) = open(&frozen).unwrap();
-    assert!(opened.as_bytes() == space_key.as_bytes());
-    assert_eq!(
-        (opened.space, opened.epoch, gi.as_slice()),
-        (space, space_key.epoch, group_info.as_slice())
+        ),
+        Err(CoreError::AuthorSignatureInvalid)
     );
-    frozen.ct[0] ^= 1;
-    let wrong = decode_exact(&v.sealed("ciphertext_bit", &wire(&frozen))).unwrap();
-    v.error(
-        "ciphertext_bit",
-        open(&wrong),
-        CoreError::AuthorSignatureInvalid,
+    v.text("ciphertext_bit", "expect", "error");
+    v.text("ciphertext_bit", "error", "AuthorSignatureInvalid");
+
+    // Re-signed tampered ciphertext passes authorship and fails AEAD decryption.
+    let auth_corrupt: ArchiveEntry =
+        decode_exact(&unhex(&v.field("authenticated_ciphertext_bit", "wire", ""))).unwrap();
+    verify_object(
+        SignedKind::ArchiveEntry,
+        &aad,
+        ciphertext_hash(&auth_corrupt.nonce, &auth_corrupt.ct, p.crypto()).unwrap(),
+        &auth_corrupt.author,
+        &mut roster,
+        now,
+        p.crypto(),
+        &mut sink,
+    )
+    .unwrap();
+    assert!(p
+        .crypto()
+        .aead_decrypt(
+            GOTTHARD_SUITE.aead_algorithm(),
+            k_arch.as_slice(),
+            &auth_corrupt.ct,
+            &auth_corrupt.nonce,
+            &aad,
+        )
+        .is_err());
+    v.text("authenticated_ciphertext_bit", "expect", "error");
+    v.text(
+        "authenticated_ciphertext_bit",
+        "error",
+        "HistoryWrapInvalid",
     );
 }
 
@@ -578,7 +711,35 @@ fn roster_cases(v: &mut Vectors) {
     let parent = next.clone().sign(&id.signer, SignerKind::Device).unwrap();
     next.version = 1;
     next.prev = parent.hash(p.crypto()).unwrap();
-    next.devices.pop();
+    let removed = next.devices.pop().unwrap();
+    next.removals = vec![gotthard_core::roster::RemovalSeal::from_index(
+        &removed,
+        &Default::default(),
+        p.crypto(),
+    )
+    .unwrap()];
+    let mut recovery = next.clone();
+    recovery.removals = vec![gotthard_core::roster::RemovalSeal::unsealed(&removed)];
+    let recovery_key = id.code.bind(&unhex(RECOVERY_PUBLIC), p.crypto()).unwrap();
+    let held = recovery
+        .clone()
+        .sign(&recovery_key, SignerKind::Recovery)
+        .unwrap();
+    let held: SignedRoster = decode_exact(&v.sealed("recovery_drop", &wire(&held))).unwrap();
+    let mut peer = RosterView::genesis(parent.clone(), p.crypto()).unwrap();
+    let now = gotthard_testkit::sample(1700000000);
+    assert!(matches!(
+        peer.apply(held, now, p.crypto()).unwrap(),
+        RosterChange::PendingRecovery { .. }
+    ));
+    let invalid = recovery.sign(&id.signer, SignerKind::Device).unwrap();
+    let invalid = decode_exact(&v.sealed("unsealed_device_drop", &wire(&invalid))).unwrap();
+    let mut peer = RosterView::genesis(parent.clone(), p.crypto()).unwrap();
+    v.error(
+        "unsealed_device_drop",
+        peer.apply(invalid, now, p.crypto()),
+        CoreError::Codec,
+    );
     let expiry = next
         .sign_with_reason(&id.signer, SignerKind::Device, ChangeReason::Expiry)
         .unwrap();
@@ -594,6 +755,101 @@ fn roster_cases(v: &mut Vectors) {
             .unwrap(),
         RosterChange::PendingRecovery { .. }
     ));
+
+    // GOT-42 G4: a tenant signer with its policy, and a tenant-signed n+1 applied at once.
+    use gotthard_core::roster::{
+        RecoverySigner, RecoverySignerKind, TenantAccountAccess, TenantHistoryRelease,
+        TenantRecoveryPolicy,
+    };
+    // RFC 8032 test SHA(abc): a public seed, so the vector is reproducible.
+    let tenant_seed: [u8; 32] =
+        unhex("833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42")
+            .try_into()
+            .unwrap();
+    let tenant_pk = unhex("ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf");
+    let tenant_code = gotthard_core::RecoveryCode::parse(
+        &kat_support::identity::reference_printable(&tenant_seed, p.crypto()),
+        p.crypto(),
+    )
+    .unwrap();
+    let tenant = tenant_code.bind(&tenant_pk, p.crypto()).unwrap();
+    let mut base = signed.roster.clone();
+    base.recovery_signers.push(RecoverySigner {
+        kind: RecoverySignerKind::TenantRecovery,
+        signature_key: tenant_pk,
+        threshold: 1,
+        tenant_policy: Some(TenantRecoveryPolicy {
+            account_access: TenantAccountAccess::Immediate,
+            history: TenantHistoryRelease::TwoAdminsImmediate,
+        }),
+    });
+    base.tenant_seal_key = Some(
+        tenant_code
+            .seal_keypair(base.account, p.crypto())
+            .unwrap()
+            .public,
+    );
+    let parent = base.clone().sign(&id.signer, SignerKind::Device).unwrap();
+    let mut next = base;
+    next.version = 1;
+    next.prev = parent.hash(p.crypto()).unwrap();
+    next.devices = vec![RosterEntry {
+        device: DeviceId(p.draw()),
+        signature_key: unhex("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"),
+        added_at: 1700000000,
+    }];
+    // T6: each dropped parent device carries an unsealed removal seal, sorted by device.
+    let mut seals: Vec<_> = parent
+        .roster
+        .devices
+        .iter()
+        .map(gotthard_core::roster::RemovalSeal::unsealed)
+        .collect();
+    seals.sort_by_key(|s| s.device);
+    next.removals = seals;
+    let recovery = next.sign(&tenant, SignerKind::Recovery).unwrap();
+    let case = "tenant_immediate";
+    v.text(case, "expect", "ok");
+    v.bytes(case, "parent", &wire(&parent));
+    v.bytes(case, "signed_input", &roster_input(&recovery));
+    v.bytes(case, "signature", &recovery.signature);
+    let child = decode_exact(&v.sealed(case, &wire(&recovery))).unwrap();
+    let mut peer = RosterView::genesis(parent, p.crypto()).unwrap();
+    assert_eq!(
+        peer.apply(child, gotthard_testkit::sample(1700000000), p.crypto()),
+        Ok(RosterChange::Applied)
+    );
+}
+
+fn removal_manifest_cases(v: &mut Vectors) {
+    use gotthard_core::frontier::{
+        build, prove, verify, verify_pages, AccumulatorProof, RemovalManifestPage,
+    };
+    let p = SeededProvider::new("removal_manifest");
+    let crypto = p.crypto();
+    let account = AccountId([1; 32]);
+    let device = DeviceId([2; 16]);
+    for n in [0u8, 1, 3, 7] {
+        let values: Vec<_> = (0..n).map(|i| [i; 32]).collect();
+        let m = build(&values, crypto).unwrap();
+        v.bytes(&format!("count_{n}"), "root", &m.root());
+        for (page_index, page) in m.pages(account, device).enumerate() {
+            let frozen: RemovalManifestPage =
+                decode_exact(&v.sealed(&format!("page_{n}_{page_index}"), &wire(&page))).unwrap();
+            verify_pages(account, device, m.root(), m.count(), [&frozen], crypto).unwrap();
+        }
+        for (i, value) in values.iter().enumerate() {
+            let proof = prove(&m, i as u64, crypto).unwrap();
+            let case = format!("proof_{n}_{i}");
+            let frozen: AccumulatorProof = decode_exact(&v.sealed(&case, &wire(&proof))).unwrap();
+            verify(value, m.root(), m.count(), &frozen, crypto).unwrap();
+            v.error(
+                &format!("{case}_wrong_value"),
+                verify(&[0xff; 32], m.root(), m.count(), &frozen, crypto),
+                CoreError::AuthorNotCovered,
+            );
+        }
+    }
 }
 
 fn pending_veto_input(label: &str, proposal_hash: &[u8; 32], signer_device: DeviceId) -> Vec<u8> {
@@ -630,6 +886,12 @@ fn pending_veto_cases(v: &mut Vectors) {
     let mut rec_roster = base.clone();
     rec_roster.version = 1;
     rec_roster.prev = parent_hash;
+    rec_roster.removals = rec_roster
+        .devices
+        .iter()
+        .map(gotthard_core::roster::RemovalSeal::unsealed)
+        .collect();
+    rec_roster.removals.sort_by_key(|s| s.device);
     rec_roster.devices = vec![RosterEntry {
         device: recovered_device,
         signature_key: unhex("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"),
@@ -851,10 +1113,46 @@ fn label_cases(v: &mut Vectors) {
     );
     v.bytes("bridge", "authors_prefix", &author_table_prefix(2).unwrap());
     // A valid GCM ciphertext made with the wrong KDF domain must be refused by
-    // the real item opener, even when every other byte including the AAD matches.
+    // the real item opener, even when every other byte including the AAD and author signature matches.
     let history = HistoryKey::from_bytes(SpaceId(p.draw()), 1, secret);
     let item = ItemId(p.draw());
-    let mut sealed = seal_item(&history, item, 1, ContentType::Mail, b"", &p).unwrap();
+    let id = Identity::new();
+    let account = AccountId(p.draw());
+    let device = DeviceId(p.draw());
+    let author = AuthorRef {
+        account,
+        device,
+        roster_version: 0,
+    };
+    let mut roster = RosterView::genesis(id.roster(&p, account, device), p.crypto()).unwrap();
+    let membership = [SpaceMembershipInterval {
+        space: history.space,
+        account,
+        first_epoch: history.epoch,
+        last_epoch: history.epoch,
+    }];
+    let mut dir = SpaceAuthorDirectory {
+        rosters: &mut roster,
+        membership: &membership,
+    };
+    let now = TimeSample {
+        wall_secs: 1_700_000_000,
+        mono_secs: 1,
+        boot_id: [1; 16],
+    };
+    let mut sink = VecSink::default();
+
+    let mut sealed = seal_item(
+        &history,
+        item,
+        1,
+        ContentType::Mail,
+        b"",
+        &id.signer,
+        author,
+        &p,
+    )
+    .unwrap();
     let aad = wire(&sealed.header);
     let wrong_info = info(labels::HISTORY_WRAP, &aad);
     let key = p
@@ -878,20 +1176,39 @@ fn label_cases(v: &mut Vectors) {
             &aad,
         )
         .unwrap();
-    let frozen = decode_exact(&v.sealed("wrong_domain", &wire(&sealed))).unwrap();
+    let ct_hash = ciphertext_hash(&sealed.nonce, &sealed.ct, p.crypto()).unwrap();
+    sealed.author = sign_object(
+        SignedKind::Item,
+        &aad,
+        ct_hash,
+        &id.signer,
+        author,
+        p.crypto(),
+    )
+    .unwrap()
+    .0;
     v.bytes("wrong_domain", "info", &wrong_info);
     let mut chain = HistoryChain::new();
     let space = history.space;
     chain.insert(history);
+    let frozen = decode_exact(&v.sealed("wrong_domain", &wire(&sealed))).unwrap();
     v.error(
         "wrong_domain",
-        open_item(&frozen, space, item, &chain, p.crypto()),
+        open_item(
+            &frozen,
+            space,
+            item,
+            &chain,
+            &mut dir,
+            now,
+            p.crypto(),
+            &mut sink,
+        ),
         CoreError::ItemOpenFailed,
     );
 }
 
 #[test]
-#[ignore = "GOT-49: defer vectors/archive_entry.json regeneration until openmls 0.10 bumps PROTOCOL_VERSION to 2"]
 fn archive_entry() {
     Vectors::verify("archive_entry", archive_cases);
 }
@@ -1028,11 +1345,137 @@ macro_rules! fixtures {
         #[cfg(feature="kat-gen")]
         #[test] #[ignore = "explicitly replaces the reviewed vectors"]
         fn generate_vectors() {
-            Vectors::write("archive_entry", archive_cases);
             $(Vectors::write(stringify!($name), $cases);)+
         }
     };
 }
+/// GOT-42 T11: business admin approvals (spec/03, `gotthard/v1/admin-approval`).
+fn admin_approval_cases(v: &mut Vectors) {
+    use gotthard_core::roster::{
+        AdminApproval, SignedTenantAdminSet, TenantAdmin, TenantAdminSet, ADMIN_SET_TAG,
+    };
+
+    let p = SeededProvider::new("admin_approval");
+    let id = Identity::new();
+    let account = AccountId(p.draw());
+    let roster_hash: [u8; 32] = p.draw();
+    let admin_1 = AccountId(p.draw());
+    let admin_2 = AccountId(p.draw());
+    let device_1 = DeviceId(p.draw());
+    let device_2 = DeviceId(p.draw());
+    // Admin 2 signs with the RFC 8032 test SHA(abc) key: a public seed, so it reproduces.
+    let seed_2: [u8; 32] =
+        unhex("833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42")
+            .try_into()
+            .unwrap();
+    let pk_2 = unhex("ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf");
+    let key_2 = gotthard_core::RecoveryCode::parse(
+        &kat_support::identity::reference_printable(&seed_2, p.crypto()),
+        p.crypto(),
+    )
+    .unwrap()
+    .bind(&pk_2, p.crypto())
+    .unwrap();
+    let set = TenantAdminSet {
+        version: 7,
+        admins: vec![
+            TenantAdmin {
+                account: admin_1,
+                device: device_1,
+                signature_key: id.signer.public().to_vec(),
+            },
+            TenantAdmin {
+                account: admin_2,
+                device: device_2,
+                signature_key: pk_2.clone(),
+            },
+        ],
+    };
+
+    // The admin set, signed by the tenant recovery key (here the reference recovery signer).
+    let tenant = id.code.bind(&unhex(RECOVERY_PUBLIC), p.crypto()).unwrap();
+    let signed_set = SignedTenantAdminSet::sign(set.clone(), &tenant).unwrap();
+    let mut set_input = Vec::new();
+    tls_codec::VLByteSlice(labels::ADMIN_APPROVAL.as_bytes())
+        .tls_serialize(&mut set_input)
+        .unwrap();
+    set_input.push(ADMIN_SET_TAG);
+    set_input.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+    set.tls_serialize(&mut set_input).unwrap();
+    let case = "admin_set";
+    v.text(case, "expect", "ok");
+    v.bytes(case, "tenant_public_key", tenant.public());
+    v.bytes(case, "signed_input", &set_input);
+    v.bytes(case, "signature", &signed_set.signature);
+    assert_eq!(
+        signed_set.verify(&unhex(RECOVERY_PUBLIC), p.crypto()),
+        Ok(&set)
+    );
+    let mut forged = signed_set.clone();
+    forged.set.version += 1;
+    v.error(
+        "admin_set_edited",
+        forged.verify(&unhex(RECOVERY_PUBLIC), p.crypto()),
+        CoreError::RosterBadSignature,
+    );
+
+    let approval =
+        AdminApproval::sign(account, roster_hash, 7, admin_1, device_1, &id.signer).unwrap();
+    let mut signed_input = Vec::new();
+    tls_codec::VLByteSlice(labels::ADMIN_APPROVAL.as_bytes())
+        .tls_serialize(&mut signed_input)
+        .unwrap();
+    approval.tbs.tls_serialize(&mut signed_input).unwrap();
+    let case = "approval";
+    v.text(case, "expect", "ok");
+    v.bytes(case, "signing_seed", id.signing_seed.as_slice());
+    v.bytes(case, "public_key", id.signer.public());
+    v.bytes(case, "account_id", &account.0);
+    v.bytes(case, "roster_hash", &roster_hash);
+    v.text(case, "admin_set_version", "7");
+    v.bytes(case, "admin_account", &admin_1.0);
+    v.bytes(case, "admin_device", &device_1.0);
+    v.bytes(case, "signed_input", &signed_input);
+    v.bytes(case, "signature", &approval.signature);
+    let frozen: AdminApproval = decode_exact(&v.sealed(case, &wire(&approval))).unwrap();
+    assert_eq!(
+        frozen.verify(account, roster_hash, &set, p.crypto()),
+        Ok(admin_1)
+    );
+
+    let second = AdminApproval::sign(account, roster_hash, 7, admin_2, device_2, &key_2).unwrap();
+    let case = "second_admin";
+    v.text(case, "expect", "ok");
+    v.bytes(case, "signing_seed", &seed_2);
+    v.bytes(case, "public_key", &pk_2);
+    let frozen_2: AdminApproval = decode_exact(&v.sealed(case, &wire(&second))).unwrap();
+    assert_eq!(
+        frozen_2.verify(account, roster_hash, &set, p.crypto()),
+        Ok(admin_2)
+    );
+
+    v.error(
+        "wrong_roster_hash",
+        frozen.verify(account, [0; 32], &set, p.crypto()),
+        CoreError::RecoveryKeyMismatch,
+    );
+    let mut stale = set.clone();
+    stale.version = 8;
+    v.error(
+        "stale_admin_set",
+        frozen.verify(account, roster_hash, &stale, p.crypto()),
+        CoreError::RosterUnauthorisedSigner,
+    );
+    // Admin 1's device entry claimed with admin 2's signature.
+    let mut swapped = frozen.clone();
+    swapped.signature = frozen_2.signature.clone();
+    v.error(
+        "wrong_signer",
+        swapped.verify(account, roster_hash, &set, p.crypto()),
+        CoreError::RosterBadSignature,
+    );
+}
+
 #[cfg(feature = "kat-gen")]
 #[test]
 #[ignore = "explicitly replaces the reviewed history wrap vectors"]
@@ -1050,9 +1493,9 @@ fn generate_history_bridge_domains() {
 
 fixtures! {
     item_seal => item_cases, history_wrap => history_cases,
-    roster_sign => roster_cases, pending_veto => pending_veto_cases, labels => label_cases,
+    removal_manifest => removal_manifest_cases, roster_sign => roster_cases, pending_veto => pending_veto_cases, labels => label_cases,
     chunked_item => chunked::cases, heartbeat => heartbeat_frame::cases,
-    author_sig => author_cases
+    author_sig => author_cases, admin_approval => admin_approval_cases
 }
 
 #[test]

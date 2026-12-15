@@ -158,6 +158,7 @@ fn from_history_accepts_settled_removal_and_rejects_tampering() {
     let mut r = tip.roster.clone();
     r.version += 1;
     r.prev = tip.hash(a.p.crypto()).unwrap();
+    r.removals = removal_fixture::empty_index_drops(&r, |e| e.device == b.device.id, a.p.crypto());
     r.devices.retain(|e| e.device != b.device.id);
     chain.push(r.sign(a.device.signer(), SignerKind::Device).unwrap());
     let now = T + 200_000;
@@ -218,6 +219,8 @@ fn real_removal_then_paired_welcome_uses_settled_history() {
     let mut next = tip.roster.clone();
     next.prev = tip.hash(a.p.crypto()).unwrap();
     next.version += 1;
+    next.removals =
+        removal_fixture::empty_index_drops(&next, |e| e.device == c.device.id, a.p.crypto());
     next.devices.retain(|d| d.device != c.device.id);
     let signed = next.sign(a.device.signer(), SignerKind::Device).unwrap();
     b.account
@@ -396,6 +399,10 @@ fn create_binds_generated_user_and_tenant_material() {
         kind: RecoverySignerKind::TenantRecovery,
         signature_key: tenant_pk,
         threshold: 1,
+        tenant_policy: Some(gotthard_core::roster::TenantRecoveryPolicy {
+            account_access: gotthard_core::roster::TenantAccountAccess::Delayed,
+            history: gotthard_core::roster::TenantHistoryRelease::AfterDelay,
+        }),
     };
     let (_, first) = Account::create(
         &p,
@@ -826,7 +833,13 @@ fn honest_self_update_across_expiry_maturity() {
     let start = T + 2 + DEVICE_EXPIRY_SECS;
     let expiry = a
         .account
-        .propose_expiry(&a.p, c.device.id, sample(start), &mut VecSink::default())
+        .propose_expiry(
+            &a.p,
+            c.device.id,
+            &Default::default(),
+            sample(start),
+            &mut VecSink::default(),
+        )
         .unwrap();
     b.account
         .roster()
@@ -849,3 +862,6 @@ fn honest_self_update_across_expiry_maturity() {
     assert_eq!(a.account.epoch(), b.account.epoch());
     assert!(!a.account.roster().contains_key(c.device.public_key(), now));
 }
+
+#[path = "support/removals.rs"]
+mod removal_fixture;
