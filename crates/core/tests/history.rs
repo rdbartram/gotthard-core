@@ -142,7 +142,8 @@ fn wrap_signed_by_device_not_in_roster_rejected() {
         authors: SpaceAuthorDirectory {
             rosters: a.account.roster(),
             membership: &membership,
-        },
+        }
+        .into_unmigrated_fixture(),
         now: T,
         sink: &mut sink,
     };
@@ -155,7 +156,7 @@ fn wrap_signed_by_device_not_in_roster_rejected() {
         last_epoch: 0,
         ..membership[0]
     }];
-    check.authors.membership = &prior_only;
+    check.authors.live.membership = &prior_only;
     assert_eq!(
         unwrap_chain(new, &[valid], 0, a.p.crypto(), &mut check).err(),
         Some(CoreError::AuthorUnknown)

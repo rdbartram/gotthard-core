@@ -543,6 +543,7 @@ use gotthard_core::item::SealedItem;
 use gotthard_core::space::{HistoryAccess, SpaceRule};
 
 struct IndexRelease {
+    signer: Device,
     committed_count: usize,
     acct: Account,
     released: gotthard_core::account::ReleasedIndex,
@@ -558,6 +559,18 @@ struct IndexRelease {
 }
 
 fn index_release() -> IndexRelease {
+    index_release_after(|acct, _, _, _, now| (acct, now))
+}
+
+fn index_release_after(
+    change: impl FnOnce(
+        Account,
+        &Device,
+        &Device,
+        &Provider,
+        gotthard_core::TimeSample,
+    ) -> (Account, gotthard_core::TimeSample),
+) -> IndexRelease {
     let mut s = HonestServer::default();
     let (mut old, code) = TestClient::first_device(&mut s, sample(10));
     let account = old.device.account;
@@ -624,6 +637,7 @@ fn index_release() -> IndexRelease {
     )
     .unwrap();
     acct.begin_escrow(recovery.request).unwrap();
+    let (mut acct, done) = change(acct, &recovery.device, &old.device, &recovery.p, done);
     s.set_server_time(ServerTime(done.wall_secs));
     let share = s
         .escrow_release(
@@ -650,6 +664,7 @@ fn index_release() -> IndexRelease {
     let early_hash = hash(&early);
     let late_hash = hash(&late);
     IndexRelease {
+        signer: recovery.device,
         committed_count,
         acct,
         released,
@@ -668,6 +683,7 @@ fn index_release() -> IndexRelease {
 #[test]
 fn stolen_dropped_device_backdated_item_rejected_after_release() {
     let IndexRelease {
+        signer: _,
         committed_count: _,
         mut acct,
         released,
@@ -873,4 +889,142 @@ fn rebuild_candidate_budget_exhaustion_is_retryable() {
         .0
         .iter()
         .any(|e| matches!(e, SecurityEvent::RemovalSealMissing { .. })));
+}
+
+fn change_before_release(remove: bool, restart: bool, readd: bool) -> IndexRelease {
+    use gotthard_core::roster::{RemovalSeal, RosterChange};
+    index_release_after(|mut acct, signer, old, p, mut now| {
+        let c = p.crypto();
+        let extra = Device::generate(p, signer.account).unwrap();
+        let joiner = if readd { old } else { &extra };
+        let parent = acct.roster().history().last().unwrap().clone();
+        let mut add = parent.roster.clone();
+        add.prev = parent.hash(c).unwrap();
+        add.version += 1;
+        add.removals.clear();
+        add.devices.push(RosterEntry {
+            device: joiner.id,
+            signature_key: joiner.public_key().to_vec(),
+            added_at: now.wall_secs,
+        });
+        let add = add.sign(signer.signer(), SignerKind::Device).unwrap();
+        assert_eq!(
+            acct.roster().apply(add.clone(), now, c),
+            Ok(RosterChange::Applied)
+        );
+        if remove {
+            let mut drop = add.roster.clone();
+            drop.prev = add.hash(c).unwrap();
+            drop.version += 1;
+            let entry = drop.devices.pop().unwrap();
+            drop.removals
+                .push(RemovalSeal::from_index(&entry, &Default::default(), c).unwrap());
+            let drop = drop.sign(signer.signer(), SignerKind::Device).unwrap();
+            assert!(matches!(
+                acct.roster().apply(drop, now, c),
+                Ok(RosterChange::PendingRecovery { .. })
+            ));
+            now = sample(now.wall_secs + RECOVERY_DELAY_SECS);
+            assert_eq!(acct.roster().effective(now).version, add.roster.version + 1);
+        }
+        if restart {
+            let mut ks = InMemoryKeyStore::new().unwrap();
+            let mut store = StateStore::new(&mut ks, signer.id);
+            let id = acct.id();
+            let sealed = store
+                .seal(None, &acct.snapshot(b"mls".to_vec()).unwrap(), p)
+                .unwrap();
+            drop(acct);
+            let state = store.open(&sealed, c, &mut VecSink::default()).unwrap();
+            acct = Account::from_restored(p, signer, id, state).unwrap();
+        }
+        (acct, now)
+    })
+}
+
+#[test]
+fn late_backfill_after_add() {
+    check_late_backfill(change_before_release(false, false, false));
+}
+
+#[test]
+fn late_backfill_after_add_and_removal() {
+    check_late_backfill(change_before_release(true, false, false));
+}
+
+#[test]
+fn late_backfill_after_add_removal_and_restart() {
+    check_late_backfill(change_before_release(true, true, false));
+}
+
+fn check_late_backfill(mut f: IndexRelease) {
+    let c = f.p.crypto();
+    let mut sink = VecSink::default();
+    let id = f.old.device.id;
+    let tip = f.acct.roster().history().last().unwrap().clone();
+    let update = f
+        .acct
+        .propose_released_removals(
+            &f.released,
+            &f.entries,
+            &[(id, f.early_hash)],
+            f.done,
+            c,
+            &mut sink,
+        )
+        .unwrap();
+    assert_eq!(update.roster.roster.prev, tip.hash(c).unwrap());
+    assert_eq!(update.roster.roster.devices, tip.roster.devices);
+    assert_eq!(update.roster.roster.removals.len(), 1);
+    assert_eq!(update.roster.roster.removals[0].device, id);
+    let hashes: Vec<_> = update.manifests[0]
+        .1
+        .pages(f.old.device.account, id)
+        .flat_map(|p| p.hashes)
+        .collect();
+    assert_eq!(hashes.len(), f.committed_count);
+    assert!(hashes.contains(&f.early_hash));
+    assert!(!hashes.contains(&f.late_hash));
+    let mature = sample(f.done.wall_secs + RECOVERY_DELAY_SECS);
+    let mut vetoed = f.acct.roster().clone();
+    assert_eq!(vetoed.pending().unwrap().0, &update.roster);
+    vetoed
+        .deny_pending(
+            update.roster.hash(c).unwrap(),
+            f.signer.signer(),
+            f.done,
+            c,
+            &mut sink,
+        )
+        .unwrap();
+    assert_eq!(vetoed.effective(mature), &tip.roster);
+    assert_eq!(
+        f.acct.roster().effective(sample(mature.wall_secs - 1)),
+        &tip.roster
+    );
+    assert_eq!(f.acct.roster().effective(mature), &update.roster.roster);
+    assert!(matches!(
+        f.acct
+            .propose_released_removals(&f.released, &f.entries, &[], mature, c, &mut sink),
+        Err(CoreError::RemovalSealNotEscrowed)
+    ));
+}
+
+#[test]
+fn late_backfill_refuses_readded_device_even_after_another_removal() {
+    for removed in [false, true] {
+        let mut f = change_before_release(removed, false, true);
+        assert!(matches!(
+            f.acct.propose_released_removals(
+                &f.released,
+                &f.entries,
+                &[],
+                f.done,
+                f.p.crypto(),
+                &mut VecSink::default()
+            ),
+            Err(CoreError::RemovalSealNotEscrowed)
+        ));
+        assert!(f.acct.roster().pending().is_none());
+    }
 }

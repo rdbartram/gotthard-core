@@ -312,7 +312,8 @@ mod seals {
                 authors: SpaceAuthorDirectory {
                     rosters: &mut roster,
                     membership: &membership,
-                },
+                }
+                .into_unmigrated_fixture(),
                 now: sample(30),
                 sink: &mut bob.account.lineage_sink(&mut VecSink::default()),
             },

@@ -208,7 +208,7 @@ fn check_open(
             newer.epoch - 1,
             &c,
             &mut WrapVerification {
-                authors: dir,
+                authors: dir.into_unmigrated_fixture(),
                 now,
                 sink: &mut sink,
             },

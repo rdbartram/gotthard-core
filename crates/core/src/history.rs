@@ -5,8 +5,8 @@ pub mod bridge;
 pub mod lineage_index;
 pub use crate::authored_index::AuthoredIndexArchive;
 use crate::authorship::{
-    ciphertext_hash, sign_object, AuthorDirectory, AuthorRef, AuthorSig, SignedKind,
-    SpaceAuthorDirectory,
+    ciphertext_hash, sign_object, AuthorDirectory, AuthorRef, AuthorSig, ContentAuthorDirectory,
+    SignedKind,
 };
 use crate::{
     check_suite, check_version, decode_exact, labels, AccountId, CoreError, SpaceId,
@@ -367,10 +367,11 @@ pub fn wrap_with_hash(
 
 /// Trusted roster and space membership evidence, verification time, and event destination
 /// for a history walk. Membership is checked separately at each edge's destination epoch.
-/// For retirement coverage, attach [`Account::lineage_sink`](crate::account::Account::lineage_sink)
-/// to the wrap verification context. A plain event sink leaves the lineage index untouched.
+/// Supply the reader's lineage authority and evidence for the exact retired wraps. Use
+/// [`Account::lineage_sink`](crate::account::Account::lineage_sink) to record live observations
+/// for the reader's next retirement checkpoint.
 pub struct WrapVerification<'a, D> {
-    pub authors: SpaceAuthorDirectory<'a, D>,
+    pub authors: ContentAuthorDirectory<'a, D>,
     pub now: crate::TimeSample,
     pub sink: &'a mut dyn crate::SecurityEventSink,
 }
@@ -392,18 +393,29 @@ fn unwrap_one(
     }
 
     let (info, aad) = wrap_info_and_aad(w.space, w.from_epoch, w.to_epoch)?;
-    let verified = crate::authorship::verify_scoped_object(
+    let status = verification.authors.classify(
         SignedKind::HistoryWrap,
         &aad,
         ciphertext_hash(&w.nonce, &w.ct, crypto)?,
         &w.author,
         w.space,
-        w.from_epoch..=w.to_epoch,
-        &mut verification.authors,
+        w.to_epoch,
+        w.version_tag,
+        u16::from(GOTTHARD_SUITE),
         verification.now,
         crypto,
         verification.sink,
     )?;
+    if let crate::authorship::AuthorVerification::Held(author) = &status {
+        lineage_index::observe(
+            verification.sink,
+            w.space,
+            w.from_epoch..=w.to_epoch,
+            author.object_hash,
+            lineage_index::Observation::Held,
+        )?;
+    }
+    let verified = status.accepted_content()?;
     let k_wrap = crypto
         .hkdf_expand(
             GOTTHARD_SUITE.hash_algorithm(),
@@ -521,8 +533,9 @@ fn unwrap_edge(
 /// commit branch) are skipped; if two candidates both open to different keys (a fork), returns
 /// [`CoreError::HistoryWrapInvalid`]. If an edge has matching candidates and none open, returns
 /// the last failure; if no candidate matches the edge, returns [`CoreError::HistoryGap`].
-/// For retirement coverage, attach [`Account::lineage_sink`](crate::account::Account::lineage_sink)
-/// to the wrap verification context. A plain event sink leaves the lineage index untouched.
+/// Supply the reader's lineage authority and evidence for the exact retired wraps. Use
+/// [`Account::lineage_sink`](crate::account::Account::lineage_sink) to record live observations
+/// for the reader's next retirement checkpoint.
 pub fn unwrap_chain(
     newest: &HistoryKey,
     wraps: &[WrappedHistoryKey],
@@ -648,8 +661,9 @@ impl<'a> HistoryWalker<'a> {
     ///
     /// Fails with [`CoreError::HistoryGap`] on a missing wrap or [`CoreError::HistoryWrapInvalid`]
     /// on tampered/forked wraps without advancing the cursor.
-    /// For retirement coverage, attach [`Account::lineage_sink`](crate::account::Account::lineage_sink)
-    /// to the wrap verification context. A plain event sink leaves the lineage index untouched.
+    /// For retired wraps, supply each object’s coverage with
+    /// [`with_retired_objects`](crate::authorship::ContentAuthorDirectory::with_retired_objects).
+    /// Use [`Account::lineage_sink`](crate::account::Account::lineage_sink) to record live observations.
     pub fn next_page(
         &mut self,
         crypto: &impl OpenMlsCrypto,
@@ -714,8 +728,9 @@ impl<'a> HistoryWalker<'a> {
     /// forked wrap on a later edge in the page) is kept: keys recovered on earlier edges remain
     /// in `chain` and [`cursor_epoch`](Self::cursor_epoch) stays at the last recovered epoch
     /// (unlike [`next_page`](Self::next_page), which leaves the cursor unchanged on error).
-    /// For retirement coverage, attach [`Account::lineage_sink`](crate::account::Account::lineage_sink)
-    /// to the wrap verification context. A plain event sink leaves the lineage index untouched.
+    /// For retired wraps, supply each object’s coverage with
+    /// [`with_retired_objects`](crate::authorship::ContentAuthorDirectory::with_retired_objects).
+    /// Use [`Account::lineage_sink`](crate::account::Account::lineage_sink) to record live observations.
     pub fn next_page_into(
         &mut self,
         chain: &mut HistoryChain,
@@ -725,8 +740,9 @@ impl<'a> HistoryWalker<'a> {
         self.next_page_into_observing(chain, crypto, verification, |_| {})
     }
 
-    /// For retirement coverage, attach [`Account::lineage_sink`](crate::account::Account::lineage_sink)
-    /// to the wrap verification context. A plain event sink leaves the lineage index untouched.
+    /// For retired wraps, supply each object’s coverage with
+    /// [`with_retired_objects`](crate::authorship::ContentAuthorDirectory::with_retired_objects).
+    /// Use [`Account::lineage_sink`](crate::account::Account::lineage_sink) to record live observations.
     pub fn next_page_into_observing(
         &mut self,
         chain: &mut HistoryChain,
@@ -777,6 +793,7 @@ impl<'a> HistoryWalker<'a> {
 
 pub(crate) fn archive_info_and_aad(
     account_id: AccountId,
+    successor_group: Option<SpaceId>,
     account_epoch: u64,
     space: SpaceId,
     space_epoch: u64,
@@ -789,13 +806,18 @@ pub(crate) fn archive_info_and_aad(
         space_id: space,
         space_epoch,
     })?;
-    let aad = encode(&ArchiveAad {
+    let mut aad = encode(&ArchiveAad {
         version: PROTOCOL_VERSION,
         account_id,
         account_epoch,
         space_id: space,
         space_epoch,
     })?;
+    // The authenticated account lineage selects the transcript before checking
+    // the signature. The genesis group has no suffix (including no presence tag).
+    if let Some(group) = successor_group {
+        aad.extend_from_slice(&group.0);
+    }
     Ok((info, aad))
 }
 
@@ -803,6 +825,7 @@ pub(crate) fn archive_info_and_aad(
 pub(crate) fn seal_archive_with_key(
     p: &impl OpenMlsProvider,
     account_id: AccountId,
+    successor_group: Option<SpaceId>,
     account_key: &HistoryKey,
     space_key: &HistoryKey,
     group_info: &[u8],
@@ -837,6 +860,7 @@ pub(crate) fn seal_archive_with_key(
     seal_archive_payload(
         p,
         account_id,
+        successor_group,
         account_key,
         space_key.space,
         space_key.epoch,
@@ -850,6 +874,7 @@ pub(crate) fn seal_archive_with_key(
 pub(crate) fn seal_archive_payload(
     p: &impl OpenMlsProvider,
     account_id: AccountId,
+    successor_group: Option<SpaceId>,
     account_key: &HistoryKey,
     space: SpaceId,
     space_epoch: u64,
@@ -859,7 +884,13 @@ pub(crate) fn seal_archive_payload(
 ) -> Result<(ArchiveEntry, [u8; 32]), CoreError> {
     use crate::authorship::SignedKind;
     crate::limits::wire(pt.len())?;
-    let (info, aad) = archive_info_and_aad(account_id, account_key.epoch, space, space_epoch)?;
+    let (info, aad) = archive_info_and_aad(
+        account_id,
+        successor_group,
+        account_key.epoch,
+        space,
+        space_epoch,
+    )?;
     let k_arch = p
         .crypto()
         .hkdf_expand(
@@ -910,7 +941,7 @@ pub(crate) fn seal_archive_payload(
 /// Verify same-account authorship for an account archive entry before any history key lookup,
 /// HKDF, or AEAD decryption (`spec/02` "Account archive entries").
 ///
-/// Archive entries intentionally do **not** use [`crate::authorship::SpaceAuthorDirectory`]:
+/// Archive entries intentionally do **not** use [`crate::authorship::ContentAuthorDirectory`]:
 /// `spec/02` requires a stricter rule than space membership — the signer must be an effective
 /// device of the **same account** (`entry.author.account == account_id`).
 ///
@@ -984,7 +1015,7 @@ pub(crate) fn decrypt_archive_payload(
     ))
 }
 
-fn decrypt_archive_with_key(
+pub(crate) fn decrypt_archive_with_key(
     crypto: &impl OpenMlsCrypto,
     info: &[u8],
     aad: &[u8],
@@ -1016,16 +1047,15 @@ fn decrypt_archive_with_key(
 
 /// Open a signed [`ArchiveEntry`] from `history` after verifying same-account authorship.
 ///
-/// Check order: protocol version, wire bound, same-account check (`entry.author.account ==
-/// account_id`, returning `AuthorUnknown` without consulting `roster`), detached signature and
-/// effective-device verification via `verify_object` (failing closed with
-/// `AuthorRemovedUnsealed` / `AuthorNotCovered`), and only then `H_acct` lookup, HKDF, and AEAD.
-/// Archive entries intentionally do not use `SpaceAuthorDirectory` (see `verify_archive_author`).
+/// Check the version and wire bounds, then authenticate the same-account author
+/// and any required inclusion proof against the ordinary removal seal or exact
+/// recovery backfill. Only a verified entry reaches history lookup, HKDF and AEAD.
+/// Retired signing groups use the escrow-authorized opener on Account.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_archive_from_chain(
     crypto: &impl OpenMlsCrypto,
     account_id: AccountId,
-    account_group_id: SpaceId,
+    signing_group: crate::account::LiveArchiveGroup,
     history: &HistoryChain,
     entry: &ArchiveEntry,
     roster: &mut impl AuthorDirectory,
@@ -1036,6 +1066,7 @@ pub(crate) fn open_archive_from_chain(
     crate::limits::wire(entry.ct.len())?;
     let (info, aad) = archive_info_and_aad(
         account_id,
+        signing_group.binding,
         entry.account_epoch,
         entry.space,
         entry.space_epoch,
@@ -1044,7 +1075,7 @@ pub(crate) fn open_archive_from_chain(
     let verified = verify_archive_author(crypto, account_id, entry, &aad, roster, now, sink)?;
     let account_key =
         history
-            .get(account_group_id, entry.account_epoch)
+            .get(signing_group.id(), entry.account_epoch)
             .ok_or(CoreError::HistoryGap {
                 epoch: entry.account_epoch,
             })?;
@@ -1067,6 +1098,7 @@ pub(crate) fn open_archive_with_key(
     crate::limits::wire(entry.ct.len())?;
     let (info, aad) = archive_info_and_aad(
         account_id,
+        None,
         entry.account_epoch,
         entry.space,
         entry.space_epoch,
@@ -1240,6 +1272,7 @@ mod tests {
         let (entry, obj_hash) = seal_archive_with_key(
             &p,
             account,
+            None,
             &acct_key,
             &space_key,
             b"gi-bytes",

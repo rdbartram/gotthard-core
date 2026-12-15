@@ -31,6 +31,11 @@ impl VerifiedHeldManifest {
             if first != frontier.count() || hashes.is_empty() {
                 return Err(CoreError::Codec);
             }
+            crate::limits::check(
+                (frontier.count() as usize).saturating_add(hashes.len()),
+                crate::limits::MAX_HELD_MANIFEST_HASHES,
+                "held manifest hashes",
+            )?;
             for hash in hashes {
                 if last.is_some_and(|v| v >= *hash) {
                     return Err(CoreError::Codec);
@@ -61,11 +66,18 @@ pub struct RetiredReadEvidence<'a> {
     pub coverage: ObjectCoverage<'a>,
 }
 
+/// Per-object evidence for reads that visit several signed objects, such as a wrap chain.
+pub type RetiredReadProofs<'a> = std::collections::BTreeMap<[u8; 32], RetiredReadEvidence<'a>>;
+
 pub enum ObjectCoverage<'a> {
     Ordinary(&'a AccumulatorProof),
     AcceptedHere(&'a LocalAcceptance),
     /// Required pages or the compact held proof have not arrived yet.
     AwaitingHeldEvidence,
+    LocallyHeld {
+        receipt: &'a LocalHold,
+        release: Option<&'a AccumulatorProof>,
+    },
     Held {
         manifest: &'a VerifiedHeldManifest,
         held: &'a AccumulatorProof,
@@ -74,10 +86,30 @@ pub enum ObjectCoverage<'a> {
 }
 
 /// An exact object in this reader's authenticated pre-retirement ordinary partition.
-pub struct LocalAcceptance {
+pub struct LocalAcceptance(LocalReceipt);
+
+/// A hold recorded in this reader's authenticated pre-retirement partition.
+pub struct LocalHold(LocalReceipt);
+
+struct LocalReceipt {
     reader: ContentReadAuthority,
     space: SpaceId,
     hash: [u8; 32],
+}
+
+impl LocalReceipt {
+    fn check(
+        &self,
+        reader: &ContentReadAuthority,
+        space: SpaceId,
+        hash: [u8; 32],
+    ) -> Result<(), CoreError> {
+        if Arc::ptr_eq(&reader.0, &self.reader.0) && self.space == space && self.hash == hash {
+            Ok(())
+        } else {
+            Err(CoreError::AuthorNotCovered)
+        }
+    }
 }
 
 /// A shared view of the reader's authenticated lineage table. A handle
@@ -114,11 +146,26 @@ impl crate::account::Account {
         if !partition.ordinary().contains(&hash) {
             return Err(CoreError::AuthorNotCovered);
         }
-        Ok(LocalAcceptance {
+        Ok(LocalAcceptance(LocalReceipt {
             reader: ContentReadAuthority(self.lineage.clone()),
             space,
             hash,
-        })
+        }))
+    }
+
+    /// Retrieve an exact local hold. The author account must also release this hash.
+    pub fn local_hold(&self, space: SpaceId, hash: [u8; 32]) -> Result<LocalHold, CoreError> {
+        let partition = self
+            .retirement_seals(space)?
+            .ok_or(CoreError::AuthorNotCovered)?;
+        if !partition.held().contains(&hash) {
+            return Err(CoreError::AuthorNotCovered);
+        }
+        Ok(LocalHold(LocalReceipt {
+            reader: ContentReadAuthority(self.lineage.clone()),
+            space,
+            hash,
+        }))
     }
 }
 
@@ -126,10 +173,16 @@ pub struct ContentAuthorDirectory<'a, D> {
     pub authority: ContentReadAuthority,
     pub live: SpaceAuthorDirectory<'a, D>,
     pub retired: Option<RetiredReadEvidence<'a>>,
+    objects: Option<&'a RetiredReadProofs<'a>>,
     privileged_operation: bool,
 }
 
-impl<D> ContentAuthorDirectory<'_, D> {
+impl<'a, D> ContentAuthorDirectory<'a, D> {
+    pub fn with_retired_objects(mut self, objects: &'a RetiredReadProofs<'a>) -> Self {
+        self.objects = Some(objects);
+        self
+    }
+
     /// Require authorization for a privileged use. Content coverage alone
     /// cannot authorize an operation on behalf of a recovered author.
     pub fn for_privileged_operation(mut self) -> Self {
@@ -144,17 +197,25 @@ impl<'a, D> SpaceAuthorDirectory<'a, D> {
             live: self,
             authority,
             retired: None,
+            objects: None,
             privileged_operation: false,
         }
     }
 
-    #[cfg(any(feature = "testkit", fuzzing))]
+    /// Synthetic live-only authority for tests and fuzzing. Absent from production builds.
+    #[cfg(any(test, feature = "testkit", fuzzing))]
+    pub fn into_unmigrated_fixture(self) -> ContentAuthorDirectory<'a, D> {
+        self.for_content(ContentReadAuthority(Arc::default()))
+    }
+
+    /// Synthetic live-only authority for tests and fuzzing. Absent from production builds.
+    #[cfg(any(test, feature = "testkit", fuzzing))]
     pub fn unmigrated_fixture(&mut self) -> ContentAuthorDirectory<'_, D> {
         SpaceAuthorDirectory {
             rosters: &mut *self.rosters,
             membership: self.membership,
         }
-        .for_content(ContentReadAuthority(Arc::default()))
+        .into_unmigrated_fixture()
     }
 }
 
@@ -208,12 +269,30 @@ impl<D: AuthorDirectory> ContentAuthorDirectory<'_, D> {
             };
         };
         context.check_header(space, version, suite)?;
-        let evidence = self.retired.as_ref().ok_or(CoreError::AuthorNotCovered)?;
+        let evidence = if let Some(objects) = self.objects {
+            // This untrusted selector only chooses a proof. The historical directory
+            // authenticates the original signed bytes before any inclusion decision.
+            let hash = object_hash(
+                kind,
+                aad,
+                digest,
+                AuthorRef {
+                    account: sig.account,
+                    device: sig.device,
+                    roster_version: sig.roster_version,
+                },
+                crypto,
+            )?;
+            objects.get(&hash)
+        } else {
+            self.retired.as_ref()
+        }
+        .ok_or(CoreError::AuthorNotCovered)?;
         let author = context
             .author_directory(epoch, evidence.membership, evidence.key)?
             .verify(kind, aad, digest, sig, crypto)?;
         let lineage = context.lineage()?;
-        match &evidence.coverage {
+        let release = match &evidence.coverage {
             ObjectCoverage::AwaitingHeldEvidence => return Err(CoreError::AuthorRemovedUnsealed),
             ObjectCoverage::Ordinary(proof) => {
                 frontier::verify(
@@ -223,14 +302,19 @@ impl<D: AuthorDirectory> ContentAuthorDirectory<'_, D> {
                     proof,
                     crypto,
                 )?;
+                None
             }
             ObjectCoverage::AcceptedHere(accepted) => {
-                if !Arc::ptr_eq(&self.authority.0, &accepted.reader.0)
-                    || accepted.space != space
-                    || accepted.hash != author.object_hash
-                {
-                    return Err(CoreError::AuthorNotCovered);
-                }
+                accepted
+                    .0
+                    .check(&self.authority, space, author.object_hash)?;
+                None
+            }
+            ObjectCoverage::LocallyHeld { receipt, release } => {
+                receipt
+                    .0
+                    .check(&self.authority, space, author.object_hash)?;
+                Some(release)
             }
             ObjectCoverage::Held {
                 manifest,
@@ -247,27 +331,33 @@ impl<D: AuthorDirectory> ContentAuthorDirectory<'_, D> {
                     held,
                     crypto,
                 )?;
-                // The locally settled recovery child attests the escrowed root and
-                // count for this signing lifetime. Readers need only its public proof.
-                let Some(seal) = &evidence.key.release else {
-                    return Ok(AuthorVerification::Held(author));
-                };
-                frontier::verify(
-                    &author.object_hash,
-                    seal.authored_root,
-                    seal.authored_count,
-                    release.ok_or(CoreError::AuthorNotCovered)?,
-                    crypto,
-                )?;
-                // TODO(permissions T5): check the author's release-time capabilities
-                // before admitting a privileged operation on a held object.
-                if self.privileged_operation
-                    || !matches!(kind, SignedKind::Item | SignedKind::ChunkedObject)
-                {
-                    return Err(CoreError::PermissionDenied(
-                        crate::error::PermissionReason::MissingCapability,
-                    ));
-                }
+                Some(release)
+            }
+        };
+        if let Some(release) = release {
+            // The settled device-signed backfill attests the escrowed root and
+            // count for this signing lifetime. Readers need only its public proof.
+            let Some(seal) = &evidence.key.release else {
+                return Ok(AuthorVerification::Held(author));
+            };
+            frontier::verify(
+                &author.object_hash,
+                seal.authored_root,
+                seal.authored_count,
+                release.ok_or(CoreError::AuthorNotCovered)?,
+                crypto,
+            )?;
+            // TODO(permissions T5): check the author's release-time capabilities
+            // before admitting a privileged operation on a held object.
+            if self.privileged_operation
+                || !matches!(
+                    kind,
+                    SignedKind::Item | SignedKind::ChunkedObject | SignedKind::HistoryWrap
+                )
+            {
+                return Err(CoreError::PermissionDenied(
+                    crate::error::PermissionReason::MissingCapability,
+                ));
             }
         }
         Ok(AuthorVerification::Accepted(author))

@@ -1588,7 +1588,8 @@ mod got42_sweep {
                         authors: SpaceAuthorDirectory {
                             rosters: pending_view,
                             membership,
-                        },
+                        }
+                        .for_content(b.account.content_read_authority(b.spaces.values()).unwrap()),
                         now: check_now,
                         sink: &mut sink,
                     },
@@ -1776,6 +1777,22 @@ mod got42_sweep {
         let h_acct_for_archive = a1.account.current_history_key().unwrap().clone();
         a2.account.history_mut().insert(h_acct_for_archive.clone());
 
+        let (opened, info) = a2
+            .account
+            .open_archive(
+                &legit_archive,
+                account,
+                h_acct_for_archive.epoch,
+                space,
+                h1.epoch,
+                sample(T + 20),
+                a2.p.crypto(),
+                &mut VecSink::default(),
+            )
+            .unwrap();
+        assert_eq!(opened.as_bytes(), h1.as_bytes());
+        assert_eq!(info, b"pre-removal archive gi");
+
         // a2 builds the frontier commitment + manifest pages for a1's 4 genuine objects and
         // publishes a device-signed removal roster dropping a1.
         let covered_hashes = [
@@ -1853,7 +1870,7 @@ mod got42_sweep {
             .iter()
             .all(|d| d.device != a1.device.id));
 
-        // 1) All four covered pre-removal objects open cleanly with valid proofs.
+        // 1) The ordinary revocation seal covers each of the four objects.
         {
             let mut sink = VecSink::default();
             let mut b_with_proofs = b_roster_of_a.with_proofs(&proofs);
@@ -1919,7 +1936,7 @@ mod got42_sweep {
                 h0.epoch,
                 b.p.crypto(),
                 &mut WrapVerification {
-                    authors: b_dir.live,
+                    authors: b_dir,
                     now: after_removal,
                     sink: &mut sink,
                 },
@@ -2079,7 +2096,7 @@ mod got42_sweep {
                     h0.epoch,
                     &counting,
                     &mut WrapVerification {
-                        authors: b_dir.live,
+                        authors: b_dir,
                         now: after_removal,
                         sink: &mut sink,
                     },

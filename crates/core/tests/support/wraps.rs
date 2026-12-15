@@ -74,7 +74,8 @@ impl WrapFixture {
             authors: SpaceAuthorDirectory {
                 rosters: &mut self.roster,
                 membership: &self.membership,
-            },
+            }
+            .into_unmigrated_fixture(),
             now: TimeSample {
                 wall_secs: 100_000,
                 mono_secs: 100_000,
