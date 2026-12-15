@@ -149,10 +149,11 @@ Limits are inclusive. Reject excess input with `LimitExceeded` before allocating
 
 ### Compensating control for RUSTSEC-2026-0331
 
-The pinned `libcrux-kem` 0.0.9 panics when it decodes a short hybrid public key (D-023 review log). Key packages and leaf nodes come from other members through the server, so a malicious server could crash clients with them. Until the provider is upgraded:
+`libcrux-kem` 0.0.9 panicked when it decoded a short hybrid public key (D-023 review log). Key packages and leaf nodes come from other members through the server, so a malicious server could crash clients with them. `Cargo.lock` now has 0.0.12, which checks the length and returns `InvalidPublicKey`. Our own check stays as the first defence:
 
 - before any key package or leaf node reaches OpenMLS, gotthard-core checks the HPKE init and encryption key lengths against the suite and **rejects** short keys;
-- there is no panic boundary around OpenMLS.
+- the library's own check is the second defence;
+- there is no panic boundary around OpenMLS, so any other panic in OpenMLS or libcrux would still crash the client.
 
 A short hybrid key must be rejected, never crash the client. The `agy01_*` tests in `crates/core/tests/input_hardening.rs` cover short keys in a GroupInfo, in ratchet-tree parent nodes and in commit update paths.
 
@@ -226,8 +227,8 @@ The core reports security-relevant outcomes as typed `SecurityEvent` values thro
 
 | Event | Emitted when |
 |---|---|
-| `SuccessorForkDetected` | An authenticated ReInit or successor conflicts with the predecessor binding or verified migration parameters. Refuse adoption. Unauthenticated blobs do not raise a fork event. |
-| `LineageMismatch` | Advisory. The member’s verified local history differs from the migrator’s authenticated claim. |
+| `SuccessorForkDetected` | **Draft for Ryan (GOT-41):** An authenticated ReInit or successor conflicts with the predecessor binding or verified migration parameters. Refuse adoption. Unauthenticated blobs do not raise a fork event. |
+| `LineageMismatch` | **Draft for Ryan (GOT-41):** Advisory. The member’s verified local history differs from the migrator’s authenticated claim. |
 | `StateRollbackRefused { device, found, expected }` | An authenticated local snapshot has a counter below the trusted value or more than one ahead. No snapshot is released. |
 | `RecoveryPending { account, effective_at, signer_kind }` | A recovery-signed roster is accepted as pending (spec/02). |
 | `DeviceChangePending { account, effective_at }` | A sensitive device-signed change is pending (Q2.4). |
@@ -235,9 +236,9 @@ The core reports security-relevant outcomes as typed `SecurityEvent` values thro
 | `ExpiryCancelled { account, device }` | A device-signed `PendingVeto` or ordinary update drops the active pending expiry under this parent. |
 | `RecoveryCancelled { account }` | A device-signed `PendingVeto` or ordinary update drops the active pending recovery proposal. |
 | `DeviceChangeCancelled { account }` | A device-signed `PendingVeto` or ordinary update drops the active pending sensitive device change (Q2.4). |
-| `EscrowReleased { account, account_epoch }` | The device opened an R1 history tier with a released escrow share, after its own view showed the recovery roster as effective (spec/02). |
-| `TenantRecoveryApplied { account, admin_approvals }` | A tenant-signed roster was applied at once under a `TenantRecoveryPolicy` with immediate account access (spec/03). |
-| `RemovalSealMissing { account, device }` | Local and advisory: objects from a removed device are held until its removal seal is published after the history release (spec/02 Q2.16, decided). |
+| `EscrowReleased { account, account_epoch }` | **Draft for Ryan (GOT-42):** The device opened an R1 history tier with a released escrow share, after its own view showed the recovery roster as effective (spec/02). |
+| `TenantRecoveryApplied { account, admin_approvals }` | **Draft for Ryan (GOT-42):** A tenant-signed roster was applied at once under a `TenantRecoveryPolicy` with immediate account access (spec/03). |
+| `RemovalSealMissing { account, device }` | **Draft for Ryan (GOT-42):** Local and advisory: objects from a removed device are held until its removal seal is published after the history release (spec/02 Q2.16, decided). |
 | `ForkDetected { account, version }` | An **authenticated** conflicting roster is rejected as a fork: a competing version `n` signed by a signer that version `n-1` authorises, or a version `n+1` signed by a signer that version `n` authorises but that does not chain to it. A verified veto matching an already-installed successor also reports a fork and preserves the installed chain. |
 | `AccountEvent::AppliedDespiteVeto(version)` | The first merged account commit while the version remains current reports that this receiver installed a vetoed proposal classified locally as ordinary. |
 | `DeviceAdded { account, device }` | A device enters the effective roster, including when a pending roster matures. |

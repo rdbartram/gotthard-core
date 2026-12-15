@@ -1,6 +1,6 @@
 # 01 History keys for new members
 
-Status: **draft v0.1, G0 approved 2026-12-12.** Later changes are in the [review log](README.md#review-log). Shared rules (threat model, suite, encoding, labels, the meaning of `‖`) are in [00-overview.md](00-overview.md).
+Status: **draft v0.1, G0 approved 2026-12-12.** Later changes are not all listed; see the git history, the "Draft for Ryan" markers and the [approvals after G0](README.md#approvals-after-g0). Shared rules (threat model, suite, encoding, labels, the meaning of `‖`) are in [00-overview.md](00-overview.md).
 
 ## Purpose
 

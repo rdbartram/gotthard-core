@@ -51,7 +51,7 @@ Ryan's approvals of rules that were marked as drafts. This table lists only rule
 
 | Date | Approved | Where |
 |---|---|---|
-| 2026-12-14 | The 18 spec and wire changes made since G0. They include the `Expiry` reason byte, the `pending-veto` label, chunked sealing and the security events. | [00](00-overview.md), [02](02-device-group.md), [06](06-chunked-sealing.md) |
+| 2026-12-14 | The 18 spec and wire changes made since G0. They include the `Expiry` reason byte, the `pending-veto` label, chunked sealing and the security events that existed on that date. Events added later keep their marker. | [00](00-overview.md), [02](02-device-group.md), [06](06-chunked-sealing.md) |
 | 2026-12-15 | The labels `admin-approval` and `history-bridge`, added to the registry frozen at G0 | [00](00-overview.md#6-label-registry) |
 | 2026-12-15 | Local transition evidence in snapshot section 8 (seven items, PR #36) | [07](07-state-store.md#lineage) |
 | 2026-12-15 | Space permissions (PR #35): size limits; `SignedKind` 6 for owner removal; the policy hash in history wraps and its stated limit; no change from family to business space; held privileged operations fail if the author lost the right; no migration while a takeover is pending | [00](00-overview.md), [01](01-history-keys.md) |

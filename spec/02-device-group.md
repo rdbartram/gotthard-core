@@ -1,6 +1,6 @@
 # 02 Per-person device group and recovery code
 
-Status: **draft v0.1, G0 approved 2026-12-12.** Later changes are in the [review log](README.md#review-log). Shared rules are in [00-overview.md](00-overview.md).
+Status: **draft v0.1, G0 approved 2026-12-12.** Later changes are not all listed; see the git history, the "Draft for Ryan" markers and the [approvals after G0](README.md#approvals-after-g0). Shared rules are in [00-overview.md](00-overview.md).
 
 ## Purpose
 
@@ -120,7 +120,7 @@ struct {
 
 Each device maintains an **append-only effective chain** starting at an authenticated version 0 (zero previous hash, self-signed by a listed device). It holds at most one pending successor. A pending signer or a competing branch never supplies authority for the next update.
 
-Record the first local observation of each valid proposal. Neither server timestamps nor repeated delivery can advance or reset its timer. Before processing an update, promote a pending version only when both clocks below have advanced by `RECOVERY_DELAY_SECS` (259 200 seconds). A cancellation may arrive until then, even after the displayed wall deadline. This 72-hour delay protects roster membership, admission, and keys for epochs after recovery. Under [R1](#r1-immediate-and-history-tiers-got-42-g2g3) it also covers archived history: the printed recovery code alone opens only the GroupInfo, never `H_acct` or the archived space history keys. Those also need the escrow share, which an honest server releases only after the delay. A code holder who colludes with the operator can still read archived history at once. Author signatures stop code holders from forging records at archived epochs ([01](01-history-keys.md#authorship-signatures-q17-resolved)).
+Record the first local observation of each valid proposal. Neither server timestamps nor repeated delivery can advance or reset its timer. Before processing an update, promote a pending version only when both clocks below have advanced by `RECOVERY_DELAY_SECS` (259 200 seconds). A cancellation may arrive until then, even after the displayed wall deadline. This 72-hour delay protects roster membership, admission, and keys for epochs after recovery. Under [R1](#r1-immediate-and-history-tiers-got-42-g2g3) it also covers archived history for the recovery code: the printed code alone opens only the GroupInfo, never `H_acct` or the archived space history keys. Those also need the escrow share, which an honest server releases only after the delay. A business tenant policy can release history earlier with two admins ([03](03-admin-assisted-recovery.md)). A code holder who colludes with the operator can still read archived history at once. Author signatures stop code holders from forging records at archived epochs ([01](01-history-keys.md#authorship-signatures-q17-resolved)).
 
 Check against the resulting effective version `n` in this order.
 
