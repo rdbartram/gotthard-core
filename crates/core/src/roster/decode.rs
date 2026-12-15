@@ -79,6 +79,31 @@ fn signers(input: &mut impl Read) -> Result<Vec<RecoverySigner>, Error> {
     Ok(values)
 }
 
+impl Deserialize for RemovalSeal {
+    fn tls_deserialize<R: Read>(r: &mut R) -> Result<Self, Error> {
+        Ok(Self {
+            device: DeviceId::tls_deserialize(r)?,
+            signature_key: fixed::<32>(r)?,
+            authored_root: Option::<[u8; 32]>::tls_deserialize(r)?,
+            authored_count: u64::tls_deserialize(r)?,
+        })
+    }
+}
+
+fn removals(r: &mut impl Read) -> Result<Vec<RemovalSeal>, Error> {
+    const MAX_SEAL_BYTES: usize = 16 + 1 + 32 + 1 + 32 + 8;
+    let bytes = bounded_length(r, crate::MAX_DEVICES_PER_ACCOUNT * MAX_SEAL_BYTES)?;
+    let mut body = r.take(bytes as u64);
+    let mut seals = Vec::new();
+    while body.limit() != 0 {
+        if seals.len() == crate::MAX_DEVICES_PER_ACCOUNT {
+            return Err(Error::InvalidInput);
+        }
+        seals.push(RemovalSeal::tls_deserialize(&mut body)?);
+    }
+    Ok(seals)
+}
+
 impl Deserialize for DeviceRoster {
     fn tls_deserialize<R: Read>(r: &mut R) -> Result<Self, Error> {
         Ok(Self {
@@ -98,6 +123,7 @@ impl Deserialize for DeviceRoster {
                 1 => RecoveryMode::Escrowed,
                 _ => return Err(Error::InvalidInput),
             },
+            removals: removals(r)?,
         })
     }
 }

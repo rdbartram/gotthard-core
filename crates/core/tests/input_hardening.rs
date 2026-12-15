@@ -969,6 +969,7 @@ fn agy05_space_join_failed_welcome_does_not_burn_key_package() {
         .add_person(
             &bob.p,
             &bob.device,
+            bob.account.author_ref().roster_version,
             &mut alice_view_for_bob,
             vec![alice_kp.clone()],
             sample(T),
@@ -1022,6 +1023,7 @@ fn agy05_space_join_failed_welcome_does_not_burn_key_package() {
         .add_person(
             &charlie.p,
             &charlie.device,
+            charlie.account.author_ref().roster_version,
             &mut alice_view_for_charlie,
             vec![alice_kp],
             sample(T),
@@ -1103,6 +1105,7 @@ fn agy12_small_order_ed25519_keys_rejected() {
             recovery_seal_key: seal_pk.clone(),
             tenant_seal_key: None,
             recovery_mode: Default::default(),
+            removals: Vec::new(),
         };
         let forged_genesis = SignedRoster {
             roster: roster_weak_dev,
@@ -1138,6 +1141,7 @@ fn agy12_small_order_ed25519_keys_rejected() {
             recovery_seal_key: seal_pk.clone(),
             tenant_seal_key: None,
             recovery_mode: Default::default(),
+            removals: Vec::new(),
         };
         let signed_weak_rec = roster_weak_rec
             .sign(real_dev.signer(), SignerKind::Device)
@@ -1236,7 +1240,14 @@ fn m1_group_info_signer_leaf_policy_normal_and_recovery() {
     // Remove d1 from rejoined_s_rec so leaf 0 becomes blank and leaf 1 (d2) is the sole signer.
     let mut d2_view_v1 = d2.account.roster().clone();
     rejoined_s_rec
-        .sync_person(&d2.p, &d2.device, &mut d2_view_v1, vec![], t1_done)
+        .sync_person(
+            &d2.p,
+            &d2.device,
+            d2.account.author_ref().roster_version,
+            &mut d2_view_v1,
+            vec![],
+            t1_done,
+        )
         .unwrap();
     let gi_blank_leaf0_d2_signer = rejoined_s_rec.export_group_info(&d2.p, &d2.device).unwrap();
 
@@ -1304,6 +1315,8 @@ fn m1_group_info_signer_leaf_policy_normal_and_recovery() {
         .unwrap()
         .hash(d2.p.crypto())
         .unwrap();
+    next_v3.removals =
+        removal_fixture::empty_index_drops(&next_v3, |e| e.device != d2.device.id, d2.p.crypto());
     next_v3.devices.retain(|entry| entry.device == d2.device.id);
     let signed_v3 = next_v3
         .sign(d2.device.signer(), SignerKind::Device)
@@ -1475,6 +1488,7 @@ fn m1_recovery_group_info_binding_rejects_substitutions() {
 
     // 2. open_archive / open_archive_with_key rejects GroupInfo with wrong space_id or wrong epoch.
     let acct_ep = alice.account.epoch();
+    let mut arch_sink = VecSink::default();
     let arch_wrong_group = alice
         .account
         .seal_archive(&alice.p, &space1_key_ep0, &space2_gi_ep0)
@@ -1488,7 +1502,9 @@ fn m1_recovery_group_info_binding_rejects_substitutions() {
                 acct_ep,
                 space1_id,
                 0,
-                alice.p.crypto()
+                sample(10),
+                alice.p.crypto(),
+                &mut arch_sink,
             )
             .err(),
         Some(CoreError::HistoryWrapInvalid)
@@ -1506,7 +1522,9 @@ fn m1_recovery_group_info_binding_rejects_substitutions() {
                 acct_ep,
                 space1_id,
                 0,
-                alice.p.crypto()
+                sample(10),
+                alice.p.crypto(),
+                &mut arch_sink,
             )
             .err(),
         Some(CoreError::HistoryWrapInvalid)
@@ -2338,6 +2356,7 @@ fn m2_key_package_restore_failure_propagates_error() {
         .add_person(
             &charlie.p,
             &charlie.device,
+            charlie.account.author_ref().roster_version,
             &mut alice_view_for_charlie,
             vec![kp2],
             sample(T),
@@ -2356,3 +2375,6 @@ fn m2_key_package_restore_failure_propagates_error() {
         Some(CoreError::Mls("key package restore failed"))
     );
 }
+
+#[path = "support/removals.rs"]
+mod removal_fixture;

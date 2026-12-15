@@ -631,24 +631,7 @@ pub fn open_object(
     let desc: ChunkDescriptor = decode_exact(&desc_bytes)?;
     validate_descriptor(&desc, expected)?;
 
-    if leaves.0.len() != desc.header.total_chunks as usize {
-        return Err(CoreError::ItemOpenFailed);
-    }
-    let root = leaves.root(crypto)?;
-    let commitment = ChunkObjectCommitment {
-        descriptor: desc,
-        root,
-    };
-    verify_object(
-        SignedKind::ChunkedObject,
-        &encode(&commitment)?,
-        root,
-        author,
-        &mut dir.at(desc.header.space, desc.header.epoch),
-        now,
-        crypto,
-        sink,
-    )?;
+    let root = leaves.verify_author(&desc, author, dir, now, crypto, sink)?;
     let (chunk_key, aad) = prepare_read_key(&desc, expected, chain, crypto)?;
     let mut i = 0;
     let actual_root = commitment::fold_tree(
@@ -676,6 +659,40 @@ pub fn open_object(
     }
 
     Ok(desc)
+}
+
+impl ChunkLeaves {
+    /// Authenticate the ordered leaf hashes and descriptor before requesting historical keys.
+    /// Returns the authenticated chunk root.
+    pub fn verify_author(
+        &self,
+        desc: &ChunkDescriptor,
+        author: &AuthorSig,
+        dir: &mut crate::authorship::SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<[u8; 32], CoreError> {
+        if self.0.len() != desc.header.total_chunks as usize {
+            return Err(CoreError::ItemOpenFailed);
+        }
+        let root = self.root(crypto)?;
+        let commitment = ChunkObjectCommitment {
+            descriptor: *desc,
+            root,
+        };
+        verify_object(
+            SignedKind::ChunkedObject,
+            &encode(&commitment)?,
+            root,
+            author,
+            &mut dir.at(desc.header.space, desc.header.epoch),
+            now,
+            crypto,
+            sink,
+        )?;
+        Ok(root)
+    }
 }
 
 /// Open a single chunk record at `chunk_index` given its `descriptor` and serialized `ChunkRecord` bytes.
