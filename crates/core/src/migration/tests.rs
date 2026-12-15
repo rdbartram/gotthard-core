@@ -20,7 +20,9 @@ impl MigrateAuthority for TestAuthority {
         if self.0 {
             Ok(())
         } else {
-            Err(CoreError::PermissionDenied)
+            Err(CoreError::PermissionDenied(
+                crate::error::PermissionReason::MissingCapability,
+            ))
         }
     }
 }
@@ -1214,7 +1216,9 @@ fn denied_authority_leaves_each_predecessor_active_and_retryable() {
             |_, _, _| panic!("denied before staging")
         )
         .err(),
-        Some(CoreError::PermissionDenied)
+        Some(CoreError::PermissionDenied(
+            crate::error::PermissionReason::MissingCapability
+        ))
     );
     assert!(pair.alice.is_active() && pair.alice.pending_commit().is_none());
     assert_eq!(pair.alice.epoch(), epoch);
@@ -1228,7 +1232,9 @@ fn denied_authority_leaves_each_predecessor_active_and_retryable() {
             |_, _, _| panic!("denied before confirmation")
         )
         .err(),
-        Some(CoreError::PermissionDenied)
+        Some(CoreError::PermissionDenied(
+            crate::error::PermissionReason::MissingCapability
+        ))
     );
     assert!(pair.alice.is_active() && pair.alice.pending_commit().is_some());
     assert_eq!(pair.alice.epoch(), epoch);
@@ -1242,7 +1248,9 @@ fn denied_authority_leaves_each_predecessor_active_and_retryable() {
             |_, _, _, _| panic!("denied before merge")
         )
         .err(),
-        Some(CoreError::PermissionDenied)
+        Some(CoreError::PermissionDenied(
+            crate::error::PermissionReason::MissingCapability
+        ))
     );
     assert!(pair.bob.is_active() && pair.bob.pending_commit().is_none());
     assert_eq!(pair.bob.epoch(), epoch);
@@ -2179,14 +2187,18 @@ fn competing_reinit_reuses_the_losing_committers_frozen_partitions() {
                     if allow {
                         Ok(())
                     } else {
-                        Err(CoreError::PermissionDenied)
+                        Err(CoreError::PermissionDenied(
+                            crate::error::PermissionReason::MissingCapability,
+                        ))
                     }
                 },
             )
         };
         assert_eq!(
             take(&mut pair, false).err(),
-            Some(CoreError::PermissionDenied)
+            Some(CoreError::PermissionDenied(
+                crate::error::PermissionReason::MissingCapability
+            ))
         );
         assert_eq!(pair.alice.pending_commit().is_some(), staged);
         let winner = take(&mut pair, true).unwrap();

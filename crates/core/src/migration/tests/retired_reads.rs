@@ -810,7 +810,9 @@ fn check_held(backdated: bool) {
         privileged.set(true);
         assert_eq!(
             read(&early, &key, held(&early_held, Some(&release_proof))),
-            Err(CoreError::PermissionDenied)
+            Err(CoreError::PermissionDenied(
+                crate::error::PermissionReason::MissingCapability
+            ))
         );
         privileged.set(false);
         assert_eq!(
@@ -846,7 +848,12 @@ fn check_held(backdated: bool) {
                 &crypto,
             );
             if privileged {
-                assert_eq!(result, Err(CoreError::PermissionDenied));
+                assert_eq!(
+                    result,
+                    Err(CoreError::PermissionDenied(
+                        crate::error::PermissionReason::MissingCapability
+                    ))
+                );
                 assert!(output.is_empty());
                 assert_eq!((crypto.hkdf_expands(), crypto.aead_decrypts()), (0, 0));
             } else {
