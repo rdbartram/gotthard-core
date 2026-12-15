@@ -4,6 +4,7 @@ use crate::device::Device;
 use crate::space::Space;
 use crate::{AccountId, TimeSample};
 use openmls_libcrux_crypto::Provider;
+use tls_codec::Serialize;
 
 const NOW: TimeSample = TimeSample {
     wall_secs: 1000,
@@ -23,7 +24,6 @@ impl Actor {
         }
     }
 }
-use tls_codec::Serialize;
 
 struct Pair {
     a: Actor,
@@ -31,6 +31,8 @@ struct Pair {
     alice: MlsGroup,
     bob: MlsGroup,
     alternate: GroupId,
+    account: Account,
+    recovery_code: crate::RecoveryCode,
 }
 
 impl Pair {
@@ -92,6 +94,8 @@ impl Pair {
             alice,
             bob,
             alternate,
+            account: acct,
+            recovery_code: code,
         }
     }
 
@@ -259,22 +263,20 @@ fn suspended_predecessor_refuses_external_join() {
     let id = crate::SpaceId::from_group_id(pair.alice.group_id()).unwrap();
     let epoch = pair.alice.epoch().as_u64();
     pair.suspend(&GroupId::from_slice(&[36; 32]));
-    let local =
-        crate::device::Device::generate(&pair.b.p, crate::AccountId(pair.b.device.account.0))
-            .unwrap();
-    let mut dir = std::collections::BTreeMap::new();
-    let result = crate::space::Space::rejoin_external_for_recovery(
+    struct UnusedDirectory;
+    impl crate::policy::RosterDirectory for UnusedDirectory {
+        fn view(&mut self, _: &AccountId) -> Option<&mut crate::roster::RosterView> {
+            panic!("suspended storage must refuse before consulting the roster")
+        }
+    }
+    let result = Space::rejoin_external_for_recovery(
         &pair.b.p,
-        &local,
+        &pair.b.device,
         &gi,
         id,
         epoch,
-        &mut dir,
-        crate::TimeSample {
-            wall_secs: 12,
-            mono_secs: 12,
-            boot_id: [0; 16],
-        },
+        &mut UnusedDirectory,
+        NOW,
     );
     assert!(matches!(
         result,
@@ -306,4 +308,44 @@ fn solo_committer_advances_without_a_welcome() {
     let (successor, welcome) = c.build(&a.p, &a.device, vec![], |_| Ok(())).unwrap();
     assert_eq!(successor.epoch().as_u64(), 1);
     assert!(welcome.is_none());
+}
+
+#[test]
+fn locally_suspended_account_rejects_its_pre_migration_recovery_seal() {
+    let mut pair = Pair::new(false);
+    let seal = pair.account.seal_recovery(&pair.a.p).unwrap().immediate;
+    let mut roster = pair.account.roster().clone();
+    let opened = crate::recovery::open_immediate_seal(
+        &pair.recovery_code,
+        &seal,
+        pair.b.device.account,
+        pair.b.p.crypto(),
+    )
+    .unwrap();
+    assert_eq!(opened.account_epoch, pair.bob.epoch().as_u64());
+    assert_eq!(
+        opened.account_group.0.as_slice(),
+        pair.bob.group_id().as_slice()
+    );
+    pair.suspend(&GroupId::from_slice(&[54; 32]));
+    let result = crate::recovery::complete_recovery(
+        &pair.b.p,
+        &pair.b.device,
+        &mut roster,
+        &[],
+        &opened.group_info,
+        opened.account_group,
+        opened.account_epoch,
+        NOW,
+    );
+    assert!(matches!(
+        result,
+        Err(CoreError::AdmissionDenied(
+            crate::AdmissionReason::ExternalJoinNotAllowed
+        ))
+    ));
+    assert!(!MlsGroup::load(pair.b.p.storage(), pair.bob.group_id())
+        .unwrap()
+        .unwrap()
+        .is_active());
 }
