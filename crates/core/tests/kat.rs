@@ -800,6 +800,103 @@ fn resample_recovery_code() {
     Vectors::write("recovery_code", recovery_cases);
 }
 
+fn author_cases(v: &mut Vectors) {
+    use gotthard_core::authorship::{
+        encode_author_sig_input, object_hash, sign_object, verify_object, AuthorRef, AuthorSig,
+        SignedKind,
+    };
+    use gotthard_core::VecSink;
+    let p = SeededProvider::new("author_sig");
+    let id = Identity::new();
+    let account = AccountId(p.draw());
+    let device = DeviceId(p.draw());
+    let mut view = RosterView::genesis(id.roster(&p, account, device), p.crypto()).unwrap();
+    let now = gotthard_testkit::sample(1_700_000_100);
+    let author = AuthorRef {
+        account,
+        device,
+        roster_version: 0,
+    };
+    let ct_hash: [u8; 32] = p.draw();
+    v.bytes("inputs", "account_id", &account.0);
+    v.bytes("inputs", "device_id", &device.0);
+    v.bytes("inputs", "public_key", id.signer.public());
+    v.bytes("inputs", "ct_hash", &ct_hash);
+    for (case, kind) in [
+        ("item", SignedKind::Item),
+        ("chunked_object", SignedKind::ChunkedObject),
+        ("history_wrap", SignedKind::HistoryWrap),
+        ("archive_entry", SignedKind::ArchiveEntry),
+    ] {
+        let aad = format!("gotthard kat {case} aad");
+        let input = encode_author_sig_input(kind, aad.as_bytes(), ct_hash, author).unwrap();
+        let (sig, hash) = sign_object(
+            kind,
+            aad.as_bytes(),
+            ct_hash,
+            &id.signer,
+            author,
+            p.crypto(),
+        )
+        .unwrap();
+        assert_eq!(
+            hash,
+            object_hash(kind, aad.as_bytes(), ct_hash, author, p.crypto()).unwrap()
+        );
+        v.text(case, "expect", "ok");
+        v.bytes(case, "object_aad", aad.as_bytes());
+        v.bytes(case, "signed_input", &input);
+        v.bytes(case, "object_hash", &hash);
+        v.bytes(case, "signature", &sig.sig);
+        let frozen: AuthorSig = decode_exact(&v.sealed(case, &wire(&sig))).unwrap();
+        verify_object(
+            kind,
+            aad.as_bytes(),
+            ct_hash,
+            &frozen,
+            &mut view,
+            now,
+            p.crypto(),
+            &mut VecSink::default(),
+        )
+        .unwrap();
+        if kind == SignedKind::Item {
+            let mut bad = frozen.clone();
+            bad.sig[0] ^= 1;
+            let bad: AuthorSig = decode_exact(&v.sealed("signature_bit", &wire(&bad))).unwrap();
+            v.error(
+                "signature_bit",
+                verify_object(
+                    kind,
+                    aad.as_bytes(),
+                    ct_hash,
+                    &bad,
+                    &mut view,
+                    now,
+                    p.crypto(),
+                    &mut VecSink::default(),
+                ),
+                CoreError::AuthorSignatureInvalid,
+            );
+            // The same signature presented as another kind fails (kind is signed).
+            v.error(
+                "wrong_kind",
+                verify_object(
+                    SignedKind::HistoryWrap,
+                    aad.as_bytes(),
+                    ct_hash,
+                    &frozen,
+                    &mut view,
+                    now,
+                    p.crypto(),
+                    &mut VecSink::default(),
+                ),
+                CoreError::AuthorSignatureInvalid,
+            );
+        }
+    }
+}
+
 macro_rules! fixtures {
     ($($name:ident => $cases:path),+ $(,)?) => {
         $(#[test] fn $name() { Vectors::verify(stringify!($name), $cases); })+
@@ -813,7 +910,8 @@ macro_rules! fixtures {
 fixtures! {
     item_seal => item_cases, history_wrap => history_cases, archive_entry => archive_cases,
     roster_sign => roster_cases, pending_veto => pending_veto_cases, labels => label_cases,
-    chunked_item => chunked::cases, heartbeat => heartbeat_frame::cases
+    chunked_item => chunked::cases, heartbeat => heartbeat_frame::cases,
+    author_sig => author_cases
 }
 
 #[test]

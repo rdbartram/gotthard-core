@@ -22,8 +22,11 @@ impl Identity {
         let p = SeededProvider::new("identities");
         let signing_seed = Zeroizing::new(p.draw());
         let recovery_seed = Zeroizing::new(p.draw());
-        let signer =
-            SignatureKeyPair::from_raw(signing_seed.as_slice(), &unhex(DEVICE_PUBLIC)).unwrap();
+        let device_code = reference_printable(&signing_seed, p.crypto());
+        let signer = RecoveryCode::parse(&device_code, p.crypto())
+            .unwrap()
+            .bind(&unhex(DEVICE_PUBLIC), p.crypto())
+            .unwrap();
         let printable = reference_printable(&recovery_seed, p.crypto());
         let code = RecoveryCode::parse(&printable, p.crypto()).unwrap();
         assert!(*code.to_printable(p.crypto()).unwrap() == *printable);

@@ -107,24 +107,12 @@ impl RecoveryCode {
         crypto: &impl OpenMlsCrypto,
     ) -> Result<SignatureKeyPair, CoreError> {
         crate::limits::wire(expected_public.len())?;
-        crate::account::check_ed25519_key(expected_public)
-            .map_err(|_| CoreError::RecoveryKeyMismatch)?;
-        let sig = crypto
-            .sign(
-                SignatureScheme::ED25519,
-                labels::RECOVERY_BIND.as_bytes(),
-                self.0.as_slice(),
-            )
-            .map_err(|_| CoreError::RecoveryKeyMismatch)?;
-        crypto
-            .verify_signature(
-                SignatureScheme::ED25519,
-                labels::RECOVERY_BIND.as_bytes(),
-                expected_public,
-                &sig,
-            )
-            .map_err(|_| CoreError::RecoveryKeyMismatch)?;
-        SignatureKeyPair::from_raw(self.0.as_slice(), expected_public)
+        SignatureKeyPair::from_raw(self.0.as_slice(), expected_public, crypto).map_err(|err| {
+            match err {
+                CoreError::SigningKeyMismatch => CoreError::RecoveryKeyMismatch,
+                other => other,
+            }
+        })
     }
 
     /// Derive the Q2.1(A) HPKE seal keypair for `account` from the recovery code.
