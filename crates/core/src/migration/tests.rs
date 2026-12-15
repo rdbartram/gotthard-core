@@ -2417,8 +2417,8 @@ fn suspended_space_saves_and_resumes_after_restart() {
     assert_eq!(ks.counter().unwrap(), 1);
 }
 
-mod retired_reads;
 mod local_retirement;
+mod retired_reads;
 
 #[test]
 fn pending_reinit_stops_old_writes() {
