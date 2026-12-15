@@ -1,16 +1,30 @@
-//! Single-shot item sealing with exporter-derived history keys and A4 padding (spec 01).
+//! Single-shot item sealing with exporter-derived history keys, A4 padding, and
+//! detached authorship signatures (spec 01, GOT-42 T2).
 //!
-//! Use [`seal_item`] to seal single-shot items and [`open_item_with_ref`] to open them against
-//! an authenticated [`TrustedItemRef`].
+//! Use [`seal_item`] (or [`seal_item_with_hash`]) to seal single-shot items and
+//! [`open_item_with_ref`] to verify authorship and open them against an authenticated
+//! [`TrustedItemRef`].
 
 use crate::{
+    authorship::{
+        ciphertext_hash, sign_object, verify_object, AuthorDirectory, AuthorRef, AuthorSig,
+        SignedKind, SpaceAuthorDirectory,
+    },
     check_suite, check_version,
     history::{HistoryChain, HistoryKey, HISTORY_KEY_LEN},
-    labels, CoreError, ItemId, SpaceId, GOTTHARD_SUITE, PROTOCOL_VERSION,
+    labels,
+    wire::bounded_length,
+    CoreError, ItemId, SecurityEventSink, SpaceId, TimeSample, GOTTHARD_SUITE,
+    MAX_WIRE_MESSAGE_BYTES, PROTOCOL_VERSION,
 };
 use openmls::prelude::Ciphersuite;
-use openmls_traits::{crypto::OpenMlsCrypto, random::OpenMlsRand, OpenMlsProvider};
-use tls_codec::{Serialize, TlsDeserialize, TlsSerialize, TlsSize, VLByteSlice};
+use openmls_traits::{
+    crypto::OpenMlsCrypto, random::OpenMlsRand, signatures::Signer, OpenMlsProvider,
+};
+use std::io::Read;
+use tls_codec::{
+    Deserialize, Error as TlsError, Serialize, TlsDeserialize, TlsSerialize, TlsSize, VLByteSlice,
+};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Maximum plaintext length for single-shot [`seal_item`] (960 KiB − 1 B, `spec/00` §4).
@@ -48,13 +62,32 @@ pub struct ItemHeader {
     pub content_type: ContentType,
 }
 
-/// Sealed single-shot item: authenticated header, random 12-byte nonce, and AEAD ciphertext
-/// over ISO/IEC 7816-4 bucket-padded plaintext.
-#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+/// Sealed single-shot item: authenticated header, random 12-byte nonce, AEAD ciphertext
+/// over ISO/IEC 7816-4 bucket-padded plaintext, and detached [`AuthorSig`].
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsSize)]
 pub struct SealedItem {
     pub header: ItemHeader,
     pub nonce: [u8; NONCE_LEN],
     pub ct: Vec<u8>,
+    pub author: AuthorSig,
+}
+
+impl Deserialize for SealedItem {
+    fn tls_deserialize<R: Read>(r: &mut R) -> Result<Self, TlsError> {
+        let header = ItemHeader::tls_deserialize(r)?;
+        let mut nonce = [0u8; NONCE_LEN];
+        r.read_exact(&mut nonce)?;
+        let ct_len = bounded_length(r, MAX_WIRE_MESSAGE_BYTES)?;
+        let mut ct = vec![0u8; ct_len];
+        r.read_exact(&mut ct)?;
+        let author = AuthorSig::tls_deserialize(r)?;
+        Ok(Self {
+            header,
+            nonce,
+            ct,
+            author,
+        })
+    }
 }
 
 impl SealedItem {
@@ -159,21 +192,26 @@ pub(crate) fn derive_item_key(
     Ok(out)
 }
 
-/// Seal a single-shot item under `key` (`H(epoch)`) with authenticated A4 bucket padding.
+/// Seal a single-shot item under `key` (`H(epoch)`) with authenticated A4 bucket padding
+/// and sign it under [`crate::labels::ITEM_SIG`] with [`SignedKind::Item`], returning both
+/// the [`SealedItem`] and its `ObjectHash = Hash(AuthorSigInput)` for authored-index recording.
 ///
 /// Key derivation (`gotthard/v1/item`) is cryptographically separated from chunked sealing
 /// (`gotthard/v1/item-chunk` / `gotthard/v1/item-chunk-key`). Callers must use a new item
 /// version for each revision; the publication layer (S1 item store) owns ensuring at most
 /// one format and object is published per revision and binding [`ItemFormat::SingleShot`]
 /// in the publisher-signed [`TrustedItemRef`].
-pub fn seal_item(
+#[allow(clippy::too_many_arguments)]
+pub fn seal_item_with_hash(
     key: &HistoryKey,
     item: ItemId,
     item_version: u32,
     ct: ContentType,
     plaintext: &[u8],
+    signer: &impl Signer,
+    author: AuthorRef,
     p: &impl OpenMlsProvider,
-) -> Result<SealedItem, CoreError> {
+) -> Result<(SealedItem, [u8; 32]), CoreError> {
     if key.as_bytes().len() != HISTORY_KEY_LEN {
         return Err(CoreError::Mls("invalid history key length"));
     }
@@ -203,33 +241,86 @@ pub fn seal_item(
             &aad,
         )
         .map_err(|_| CoreError::Mls("item encryption failed"))?;
+    let ct_hash = ciphertext_hash(&nonce, &ciphertext, p.crypto())?;
+    let (author_sig, obj_hash) =
+        sign_object(SignedKind::Item, &aad, ct_hash, signer, author, p.crypto())?;
 
-    Ok(SealedItem {
-        header,
-        nonce,
-        ct: ciphertext,
-    })
+    Ok((
+        SealedItem {
+            header,
+            nonce,
+            ct: ciphertext,
+            author: author_sig,
+        },
+        obj_hash,
+    ))
+}
+
+/// Seal a single-shot item under `key` (`H(epoch)`) with authenticated A4 bucket padding
+/// and a detached [`AuthorSig`] (`SignedKind::Item`).
+///
+/// See [`seal_item_with_hash`] if the caller also needs the `ObjectHash` for authored-index
+/// recording.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_item(
+    key: &HistoryKey,
+    item: ItemId,
+    item_version: u32,
+    ct: ContentType,
+    plaintext: &[u8],
+    signer: &impl Signer,
+    author: AuthorRef,
+    p: &impl OpenMlsProvider,
+) -> Result<SealedItem, CoreError> {
+    Ok(seal_item_with_hash(key, item, item_version, ct, plaintext, signer, author, p)?.0)
 }
 
 /// Testkit-only opener that skips the authenticated revision and format checks.
+///
+/// Check order:
+/// 1. Protocol version, suite, and `(expected_space, expected_item)` checks (returning
+///    [`CoreError::UnsupportedVersion`], [`CoreError::UnsupportedSuite`], or
+///    [`CoreError::ItemOpenFailed`]) run before authorship verification.
+/// 2. Authorship verification through `dir.at(header.space, header.epoch)` checks both
+///    authenticated space membership at `(header.space, header.epoch)` and the author's
+///    detached signature, failing closed before history key lookup, HKDF, or AEAD decryption.
+/// 3. History key lookup, HKDF, AEAD decryption, and A4 unpadding.
+///
 /// Use [`open_item_with_ref`] to open a published item.
 #[cfg(feature = "testkit")]
+#[allow(clippy::too_many_arguments)]
 pub fn open_item(
     s: &SealedItem,
     expected_space: SpaceId,
     expected_item: ItemId,
     chain: &HistoryChain,
+    dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+    now: TimeSample,
     crypto: &impl OpenMlsCrypto,
+    sink: &mut dyn SecurityEventSink,
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    open_single_shot(s, expected_space, expected_item, chain, crypto)
+    open_single_shot(
+        s,
+        expected_space,
+        expected_item,
+        chain,
+        dir,
+        now,
+        crypto,
+        sink,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_single_shot(
     s: &SealedItem,
     expected_space: SpaceId,
     expected_item: ItemId,
     chain: &HistoryChain,
+    dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+    now: TimeSample,
     crypto: &impl OpenMlsCrypto,
+    sink: &mut dyn SecurityEventSink,
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
     check_version(s.header.version_tag)?;
     let suite = Ciphersuite::try_from(s.header.suite).map_err(|_| CoreError::UnsupportedSuite)?;
@@ -237,6 +328,21 @@ fn open_single_shot(
     if s.header.space != expected_space || s.header.item != expected_item {
         return Err(CoreError::ItemOpenFailed);
     }
+
+    // Verify space membership at `(header.space, header.epoch)` and author signature
+    // BEFORE history key lookup, HKDF, or AEAD (spec/01).
+    let aad = encode(&s.header).map_err(|_| CoreError::ItemOpenFailed)?;
+    let ct_hash = ciphertext_hash(&s.nonce, &s.ct, crypto)?;
+    verify_object(
+        SignedKind::Item,
+        &aad,
+        ct_hash,
+        &s.author,
+        &mut dir.at(s.header.space, s.header.epoch),
+        now,
+        crypto,
+        sink,
+    )?;
 
     let key = chain
         .get(s.header.space, s.header.epoch)
@@ -247,7 +353,6 @@ fn open_single_shot(
         return Err(CoreError::ItemOpenFailed);
     }
 
-    let aad = encode(&s.header).map_err(|_| CoreError::ItemOpenFailed)?;
     let k_item = derive_item_key(key, &s.header, crypto).map_err(|_| CoreError::ItemOpenFailed)?;
     let padded = Zeroizing::new(
         crypto
@@ -267,11 +372,20 @@ fn open_single_shot(
 /// Open a single-shot item with an authenticated revision and publication format.
 ///
 /// Supply the expected IDs, revision and format independently of the served object, for
-/// example from a signed manifest or MLS announcement. After the protocol version and
-/// suite checks, a chunked reference or mismatched revision returns [`CoreError::ItemOpenFailed`]
-/// before key lookup. The revision check is exact and keeps no state across reads.
+/// example from a signed manifest or MLS announcement.
+///
+/// Check order:
+/// 1. Protocol version, suite, format, revision, and `(expected_space, expected_item)` checks
+///    run before authorship verification, so a wrong format, revision, or target ID returns
+///    [`CoreError::ItemOpenFailed`] rather than an authorship error.
+/// 2. Authorship verification through `dir.at(header.space, header.epoch)` checks space
+///    membership at `(header.space, header.epoch)` and the detached [`AuthorSig`] before
+///    history key lookup, HKDF, and AEAD decryption, failing closed for non-members, unknown
+///    devices, invalid signatures, or removed-unsealed authors.
+/// 3. History key lookup, HKDF, AEAD decryption, and A4 unpadding.
 ///
 /// Use [`open_item_with_ref`] when the caller also has an authenticated epoch and content type.
+#[allow(clippy::too_many_arguments)]
 pub fn open_item_version(
     s: &SealedItem,
     expected_space: SpaceId,
@@ -279,7 +393,10 @@ pub fn open_item_version(
     expected_item_version: u32,
     expected_format: ItemFormat,
     chain: &HistoryChain,
+    dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+    now: TimeSample,
     crypto: &impl OpenMlsCrypto,
+    sink: &mut dyn SecurityEventSink,
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
     check_version(s.header.version_tag)?;
     let suite = Ciphersuite::try_from(s.header.suite).map_err(|_| CoreError::UnsupportedSuite)?;
@@ -287,7 +404,16 @@ pub fn open_item_version(
     if expected_format != ItemFormat::SingleShot || s.header.item_version != expected_item_version {
         return Err(CoreError::ItemOpenFailed);
     }
-    open_single_shot(s, expected_space, expected_item, chain, crypto)
+    open_single_shot(
+        s,
+        expected_space,
+        expected_item,
+        chain,
+        dir,
+        now,
+        crypto,
+        sink,
+    )
 }
 
 /// Primary entry point to open a single-shot sealed item against an authenticated
@@ -298,18 +424,29 @@ pub fn open_item_version(
 /// announcement—never from an untrusted server listing. This function checks exact equality
 /// against `expected`; it does not track "no lower than last seen" state across reads.
 ///
-/// Refuses the item before key lookup if `expected.format` is not [`ItemFormat::SingleShot`],
-/// or if protocol version, suite, space, epoch, item ID, revision, or content type disagrees
-/// with `expected`.
+/// Check order:
+/// 1. Reference and header checks run before authorship verification and key lookup: a
+///    non-[`ItemFormat::SingleShot`] reference returns [`CoreError::ItemOpenFailed`], followed
+///    by protocol version (`UnsupportedVersion`), suite (`UnsupportedSuite`), and exact
+///    `(space, epoch, item, item_version, content_type)` equality (`ItemOpenFailed`).
+/// 2. Authorship verification via `dir.at(header.space, header.epoch)` checks authenticated
+///    space membership at `(header.space, header.epoch)` and verifies [`SealedItem::author`]
+///    (failing closed for non-members, unknown devices, invalid signatures, or
+///    removed-unsealed authors) before history key lookup, `K_item` derivation, or AEAD.
+/// 3. History key lookup, HKDF (`K_item`), AEAD decryption, and A4 unpadding.
 ///
 /// The sealing primitives provide cryptographic domain separation (`gotthard/v1/item` vs
 /// `gotthard/v1/item-chunk` / `gotthard/v1/item-chunk-key`); the publication layer (S1 item
 /// store) owns the "one object per revision" invariant.
+#[allow(clippy::too_many_arguments)]
 pub fn open_item_with_ref(
     s: &SealedItem,
     expected: &TrustedItemRef,
     chain: &HistoryChain,
+    dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+    now: TimeSample,
     crypto: &impl OpenMlsCrypto,
+    sink: &mut dyn SecurityEventSink,
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
     if expected.format != ItemFormat::SingleShot {
         return Err(CoreError::ItemOpenFailed);
@@ -325,7 +462,16 @@ pub fn open_item_with_ref(
     {
         return Err(CoreError::ItemOpenFailed);
     }
-    open_single_shot(s, expected.space, expected.item, chain, crypto)
+    open_single_shot(
+        s,
+        expected.space,
+        expected.item,
+        chain,
+        dir,
+        now,
+        crypto,
+        sink,
+    )
 }
 
 #[cfg(test)]

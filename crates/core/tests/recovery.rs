@@ -18,8 +18,8 @@ use gotthard_core::{
     FRESHNESS_WARN_SECS, MAX_HISTORY_WALK, PROTOCOL_VERSION,
 };
 use gotthard_testkit::{
-    archive_blob_key, recovery_history_seal_blob_key, recovery_seal_blob_key, sample,
-    wrap_edge_prefix, DeliveryServer, HonestServer, InMemoryKeyStore, TestClient,
+    archive_blob_key, item_blob_key, recovery_history_seal_blob_key, recovery_seal_blob_key,
+    sample, wrap_edge_prefix, DeliveryServer, HonestServer, InMemoryKeyStore, TestClient,
 };
 use openmls::prelude::{LeafNodeParameters, MlsGroup, MlsMessageBodyIn, MlsMessageIn};
 use openmls_libcrux_crypto::Provider;
@@ -185,6 +185,7 @@ fn recovered_device_is_added_to_shared_space_by_other_member() {
     .unwrap();
 
     // Alice loses her device and recovers after the full two-clock delay.
+    let observed = alice.space_membership(space);
     drop(alice);
     let t0 = 10_000;
     let (mut recovered, _new_code) = TestClient::recover(
@@ -219,10 +220,19 @@ fn recovered_device_is_added_to_shared_space_by_other_member() {
     .unwrap();
     recovered.sync(&mut server, t_done).unwrap();
 
+    let raw = server.get_blob(&item_blob_key(space, item_id)).unwrap();
+    let item: gotthard_core::item::SealedItem = decode_exact(&raw).unwrap();
     assert_eq!(
-        recovered.read_item(&mut server, space, item_id).unwrap(),
-        pt
+        recovered.read_item(&mut server, space, item_id),
+        Err(CoreError::AuthorUnknown)
     );
+    assert_eq!(
+        recovered.read_item_with_membership(&mut server, &item.trusted_ref(), &observed),
+        Err(CoreError::AuthorRemovedUnsealed)
+    );
+    assert!(recovered.spaces[&space]
+        .member_devices()
+        .contains(&recovered.device.id));
 }
 
 #[test]
@@ -493,13 +503,13 @@ fn lost_devices_removed_from_account_and_spaces_after_recovery() {
         alice1
             .read_item(&mut server, personal, personal_post)
             .unwrap_err(),
-        CoreError::ItemOpenFailed
+        CoreError::AuthorUnknown
     );
     assert_eq!(
         alice2
             .read_item(&mut server, personal, personal_post)
             .unwrap_err(),
-        CoreError::ItemOpenFailed
+        CoreError::AuthorUnknown
     );
 
     // Bob observes Alice's recovery, syncs shared space -> adds recovered, removes lost devices.
@@ -534,14 +544,27 @@ fn lost_devices_removed_from_account_and_spaces_after_recovery() {
         alice1
             .read_item(&mut server, shared, shared_post)
             .unwrap_err(),
-        CoreError::ItemOpenFailed
+        CoreError::AuthorUnknown
     );
     assert_eq!(
         alice2
             .read_item(&mut server, shared, shared_post)
             .unwrap_err(),
-        CoreError::ItemOpenFailed
+        CoreError::AuthorUnknown
     );
+
+    // A lost device still lacks the new key when given authentic Bob membership.
+    let raw = server
+        .get_blob(&item_blob_key(shared, shared_post))
+        .unwrap();
+    let item: gotthard_core::item::SealedItem = decode_exact(&raw).unwrap();
+    let members = bob.space_membership(shared);
+    for lost in [&mut alice1, &mut alice2] {
+        assert_eq!(
+            lost.read_item_with_membership(&mut server, &item.trusted_ref(), &members),
+            Err(CoreError::ItemOpenFailed)
+        );
+    }
 }
 
 #[test]
@@ -751,7 +774,7 @@ fn recovery_walks_history_across_deny_break_using_archive() {
     assert!(server.list_blobs(&wrap_edge_prefix(space, 2)).is_empty());
 
     let post_break_pt = b"post-deny-break item";
-    let post_break_item = alice.post_item(&mut server, space, post_break_pt);
+    let post_break_item = bob.post_item(&mut server, space, post_break_pt);
     alice.update_space(&mut server, space).unwrap();
     bob.sync(&mut server, sample(30)).unwrap();
 
@@ -829,10 +852,10 @@ fn recovery_walks_history_across_deny_break_using_archive() {
             .unwrap_err(),
         CoreError::AuthorUnknown
     );
+    assert!(bob.spaces[&space].history().get(space, 1).is_none());
     assert_eq!(
-        bob.read_item(&mut server, space, pre_break_item)
-            .unwrap_err(),
-        CoreError::ItemOpenFailed
+        bob.read_item(&mut server, space, pre_break_item),
+        Err(CoreError::AuthorUnknown)
     );
 }
 

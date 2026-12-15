@@ -126,7 +126,22 @@ fn generate_fuzz_seeds() {
 
     // sealed_item (sealed with key [0x11; 32], distinct from harness key [0x22; 32])
     let h0 = HistoryKey::from_bytes(FIXED_SPACE, 0, [0x11; 32]);
-    let sealed = seal_item(&h0, FIXED_ITEM, 1, ContentType::Mail, b"gotthard-seed", &p).unwrap();
+    let seed_dev = Device::generate(&p, AccountId([0x44; 32])).unwrap();
+    let sealed = seal_item(
+        &h0,
+        FIXED_ITEM,
+        1,
+        ContentType::Mail,
+        b"gotthard-seed",
+        seed_dev.signer(),
+        AuthorRef {
+            account: seed_dev.account,
+            device: seed_dev.id,
+            roster_version: 0,
+        },
+        &p,
+    )
+    .unwrap();
     let sealed_dir = base.join("sealed_item");
     std::fs::create_dir_all(&sealed_dir).unwrap();
     std::fs::write(
