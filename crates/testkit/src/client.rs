@@ -1127,18 +1127,14 @@ impl TestClient {
         };
         if let Some(released) = &self.recovery_index {
             let entries = load_index_archives(s, self.device.account, self.device.id);
-            let update = match self.account.propose_released_removals(
+            let update = self.account.propose_released_removals(
                 released,
                 entries,
                 &[],
                 now,
                 self.p.crypto(),
                 sink,
-            ) {
-                Ok(update) => update,
-                Err(CoreError::RemovalSealNotEscrowed) => return Ok(()),
-                Err(err) => return Err(err),
-            };
+            )?;
             for (device, manifest) in &update.manifests {
                 crate::server::publish_removal_manifest(s, self.device.account, *device, manifest)?;
             }
@@ -2020,6 +2016,23 @@ impl TestClient {
         start: TimeSample,
         complete: TimeSample,
     ) -> Result<(Self, RecoveryCode), CoreError> {
+        let (mut client, new_code) =
+            Self::recover_before_backfill(s, code, account, start, complete)?;
+        let mut sink = VecSink::default();
+        client.restore_released_history(s, complete, &mut sink)?;
+        client.last_security_events.extend(sink.0);
+        Ok((client, new_code))
+    }
+
+    /// Pause before publication so a test can keep the recovered device and retry
+    /// with `sync` if the delivery server withholds the pre-loss index.
+    pub fn recover_before_backfill(
+        s: &mut dyn DeliveryServer,
+        code: &RecoveryCode,
+        account: AccountId,
+        start: TimeSample,
+        complete: TimeSample,
+    ) -> Result<(Self, RecoveryCode), CoreError> {
         let p = provider()?;
         let device = Device::generate(&p, account)?;
         let initial_chain = s
@@ -2341,7 +2354,6 @@ impl TestClient {
         // shares for every older seal (honest-server behaviour).
         let sealed_epoch = client.publish_account_recovery_state(s)?;
         s.escrow_delete_before(account, sealed_epoch);
-        client.restore_released_history(s, complete, &mut sink)?;
         client.last_security_events = sink.0;
         Ok((client, new_code))
     }
