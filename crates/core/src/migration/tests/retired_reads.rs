@@ -665,8 +665,7 @@ fn check_held(backdated: bool) {
         view.historical_author_key(who, pages, mature, crypto, &mut VecSink::default())
             .unwrap()
     };
-    // A genuine backfill after an intervening device update chains to the same
-    // recovery, but only its direct child is a retired-read attestation.
+    // Q2.16 permits a device update between recovery and the history release.
     let mut indirect = before.clone();
     let mut intermediate = update.roster.roster.clone();
     intermediate.removals.clear();
@@ -947,7 +946,7 @@ fn check_held(backdated: bool) {
                 &indirect_key,
                 held(&early_held, Some(&release_proof))
             ),
-            Err(CoreError::AuthorRemovedUnsealed)
+            Ok(b"before loss".to_vec())
         );
         for substituted in [&wrong_root, &wrong_count] {
             assert_eq!(

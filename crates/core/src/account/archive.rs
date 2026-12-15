@@ -235,9 +235,8 @@ where
         author: &crate::authorship::VerifiedAuthor,
         seal: &crate::authorship::RemovalSealRef,
     ) -> Option<crate::frontier::AccumulatorProof> {
-        if self.roster.archive_removal_seal(author).as_ref() != Some(seal) {
-            return None;
-        }
+        // RosterView::status selects the seal for this signing lifetime.
+        // The verifier checks the supplied proof against that exact seal.
         (self.fetch)(author, seal)
     }
 }

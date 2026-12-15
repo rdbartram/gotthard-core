@@ -332,26 +332,15 @@ impl crate::authorship::AuthorDirectory for RosterView {
                 seal: None,
             };
         };
-        let seal = if drop.authored_root.is_some() {
-            Some(drop)
-        } else {
-            later
-                .take_while(|s| {
-                    !s.roster
-                        .devices
-                        .iter()
-                        .any(|d| d.device == device && d.signature_key == entry.signature_key)
-                })
-                .find_map(|s| s.roster.removals.iter().find(matches))
+        let seal = match transition.signer_kind {
+            SignerKind::Device => seal_ref(drop),
+            SignerKind::Recovery => {
+                self.recovery_backfill(transition.roster.version, device, &entry.signature_key)
+            }
         };
         AuthorStatus::Removed {
             pk: entry.signature_key.clone(),
-            seal: seal.and_then(|s| {
-                Some(crate::authorship::RemovalSealRef {
-                    authored_root: s.authored_root?,
-                    authored_count: s.authored_count,
-                })
-            }),
+            seal,
         }
     }
 }
@@ -385,71 +374,45 @@ pub struct HistoricalAuthorKey {
     pub(crate) release: Option<crate::authorship::RemovalSealRef>,
 }
 
-/// Called after the historical walk verifies this direct child against the
-/// parent account's roster and checks its parent hash and consecutive version.
-fn release_for_device(
-    parent: &SignedRoster,
-    child: &SignedRoster,
-    device: DeviceId,
-) -> Option<(Vec<u8>, crate::authorship::RemovalSealRef)> {
-    if parent.signer_kind != SignerKind::Recovery
-        || child.signer_kind != SignerKind::Device
-        || child.reason != ChangeReason::Revoke
-    {
-        return None;
-    }
-    let empty = parent
-        .roster
-        .removals
-        .iter()
-        .find(|r| r.device == device && r.authored_root.is_none() && r.authored_count == 0)?;
-    let filled = child
-        .roster
-        .removals
-        .iter()
-        .find(|r| r.device == device && r.signature_key == empty.signature_key)?;
-    Some((
-        empty.signature_key.clone(),
-        crate::authorship::RemovalSealRef {
-            authored_root: filled.authored_root?,
-            authored_count: filled.authored_count,
-        },
-    ))
+fn seal_ref(seal: &RemovalSeal) -> Option<crate::authorship::RemovalSealRef> {
+    Some(crate::authorship::RemovalSealRef {
+        authored_root: seal.authored_root?,
+        authored_count: seal.authored_count,
+    })
 }
 
 impl RosterView {
-    /// An ordinary device-signed drop seals this signing lifetime directly.
-    /// A recovery drop requires the exact device-signed backfill on its child.
-    pub(crate) fn archive_removal_seal(
+    /// Q2.16 allows intervening device changes before history release. Use the
+    /// first matching backfill in the settled chain, stopping at a new lifetime.
+    /// The caller has already authenticated the unsealed recovery drop.
+    fn recovery_backfill(
         &self,
-        author: &crate::authorship::VerifiedAuthor,
+        drop_version: u64,
+        device: DeviceId,
+        key: &[u8],
     ) -> Option<crate::authorship::RemovalSealRef> {
-        let mut chain = self
-            .history()
-            .skip_while(|row| row.roster.version != author.roster_version);
-        let signing = chain.next()?;
-        let signer = signing
-            .roster
-            .devices
-            .iter()
-            .find(|d| d.device == author.device)?;
-        let parent = chain.find(|row| {
-            !row.roster
+        for row in self.history().filter(|r| r.roster.version > drop_version) {
+            if row
+                .roster
                 .devices
                 .iter()
-                .any(|d| d.device == signer.device && d.signature_key == signer.signature_key)
-        })?;
-        if parent.signer_kind == SignerKind::Device {
-            let sealed = parent.roster.removals.iter().find(|seal| {
-                seal.device == signer.device && seal.signature_key == signer.signature_key
-            })?;
-            return Some(crate::authorship::RemovalSealRef {
-                authored_root: sealed.authored_root?,
-                authored_count: sealed.authored_count,
-            });
+                .any(|d| d.device == device && d.signature_key == key)
+            {
+                return None;
+            }
+            if let Some(seal) = row
+                .roster
+                .removals
+                .iter()
+                .find(|s| s.device == device && s.signature_key == key)
+            {
+                if row.signer_kind != SignerKind::Device || row.reason != ChangeReason::Revoke {
+                    return None;
+                }
+                return seal_ref(seal);
+            }
         }
-        let (key, seal) = release_for_device(parent, chain.next()?, signer.device)?;
-        (key == signer.signature_key).then_some(seal)
+        None
     }
 
     /// Read one exactly encoded signed roster per page, newest first, through
@@ -488,8 +451,7 @@ impl RosterView {
         let mut removed = false;
         let mut removal = None;
         let mut anchored_recovery = recovery.is_none();
-        let mut next_release = None;
-        let mut release = None;
+        let mut recovery_drop = None;
         for page in pages {
             let version = expected_version.ok_or(CoreError::RosterChainMissing)?;
             let signed: SignedRoster = crate::decode_exact(page.as_ref())?;
@@ -520,25 +482,17 @@ impl RosterView {
                             .any(|d| d.device == old.device && d.signature_key == old.signature_key)
                         {
                             removed = true;
-                            removal = child
-                                .roster
-                                .removals
-                                .iter()
-                                .find(|s| {
-                                    s.device == old.device && s.signature_key == old.signature_key
-                                })
-                                .and_then(|s| {
-                                    Some(crate::authorship::RemovalSealRef {
-                                        authored_root: s.authored_root?,
-                                        authored_count: s.authored_count,
-                                    })
-                                });
-                            release = next_release
-                                .take()
-                                .and_then(|(key, seal)| (key == old.signature_key).then_some(seal));
+                            let drop = child.roster.removals.iter().find(|s| {
+                                s.device == old.device && s.signature_key == old.signature_key
+                            });
+                            removal = drop.and_then(seal_ref);
+                            recovery_drop = (child.signer_kind == SignerKind::Recovery
+                                && drop.is_some_and(|s| {
+                                    s.authored_root.is_none() && s.authored_count == 0
+                                }))
+                            .then_some(child.roster.version);
                         }
                     }
-                    next_release = release_for_device(&signed, &child, author.device);
                 }
             }
             if version == author.roster_version {
@@ -573,11 +527,16 @@ impl RosterView {
         if !anchored_recovery {
             return Err(CoreError::RemovalSealNotEscrowed);
         }
+        let public_key = key.ok_or(CoreError::AuthorUnknown)?;
+        // Only after verifying every page against the local tip can the same
+        // effective roster supply the backfill used by live item and archive reads.
+        let release = recovery_drop
+            .and_then(|version| self.recovery_backfill(version, author.device, &public_key));
         Ok(HistoricalAuthorKey {
             removed,
             removal,
             author,
-            public_key: key.ok_or(CoreError::AuthorUnknown)?,
+            public_key,
             release,
         })
     }

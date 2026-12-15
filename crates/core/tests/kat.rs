@@ -372,6 +372,74 @@ fn archive_cases(v: &mut Vectors) {
     .concat();
     assert_eq!(opened_pt, expected_pt);
 
+    // Construct the successor transcript independently of the production encoder.
+    // Only the AAD and signature gain the raw group suffix. HKDF keeps the base.
+    let successor = SeededProvider::new("successor_archive");
+    let group = SpaceId(successor.draw());
+    let secret: [u8; 32] = successor.draw();
+    let base = [
+        &PROTOCOL_VERSION.to_be_bytes()[..],
+        &id.0,
+        &1u64.to_be_bytes(),
+        &space.0,
+        &space_key.epoch.to_be_bytes(),
+    ]
+    .concat();
+    let bound = [base.as_slice(), &group.0].concat();
+    let context = info(labels::ACCOUNT_ARCHIVE, &base);
+    let case = "successor";
+    v.text(case, "expect", "ok");
+    v.bytes(case, "account_group", &group.0);
+    v.bytes(case, "account_key", &secret);
+    v.bytes(case, "info", &context);
+    v.bytes(case, "aad", &bound);
+    let entry: ArchiveEntry = decode_exact(&unhex(&v.field(case, "wire", ""))).unwrap();
+    assert_eq!(entry.version_tag, PROTOCOL_VERSION);
+    assert_eq!(
+        (entry.space, entry.space_epoch, entry.account_epoch),
+        (space, space_key.epoch, 1)
+    );
+    let digest = ciphertext_hash(&entry.nonce, &entry.ct, p.crypto()).unwrap();
+    for (transcript, expected) in [
+        (&bound, Ok(())),
+        (&base, Err(CoreError::AuthorSignatureInvalid)),
+    ] {
+        assert_eq!(
+            verify_object(
+                SignedKind::ArchiveEntry,
+                transcript,
+                digest,
+                &entry.author,
+                &mut roster,
+                now,
+                p.crypto(),
+                &mut sink,
+            )
+            .map(|_| ()),
+            expected
+        );
+    }
+    let key = p
+        .crypto()
+        .hkdf_expand(
+            GOTTHARD_SUITE.hash_algorithm(),
+            &secret,
+            &context,
+            GOTTHARD_SUITE.aead_key_length(),
+        )
+        .unwrap();
+    let opened = p
+        .crypto()
+        .aead_decrypt(
+            GOTTHARD_SUITE.aead_algorithm(),
+            key.as_slice(),
+            &entry.ct,
+            &entry.nonce,
+            &bound,
+        )
+        .unwrap();
+    assert_eq!(opened, expected_pt);
+
     // Tampering ciphertext fails verify-before-decrypt with AuthorSignatureInvalid.
     let wrong: ArchiveEntry = decode_exact(&unhex(&v.field("ciphertext_bit", "wire", ""))).unwrap();
     assert_eq!(
