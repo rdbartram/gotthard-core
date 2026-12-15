@@ -270,7 +270,75 @@ mod seals {
     }
 
     #[test]
+    fn multi_epoch_walk_records_each_wrap_at_its_signed_endpoints() {
+        use gotthard_core::{
+            authorship::SpaceAuthorDirectory,
+            history::{unwrap_chain, wrap_with_hash, WrapVerification},
+            VecSink,
+        };
+        let mut server = HonestServer::default();
+        let (mut alice, _) = TestClient::first_device(&mut server, sample(10));
+        let (mut bob, _) = TestClient::first_device(&mut server, sample(10));
+        let space = alice.create_space(&mut server, DENY);
+        let zero = alice.spaces[&space].current_history_key().unwrap().clone();
+        alice
+            .add_person(&mut server, space, bob.device.account)
+            .unwrap();
+        bob.sync(&mut server, sample(20)).unwrap();
+        let one = alice.spaces[&space].current_history_key().unwrap().clone();
+        alice.update_space(&mut server, space).unwrap();
+        bob.sync(&mut server, sample(30)).unwrap();
+        let two = alice.spaces[&space].current_history_key().unwrap().clone();
+        let sign = |older, newer| {
+            wrap_with_hash(
+                older,
+                newer,
+                &alice.p,
+                alice.device.signer(),
+                alice.account.author_ref(),
+            )
+            .unwrap()
+        };
+        let (crosses_join, excluded) = sign(&zero, &one);
+        let (reachable, included) = sign(&one, &two);
+        let membership = bob.space_membership(space);
+        let mut roster = alice.account.roster().clone();
+        let keys = unwrap_chain(
+            &two,
+            &[crosses_join, reachable],
+            0,
+            bob.p.crypto(),
+            &mut WrapVerification {
+                authors: SpaceAuthorDirectory {
+                    rosters: &mut roster,
+                    membership: &membership,
+                },
+                now: sample(30),
+                sink: &mut bob.account.lineage_sink(&mut VecSink::default()),
+            },
+        )
+        .unwrap();
+        assert_eq!(keys.len(), 3);
+        let seals = bob
+            .account
+            .build_lineage_seals(&bob.spaces[&space], bob.p.crypto())
+            .unwrap();
+        let contains = |hash| seals.ordinary().pages().any(|(_, p)| p.contains(&hash));
+        assert!(contains(included));
+        assert!(!contains(excluded));
+    }
+
+    #[test]
     fn held_object_is_excluded_from_ordinary_seal() {
+        exercise_unsealed_redelivery(false);
+    }
+
+    #[test]
+    fn accepted_item_stays_ordinary_on_unsealed_redelivery() {
+        exercise_unsealed_redelivery(true);
+    }
+
+    fn exercise_unsealed_redelivery(accepted_before_removal: bool) {
         use gotthard_core::{
             authorship::{AuthorDirectory, SpaceAuthorDirectory},
             item::open_item_with_ref,
@@ -300,6 +368,12 @@ mod seals {
             bob.p.crypto(),
         )
         .unwrap();
+        if accepted_before_removal {
+            assert_eq!(
+                bob.read_item(&mut server, space, item).unwrap().as_slice(),
+                b"held at migration"
+            );
+        }
         alice.checkpoint_history(&mut server, sample(30)).unwrap();
         let manifest = alice
             .account
@@ -360,6 +434,15 @@ mod seals {
             .account
             .build_lineage_seals(&bob.spaces[&space], bob.p.crypto())
             .unwrap();
+        if accepted_before_removal {
+            assert_eq!(frozen.ordinary().count(), 1);
+            assert_eq!(frozen.held().count(), 0);
+            assert_eq!(
+                frozen.ordinary().root(),
+                frontier::build(&[hash], bob.p.crypto()).unwrap().root()
+            );
+            return;
+        }
         assert_eq!(frozen.ordinary().count(), 0);
         assert_eq!(frozen.held().count(), 1);
         let held = frozen.held().prove(0, bob.p.crypto()).unwrap();

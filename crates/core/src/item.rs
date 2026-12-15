@@ -287,6 +287,8 @@ pub fn seal_item(
 /// 3. History key lookup, HKDF, AEAD decryption, and A4 unpadding.
 ///
 /// Use [`open_item_with_ref`] to open a published item.
+/// For retirement coverage, pass [`Account::lineage_sink`](crate::account::Account::lineage_sink).
+/// A plain event sink leaves the device’s lineage index untouched.
 #[cfg(feature = "testkit")]
 #[allow(clippy::too_many_arguments)]
 pub fn open_item(
@@ -369,6 +371,8 @@ fn open_single_shot(
 impl SealedItem {
     /// Authenticate the signed header and ciphertext before requesting historical keys.
     /// Returns the authenticated TLS header used as AEAD associated data.
+    /// For retirement coverage, pass [`Account::lineage_sink`](crate::account::Account::lineage_sink).
+    /// A plain event sink leaves the device’s lineage index untouched.
     pub fn verify_author(
         &self,
         dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
@@ -426,6 +430,8 @@ impl SealedItem {
 /// 3. History key lookup, HKDF, AEAD decryption, and A4 unpadding.
 ///
 /// Use [`open_item_with_ref`] when the caller also has an authenticated epoch and content type.
+/// For retirement coverage, pass [`Account::lineage_sink`](crate::account::Account::lineage_sink).
+/// A plain event sink leaves the device’s lineage index untouched.
 #[allow(clippy::too_many_arguments)]
 pub fn open_item_version(
     s: &SealedItem,
@@ -480,6 +486,8 @@ pub fn open_item_version(
 /// The sealing primitives provide cryptographic domain separation (`gotthard/v1/item` vs
 /// `gotthard/v1/item-chunk` / `gotthard/v1/item-chunk-key`); the publication layer (S1 item
 /// store) owns the "one object per revision" invariant.
+/// For retirement coverage, pass [`Account::lineage_sink`](crate::account::Account::lineage_sink).
+/// A plain event sink leaves the device’s lineage index untouched.
 #[allow(clippy::too_many_arguments)]
 pub fn open_item_with_ref(
     s: &SealedItem,
@@ -495,6 +503,8 @@ pub fn open_item_with_ref(
 }
 
 /// Verify the expected reference and decrypt before issuing a removal-index receipt.
+/// For retirement coverage, pass [`Account::lineage_sink`](crate::account::Account::lineage_sink).
+/// A plain event sink leaves the device’s lineage index untouched.
 #[allow(clippy::too_many_arguments)]
 pub fn open_item_with_receipt(
     s: &SealedItem,

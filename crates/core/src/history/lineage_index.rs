@@ -42,12 +42,17 @@ impl ScopedHistory {
         hash: Hash,
         state: Observation,
     ) {
-        // A verified hold excludes this hash until a subsequent full read
-        // succeeds. Replays leave at most one entry in exactly one partition.
-        self.records
+        // A successful local read is permanent evidence. A later read can be
+        // held without revoking this device's earlier acceptance.
+        let (_, observed) = self
+            .records
             .entry(space)
             .or_default()
-            .insert(hash, (epochs, state));
+            .entry(hash)
+            .or_insert((epochs, state));
+        if matches!(state, Observation::Accepted) {
+            *observed = Observation::Accepted;
+        }
     }
 
     pub(crate) fn freeze(

@@ -366,6 +366,8 @@ pub fn wrap_with_hash(
 
 /// Trusted roster and space membership evidence, verification time, and event destination
 /// for a history walk. Membership is checked separately at each edge's destination epoch.
+/// For retirement coverage, attach [`Account::lineage_sink`](crate::account::Account::lineage_sink)
+/// to the wrap verification context. A plain event sink leaves the lineage index untouched.
 pub struct WrapVerification<'a, D> {
     pub authors: SpaceAuthorDirectory<'a, D>,
     pub now: crate::TimeSample,
@@ -472,7 +474,7 @@ fn unwrap_edge(
     for w in candidates {
         match unwrap_one(cur, w, crypto, verification) {
             Ok((candidate, receipt)) => {
-                receipts.push(receipt);
+                receipts.push((*w, receipt));
                 if let Some(prev) = &recovered {
                     if prev.as_bytes() != candidate.as_bytes() {
                         return Err(CoreError::HistoryWrapInvalid);
@@ -488,11 +490,11 @@ fn unwrap_edge(
     }
     match recovered {
         Some(key) => {
-            for receipt in receipts {
+            for (wrap, receipt) in receipts {
                 lineage_index::observe(
                     verification.sink,
-                    cur.space,
-                    target_epoch..=cur.epoch,
+                    wrap.space,
+                    wrap.from_epoch..=wrap.to_epoch,
                     receipt.0.object_hash,
                     lineage_index::Observation::Accepted,
                 )?;
@@ -518,6 +520,8 @@ fn unwrap_edge(
 /// commit branch) are skipped; if two candidates both open to different keys (a fork), returns
 /// [`CoreError::HistoryWrapInvalid`]. If an edge has matching candidates and none open, returns
 /// the last failure; if no candidate matches the edge, returns [`CoreError::HistoryGap`].
+/// For retirement coverage, attach [`Account::lineage_sink`](crate::account::Account::lineage_sink)
+/// to the wrap verification context. A plain event sink leaves the lineage index untouched.
 pub fn unwrap_chain(
     newest: &HistoryKey,
     wraps: &[WrappedHistoryKey],
@@ -643,6 +647,8 @@ impl<'a> HistoryWalker<'a> {
     ///
     /// Fails with [`CoreError::HistoryGap`] on a missing wrap or [`CoreError::HistoryWrapInvalid`]
     /// on tampered/forked wraps without advancing the cursor.
+    /// For retirement coverage, attach [`Account::lineage_sink`](crate::account::Account::lineage_sink)
+    /// to the wrap verification context. A plain event sink leaves the lineage index untouched.
     pub fn next_page(
         &mut self,
         crypto: &impl OpenMlsCrypto,
@@ -651,6 +657,8 @@ impl<'a> HistoryWalker<'a> {
         self.next_page_observing(crypto, verification, |_| {})
     }
 
+    /// The callback receives each accepted receipt. To retain it for retirement,
+    /// also attach [`Account::lineage_sink`](crate::account::Account::lineage_sink) to the verification context.
     pub fn next_page_observing(
         &mut self,
         crypto: &impl OpenMlsCrypto,
@@ -705,6 +713,8 @@ impl<'a> HistoryWalker<'a> {
     /// forked wrap on a later edge in the page) is kept: keys recovered on earlier edges remain
     /// in `chain` and [`cursor_epoch`](Self::cursor_epoch) stays at the last recovered epoch
     /// (unlike [`next_page`](Self::next_page), which leaves the cursor unchanged on error).
+    /// For retirement coverage, attach [`Account::lineage_sink`](crate::account::Account::lineage_sink)
+    /// to the wrap verification context. A plain event sink leaves the lineage index untouched.
     pub fn next_page_into(
         &mut self,
         chain: &mut HistoryChain,
@@ -714,6 +724,8 @@ impl<'a> HistoryWalker<'a> {
         self.next_page_into_observing(chain, crypto, verification, |_| {})
     }
 
+    /// For retirement coverage, attach [`Account::lineage_sink`](crate::account::Account::lineage_sink)
+    /// to the wrap verification context. A plain event sink leaves the lineage index untouched.
     pub fn next_page_into_observing(
         &mut self,
         chain: &mut HistoryChain,

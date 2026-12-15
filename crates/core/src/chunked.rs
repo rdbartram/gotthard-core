@@ -610,6 +610,8 @@ pub fn seal_object(
 /// the ordered leaf pages and detached signature. The reader authenticates their root before
 /// key lookup, compares each record with its signed leaf before decrypting, and recomputes
 /// the root from the records as it consumes the stream in one pass.
+/// For retirement coverage, pass [`Account::lineage_sink`](crate::account::Account::lineage_sink).
+/// A plain event sink leaves the device’s lineage index untouched.
 #[allow(clippy::too_many_arguments)]
 pub fn open_object(
     expected: &TrustedItemRef,
@@ -630,6 +632,8 @@ pub fn open_object(
 }
 
 /// Issue a receipt after validating the complete signed stream through EOF.
+/// For retirement coverage, pass [`Account::lineage_sink`](crate::account::Account::lineage_sink).
+/// A plain event sink leaves the device’s lineage index untouched.
 #[allow(clippy::too_many_arguments)]
 pub fn open_object_with_receipt(
     expected: &TrustedItemRef,
@@ -718,6 +722,8 @@ pub fn open_object_with_receipt(
 impl ChunkLeaves {
     /// Authenticate the ordered leaf hashes and descriptor before requesting historical keys.
     /// Returns the authenticated chunk root.
+    /// Partial reads and signature preflight cannot record a complete-object receipt.
+    /// Use [`open_object`] with [`Account::lineage_sink`](crate::account::Account::lineage_sink) for retirement coverage.
     pub fn verify_author(
         &self,
         desc: &ChunkDescriptor,
@@ -774,6 +780,8 @@ impl ChunkLeaves {
 /// suite, count bounds, trusted reference (including `object_id`), and `chunk_index` before
 /// key lookup or allocation. Rejects trailing bytes in `record_bytes`. The proof and the
 /// author's signature on the resulting commitment must verify before key lookup and AEAD.
+/// Partial reads and signature preflight cannot record a complete-object receipt.
+/// Use [`open_object`] with [`Account::lineage_sink`](crate::account::Account::lineage_sink) for retirement coverage.
 #[allow(clippy::too_many_arguments)]
 pub fn open_chunk(
     descriptor: &ChunkDescriptor,
@@ -820,6 +828,8 @@ pub fn open_chunk(
 /// Requires `expected.format` to be [`ItemFormat::Chunked`] and validates the descriptor and
 /// `chunk_index` before seeking. The selected record undergoes the same proof and signature
 /// verification as [`open_chunk`] before key lookup and AEAD.
+/// Partial reads and signature preflight cannot record a complete-object receipt.
+/// Use [`open_object`] with [`Account::lineage_sink`](crate::account::Account::lineage_sink) for retirement coverage.
 #[allow(clippy::too_many_arguments)]
 pub fn open_chunk_at(
     expected: &TrustedItemRef,
