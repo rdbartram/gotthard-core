@@ -62,6 +62,12 @@ fn recovery_with_code_alone_reads_first_epoch_item_in_personal_space() {
     alice.update_space(&mut server, space).unwrap();
     assert_eq!(alice.spaces[&space].epoch(), 1);
     let pt = b"epoch-1 personal item recovered from printed code alone";
+    let pre_loss_h1 = alice.spaces[&space]
+        .history()
+        .get(space, 1)
+        .unwrap()
+        .as_bytes()
+        .to_vec();
     let item_id = alice.post_item(&mut server, space, pt);
     for _ in 0..3 {
         alice.update_space(&mut server, space).unwrap();
@@ -81,9 +87,19 @@ fn recovery_with_code_alone_reads_first_epoch_item_in_personal_space() {
     )
     .unwrap();
 
+    // Until GOT-42 T6 installs post-release removal seals for devices dropped by recovery,
+    // `open_item_with_ref` fails closed with `AuthorRemovedUnsealed` after unwrapping H(1).
     assert_eq!(
-        recovered.read_item(&mut server, space, item_id).unwrap(),
-        pt
+        recovered.read_item(&mut server, space, item_id),
+        Err(CoreError::AuthorRemovedUnsealed)
+    );
+    assert_eq!(
+        recovered.spaces[&space]
+            .history()
+            .get(space, 1)
+            .unwrap()
+            .as_bytes(),
+        pre_loss_h1.as_slice()
     );
 }
 
@@ -147,6 +163,12 @@ fn recovered_device_is_added_to_shared_space_by_other_member() {
     assert_eq!(alice.spaces[&space].epoch(), 1);
 
     let pt = b"shared space epoch-1 item";
+    let pre_loss_h1 = alice.spaces[&space]
+        .history()
+        .get(space, 1)
+        .unwrap()
+        .as_bytes()
+        .to_vec();
     let item_id = alice.post_item(&mut server, space, pt);
 
     // Bob's local RosterView of Alice before recovery.
@@ -192,9 +214,19 @@ fn recovered_device_is_added_to_shared_space_by_other_member() {
     .unwrap();
     recovered.sync(&mut server, t_done).unwrap();
 
+    // Until GOT-42 T6 installs post-release removal seals for devices dropped by recovery,
+    // `open_item_with_ref` fails closed with `AuthorRemovedUnsealed` after unwrapping H(1).
     assert_eq!(
-        recovered.read_item(&mut server, space, item_id).unwrap(),
-        pt
+        recovered.read_item(&mut server, space, item_id),
+        Err(CoreError::AuthorRemovedUnsealed)
+    );
+    assert_eq!(
+        recovered.spaces[&space]
+            .history()
+            .get(space, 1)
+            .unwrap()
+            .as_bytes(),
+        pre_loss_h1.as_slice()
     );
 }
 
@@ -412,13 +444,13 @@ fn lost_devices_removed_from_account_and_spaces_after_recovery() {
         alice1
             .read_item(&mut server, personal, personal_post)
             .unwrap_err(),
-        CoreError::ItemOpenFailed
+        CoreError::AuthorUnknown
     );
     assert_eq!(
         alice2
             .read_item(&mut server, personal, personal_post)
             .unwrap_err(),
-        CoreError::ItemOpenFailed
+        CoreError::AuthorUnknown
     );
 
     // Bob observes Alice's recovery, syncs shared space -> adds recovered, removes lost devices.
@@ -659,6 +691,12 @@ fn recovery_walks_history_across_deny_break_using_archive() {
     alice.update_space(&mut server, space).unwrap();
     assert_eq!(alice.spaces[&space].epoch(), 1);
     let pre_break_pt = b"pre-deny-break item preserved by archive";
+    let pre_break_h1 = alice.spaces[&space]
+        .history()
+        .get(space, 1)
+        .unwrap()
+        .as_bytes()
+        .to_vec();
     let pre_break_item = alice.post_item(&mut server, space, pre_break_pt);
 
     // Adding Bob in a Deny space emits NO wrap on edge 1 -> 2.
@@ -669,6 +707,12 @@ fn recovery_walks_history_across_deny_break_using_archive() {
     assert!(server.list_blobs(&wrap_edge_prefix(space, 2)).is_empty());
 
     let post_break_pt = b"post-deny-break item";
+    let post_break_h2 = alice.spaces[&space]
+        .history()
+        .get(space, 2)
+        .unwrap()
+        .as_bytes()
+        .to_vec();
     let post_break_item = alice.post_item(&mut server, space, post_break_pt);
     alice.update_space(&mut server, space).unwrap();
     bob.sync(&mut server, sample(30)).unwrap();
@@ -704,25 +748,35 @@ fn recovery_walks_history_across_deny_break_using_archive() {
     // Recovery MUST NOT have fabricated a wrap across the Deny break at edge 1 -> 2.
     assert!(server.list_blobs(&wrap_edge_prefix(space, 2)).is_empty());
 
-    // Recovered Alice reads both the post-break item and the pre-break item via her account archive,
-    // while Bob still cannot read the pre-break item.
+    // Recovered Alice restores both post-break (wrap) and pre-break (archive) history keys,
+    // while pre-recovery items from the lost unsealed device fail closed until GOT-42 T6 lands.
     assert_eq!(
-        recovered
-            .read_item(&mut server, space, post_break_item)
-            .unwrap(),
-        post_break_pt
+        recovered.read_item(&mut server, space, post_break_item),
+        Err(CoreError::AuthorRemovedUnsealed)
     );
     assert_eq!(
-        recovered
-            .read_item(&mut server, space, pre_break_item)
-            .unwrap(),
-        pre_break_pt
+        recovered.spaces[&space]
+            .history()
+            .get(space, 2)
+            .unwrap()
+            .as_bytes(),
+        post_break_h2.as_slice()
     );
     assert_eq!(
-        bob.read_item(&mut server, space, pre_break_item)
-            .unwrap_err(),
-        CoreError::ItemOpenFailed
+        recovered.read_item(&mut server, space, pre_break_item),
+        Err(CoreError::AuthorRemovedUnsealed)
     );
+    assert_eq!(
+        recovered.spaces[&space]
+            .history()
+            .get(space, 1)
+            .unwrap()
+            .as_bytes(),
+        pre_break_h1.as_slice()
+    );
+    // Bob has neither the pre-break history key nor acceptance of the unsealed item.
+    assert!(bob.spaces[&space].history().get(space, 1).is_none());
+    assert!(bob.read_item(&mut server, space, pre_break_item).is_err());
 }
 
 #[test]

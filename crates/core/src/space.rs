@@ -380,6 +380,14 @@ impl Space {
             .collect()
     }
 
+    /// Account IDs currently listed as members of this space's MLS group.
+    pub fn member_accounts(&self) -> BTreeSet<AccountId> {
+        self.group
+            .members()
+            .filter_map(|m| identity_of(&m.credential).ok().map(|(a, _)| a))
+            .collect()
+    }
+
     /// Rejoin a space by MLS external commit from an archived `GroupInfo` (spec/02).
     ///
     /// Requires `device` to be in `dir`'s effective roster for `device.account` at `now`,

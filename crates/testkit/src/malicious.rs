@@ -516,6 +516,12 @@ mod tests {
                 },
                 nonce: [item_version as u8; 12],
                 ct: body.to_vec(),
+                author: gotthard_core::authorship::AuthorSig {
+                    account: AccountId([1; 32]),
+                    device: DeviceId([2; 16]),
+                    roster_version: 0,
+                    sig: vec![0xAA; 64],
+                },
             }
             .tls_serialize_detached()
             .unwrap()
@@ -569,6 +575,12 @@ mod tests {
                 },
                 nonce: [0; 12],
                 ct: b"payload".to_vec(),
+                author: gotthard_core::authorship::AuthorSig {
+                    account: AccountId([1; 32]),
+                    device: DeviceId([2; 16]),
+                    roster_version: 0,
+                    sig: vec![0xBB; 64],
+                },
             }
             .tls_serialize_detached()
             .unwrap()

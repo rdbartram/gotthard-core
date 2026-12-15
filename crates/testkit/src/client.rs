@@ -5,6 +5,7 @@ use self::reports::{Report, ReportScan, SyncReports};
 use crate::DeliveryServer;
 use gotthard_core::{
     account::{seal_key_package, Account, AccountEvent, PairingOffer},
+    authorship::{AuthorDirectory, AuthorRef, AuthorStatus},
     chunked::{
         open_object, seal_object, validate_descriptor, ChunkDescriptor, ItemFormat, TrustedItemRef,
         DESCRIPTOR_WIRE_LEN,
@@ -21,15 +22,15 @@ use gotthard_core::{
     },
     roster::{PendingVetoMessage, RosterChange, RosterView, SignedRoster},
     space::{Space, SpaceEvent, SpaceRule},
-    AccountId, AdmissionReason, CoreError, DeviceId, ItemId, RecoveryCode, SpaceId, TimeSample,
-    VecSink, GOTTHARD_SUITE,
+    AccountId, AdmissionReason, CoreError, DeviceId, ItemId, RecoveryCode, SecurityEventSink,
+    SpaceId, TimeSample, VecSink, GOTTHARD_SUITE,
 };
 use openmls::prelude::{
     tls_codec::Serialize, KeyPackageIn, OpenMlsCrypto, OpenMlsProvider, ProtocolVersion,
 };
 use openmls_libcrux_crypto::Provider;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub struct TestClient {
     pub spaces: BTreeMap<SpaceId, Space>,
@@ -1032,7 +1033,13 @@ impl TestClient {
         let sp = self.spaces.get(&space).ok_or(CoreError::NotInRoster)?;
         let key = sp.current_history_key().ok_or(CoreError::ItemOpenFailed)?;
         let item = ItemId::random(self.p.rand())?;
-        let sealed = seal_item(key, item, 1, ct, pt, &self.p)?;
+        let roster_version = self.account.roster().effective(self.now).version;
+        let author = AuthorRef {
+            account: self.device.account,
+            device: self.device.id,
+            roster_version,
+        };
+        let sealed = seal_item(key, item, 1, ct, pt, self.device.signer(), author, &self.p)?;
         s.put_blob(item_blob_key(space, item), bytes(&sealed)?);
         Ok(item)
     }
@@ -1145,7 +1152,28 @@ impl TestClient {
             .spaces
             .get(&expected.space)
             .ok_or(CoreError::ItemOpenFailed)?;
-        open_item_with_ref(sealed, expected, sp.history(), self.p.crypto()).map(|pt| pt.to_vec())
+        let members = sp.member_accounts();
+        let mut dir = Directory::new(s, &self.p, self.device.id, self.now);
+        dir.own = Some((self.device.account, self.account.roster()));
+        let mut author_dir = SpaceAuthorDirectory {
+            inner: dir,
+            members,
+        };
+        let mut sink = VecSink::default();
+        let opened = open_item_with_ref(
+            sealed,
+            expected,
+            sp.history(),
+            &mut author_dir,
+            self.now,
+            self.p.crypto(),
+            &mut sink,
+        )
+        .map(|pt| pt.to_vec());
+        if !sink.0.is_empty() {
+            self.last_security_events.extend(sink.0);
+        }
+        opened
     }
 
     /// Seal `pt` as a chunked object under the space's current history key and store it at `chunked/<space>/<item>`.
@@ -1573,6 +1601,32 @@ impl RosterDirectory for Directory<'_> {
             slot.insert(load_roster(self.server, self.p, *id, self.recipient, self.now).ok()?);
         }
         self.views.get_mut(id)
+    }
+}
+
+struct SpaceAuthorDirectory<'a> {
+    inner: Directory<'a>,
+    members: BTreeSet<AccountId>,
+}
+
+impl AuthorDirectory for SpaceAuthorDirectory<'_> {
+    fn status(
+        &mut self,
+        account: AccountId,
+        device: DeviceId,
+        roster_version: u64,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> AuthorStatus {
+        if !self.members.contains(&account) {
+            return AuthorStatus::Unknown;
+        }
+        self.inner
+            .view(&account)
+            .map_or(AuthorStatus::Unknown, |view| {
+                view.status(account, device, roster_version, now, crypto, sink)
+            })
     }
 }
 

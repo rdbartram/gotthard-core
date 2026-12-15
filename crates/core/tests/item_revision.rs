@@ -2,19 +2,66 @@
 //! share links.
 
 use gotthard_core::{
+    account::Account,
+    authorship::{ciphertext_hash, sign_object, AuthorRef, SignedKind},
+    device::Device,
+    generate_recovery_key,
     history::{HistoryChain, HistoryKey},
-    item::{open_item, seal_item, ContentType, ItemHeader},
-    labels, CoreError, ItemId, SpaceId, GOTTHARD_SUITE,
+    item::{open_item, seal_item, ContentType, ItemHeader, SealedItem},
+    labels,
+    roster::RosterView,
+    AccountId, CoreError, ItemId, SpaceId, VecSink, GOTTHARD_SUITE,
 };
+use gotthard_testkit::sample;
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::{crypto::OpenMlsCrypto, OpenMlsProvider};
 use proptest::prelude::*;
+use std::sync::OnceLock;
 use tls_codec::{Serialize as _, TlsSerialize, TlsSize, VLByteSlice};
 
 #[derive(TlsSerialize, TlsSize)]
 struct ShareItemKeyInfo<'a> {
     label: VLByteSlice<'a>,
     header: ItemHeader,
+}
+
+struct SharedAuthor {
+    device: Device,
+    roster: RosterView,
+}
+
+fn shared_author() -> &'static SharedAuthor {
+    static AUTHOR: OnceLock<SharedAuthor> = OnceLock::new();
+    AUTHOR.get_or_init(|| {
+        let p = Provider::new().unwrap();
+        let account_id = AccountId::random(p.rand()).unwrap();
+        let device = Device::generate(&p, account_id).unwrap();
+        let (code, rec_pk) = generate_recovery_key(&p).unwrap();
+        let rec_seal_pk = code.seal_keypair(account_id, p.crypto()).unwrap().public;
+        let (mut account, _) =
+            Account::create(&p, &device, rec_pk, rec_seal_pk, None, sample(1_000)).unwrap();
+        let roster = account.roster().clone();
+        SharedAuthor { device, roster }
+    })
+}
+
+fn resign(sealed: &mut SealedItem, author: &SharedAuthor, crypto: &impl OpenMlsCrypto) {
+    let aad = sealed.header.tls_serialize_detached().unwrap();
+    let ct_hash = ciphertext_hash(&sealed.nonce, &sealed.ct, crypto).unwrap();
+    sealed.author = sign_object(
+        SignedKind::Item,
+        &aad,
+        ct_hash,
+        author.device.signer(),
+        AuthorRef {
+            account: author.device.account,
+            device: author.device.id,
+            roster_version: 0,
+        },
+        crypto,
+    )
+    .unwrap()
+    .0;
 }
 
 /// Derive the spec/01 per-revision item key `K_item` that a spec/05 share link wraps for one
@@ -51,27 +98,74 @@ fn assert_revision_n_key_cannot_open_revision_n_plus_1(
     pt_n: &[u8],
     pt_next: &[u8],
 ) {
+    let author = shared_author();
+    let author_ref = AuthorRef {
+        account: author.device.account,
+        device: author.device.id,
+        roster_version: 0,
+    };
+    let mut roster = author.roster.clone();
+    let mut sink = VecSink::default();
+
     let rev_next = rev_n.checked_add(1).expect("rev_n must be < u32::MAX");
     let h = HistoryKey::from_bytes(space, epoch, [0x5A; 32]);
     let mut chain = HistoryChain::new();
     chain.insert(h.clone());
 
-    let sealed_n = seal_item(&h, item_id, rev_n, ContentType::File, pt_n, p).unwrap();
-    let sealed_next = seal_item(&h, item_id, rev_next, ContentType::File, pt_next, p).unwrap();
+    let sealed_n = seal_item(
+        &h,
+        item_id,
+        rev_n,
+        ContentType::File,
+        pt_n,
+        author.device.signer(),
+        author_ref,
+        p,
+    )
+    .unwrap();
+    let sealed_next = seal_item(
+        &h,
+        item_id,
+        rev_next,
+        ContentType::File,
+        pt_next,
+        author.device.signer(),
+        author_ref,
+        p,
+    )
+    .unwrap();
     assert_eq!(sealed_n.header.item_version, rev_n);
     assert_eq!(sealed_next.header.item_version, rev_next);
 
     // Members holding H(epoch) can open both revisions cleanly.
     assert_eq!(
-        open_item(&sealed_n, space, item_id, &chain, p.crypto())
-            .unwrap()
-            .as_slice(),
+        open_item(
+            &sealed_n,
+            space,
+            item_id,
+            &chain,
+            &mut roster,
+            sample(1_100),
+            p.crypto(),
+            &mut sink,
+        )
+        .unwrap()
+        .as_slice(),
         pt_n
     );
     assert_eq!(
-        open_item(&sealed_next, space, item_id, &chain, p.crypto())
-            .unwrap()
-            .as_slice(),
+        open_item(
+            &sealed_next,
+            space,
+            item_id,
+            &chain,
+            &mut roster,
+            sample(1_100),
+            p.crypto(),
+            &mut sink,
+        )
+        .unwrap()
+        .as_slice(),
         pt_next
     );
 
@@ -151,17 +245,69 @@ fn assert_revision_n_key_cannot_open_revision_n_plus_1(
         )
         .is_err());
 
-    // Downgrading or upgrading the header version on the wire also fails open_item.
+    // Downgrading or upgrading the header version on the wire fails authorship before AEAD,
+    // and even if re-signed by the author still fails HKDF + AEAD with ItemOpenFailed.
     let mut downgraded = sealed_next;
     downgraded.header.item_version = rev_n;
     assert_eq!(
-        open_item(&downgraded, space, item_id, &chain, p.crypto()).unwrap_err(),
+        open_item(
+            &downgraded,
+            space,
+            item_id,
+            &chain,
+            &mut roster,
+            sample(1_100),
+            p.crypto(),
+            &mut sink,
+        )
+        .unwrap_err(),
+        CoreError::AuthorSignatureInvalid
+    );
+    resign(&mut downgraded, author, p.crypto());
+    assert_eq!(
+        open_item(
+            &downgraded,
+            space,
+            item_id,
+            &chain,
+            &mut roster,
+            sample(1_100),
+            p.crypto(),
+            &mut sink,
+        )
+        .unwrap_err(),
         CoreError::ItemOpenFailed
     );
+
     let mut upgraded = sealed_n;
     upgraded.header.item_version = rev_next;
     assert_eq!(
-        open_item(&upgraded, space, item_id, &chain, p.crypto()).unwrap_err(),
+        open_item(
+            &upgraded,
+            space,
+            item_id,
+            &chain,
+            &mut roster,
+            sample(1_100),
+            p.crypto(),
+            &mut sink,
+        )
+        .unwrap_err(),
+        CoreError::AuthorSignatureInvalid
+    );
+    resign(&mut upgraded, author, p.crypto());
+    assert_eq!(
+        open_item(
+            &upgraded,
+            space,
+            item_id,
+            &chain,
+            &mut roster,
+            sample(1_100),
+            p.crypto(),
+            &mut sink,
+        )
+        .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 }

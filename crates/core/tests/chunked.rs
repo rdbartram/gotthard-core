@@ -1,16 +1,21 @@
 use gotthard_core::{
+    account::Account,
+    authorship::{ciphertext_hash, sign_object, AuthorRef, SignedKind},
     chunked::{
         chunk_offset, open_chunk, open_chunk_at, open_object, seal_object, ChunkDescriptor,
         ChunkHeader, ChunkRecord, ItemFormat, ObjectId, TrustedItemRef, DESCRIPTOR_WIRE_LEN,
         MAX_CHUNKS, NON_FINAL_RECORD_WIRE_LEN,
     },
     decode_exact,
+    device::Device,
+    generate_recovery_key,
     history::{HistoryChain, HistoryKey},
     item::{open_item, open_item_with_ref, seal_item, ContentType, ItemHeader, SealedItem},
     labels,
+    roster::RosterView,
     space::SpaceRule,
-    AccountId, CoreError, DeviceId, ItemId, SpaceId, CHUNK_BYTES, GOTTHARD_SUITE, MAX_ITEM_BYTES,
-    PROTOCOL_VERSION,
+    AccountId, CoreError, DeviceId, ItemId, SpaceId, VecSink, CHUNK_BYTES, GOTTHARD_SUITE,
+    MAX_ITEM_BYTES, PROTOCOL_VERSION,
 };
 use gotthard_testkit::{
     chunked_blob_key, sample, Attack, DeliveryServer, HonestServer, MaliciousServer, TestClient,
@@ -20,6 +25,22 @@ use openmls_libcrux_crypto::Provider;
 use openmls_traits::{crypto::OpenMlsCrypto, OpenMlsProvider};
 use std::io::{self, Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 use tls_codec::{Deserialize, Serialize, TlsSerialize, TlsSize, VLByteSlice};
+
+fn setup_author(p: &Provider) -> (Device, AuthorRef, RosterView) {
+    let account_id = AccountId::random(p.rand()).unwrap();
+    let device = Device::generate(p, account_id).unwrap();
+    let (code, rec_pk) = generate_recovery_key(p).unwrap();
+    let rec_seal_pk = code.seal_keypair(account_id, p.crypto()).unwrap().public;
+    let (mut account, _) =
+        Account::create(p, &device, rec_pk, rec_seal_pk, None, sample(1_000)).unwrap();
+    let roster = account.roster().clone();
+    let author_ref = AuthorRef {
+        account: device.account,
+        device: device.id,
+        roster_version: 0,
+    };
+    (device, author_ref, roster)
+}
 
 fn setup_chain(p: &Provider) -> (SpaceId, HistoryKey, HistoryChain) {
     let space = SpaceId::random(p.rand()).unwrap();
@@ -917,7 +938,18 @@ fn single_shot_revision_refused_as_chunked() {
     let item = ItemId::random(p.rand()).unwrap();
     let pt = b"single shot secret payload";
 
-    let sealed = seal_item(&key, item, 7, ContentType::File, pt, &p).unwrap();
+    let (dev, author_ref, _) = setup_author(&p);
+    let sealed = seal_item(
+        &key,
+        item,
+        7,
+        ContentType::File,
+        pt,
+        dev.signer(),
+        author_ref,
+        &p,
+    )
+    .unwrap();
     let single_wire = sealed.tls_serialize_detached().unwrap();
     let object_id = ObjectId::random(p.rand()).unwrap();
     let trusted = TrustedItemRef {
@@ -985,15 +1017,25 @@ fn chunked_revision_refused_as_single_shot() {
     )
     .unwrap();
 
+    let (dev, author_ref, mut roster) = setup_author(&p);
+    let mut sink = VecSink::default();
+
     // 1. Presenting raw chunked wire bytes directly to single-shot decode/open fails.
     if let Ok(decoded) = decode_exact::<SealedItem>(&wire) {
-        assert_eq!(
-            open_item(&decoded, space, item, &chain, p.crypto()).unwrap_err(),
-            CoreError::ItemOpenFailed
-        );
+        assert!(open_item(
+            &decoded,
+            space,
+            item,
+            &chain,
+            &mut roster,
+            sample(1_100),
+            p.crypto(),
+            &mut sink,
+        )
+        .is_err());
     }
 
-    // 2. Repacking chunk 0's ciphertext and exact nonce into a SealedItem for the same revision fails.
+    // 2. Repacking chunk 0's ciphertext and exact nonce into a validly signed SealedItem for the same revision fails HKDF/AEAD.
     let (_, recs) = split_wire_object(&wire);
     let mut slice = &recs[0][..];
     let ct = Vec::<u8>::tls_deserialize(&mut slice).unwrap();
@@ -1001,21 +1043,44 @@ fn chunked_revision_refused_as_single_shot() {
     nonce[..7].copy_from_slice(&desc.prefix);
     nonce[7..11].copy_from_slice(&0u32.to_be_bytes());
     nonce[11] = 1;
+    let header = ItemHeader {
+        version_tag: PROTOCOL_VERSION,
+        suite: u16::from(GOTTHARD_SUITE),
+        space,
+        epoch: key.epoch,
+        item,
+        item_version: 7,
+        content_type: ContentType::File,
+    };
+    let aad = header.tls_serialize_detached().unwrap();
+    let ct_hash = ciphertext_hash(&nonce, &ct, p.crypto()).unwrap();
+    let (author, _) = sign_object(
+        SignedKind::Item,
+        &aad,
+        ct_hash,
+        dev.signer(),
+        author_ref,
+        p.crypto(),
+    )
+    .unwrap();
     let forged_single = SealedItem {
-        header: ItemHeader {
-            version_tag: PROTOCOL_VERSION,
-            suite: u16::from(GOTTHARD_SUITE),
-            space,
-            epoch: key.epoch,
-            item,
-            item_version: 7,
-            content_type: ContentType::File,
-        },
+        header,
         nonce,
         ct,
+        author,
     };
     assert_eq!(
-        open_item(&forged_single, space, item, &chain, p.crypto()).unwrap_err(),
+        open_item(
+            &forged_single,
+            space,
+            item,
+            &chain,
+            &mut roster,
+            sample(1_100),
+            p.crypto(),
+            &mut sink,
+        )
+        .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 }
@@ -1266,7 +1331,19 @@ fn conflicting_format_trusted_ref_rejected_in_both_orders() {
     let pt = b"same revision sealed in both formats";
 
     // Suppose a faulty publisher seals the same revision as both single-shot and chunked.
-    let sealed_single = seal_item(&key, item, 3, ContentType::File, pt, &p).unwrap();
+    let (dev, author_ref, mut roster) = setup_author(&p);
+    let mut sink = VecSink::default();
+    let sealed_single = seal_item(
+        &key,
+        item,
+        3,
+        ContentType::File,
+        pt,
+        dev.signer(),
+        author_ref,
+        &p,
+    )
+    .unwrap();
     let single_wire = sealed_single.tls_serialize_detached().unwrap();
     let single_ref = sealed_single.trusted_ref();
     assert_eq!(single_ref.format, ItemFormat::SingleShot);
@@ -1296,11 +1373,29 @@ fn conflicting_format_trusted_ref_rejected_in_both_orders() {
     let mut out = Vec::new();
     assert!(open_object(&chunked_ref, &single_wire[..], &mut out, &chain, p.crypto()).is_err());
     assert_eq!(
-        open_item_with_ref(&sealed_single, &chunked_ref, &chain, p.crypto()).unwrap_err(),
+        open_item_with_ref(
+            &sealed_single,
+            &chunked_ref,
+            &chain,
+            &mut roster,
+            sample(1_100),
+            p.crypto(),
+            &mut sink,
+        )
+        .unwrap_err(),
         CoreError::ItemOpenFailed
     );
     assert_eq!(
-        open_item_with_ref(&sealed_single, &chunked_ref, &empty_chain, p.crypto()).unwrap_err(),
+        open_item_with_ref(
+            &sealed_single,
+            &chunked_ref,
+            &empty_chain,
+            &mut roster,
+            sample(1_100),
+            p.crypto(),
+            &mut sink,
+        )
+        .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 
@@ -1337,17 +1432,31 @@ fn conflicting_format_trusted_ref_rejected_in_both_orders() {
         CoreError::ItemOpenFailed
     );
     if let Ok(decoded_as_single) = decode_exact::<SealedItem>(&chunked_wire) {
-        assert_eq!(
-            open_item_with_ref(&decoded_as_single, &single_ref, &chain, p.crypto()).unwrap_err(),
-            CoreError::ItemOpenFailed
-        );
+        assert!(open_item_with_ref(
+            &decoded_as_single,
+            &single_ref,
+            &chain,
+            &mut roster,
+            sample(1_100),
+            p.crypto(),
+            &mut sink,
+        )
+        .is_err());
     }
 
     // Positive controls: matching trusted references open cleanly.
     assert_eq!(
-        open_item_with_ref(&sealed_single, &single_ref, &chain, p.crypto())
-            .unwrap()
-            .as_slice(),
+        open_item_with_ref(
+            &sealed_single,
+            &single_ref,
+            &chain,
+            &mut roster,
+            sample(1_100),
+            p.crypto(),
+            &mut sink,
+        )
+        .unwrap()
+        .as_slice(),
         pt
     );
     out.clear();
