@@ -1760,12 +1760,16 @@ fn recovered_device_holds_removed_authors_until_late_seal() {
     let t0 = 50_000;
     let done = sample(t0 + RECOVERY_DELAY_SECS);
     let (mut recovered, _) =
-        TestClient::recover(&mut server, &code, account, sample(t0), done).unwrap();
-    assert!(recovered.account.roster().pending().is_none());
+        TestClient::recover_before_backfill(&mut server, &code, account, sample(t0), done).unwrap();
     assert!(recovered
         .last_security_events
         .iter()
         .any(|e| matches!(e, SecurityEvent::RemovalSealMissing { .. })));
+    assert_eq!(
+        recovered.sync(&mut server, done),
+        Err(CoreError::RemovalSealNotEscrowed)
+    );
+    assert!(recovered.account.roster().pending().is_none());
     for (key, wire) in hidden {
         server.put_blob(key, wire);
     }

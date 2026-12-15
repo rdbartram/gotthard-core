@@ -770,8 +770,16 @@ fn archive_entry_removed_device_fails_closed_including_recovery() {
     drop(alice3);
     let t_rec_start = sample(200_000);
     let t_rec_done = sample(200_000 + RECOVERY_DELAY_SECS);
+    // This hand-built recovery tier omits the authored-index upload. Inspect
+    // held entries before publication and assert that the missing index surfaces.
     let (mut recovered, _) =
-        TestClient::recover(&mut server, &code, account, t_rec_start, t_rec_done).unwrap();
+        TestClient::recover_before_backfill(&mut server, &code, account, t_rec_start, t_rec_done)
+            .unwrap();
+
+    assert_eq!(
+        recovered.sync(&mut server, t_rec_done),
+        Err(CoreError::RemovalSealNotEscrowed)
+    );
 
     // Recovery holds the newly dropped author and preserves earlier authenticated seals.
     for (unsealed, expected) in [
