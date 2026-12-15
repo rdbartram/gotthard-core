@@ -2,7 +2,10 @@
 mod kat_support;
 use gotthard_core::{
     account::Account,
-    authorship::{ciphertext_hash, sign_object, AuthorRef, SignedKind},
+    authorship::{
+        ciphertext_hash, sign_object, AuthorRef, SignedKind, SpaceAuthorDirectory,
+        SpaceMembershipInterval,
+    },
     decode_exact,
     device::Device,
     history::*,
@@ -49,6 +52,16 @@ fn item_cases(v: &mut Vectors) {
     let space = SpaceId(p.draw());
     let item = ItemId(p.draw());
     let key = HistoryKey::from_bytes(space, 7, p.draw());
+    let membership = [SpaceMembershipInterval {
+        space,
+        account,
+        first_epoch: key.epoch,
+        last_epoch: key.epoch,
+    }];
+    let mut dir = SpaceAuthorDirectory {
+        rosters: &mut roster,
+        membership: &membership,
+    };
     let mut chain = HistoryChain::new();
     chain.insert(key.clone());
     v.bytes("inputs", "history_key", key.as_bytes());
@@ -106,7 +119,7 @@ fn item_cases(v: &mut Vectors) {
             space,
             item,
             &chain,
-            &mut roster,
+            &mut dir,
             now,
             p.crypto(),
             &mut sink,
@@ -124,7 +137,7 @@ fn item_cases(v: &mut Vectors) {
                     space,
                     item,
                     &chain,
-                    &mut roster,
+                    &mut dir,
                     now,
                     p.crypto(),
                     &mut sink,
@@ -142,7 +155,7 @@ fn item_cases(v: &mut Vectors) {
                     other,
                     item,
                     &chain,
-                    &mut roster,
+                    &mut dir,
                     now,
                     p.crypto(),
                     &mut sink,
@@ -159,7 +172,7 @@ fn item_cases(v: &mut Vectors) {
                     space,
                     item,
                     &chain,
-                    &mut roster,
+                    &mut dir,
                     now,
                     p.crypto(),
                     &mut sink,
@@ -684,7 +697,15 @@ fn state_store() {
     });
 }
 
-fn label_cases(v: &mut Vectors) {
+fn label_cases_kdf(v: &mut Vectors) {
+    label_cases_inner(v, false);
+}
+
+fn label_cases_full(v: &mut Vectors) {
+    label_cases_inner(v, true);
+}
+
+fn label_cases_inner(v: &mut Vectors, verify_wrong_domain_wire: bool) {
     let p = SeededProvider::new("labels");
     let secret: [u8; 32] = p.draw();
     let sample_context: [u8; 16] = p.draw();
@@ -704,6 +725,8 @@ fn label_cases(v: &mut Vectors) {
     }
     // A valid GCM ciphertext made with the wrong KDF domain must be refused by
     // the real item opener, even when every other byte including the AAD and author signature matches.
+    let history = HistoryKey::from_bytes(SpaceId(p.draw()), 1, secret);
+    let item = ItemId(p.draw());
     let id = Identity::new();
     let account = AccountId(p.draw());
     let device = DeviceId(p.draw());
@@ -713,6 +736,16 @@ fn label_cases(v: &mut Vectors) {
         roster_version: 0,
     };
     let mut roster = RosterView::genesis(id.roster(&p, account, device), p.crypto()).unwrap();
+    let membership = [SpaceMembershipInterval {
+        space: history.space,
+        account,
+        first_epoch: history.epoch,
+        last_epoch: history.epoch,
+    }];
+    let mut dir = SpaceAuthorDirectory {
+        rosters: &mut roster,
+        membership: &membership,
+    };
     let now = TimeSample {
         wall_secs: 1_700_000_000,
         mono_secs: 1,
@@ -720,8 +753,6 @@ fn label_cases(v: &mut Vectors) {
     };
     let mut sink = VecSink::default();
 
-    let history = HistoryKey::from_bytes(SpaceId(p.draw()), 1, secret);
-    let item = ItemId(p.draw());
     let mut sealed = seal_item(
         &history,
         item,
@@ -767,25 +798,46 @@ fn label_cases(v: &mut Vectors) {
     )
     .unwrap()
     .0;
-    let frozen = decode_exact(&v.sealed("wrong_domain", &wire(&sealed))).unwrap();
     v.bytes("wrong_domain", "info", &wrong_info);
     let mut chain = HistoryChain::new();
     let space = history.space;
     chain.insert(history);
-    v.error(
-        "wrong_domain",
-        open_item(
-            &frozen,
-            space,
-            item,
-            &chain,
-            &mut roster,
-            now,
-            p.crypto(),
-            &mut sink,
-        ),
-        CoreError::ItemOpenFailed,
-    );
+    if verify_wrong_domain_wire {
+        let frozen = decode_exact(&v.sealed("wrong_domain", &wire(&sealed))).unwrap();
+        v.error(
+            "wrong_domain",
+            open_item(
+                &frozen,
+                space,
+                item,
+                &chain,
+                &mut dir,
+                now,
+                p.crypto(),
+                &mut sink,
+            ),
+            CoreError::ItemOpenFailed,
+        );
+    } else {
+        // GOT-49: the checked-in wrong_domain.wire is an unsigned v1 SealedItem until
+        // openmls 0.10 bumps PROTOCOL_VERSION to 2; verify every label KDF, wrong_domain.info,
+        // and the live signed wrong-domain refusal while deferring only the frozen wire bytes.
+        let _ = v.field("wrong_domain", "wire", "");
+        v.error(
+            "wrong_domain",
+            open_item(
+                &sealed,
+                space,
+                item,
+                &chain,
+                &mut dir,
+                now,
+                p.crypto(),
+                &mut sink,
+            ),
+            CoreError::ItemOpenFailed,
+        );
+    }
 }
 
 #[test]
@@ -795,9 +847,14 @@ fn item_seal() {
 }
 
 #[test]
-#[ignore = "GOT-49: defer vectors/labels.json wrong_domain SealedItem regeneration until openmls 0.10 bumps PROTOCOL_VERSION to 2"]
 fn labels() {
-    Vectors::verify("labels", label_cases);
+    Vectors::verify("labels", label_cases_kdf);
+}
+
+#[test]
+#[ignore = "GOT-49: defer vectors/labels.json wrong_domain SealedItem wire regeneration until openmls 0.10 bumps PROTOCOL_VERSION to 2"]
+fn labels_wrong_domain() {
+    Vectors::verify("labels", label_cases_full);
 }
 
 #[test]
@@ -819,7 +876,7 @@ macro_rules! fixtures {
         #[test] #[ignore = "explicitly replaces the reviewed vectors"]
         fn generate_vectors() {
             Vectors::write("item_seal", item_cases);
-            Vectors::write("labels", label_cases);
+            Vectors::write("labels", label_cases_full);
             $(Vectors::write(stringify!($name), $cases);)+
         }
     };

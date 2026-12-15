@@ -1,6 +1,9 @@
 //! Delivery attacks against real signed rosters, MLS Welcomes and private commits.
 use gotthard_core::{
-    authorship::{ciphertext_hash, sign_object, AuthorRef, SignedKind},
+    authorship::{
+        ciphertext_hash, sign_object, AuthorRef, SignedKind, SpaceAuthorDirectory,
+        SpaceMembershipInterval,
+    },
     chunked::ItemFormat,
     decode_exact,
     device::Device,
@@ -619,6 +622,16 @@ fn b_item_relabelled_to_other_space_fails_to_open() {
     let relabelled: SealedItem = decode_exact(&raw).unwrap();
     assert_eq!(relabelled.header.space, space_b);
     let mut a_roster = a.account.roster().clone();
+    let membership = [SpaceMembershipInterval {
+        space: space_b,
+        account: a.device.account,
+        first_epoch: 0,
+        last_epoch: b.spaces[&space_b].epoch(),
+    }];
+    let mut a_dir = SpaceAuthorDirectory {
+        rosters: &mut a_roster,
+        membership: &membership,
+    };
     let mut sink = VecSink::default();
     assert_eq!(
         open_item(
@@ -626,7 +639,7 @@ fn b_item_relabelled_to_other_space_fails_to_open() {
             space_b,
             item,
             b.spaces[&space_b].history(),
-            &mut a_roster,
+            &mut a_dir,
             sample(T),
             b.p.crypto(),
             &mut sink,
@@ -755,6 +768,16 @@ fn c_item_with_old_version_is_refused() {
         Err(CoreError::AuthorSignatureInvalid)
     );
     let mut a_roster = a.account.roster().clone();
+    let membership = [SpaceMembershipInterval {
+        space: id,
+        account: a.device.account,
+        first_epoch: 0,
+        last_epoch: b.spaces[&id].epoch(),
+    }];
+    let mut a_dir = SpaceAuthorDirectory {
+        rosters: &mut a_roster,
+        membership: &membership,
+    };
     let mut sink = VecSink::default();
     assert_eq!(
         open_item_version(
@@ -764,7 +787,7 @@ fn c_item_with_old_version_is_refused() {
             2,
             ItemFormat::SingleShot,
             b.spaces[&id].history(),
-            &mut a_roster,
+            &mut a_dir,
             sample(T),
             b.p.crypto(),
             &mut sink,
@@ -852,6 +875,16 @@ fn f_history_wrap_key_never_opens_item() {
     assert_eq!(wrap_keys.len(), 1);
     let wrap_12: WrappedHistoryKey = decode_exact(&s.get_blob(&wrap_keys[0]).unwrap()).unwrap();
     let mut a_roster = a.account.roster().clone();
+    let membership = [SpaceMembershipInterval {
+        space: id,
+        account: a.device.account,
+        first_epoch: 0,
+        last_epoch: b.spaces[&id].epoch(),
+    }];
+    let mut a_dir = SpaceAuthorDirectory {
+        rosters: &mut a_roster,
+        membership: &membership,
+    };
     let mut sink = VecSink::default();
     let mut spliced = SealedItem {
         header: sealed_e2.header,
@@ -865,7 +898,7 @@ fn f_history_wrap_key_never_opens_item() {
             id,
             item_e2,
             b.spaces[&id].history(),
-            &mut a_roster,
+            &mut a_dir,
             sample(T),
             b.p.crypto(),
             &mut sink,
@@ -895,7 +928,7 @@ fn f_history_wrap_key_never_opens_item() {
             id,
             item_e2,
             b.spaces[&id].history(),
-            &mut a_roster,
+            &mut a_dir,
             sample(T),
             b.p.crypto(),
             &mut sink,
@@ -914,7 +947,7 @@ fn f_history_wrap_key_never_opens_item() {
             id,
             item_e2,
             &only_h1,
-            &mut a_roster,
+            &mut a_dir,
             sample(T),
             b.p.crypto(),
             &mut sink,
@@ -938,7 +971,7 @@ fn f_history_wrap_key_never_opens_item() {
             id,
             item_e1,
             &foreign_chain,
-            &mut a_roster,
+            &mut a_dir,
             sample(T),
             b.p.crypto(),
             &mut sink,

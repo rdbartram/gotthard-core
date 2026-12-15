@@ -2,6 +2,31 @@ use super::*;
 use gotthard_core::chunked::{open_object, seal_object, ChunkRecord, DESCRIPTOR_WIRE_LEN};
 
 pub fn cases(v: &mut Vectors) {
+    fixture(v, false);
+}
+
+fn signed_cases(v: &mut Vectors) {
+    assert_eq!(
+        PROTOCOL_VERSION, 2,
+        "GOT-49 signs and freezes the version-2 transcript"
+    );
+    fixture(v, true);
+}
+
+#[test]
+#[ignore = "GOT-49: freeze the signed chunked_item.json answers after the v2 suite switch"]
+fn signed_chunked_item_kat() {
+    Vectors::verify("chunked_item", signed_cases);
+}
+
+#[cfg(feature = "kat-gen")]
+#[test]
+#[ignore = "GOT-49: generate signed chunked_item.json after the v2 suite switch"]
+fn generate_signed_chunked_item() {
+    Vectors::write("chunked_item", signed_cases);
+}
+
+fn fixture(v: &mut Vectors, signed: bool) {
     let p = SeededProvider::new("chunked_item");
     let space = SpaceId([0x10; 32]);
     let item = ItemId([0xaa; 16]);
@@ -10,7 +35,27 @@ pub fn cases(v: &mut Vectors) {
     let version = 1;
     let pt = b"chunked item fixture";
     let mut encoded = Vec::new();
-    let desc = seal_object(
+    let identity = Identity::new();
+    let author = gotthard_core::authorship::AuthorRef {
+        account: AccountId([1; 32]),
+        device: DeviceId([2; 16]),
+        roster_version: 0,
+    };
+    let mut dir = RosterView::genesis(
+        identity.roster(&p, author.account, author.device),
+        p.crypto(),
+    )
+    .unwrap();
+    let mut dir = gotthard_core::authorship::SpaceAuthorDirectory {
+        rosters: &mut dir,
+        membership: &[gotthard_core::authorship::SpaceMembershipInterval {
+            space,
+            account: author.account,
+            first_epoch: history.epoch,
+            last_epoch: history.epoch,
+        }],
+    };
+    let sealed = seal_object(
         &history,
         item,
         version,
@@ -18,9 +63,33 @@ pub fn cases(v: &mut Vectors) {
         pt.len() as u64,
         &pt[..],
         &mut encoded,
+        &identity.signer,
+        author,
         &p,
     )
     .unwrap();
+    let desc = sealed.commitment.descriptor;
+    if signed {
+        let case = "authorship";
+        v.bytes(case, "commitment", &wire(&sealed.commitment));
+        v.bytes(case, "leaf_page", sealed.leaves.pages().next().unwrap());
+        v.bytes(case, "root", &sealed.commitment.root);
+        v.bytes(case, "author_sig", &wire(&sealed.author));
+        v.bytes(case, "object_hash", &sealed.object_hash);
+        let proof = sealed.leaves.proof(0, p.crypto()).unwrap();
+        v.bytes(case, "proof", &wire(&proof));
+        v.bytes(
+            case,
+            "author_sig_input",
+            &gotthard_core::authorship::encode_author_sig_input(
+                gotthard_core::authorship::SignedKind::ChunkedObject,
+                &wire(&sealed.commitment),
+                sealed.commitment.root,
+                author,
+            )
+            .unwrap(),
+        );
+    }
     let case = "single_final_chunk";
     v.text(case, "expect", "ok");
     v.bytes(case, "plaintext", pt);
@@ -105,13 +174,36 @@ pub fn cases(v: &mut Vectors) {
     chain.insert(history);
     let trusted = desc.trusted_ref(kind);
     let mut opened = Vec::new();
-    open_object(&trusted, &frozen[..], &mut opened, &chain, p.crypto()).unwrap();
+    open_object(
+        &trusted,
+        &frozen[..],
+        &mut opened,
+        &sealed.leaves,
+        &sealed.author,
+        &mut dir,
+        gotthard_testkit::sample(1700000000),
+        &mut gotthard_core::VecSink::default(),
+        &chain,
+        p.crypto(),
+    )
+    .unwrap();
     assert_eq!(opened, pt);
     *frozen.last_mut().unwrap() ^= 1;
     let bad = v.sealed("tag_bit", &frozen);
     v.error(
         "tag_bit",
-        open_object(&trusted, &bad[..], &mut Vec::new(), &chain, p.crypto()),
+        open_object(
+            &trusted,
+            &bad[..],
+            &mut Vec::new(),
+            &sealed.leaves,
+            &sealed.author,
+            &mut dir,
+            gotthard_testkit::sample(1700000000),
+            &mut gotthard_core::VecSink::default(),
+            &chain,
+            p.crypto(),
+        ),
         CoreError::ItemOpenFailed,
     );
 }

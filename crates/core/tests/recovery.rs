@@ -1,8 +1,10 @@
 use gotthard_core::{
+    authorship::SpaceMembershipInterval,
     decode_exact,
     device::Device,
     generate_recovery_key,
     history::{ArchiveEntry, HistoryKey},
+    item::SealedItem,
     recovery::{
         complete_recovery, complete_recovery_with_events, observe_recovery, open_recovery_seal,
         start_recovery, RecoverySeal,
@@ -17,7 +19,7 @@ use gotthard_core::{
     FRESHNESS_WARN_SECS, MAX_HISTORY_WALK, PROTOCOL_VERSION,
 };
 use gotthard_testkit::{
-    recovery_seal_blob_key, sample, wrap_edge_prefix, DeliveryServer, HonestServer,
+    item_blob_key, recovery_seal_blob_key, sample, wrap_edge_prefix, DeliveryServer, HonestServer,
     InMemoryKeyStore, TestClient,
 };
 use openmls::prelude::{LeafNodeParameters, MlsGroup, MlsMessageBodyIn, MlsMessageIn};
@@ -481,15 +483,43 @@ fn lost_devices_removed_from_account_and_spaces_after_recovery() {
             .unwrap(),
         b"post-recovery shared"
     );
+    // Lost devices are stuck at the pre-removal epoch and have no membership record for the
+    // post-removal epoch (AuthorUnknown), and even with a forged membership interval they still
+    // lack the new epoch's history key (ItemOpenFailed).
     assert_eq!(
         alice1
             .read_item(&mut server, shared, shared_post)
+            .unwrap_err(),
+        CoreError::AuthorUnknown
+    );
+    assert_eq!(
+        alice2
+            .read_item(&mut server, shared, shared_post)
+            .unwrap_err(),
+        CoreError::AuthorUnknown
+    );
+    let shared_sealed: SealedItem = decode_exact(
+        &server
+            .get_blob(&item_blob_key(shared, shared_post))
+            .unwrap(),
+    )
+    .unwrap();
+    let shared_ref = shared_sealed.trusted_ref();
+    let bob_post_interval = [SpaceMembershipInterval {
+        space: shared,
+        account: bob.device.account,
+        first_epoch: 0,
+        last_epoch: shared_ref.epoch,
+    }];
+    assert_eq!(
+        alice1
+            .read_item_with_membership(&mut server, &shared_ref, &bob_post_interval)
             .unwrap_err(),
         CoreError::ItemOpenFailed
     );
     assert_eq!(
         alice2
-            .read_item(&mut server, shared, shared_post)
+            .read_item_with_membership(&mut server, &shared_ref, &bob_post_interval)
             .unwrap_err(),
         CoreError::ItemOpenFailed
     );

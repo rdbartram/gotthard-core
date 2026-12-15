@@ -8,7 +8,7 @@
 use crate::{
     authorship::{
         ciphertext_hash, sign_object, verify_object, AuthorDirectory, AuthorRef, AuthorSig,
-        SignedKind,
+        SignedKind, SpaceAuthorDirectory,
     },
     check_suite, check_version,
     history::{HistoryChain, HistoryKey, HISTORY_KEY_LEN},
@@ -276,7 +276,16 @@ pub fn seal_item(
 }
 
 /// Testkit-only opener that skips the authenticated revision and format checks.
-/// Authorship is still verified before AEAD decryption through `dir`.
+///
+/// Check order:
+/// 1. Protocol version, suite, and `(expected_space, expected_item)` checks (returning
+///    [`CoreError::UnsupportedVersion`], [`CoreError::UnsupportedSuite`], or
+///    [`CoreError::ItemOpenFailed`]) run before authorship verification.
+/// 2. Authorship verification through `dir.at(header.space, header.epoch)` checks both
+///    authenticated space membership at `(header.space, header.epoch)` and the author's
+///    detached signature, failing closed before history key lookup, HKDF, or AEAD decryption.
+/// 3. History key lookup, HKDF, AEAD decryption, and A4 unpadding.
+///
 /// Use [`open_item_with_ref`] to open a published item.
 #[cfg(feature = "testkit")]
 #[allow(clippy::too_many_arguments)]
@@ -285,7 +294,7 @@ pub fn open_item(
     expected_space: SpaceId,
     expected_item: ItemId,
     chain: &HistoryChain,
-    dir: &mut impl AuthorDirectory,
+    dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
     now: TimeSample,
     crypto: &impl OpenMlsCrypto,
     sink: &mut dyn SecurityEventSink,
@@ -308,7 +317,7 @@ fn open_single_shot(
     expected_space: SpaceId,
     expected_item: ItemId,
     chain: &HistoryChain,
-    dir: &mut impl AuthorDirectory,
+    dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
     now: TimeSample,
     crypto: &impl OpenMlsCrypto,
     sink: &mut dyn SecurityEventSink,
@@ -320,7 +329,8 @@ fn open_single_shot(
         return Err(CoreError::ItemOpenFailed);
     }
 
-    // Verify authorship BEFORE history key lookup, HKDF, or AEAD (spec/01).
+    // Verify space membership at `(header.space, header.epoch)` and author signature
+    // BEFORE history key lookup, HKDF, or AEAD (spec/01).
     let aad = encode(&s.header).map_err(|_| CoreError::ItemOpenFailed)?;
     let ct_hash = ciphertext_hash(&s.nonce, &s.ct, crypto)?;
     verify_object(
@@ -328,7 +338,7 @@ fn open_single_shot(
         &aad,
         ct_hash,
         &s.author,
-        dir,
+        &mut dir.at(s.header.space, s.header.epoch),
         now,
         crypto,
         sink,
@@ -362,10 +372,17 @@ fn open_single_shot(
 /// Open a single-shot item with an authenticated revision and publication format.
 ///
 /// Supply the expected IDs, revision and format independently of the served object, for
-/// example from a signed manifest or MLS announcement. After the protocol version and
-/// suite checks, a chunked reference or mismatched revision returns [`CoreError::ItemOpenFailed`]
-/// before authorship verification and key lookup. Authorship is verified through `dir` before
-/// HKDF and AEAD decryption, failing closed for unknown or removed-unsealed authors.
+/// example from a signed manifest or MLS announcement.
+///
+/// Check order:
+/// 1. Protocol version, suite, format, revision, and `(expected_space, expected_item)` checks
+///    run before authorship verification, so a wrong format, revision, or target ID returns
+///    [`CoreError::ItemOpenFailed`] rather than an authorship error.
+/// 2. Authorship verification through `dir.at(header.space, header.epoch)` checks space
+///    membership at `(header.space, header.epoch)` and the detached [`AuthorSig`] before
+///    history key lookup, HKDF, and AEAD decryption, failing closed for non-members, unknown
+///    devices, invalid signatures, or removed-unsealed authors.
+/// 3. History key lookup, HKDF, AEAD decryption, and A4 unpadding.
 ///
 /// Use [`open_item_with_ref`] when the caller also has an authenticated epoch and content type.
 #[allow(clippy::too_many_arguments)]
@@ -376,7 +393,7 @@ pub fn open_item_version(
     expected_item_version: u32,
     expected_format: ItemFormat,
     chain: &HistoryChain,
-    dir: &mut impl AuthorDirectory,
+    dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
     now: TimeSample,
     crypto: &impl OpenMlsCrypto,
     sink: &mut dyn SecurityEventSink,
@@ -407,11 +424,16 @@ pub fn open_item_version(
 /// announcement—never from an untrusted server listing. This function checks exact equality
 /// against `expected`; it does not track "no lower than last seen" state across reads.
 ///
-/// Refuses the item before authorship verification and key lookup if `expected.format` is not
-/// [`ItemFormat::SingleShot`], or if protocol version, suite, space, epoch, item ID, revision,
-/// or content type disagrees with `expected`. Then verifies [`SealedItem::author`] through `dir`
-/// (failing closed for unknown, invalid, or removed-unsealed authors) before deriving `K_item`
-/// or invoking AEAD decryption.
+/// Check order:
+/// 1. Reference and header checks run before authorship verification and key lookup: a
+///    non-[`ItemFormat::SingleShot`] reference returns [`CoreError::ItemOpenFailed`], followed
+///    by protocol version (`UnsupportedVersion`), suite (`UnsupportedSuite`), and exact
+///    `(space, epoch, item, item_version, content_type)` equality (`ItemOpenFailed`).
+/// 2. Authorship verification via `dir.at(header.space, header.epoch)` checks authenticated
+///    space membership at `(header.space, header.epoch)` and verifies [`SealedItem::author`]
+///    (failing closed for non-members, unknown devices, invalid signatures, or
+///    removed-unsealed authors) before history key lookup, `K_item` derivation, or AEAD.
+/// 3. History key lookup, HKDF (`K_item`), AEAD decryption, and A4 unpadding.
 ///
 /// The sealing primitives provide cryptographic domain separation (`gotthard/v1/item` vs
 /// `gotthard/v1/item-chunk` / `gotthard/v1/item-chunk-key`); the publication layer (S1 item
@@ -421,7 +443,7 @@ pub fn open_item_with_ref(
     s: &SealedItem,
     expected: &TrustedItemRef,
     chain: &HistoryChain,
-    dir: &mut impl AuthorDirectory,
+    dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
     now: TimeSample,
     crypto: &impl OpenMlsCrypto,
     sink: &mut dyn SecurityEventSink,

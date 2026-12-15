@@ -1,6 +1,6 @@
 #![no_main]
 
-use gotthard_core::authorship::{AuthorDirectory, AuthorStatus};
+use gotthard_core::authorship::{AuthorDirectory, AuthorStatus, SpaceAuthorDirectory};
 use gotthard_core::history::{HistoryChain, HistoryKey};
 use gotthard_core::item::{open_item, SealedItem};
 use gotthard_core::{
@@ -58,7 +58,11 @@ fuzz_target!(|data: &[u8]| {
             mono_secs: 1,
             boot_id: [1; 16],
         };
-        let mut dir = EmptyAuthorDir;
+        let mut empty = EmptyAuthorDir;
+        let mut dir = SpaceAuthorDirectory {
+            rosters: &mut empty,
+            membership: &[],
+        };
         let mut sink = VecSink::default();
         assert!(
             open_item(

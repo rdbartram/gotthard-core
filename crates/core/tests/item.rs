@@ -1,6 +1,9 @@
 use gotthard_core::{
     account::Account,
-    authorship::{ciphertext_hash, sign_object, AuthorRef, SignedKind},
+    authorship::{
+        ciphertext_hash, sign_object, AuthorRef, SignedKind, SpaceAuthorDirectory,
+        SpaceMembershipInterval,
+    },
     chunked::ItemFormat,
     decode_exact,
     device::Device,
@@ -32,6 +35,7 @@ use openmls_traits::{
     OpenMlsProvider,
 };
 use proptest::prelude::*;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tls_codec::{SecretVLBytes, Serialize, TlsSerialize, TlsSize, VLByteSlice};
 
@@ -64,6 +68,15 @@ impl TestAuthor {
             account: self.device.account,
             device: self.device.id,
             roster_version: 0,
+        }
+    }
+
+    fn member(&self, space: SpaceId, first_epoch: u64, last_epoch: u64) -> SpaceMembershipInterval {
+        SpaceMembershipInterval {
+            space,
+            account: self.device.account,
+            first_epoch,
+            last_epoch,
         }
     }
 }
@@ -304,12 +317,17 @@ fn seal_open_roundtrip() {
         let decoded: SealedItem = decode_exact(&wire).unwrap();
         assert_eq!(decoded, sealed);
 
+        let membership = [author.member(space, 1, 1)];
+        let mut dir = SpaceAuthorDirectory {
+            rosters: &mut author.roster,
+            membership: &membership,
+        };
         let opened = open_item(
             &decoded,
             space,
             item_id,
             &chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -356,13 +374,18 @@ fn same_item_id_twice_gives_distinct_nonce_and_ct() {
 
     assert_ne!(a.nonce, b.nonce);
     assert_ne!(a.ct, b.ct);
+    let membership = [author.member(space, 2, 2)];
+    let mut dir = SpaceAuthorDirectory {
+        rosters: &mut author.roster,
+        membership: &membership,
+    };
     assert_eq!(
         open_item(
             &a,
             space,
             item_id,
             &chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -377,7 +400,7 @@ fn same_item_id_twice_gives_distinct_nonce_and_ct() {
             space,
             item_id,
             &chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -417,6 +440,17 @@ fn tampered_header_field_fails() {
     )
     .unwrap();
 
+    let space_c = SpaceId::random(p.rand()).unwrap();
+    let membership = [
+        author.member(space_a, 1, 99),
+        author.member(space_b, 1, 99),
+        author.member(space_c, 1, 99),
+    ];
+    let mut dir = SpaceAuthorDirectory {
+        rosters: &mut author.roster,
+        membership: &membership,
+    };
+
     // Tampering space without re-signing fails authorship before key lookup / AEAD.
     let mut bad_space = sealed.clone();
     bad_space.header.space = space_b;
@@ -426,7 +460,7 @@ fn tampered_header_field_fails() {
             bad_space.header.space,
             item_id,
             &chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -434,14 +468,14 @@ fn tampered_header_field_fails() {
         .unwrap_err(),
         CoreError::AuthorSignatureInvalid
     );
-    bad_space.header.space = SpaceId::random(p.rand()).unwrap();
+    bad_space.header.space = space_c;
     assert_eq!(
         open_item(
             &bad_space,
             bad_space.header.space,
             item_id,
             &chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -459,7 +493,7 @@ fn tampered_header_field_fails() {
             space_a,
             item_id,
             &chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -474,7 +508,7 @@ fn tampered_header_field_fails() {
             space_a,
             item_id,
             &chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -492,7 +526,7 @@ fn tampered_header_field_fails() {
             space_a,
             item_id,
             &chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -510,7 +544,7 @@ fn tampered_header_field_fails() {
             space_a,
             item_id,
             &chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -527,7 +561,7 @@ fn tampered_header_field_fails() {
             space_a,
             item_id,
             &chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -546,7 +580,7 @@ fn tampered_header_field_fails() {
             space_a,
             item_id,
             &empty_chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -564,7 +598,7 @@ fn tampered_header_field_fails() {
             space_a,
             item_id,
             &empty_chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -616,72 +650,98 @@ fn item_key_differs_per_item_and_epoch() {
     )
     .unwrap();
 
+    let membership = [author.member(space, 1, 2)];
+
     // Without re-signing, opening under a different item ID or epoch fails authorship first.
     let mut other_item = sealed.clone();
     other_item.header.item = item_b;
-    assert_eq!(
-        open_item(
-            &other_item,
-            space,
-            item_b,
-            &chain,
-            &mut author.roster,
-            sample(1_100),
-            p.crypto(),
-            &mut sink,
-        )
-        .unwrap_err(),
-        CoreError::AuthorSignatureInvalid
-    );
+    {
+        let mut dir = SpaceAuthorDirectory {
+            rosters: &mut author.roster,
+            membership: &membership,
+        };
+        assert_eq!(
+            open_item(
+                &other_item,
+                space,
+                item_b,
+                &chain,
+                &mut dir,
+                sample(1_100),
+                p.crypto(),
+                &mut sink,
+            )
+            .unwrap_err(),
+            CoreError::AuthorSignatureInvalid
+        );
+    }
     // Even if re-signed by the valid author, HKDF + AEAD still refuse opening under another item ID.
     resign_item(&mut other_item, &author, p.crypto());
-    assert_eq!(
-        open_item(
-            &other_item,
-            space,
-            item_b,
-            &chain,
-            &mut author.roster,
-            sample(1_100),
-            p.crypto(),
-            &mut sink,
-        )
-        .unwrap_err(),
-        CoreError::ItemOpenFailed
-    );
+    {
+        let mut dir = SpaceAuthorDirectory {
+            rosters: &mut author.roster,
+            membership: &membership,
+        };
+        assert_eq!(
+            open_item(
+                &other_item,
+                space,
+                item_b,
+                &chain,
+                &mut dir,
+                sample(1_100),
+                p.crypto(),
+                &mut sink,
+            )
+            .unwrap_err(),
+            CoreError::ItemOpenFailed
+        );
+    }
 
     // Same for another epoch (even with identical H bytes).
     let mut other_epoch = sealed;
     other_epoch.header.epoch = 2;
-    assert_eq!(
-        open_item(
-            &other_epoch,
-            space,
-            item_a,
-            &chain,
-            &mut author.roster,
-            sample(1_100),
-            p.crypto(),
-            &mut sink,
-        )
-        .unwrap_err(),
-        CoreError::AuthorSignatureInvalid
-    );
+    {
+        let mut dir = SpaceAuthorDirectory {
+            rosters: &mut author.roster,
+            membership: &membership,
+        };
+        assert_eq!(
+            open_item(
+                &other_epoch,
+                space,
+                item_a,
+                &chain,
+                &mut dir,
+                sample(1_100),
+                p.crypto(),
+                &mut sink,
+            )
+            .unwrap_err(),
+            CoreError::AuthorSignatureInvalid
+        );
+    }
     resign_item(&mut other_epoch, &author, p.crypto());
-    assert_eq!(
-        open_item(
-            &other_epoch,
-            space,
-            item_a,
-            &chain,
-            &mut author.roster,
-            sample(1_100),
-            p.crypto(),
-            &mut sink,
-        )
-        .unwrap_err(),
-        CoreError::ItemOpenFailed
-    );
+    {
+        let mut dir = SpaceAuthorDirectory {
+            rosters: &mut author.roster,
+            membership: &membership,
+        };
+        assert_eq!(
+            open_item(
+                &other_epoch,
+                space,
+                item_a,
+                &chain,
+                &mut dir,
+                sample(1_100),
+                p.crypto(),
+                &mut sink,
+            )
+            .unwrap_err(),
+            CoreError::ItemOpenFailed
+        );
+    }
 }
 
 #[test]
@@ -763,8 +823,24 @@ fn removed_member_cannot_open_post_removal_item() {
         alice.read_item(&mut server, space, after).unwrap(),
         b"after removal"
     );
+    // Bob is stuck at epoch 1 and has no authenticated membership record for epoch 2.
     assert_eq!(
         bob.read_item(&mut server, space, after).unwrap_err(),
+        CoreError::AuthorUnknown
+    );
+    // Even if Bob is handed an epoch-2 membership interval for Alice, Bob lacks H(2) and still cannot open it.
+    let after_sealed: SealedItem =
+        decode_exact(&server.get_blob(&item_blob_key(space, after)).unwrap()).unwrap();
+    let after_ref = after_sealed.trusted_ref();
+    let forged_interval = [SpaceMembershipInterval {
+        space,
+        account: alice.device.account,
+        first_epoch: 0,
+        last_epoch: 2,
+    }];
+    assert_eq!(
+        bob.read_item_with_membership(&mut server, &after_ref, &forged_interval)
+            .unwrap_err(),
         CoreError::ItemOpenFailed
     );
 }
@@ -814,12 +890,17 @@ fn padded_lengths_hit_buckets() {
             bucket + TAG_LEN,
             "plaintext len {pt_len} should land in bucket {bucket}"
         );
+        let membership = [author.member(space, 1, 1)];
+        let mut dir = SpaceAuthorDirectory {
+            rosters: &mut author.roster,
+            membership: &membership,
+        };
         let opened = open_item(
             &sealed,
             space,
             item_id,
             &chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -907,16 +988,22 @@ fn bad_padding_fails() {
         content_type: ContentType::Mail,
     };
 
+    let membership = [author.member(space, 1, 1)];
+
     // 1. All-zero 256-byte block (missing 0x80 marker).
     let all_zeros = vec![0x00; 256];
     let s1 = encrypt_raw_payload(&p, &key, header, &all_zeros, &author);
+    let mut dir = SpaceAuthorDirectory {
+        rosters: &mut author.roster,
+        membership: &membership,
+    };
     assert_eq!(
         open_item(
             &s1,
             space,
             header.item,
             &chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -930,13 +1017,17 @@ fn bad_padding_fails() {
     wrong_marker[0] = b'x';
     wrong_marker[1] = 0x01;
     let s2 = encrypt_raw_payload(&p, &key, header, &wrong_marker, &author);
+    let mut dir = SpaceAuthorDirectory {
+        rosters: &mut author.roster,
+        membership: &membership,
+    };
     assert_eq!(
         open_item(
             &s2,
             space,
             header.item,
             &chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -947,13 +1038,17 @@ fn bad_padding_fails() {
 
     // 3. Empty decrypted payload (0 bytes, no marker, not a bucket).
     let s3 = encrypt_raw_payload(&p, &key, header, &[], &author);
+    let mut dir = SpaceAuthorDirectory {
+        rosters: &mut author.roster,
+        membership: &membership,
+    };
     assert_eq!(
         open_item(
             &s3,
             space,
             header.item,
             &chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -967,13 +1062,17 @@ fn bad_padding_fails() {
     non_bucket[0] = b'a';
     non_bucket[1] = 0x80;
     let s4 = encrypt_raw_payload(&p, &key, header, &non_bucket, &author);
+    let mut dir = SpaceAuthorDirectory {
+        rosters: &mut author.roster,
+        membership: &membership,
+    };
     assert_eq!(
         open_item(
             &s4,
             space,
             header.item,
             &chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -987,13 +1086,17 @@ fn bad_padding_fails() {
     over_padded[..10].fill(b'b');
     over_padded[10] = 0x80;
     let s5 = encrypt_raw_payload(&p, &key, header, &over_padded, &author);
+    let mut dir = SpaceAuthorDirectory {
+        rosters: &mut author.roster,
+        membership: &membership,
+    };
     assert_eq!(
         open_item(
             &s5,
             space,
             header.item,
             &chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -1039,12 +1142,17 @@ fn single_shot_cap_unchanged_with_signature() {
     assert!(wire.len() <= MAX_WIRE_MESSAGE_BYTES);
 
     let decoded = decode_exact::<SealedItem>(&wire).unwrap();
+    let membership = [author.member(space, 1, 1)];
+    let mut dir = SpaceAuthorDirectory {
+        rosters: &mut author.roster,
+        membership: &membership,
+    };
     let opened = open_item(
         &decoded,
         space,
         item_id,
         &chain,
-        &mut author.roster,
+        &mut dir,
         sample(1_100),
         p.crypto(),
         &mut sink,
@@ -1093,13 +1201,18 @@ fn item_bitflip_fails_signature_before_aead() {
     .unwrap();
     let trusted = sealed.trusted_ref();
     let counting = CountingCrypto::new(p.crypto());
+    let membership = [author.member(space, 1, 1)];
+    let mut dir = SpaceAuthorDirectory {
+        rosters: &mut author.roster,
+        membership: &membership,
+    };
 
     // Positive control: intact item runs signature verification, HKDF, and AEAD once each.
     let opened = open_item_with_ref(
         &sealed,
         &trusted,
         &chain,
-        &mut author.roster,
+        &mut dir,
         sample(1_100),
         &counting,
         &mut sink,
@@ -1119,7 +1232,7 @@ fn item_bitflip_fails_signature_before_aead() {
             &bad_ct,
             &trusted,
             &chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             &counting,
             &mut sink,
@@ -1139,7 +1252,7 @@ fn item_bitflip_fails_signature_before_aead() {
             &bad_nonce,
             &trusted,
             &chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             &counting,
             &mut sink,
@@ -1159,7 +1272,7 @@ fn item_bitflip_fails_signature_before_aead() {
             &bad_sig,
             &trusted,
             &chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             &counting,
             &mut sink,
@@ -1180,7 +1293,7 @@ fn item_bitflip_fails_signature_before_aead() {
             space,
             item_id,
             &chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             &counting,
             &mut sink,
@@ -1224,12 +1337,22 @@ fn item_signed_by_non_member_device_rejected() {
     let counting = CountingCrypto::new(counting_provider.crypto());
     let mut sink = VecSink::default();
     let mut alice_roster = alice.account.roster().clone();
+    let alice_membership = [SpaceMembershipInterval {
+        space,
+        account: alice.device.account,
+        first_epoch: 0,
+        last_epoch: 0,
+    }];
+    let mut alice_dir = SpaceAuthorDirectory {
+        rosters: &mut alice_roster,
+        membership: &alice_membership,
+    };
     assert_eq!(
         open_item_with_ref(
             &eve_sealed,
             &eve_ref,
             alice.spaces[&space].history(),
-            &mut alice_roster,
+            &mut alice_dir,
             sample(1_100),
             &counting,
             &mut sink,
@@ -1270,7 +1393,7 @@ fn item_signed_by_non_member_device_rejected() {
             &rogue_sealed,
             &rogue_sealed.trusted_ref(),
             alice.spaces[&space].history(),
-            &mut alice_roster,
+            &mut alice_dir,
             sample(1_100),
             &counting,
             &mut sink,
@@ -1308,13 +1431,17 @@ fn item_signed_by_non_member_device_rejected() {
         &mut VecSink::default(),
     )
     .unwrap();
+    let mut recovered_dir = SpaceAuthorDirectory {
+        rosters: &mut recovered_roster,
+        membership: &alice_membership,
+    };
     counting.reset();
     assert_eq!(
         open_item_with_ref(
             &legit_sealed,
             &legit_sealed.trusted_ref(),
             alice.spaces[&space].history(),
-            &mut recovered_roster,
+            &mut recovered_dir,
             sample(2_000 + RECOVERY_DELAY_SECS),
             &counting,
             &mut sink,
@@ -1324,6 +1451,202 @@ fn item_signed_by_non_member_device_rejected() {
     assert_eq!(counting.verify_sigs(), 1);
     assert_eq!(counting.hkdf_expands(), 0);
     assert_eq!(counting.aead_decrypts(), 0);
+}
+
+#[test]
+fn item_valid_roster_without_space_membership_at_epoch_rejected() {
+    let p = Provider::new().unwrap();
+    let alice = TestAuthor::new(&p);
+    let eve = TestAuthor::new(&p);
+    let space = SpaceId::random(p.rand()).unwrap();
+    let other_space = SpaceId::random(p.rand()).unwrap();
+    let item_id = ItemId::random(p.rand()).unwrap();
+
+    // Populate the history chain with valid keys for all tested spaces and epochs so
+    // rejection can come ONLY from the core SpaceAuthorDirectory membership check.
+    let h_e0 = test_key(&p, space, 0, 0x10);
+    let h_e1 = test_key(&p, space, 1, 0x11);
+    let h_e2 = test_key(&p, space, 2, 0x12);
+    let h_e3 = test_key(&p, space, 3, 0x13);
+    let h_other = test_key(&p, other_space, 1, 0x14);
+    let mut chain = HistoryChain::new();
+    for k in [&h_e0, &h_e1, &h_e2, &h_e3, &h_other] {
+        chain.insert(k.clone());
+    }
+
+    // Both Alice and Eve have valid, active account rosters in the directory, but ONLY Alice
+    // has an authenticated space membership interval — and only for `(space, 1..=2)`.
+    let mut rosters = BTreeMap::from([
+        (alice.device.account, alice.roster.clone()),
+        (eve.device.account, eve.roster.clone()),
+    ]);
+    let membership = [alice.member(space, 1, 2)];
+    let mut dir = SpaceAuthorDirectory {
+        rosters: &mut rosters,
+        membership: &membership,
+    };
+
+    let counting = CountingCrypto::new(p.crypto());
+    let mut sink = VecSink::default();
+
+    // 1. Eve has a valid roster and genuine signature over H(space, 1), but NO membership interval.
+    let eve_item = seal_item(
+        &h_e1,
+        item_id,
+        1,
+        ContentType::Mail,
+        b"eve has valid roster but is not a space member",
+        eve.device.signer(),
+        eve.author_ref(),
+        &p,
+    )
+    .unwrap();
+    // 2. Alice before her membership interval (epoch 0 < first_epoch 1).
+    let alice_before = seal_item(
+        &h_e0,
+        item_id,
+        1,
+        ContentType::Mail,
+        b"before alice joined",
+        alice.device.signer(),
+        alice.author_ref(),
+        &p,
+    )
+    .unwrap();
+    // 3. Alice after her membership interval (epoch 3 > last_epoch 2).
+    let alice_after = seal_item(
+        &h_e3,
+        item_id,
+        1,
+        ContentType::Mail,
+        b"after alice left",
+        alice.device.signer(),
+        alice.author_ref(),
+        &p,
+    )
+    .unwrap();
+    // 4. Alice in another space where she has no membership interval.
+    let alice_other_space = seal_item(
+        &h_other,
+        item_id,
+        1,
+        ContentType::Mail,
+        b"wrong space",
+        alice.device.signer(),
+        alice.author_ref(),
+        &p,
+    )
+    .unwrap();
+
+    for rejected in [&eve_item, &alice_before, &alice_after, &alice_other_space] {
+        let trusted = rejected.trusted_ref();
+        counting.reset();
+        assert_eq!(
+            open_item_with_ref(
+                rejected,
+                &trusted,
+                &chain,
+                &mut dir,
+                sample(1_100),
+                &counting,
+                &mut sink,
+            ),
+            Err(CoreError::AuthorUnknown)
+        );
+        assert_eq!(
+            open_item_version(
+                rejected,
+                rejected.header.space,
+                rejected.header.item,
+                rejected.header.item_version,
+                ItemFormat::SingleShot,
+                &chain,
+                &mut dir,
+                sample(1_100),
+                &counting,
+                &mut sink,
+            ),
+            Err(CoreError::AuthorUnknown)
+        );
+        assert_eq!(
+            open_item(
+                rejected,
+                rejected.header.space,
+                rejected.header.item,
+                &chain,
+                &mut dir,
+                sample(1_100),
+                &counting,
+                &mut sink,
+            ),
+            Err(CoreError::AuthorUnknown)
+        );
+        assert_eq!(counting.verify_sigs(), 0);
+        assert_eq!(counting.hkdf_expands(), 0);
+        assert_eq!(counting.aead_decrypts(), 0);
+    }
+
+    // Positive controls: Alice inside `(space, 1..=2)` opens cleanly on all three entry points.
+    for (h, msg) in [(&h_e1, b"epoch 1 ok".as_slice()), (&h_e2, b"epoch 2 ok")] {
+        let valid = seal_item(
+            h,
+            item_id,
+            1,
+            ContentType::Mail,
+            msg,
+            alice.device.signer(),
+            alice.author_ref(),
+            &p,
+        )
+        .unwrap();
+        let trusted = valid.trusted_ref();
+        assert_eq!(
+            open_item_with_ref(
+                &valid,
+                &trusted,
+                &chain,
+                &mut dir,
+                sample(1_100),
+                &counting,
+                &mut sink,
+            )
+            .unwrap()
+            .as_slice(),
+            msg
+        );
+        assert_eq!(
+            open_item_version(
+                &valid,
+                space,
+                item_id,
+                1,
+                ItemFormat::SingleShot,
+                &chain,
+                &mut dir,
+                sample(1_100),
+                &counting,
+                &mut sink,
+            )
+            .unwrap()
+            .as_slice(),
+            msg
+        );
+        assert_eq!(
+            open_item(
+                &valid,
+                space,
+                item_id,
+                &chain,
+                &mut dir,
+                sample(1_100),
+                &counting,
+                &mut sink,
+            )
+            .unwrap()
+            .as_slice(),
+            msg
+        );
+    }
 }
 
 #[test]
@@ -1378,12 +1701,17 @@ fn wrong_domain_kdf_fails_with_valid_signature() {
     resign_item(&mut sealed, &author, p.crypto());
 
     let mut sink = VecSink::default();
+    let membership = [author.member(space, 1, 1)];
+    let mut dir = SpaceAuthorDirectory {
+        rosters: &mut author.roster,
+        membership: &membership,
+    };
     assert_eq!(
         open_item_with_ref(
             &sealed,
             &sealed.trusted_ref(),
             &chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -1422,13 +1750,18 @@ proptest! {
         let idx = flip_idx_seed % sealed.ct.len();
         sealed.ct[idx] ^= 1u8 << flip_bit;
 
+        let membership = [author.member(space, 1, 1)];
+        let mut dir = SpaceAuthorDirectory {
+            rosters: &mut author.roster,
+            membership: &membership,
+        };
         prop_assert_eq!(
             open_item(
                 &sealed,
                 space,
                 item_id,
                 &chain,
-                &mut author.roster,
+                &mut dir,
                 sample(1_100),
                 p.crypto(),
                 &mut sink,
@@ -1442,9 +1775,11 @@ proptest! {
 // Layer coverage for the four server-tampering integration tests below:
 // - `RelabelItem` and `SwapItem` are caught before authorship and key lookup by the expected
 //   `(space, item)` check (`ItemOpenFailed`).
-// - `RewriteItemEpoch` and `FlipContentType` pass the unauthenticated `(space, item)` check
-//   and are caught by authorship signature verification before key lookup / AEAD
-//   (`AuthorSignatureInvalid`).
+// - `RewriteItemEpoch` to an unreached epoch (5 on an epoch-0 space) is caught by the space
+//   membership epoch check before signature verification and key lookup (`AuthorUnknown`);
+//   rewriting to a member epoch is covered in `malicious_server::b_item_epoch_rewritten_fails_to_open`.
+// - `FlipContentType` passes the unauthenticated `(space, item)` and membership checks and is
+//   caught by authorship signature verification before key lookup / AEAD (`AuthorSignatureInvalid`).
 fn reject_attack(attack: impl FnOnce(ItemId, ItemId) -> Attack, expected_err: CoreError) {
     let mut s = MaliciousServer::default();
     let mut a = TestClient::first_device(&mut s, sample(1)).0;
@@ -1470,7 +1805,7 @@ fn relabel_space_rejected() {
 fn rewrite_epoch_rejected() {
     reject_attack(
         |item, _| Attack::RewriteItemEpoch { item, epoch: 5 },
-        CoreError::AuthorSignatureInvalid,
+        CoreError::AuthorUnknown,
     );
 }
 
@@ -1512,13 +1847,18 @@ fn authentic_item_b_cannot_answer_request_for_a() {
     )
     .unwrap();
     assert_eq!(sealed.header.item_version, 7);
+    let membership = [author.member(space, 1, 1)];
+    let mut dir = SpaceAuthorDirectory {
+        rosters: &mut author.roster,
+        membership: &membership,
+    };
     assert_eq!(
         open_item(
             &sealed,
             space,
             a,
             &chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -1532,7 +1872,7 @@ fn authentic_item_b_cannot_answer_request_for_a() {
             SpaceId([0; 32]),
             b,
             &chain,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -1598,8 +1938,13 @@ fn open_item_version_checks_revision_and_format() {
     )
     .unwrap();
 
+    let membership = [author.member(space, 1, 1)];
     let mut open = |sealed: &SealedItem, revision, format, keys: &HistoryChain| {
         let mut sink = VecSink::default();
+        let mut dir = SpaceAuthorDirectory {
+            rosters: &mut author.roster,
+            membership: &membership,
+        };
         open_item_version(
             sealed,
             space,
@@ -1607,7 +1952,7 @@ fn open_item_version_checks_revision_and_format() {
             revision,
             format,
             keys,
-            &mut author.roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,

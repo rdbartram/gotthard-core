@@ -3,7 +3,10 @@
 
 use gotthard_core::{
     account::Account,
-    authorship::{ciphertext_hash, sign_object, AuthorRef, SignedKind},
+    authorship::{
+        ciphertext_hash, sign_object, AuthorRef, SignedKind, SpaceAuthorDirectory,
+        SpaceMembershipInterval,
+    },
     device::Device,
     generate_recovery_key,
     history::{HistoryChain, HistoryKey},
@@ -105,6 +108,16 @@ fn assert_revision_n_key_cannot_open_revision_n_plus_1(
         roster_version: 0,
     };
     let mut roster = author.roster.clone();
+    let membership = [SpaceMembershipInterval {
+        space,
+        account: author.device.account,
+        first_epoch: epoch,
+        last_epoch: epoch,
+    }];
+    let mut dir = SpaceAuthorDirectory {
+        rosters: &mut roster,
+        membership: &membership,
+    };
     let mut sink = VecSink::default();
 
     let rev_next = rev_n.checked_add(1).expect("rev_n must be < u32::MAX");
@@ -144,7 +157,7 @@ fn assert_revision_n_key_cannot_open_revision_n_plus_1(
             space,
             item_id,
             &chain,
-            &mut roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -159,7 +172,7 @@ fn assert_revision_n_key_cannot_open_revision_n_plus_1(
             space,
             item_id,
             &chain,
-            &mut roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -255,7 +268,7 @@ fn assert_revision_n_key_cannot_open_revision_n_plus_1(
             space,
             item_id,
             &chain,
-            &mut roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -270,7 +283,7 @@ fn assert_revision_n_key_cannot_open_revision_n_plus_1(
             space,
             item_id,
             &chain,
-            &mut roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -287,7 +300,7 @@ fn assert_revision_n_key_cannot_open_revision_n_plus_1(
             space,
             item_id,
             &chain,
-            &mut roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
@@ -302,7 +315,7 @@ fn assert_revision_n_key_cannot_open_revision_n_plus_1(
             space,
             item_id,
             &chain,
-            &mut roster,
+            &mut dir,
             sample(1_100),
             p.crypto(),
             &mut sink,
