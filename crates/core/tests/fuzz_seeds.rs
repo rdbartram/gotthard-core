@@ -76,6 +76,33 @@ impl KeyStore for SeedKeyStore {
     }
 }
 
+#[path = "kat_support/mod.rs"]
+#[allow(dead_code)]
+mod kat_support;
+
+fn signed_wrap_seed() -> WrappedHistoryKey {
+    let p = kat_support::provider::SeededProvider::new("history_wrap");
+    let identity = kat_support::identity::Identity::new();
+    let older = HistoryKey::from_bytes(FIXED_SPACE, 0, [0x01; 32]);
+    let newer = HistoryKey::from_bytes(FIXED_SPACE, 1, [0x11; 32]);
+    let author = AuthorRef {
+        account: AccountId([1; 32]),
+        device: DeviceId([2; 16]),
+        roster_version: 0,
+    };
+    wrap(&older, &newer, &p, &identity.signer, author).unwrap()
+}
+
+#[test]
+#[ignore = "run explicitly to regenerate the signed wrap fuzz seed"]
+fn generate_signed_wrap_seed() {
+    std::fs::write(
+        seeds_dir().join("wrapped_history_key/valid_wrap.bin"),
+        signed_wrap_seed().tls_serialize_detached().unwrap(),
+    )
+    .unwrap();
+}
+
 #[test]
 #[ignore = "run manually to regenerate fuzz/seeds fixtures"]
 fn generate_fuzz_seeds() {
@@ -99,7 +126,22 @@ fn generate_fuzz_seeds() {
 
     // sealed_item (sealed with key [0x11; 32], distinct from harness key [0x22; 32])
     let h0 = HistoryKey::from_bytes(FIXED_SPACE, 0, [0x11; 32]);
-    let sealed = seal_item(&h0, FIXED_ITEM, 1, ContentType::Mail, b"gotthard-seed", &p).unwrap();
+    let seed_dev = Device::generate(&p, AccountId([0x44; 32])).unwrap();
+    let sealed = seal_item(
+        &h0,
+        FIXED_ITEM,
+        1,
+        ContentType::Mail,
+        b"gotthard-seed",
+        seed_dev.signer(),
+        AuthorRef {
+            account: seed_dev.account,
+            device: seed_dev.id,
+            roster_version: 0,
+        },
+        &p,
+    )
+    .unwrap();
     let sealed_dir = base.join("sealed_item");
     std::fs::create_dir_all(&sealed_dir).unwrap();
     std::fs::write(
@@ -108,17 +150,7 @@ fn generate_fuzz_seeds() {
     )
     .unwrap();
 
-    // wrapped_history_key (wrapped under key [0x11; 32], distinct from harness key [0x22; 32])
-    let h_old = HistoryKey::from_bytes(FIXED_SPACE, 0, [0x01; 32]);
-    let h_new = HistoryKey::from_bytes(FIXED_SPACE, 1, [0x11; 32]);
-    let wrapped = wrap(&h_old, &h_new, &p).unwrap();
-    let wrap_dir = base.join("wrapped_history_key");
-    std::fs::create_dir_all(&wrap_dir).unwrap();
-    std::fs::write(
-        wrap_dir.join("valid_wrap.bin"),
-        wrapped.tls_serialize_detached().unwrap(),
-    )
-    .unwrap();
+    generate_signed_wrap_seed();
 
     // archive_entry
     let entry = ArchiveEntry {
@@ -128,6 +160,12 @@ fn generate_fuzz_seeds() {
         account_epoch: 1,
         nonce: [0x24; 12],
         ct: vec![0x5A; 64],
+        author: AuthorSig {
+            account: AccountId([0x55; 32]),
+            device: FIXED_DEVICE,
+            roster_version: 0,
+            sig: vec![0x66; 64],
+        },
     };
     let archive_dir = base.join("archive_entry");
     std::fs::create_dir_all(&archive_dir).unwrap();
@@ -141,6 +179,17 @@ fn generate_fuzz_seeds() {
     let mut server = HonestServer::default();
     let (alice, _) = TestClient::first_device(&mut server, sample(1_000));
     let (mut bob, _) = TestClient::first_device(&mut server, sample(1_000));
+
+    // signed_roster: a genesis in the current wire format.
+    let (mut g, _) = TestClient::first_device(&mut server, sample(1_000));
+    let genesis = g.account.roster().history().next().unwrap().clone();
+    let roster_dir = base.join("signed_roster");
+    std::fs::create_dir_all(&roster_dir).unwrap();
+    std::fs::write(
+        roster_dir.join("valid_genesis.bin"),
+        genesis.tls_serialize_detached().unwrap(),
+    )
+    .unwrap();
     let mut space =
         Space::create(&alice.p, &alice.device, SpaceRule::default(), sample(1_000)).unwrap();
     let bob_kp = bob.device.key_package(&bob.p).unwrap();
@@ -148,6 +197,7 @@ fn generate_fuzz_seeds() {
         .add_person(
             &alice.p,
             &alice.device,
+            alice.account.author_ref().roster_version,
             bob.account.roster(),
             vec![bob_kp],
             sample(1_000),
@@ -184,7 +234,13 @@ fn generate_fuzz_seeds() {
     let mut sink = VecSink::default();
     let expiry_proposal = multi
         .account
-        .propose_expiry(&multi.p, second.device.id, at, &mut sink)
+        .propose_expiry(
+            &multi.p,
+            second.device.id,
+            &Default::default(),
+            at,
+            &mut sink,
+        )
         .unwrap();
     let expiry_hash = expiry_proposal.hash(multi.p.crypto()).unwrap();
     multi
@@ -246,6 +302,20 @@ fn committed_fuzz_seeds_are_valid() {
     let p = Provider::new().unwrap();
     let crypto = p.crypto();
 
+    let frontier_bytes = |file| std::fs::read(base.join("removal_manifest").join(file)).unwrap();
+    let page: gotthard_core::frontier::RemovalManifestPage =
+        gotthard_core::decode_exact(&frontier_bytes("valid_page.bin")).unwrap();
+    let proof = gotthard_core::decode_exact(&frontier_bytes("valid_proof.bin")).unwrap();
+    let manifest = gotthard_core::frontier::build(&page.hashes, crypto).unwrap();
+    gotthard_core::frontier::verify(
+        &page.hashes[2],
+        manifest.root(),
+        manifest.count(),
+        &proof,
+        crypto,
+    )
+    .unwrap();
+
     // signed_roster
     let roster_bytes = std::fs::read(base.join("signed_roster/valid_genesis.bin")).unwrap();
     let signed: SignedRoster = gotthard_core::decode_exact(&roster_bytes).unwrap();
@@ -294,7 +364,7 @@ fn committed_fuzz_seeds_are_valid() {
     let wrap_wire = std::fs::read(base.join("wrapped_history_key/valid_wrap.bin")).unwrap();
     let decoded_wrap: WrappedHistoryKey = gotthard_core::decode_exact(&wrap_wire).unwrap();
     assert_eq!(decoded_wrap.tls_serialize_detached().unwrap(), wrap_wire);
-    assert_eq!(decoded_wrap.space, FIXED_SPACE);
+    assert_eq!(decoded_wrap, signed_wrap_seed());
 
     // archive_entry
     let arch_wire = std::fs::read(base.join("archive_entry/valid_entry.bin")).unwrap();

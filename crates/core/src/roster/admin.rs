@@ -309,7 +309,12 @@ impl RosterView {
             proposal: installed.clone(),
             veto: PendingVeto::with_key(roster_hash, signer_device, signer)?,
         };
-        message.verify(parent, crypto)?;
+        // T6: removal seals are checked against the parent's own ancestors.
+        let ancestors = self
+            .history
+            .iter()
+            .filter(|r| r.roster.version < parent_version);
+        message.verify(parent, ancestors, crypto)?;
         Ok(message)
     }
 }

@@ -92,3 +92,10 @@ path = "fuzz_targets/snapshot_sections.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "removal_manifest"
+path = "fuzz_targets/removal_manifest.rs"
+test = false
+doc = false
+bench = false
