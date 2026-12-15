@@ -672,8 +672,10 @@ fn author_pages_digest_independent_of_page_breaks() {
         }
     }
     lineage.fields.author_table_hash = table_hash(&[], p.crypto());
-    let empty = verify_author_table([page(0, &[])], &lineage, &mut scratch, p.crypto()).unwrap();
-    assert!(!empty.contains(AccountId([1; 32]), 0));
+    for pages in [Vec::new(), vec![page(0, &[])]] {
+        let empty = verify_author_table(pages, &lineage, &mut scratch, p.crypto()).unwrap();
+        assert!(!empty.contains(AccountId([1; 32]), 0));
+    }
 }
 
 #[test]
@@ -691,20 +693,51 @@ fn author_pages_missing_reordered_overlapping_or_oversize() {
     trailing.push(0);
     let mut nonminimal = a.clone();
     nonminimal.splice(8..9, [0x40, 48]);
-    for invalid in [
-        vec![a.clone()],
-        vec![b.clone(), a.clone()],
-        vec![a.clone(), page(2, &rows[1..])],
-        vec![a.clone(), page(1, &[]), b],
-        vec![trailing],
-        vec![nonminimal],
-        vec![a[..a.len() - 1].to_vec()],
-        vec![vec![0; MAX_WIRE_MESSAGE_BYTES + 1]],
+    for (case, invalid, expected) in [
+        (
+            "missing final page",
+            vec![a.clone()],
+            CoreError::AuthorUnknown,
+        ),
+        (
+            "reordered pages",
+            vec![b.clone(), a.clone()],
+            CoreError::Codec,
+        ),
+        (
+            "index gap",
+            vec![a.clone(), page(2, &rows[1..])],
+            CoreError::Codec,
+        ),
+        (
+            "empty middle page",
+            vec![a.clone(), page(1, &[]), b],
+            CoreError::Codec,
+        ),
+        ("trailing byte", vec![trailing], CoreError::Codec),
+        ("nonminimal length", vec![nonminimal], CoreError::Codec),
+        (
+            "truncated row",
+            vec![a[..a.len() - 1].to_vec()],
+            CoreError::Codec,
+        ),
+        (
+            "oversized page",
+            vec![vec![0; MAX_WIRE_MESSAGE_BYTES + 1]],
+            CoreError::LimitExceeded { what: "wire bytes" },
+        ),
     ] {
-        assert!(verify_author_table(invalid, &lineage, &mut scratch, p.crypto()).is_err());
+        assert_eq!(
+            verify_author_table(invalid, &lineage, &mut scratch, p.crypto()).err(),
+            Some(expected),
+            "{case}"
+        );
     }
-    assert!(
-        verify_author_table([page(0, &rows)], &lineage, &mut scratch[..80], p.crypto()).is_err()
+    assert_eq!(
+        verify_author_table([page(0, &rows)], &lineage, &mut scratch[..80], p.crypto()).err(),
+        Some(CoreError::LimitExceeded {
+            what: "author table spool"
+        })
     );
     for bad in [
         [row(1, 0, 1), row(1, 1, 2)],
@@ -715,12 +748,15 @@ fn author_pages_missing_reordered_overlapping_or_oversize() {
     ] {
         // Even a migrator's matching digest cannot legitimize malformed ranges.
         lineage.fields.author_table_hash = table_hash(&bad, p.crypto());
-        assert!(verify_author_table(
-            [page(0, &bad[..1]), page(1, &bad[1..])],
-            &lineage,
-            &mut scratch,
-            p.crypto()
-        )
-        .is_err());
+        assert_eq!(
+            verify_author_table(
+                [page(0, &bad[..1]), page(1, &bad[1..])],
+                &lineage,
+                &mut scratch,
+                p.crypto()
+            )
+            .err(),
+            Some(CoreError::Codec)
+        );
     }
 }

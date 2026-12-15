@@ -1286,7 +1286,13 @@ fn false_membership_cannot_supply_signing_key() {
         directory.verify(SignedKind::Item, b"retired", [1; 32], &sig, crypto),
         Err(CoreError::AuthorSignatureInvalid)
     );
-    assert!(RetiredAuthorDirectory::at(&lineage, 4, &table, &key).is_err());
+    // Epoch 4 is past the member's last interval. Epoch 5 is past retirement.
+    for epoch in [4, 5] {
+        assert_eq!(
+            RetiredAuthorDirectory::at(&lineage, epoch, &table, &key).err(),
+            Some(CoreError::AuthorUnknown)
+        );
+    }
     lineage.fields.old_suite = 0xffff;
     assert!(matches!(
         RetiredAuthorDirectory::at(&lineage, 1, &table, &key),
@@ -1294,7 +1300,10 @@ fn false_membership_cannot_supply_signing_key() {
     ));
     lineage.fields.old_suite = u16::from(GOTTHARD_SUITE);
     lineage.fields.author_table_hash[0] ^= 1;
-    assert!(RetiredAuthorDirectory::at(&lineage, 1, &table, &key).is_err());
+    assert_eq!(
+        RetiredAuthorDirectory::at(&lineage, 1, &table, &key).err(),
+        Some(CoreError::AuthorUnknown)
+    );
     // Even an internally valid, self-signed genesis for this same account
     // and device cannot replace the independently authenticated roster tip.
     let mut forged = view.history().next().unwrap().roster.clone();
@@ -1308,15 +1317,17 @@ fn false_membership_cannot_supply_signing_key() {
     ));
     let mut changed = evidence;
     *changed.last_mut().unwrap() ^= 1;
-    assert!(view
-        .historical_author_key(
+    assert_eq!(
+        view.historical_author_key(
             author,
             [changed],
             sample(100),
             crypto,
             &mut VecSink::default()
         )
-        .is_err());
+        .err(),
+        Some(CoreError::RosterFork)
+    );
 }
 
 // Reuse the published RFC 8032 KAT identities for a reproducible paged chain.
@@ -1376,24 +1387,40 @@ fn retired_author_requires_full_authenticated_roster() {
         .rev()
         .enumerate()
         .filter_map(|(i, p)| (i != 32).then_some(p));
-    assert!(view
-        .historical_author_key(
+    assert_eq!(
+        view.historical_author_key(
             author,
             incomplete,
             sample(100),
             crypto,
             &mut VecSink::default()
         )
-        .is_err());
-    assert!(view
-        .historical_author_key(
+        .err(),
+        Some(CoreError::RosterFork)
+    );
+    assert_eq!(
+        view.historical_author_key(
             author,
             pages[1..].iter().rev(),
             sample(100),
             crypto,
             &mut VecSink::default()
         )
-        .is_err());
+        .err(),
+        Some(CoreError::RosterChainMissing)
+    );
+    // Omitting the effective tip disagrees with the independently pinned hash.
+    assert_eq!(
+        view.historical_author_key(
+            author,
+            pages[..pages.len() - 1].iter().rev(),
+            sample(100),
+            crypto,
+            &mut VecSink::default()
+        )
+        .err(),
+        Some(CoreError::RosterFork)
+    );
     let key = view
         .historical_author_key(
             author,

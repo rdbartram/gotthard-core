@@ -160,6 +160,7 @@ impl VerifiedAuthorTable<'_> {
 
 /// Use the Lineage from the authenticated successor GroupContext. Scratch can
 /// be backed by platform spool storage and is borrowed for the result's lifetime.
+/// On error the scratch contents are unspecified. Discard any partial rows.
 pub fn verify_author_table<'a, P: AsRef<[u8]>>(
     pages: impl IntoIterator<Item = P>,
     lineage: &Lineage<'_>,
