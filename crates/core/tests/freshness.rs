@@ -220,6 +220,8 @@ fn replacement_leaf_can_start_with_an_earlier_timestamp() {
         &a.device,
         a.account.author_ref().roster_version,
         b.device.account,
+        &mut dir,
+        sample(T + 15),
     )
     .unwrap();
 

@@ -207,6 +207,8 @@ fn removed_person_cannot_process_post_removal_commit() {
             &a.device,
             a.account.author_ref().roster_version,
             b.device.account,
+            &mut dir,
+            sample(T),
         )
         .unwrap();
     assert_eq!(
@@ -214,7 +216,14 @@ fn removed_person_cannot_process_post_removal_commit() {
         vec![SpaceEvent::PersonRemoved(b.device.account)]
     );
     let m = x
-        .change_rule(&a.p, &a.device, a.account.author_ref().roster_version, DENY)
+        .change_rule(
+            &a.p,
+            &a.device,
+            a.account.author_ref().roster_version,
+            DENY,
+            &mut dir,
+            sample(T),
+        )
         .unwrap();
     assert!(y.process(&b.p, &m.commit, &mut dir, sample(T)).is_err());
 }
@@ -223,7 +232,14 @@ fn removed_person_cannot_process_post_removal_commit() {
 fn space_rule_change_is_authenticated() {
     let (a, mut x, b, mut y, mut dir) = pair();
     let m = x
-        .change_rule(&a.p, &a.device, a.account.author_ref().roster_version, DENY)
+        .change_rule(
+            &a.p,
+            &a.device,
+            a.account.author_ref().roster_version,
+            DENY,
+            &mut dir,
+            sample(T),
+        )
         .unwrap();
     let mut bad = m.commit.clone();
     *bad.last_mut().unwrap() ^= 1;
@@ -607,6 +623,8 @@ fn whole_person_removal_emits_once_after_authentication() {
             &a.device,
             a.account.author_ref().roster_version,
             b.device.account,
+            &mut dir,
+            sample(T),
             &mut local,
         )
         .unwrap()

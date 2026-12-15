@@ -1642,13 +1642,14 @@ fn space_policy_cases(v: &mut Vectors) {
 }
 
 /// Space permissions T2a: P2 durable `OwnerRemovalRecord` (`SignedKind::OwnerRemoval = 6`
-/// under `gotthard/v1/item-sig`) and combined `SpaceCommitAad` (`spec/01` I2).
+/// under `gotthard/v1/item-sig`) with `OwnerRemovalCause` + 32-byte random nonce and
+/// privacy-preserving `SpaceCommitAad` (`owner_removal_hashes` only, `spec/01` I2, T2a r1).
 fn owner_removal_record_cases(v: &mut Vectors) {
     use gotthard_core::{
         authorship::{encode_author_sig_input, SignedKind},
         permissions::{
-            Assignment, OwnerRemovalCommitment, OwnerRemovalRecord, SpaceCommitAad, SpacePolicy,
-            Subject, ROLE_ADMIN, ROLE_OWNER,
+            Assignment, OwnerRemovalAuthority, OwnerRemovalCause, OwnerRemovalRecord,
+            SpaceCommitAad, SpacePolicy, Subject, VerifiedOwnerRemoval, ROLE_ADMIN, ROLE_OWNER,
         },
         PermissionReason,
     };
@@ -1697,9 +1698,16 @@ fn owner_removal_record_cases(v: &mut Vectors) {
     v.bytes("inputs", "device", &device.0);
     v.bytes("inputs", "public_key", id.signer.public());
 
-    let (record, record_hash) =
-        OwnerRemovalRecord::sign(space, epoch, removed_owner, &id.signer, author, p.crypto())
-            .unwrap();
+    let (record, record_hash) = OwnerRemovalRecord::sign(
+        space,
+        epoch,
+        removed_owner,
+        OwnerRemovalCause::RemovedByOwner,
+        &id.signer,
+        author,
+        &p,
+    )
+    .unwrap();
     let tbs_bytes = wire(&record.tbs);
     let ct_hash: [u8; 32] = p
         .crypto()
@@ -1710,19 +1718,22 @@ fn owner_removal_record_cases(v: &mut Vectors) {
     let signed_input =
         encode_author_sig_input(SignedKind::OwnerRemoval, &tbs_bytes, ct_hash, author).unwrap();
     let aad = SpaceCommitAad {
-        owner_removals: vec![OwnerRemovalCommitment {
-            removed_owner,
-            record_hash,
-        }],
+        owner_removal_hashes: vec![record_hash],
         frontiers: Vec::new(),
     };
+    let aad_bytes = wire(&aad);
+    // Privacy invariant: removed_owner AccountId MUST NOT appear in clear in SpaceCommitAad.
+    assert!(!aad_bytes
+        .windows(removed_owner.0.len())
+        .any(|w| w == removed_owner.0));
 
     let case = "owner_removal";
     v.text(case, "expect", "ok");
+    v.bytes(case, "nonce", &record.tbs.nonce);
     v.bytes(case, "signed_input", &signed_input);
     v.bytes(case, "object_hash", &record_hash);
     v.bytes(case, "signature", &record.author.sig);
-    v.bytes(case, "commit_aad", &wire(&aad));
+    v.bytes(case, "commit_aad", &aad_bytes);
     let frozen: OwnerRemovalRecord = decode_exact(&v.sealed(case, &wire(&record))).unwrap();
     let verified = frozen
         .verify(
@@ -1736,10 +1747,61 @@ fn owner_removal_record_cases(v: &mut Vectors) {
             &mut VecSink::default(),
         )
         .unwrap();
-    assert_eq!(verified, record_hash);
-    let frozen_aad: SpaceCommitAad = decode_exact(&wire(&aad)).unwrap();
+    assert_eq!(
+        verified,
+        VerifiedOwnerRemoval {
+            object_hash: record_hash,
+            authority: OwnerRemovalAuthority::OwnerAuthorized,
+        }
+    );
+    let frozen_aad: SpaceCommitAad = decode_exact(&aad_bytes).unwrap();
     frozen_aad.validate().unwrap();
     assert_eq!(frozen_aad, aad);
+
+    // Positive 2 (I1): VoluntaryLeave committed by a non-owner passes verification and
+    // explicitly reports UnprovenVoluntaryLeave (never OwnerAuthorized).
+    let mut non_owner_policy = SpacePolicy::genesis(removed_owner, false, None).unwrap();
+    non_owner_policy.assignments.push(Assignment {
+        subject: Subject::Account(removed_by),
+        role_id: ROLE_ADMIN,
+        expires_at: None,
+        since_policy_seq: None,
+    });
+    let (vol_record, vol_hash) = OwnerRemovalRecord::sign(
+        space,
+        epoch,
+        removed_owner,
+        OwnerRemovalCause::VoluntaryLeave,
+        &id.signer,
+        author,
+        &p,
+    )
+    .unwrap();
+    let vol_case = "voluntary_leave";
+    v.text(vol_case, "expect", "ok");
+    v.bytes(vol_case, "nonce", &vol_record.tbs.nonce);
+    v.bytes(vol_case, "object_hash", &vol_hash);
+    let frozen_vol: OwnerRemovalRecord =
+        decode_exact(&v.sealed(vol_case, &wire(&vol_record))).unwrap();
+    let vol_verified = frozen_vol
+        .verify(
+            space,
+            epoch,
+            Some(vol_hash),
+            Some(&non_owner_policy),
+            &mut dir,
+            now,
+            p.crypto(),
+            &mut VecSink::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        vol_verified,
+        VerifiedOwnerRemoval {
+            object_hash: vol_hash,
+            authority: OwnerRemovalAuthority::UnprovenVoluntaryLeave,
+        }
+    );
 
     // Negative 1: tampered removed_owner fails AuthorSig verification.
     let mut tampered = frozen.clone();
@@ -1777,14 +1839,7 @@ fn owner_removal_record_cases(v: &mut Vectors) {
         CoreError::PermissionDenied(PermissionReason::OwnerRemovalRecordInvalid),
     );
 
-    // Negative 3: remover lacking owner ceiling in pre-commit policy fails OwnerRemovalRecordInvalid.
-    let mut non_owner_policy = SpacePolicy::genesis(removed_owner, false, None).unwrap();
-    non_owner_policy.assignments.push(Assignment {
-        subject: Subject::Account(removed_by),
-        role_id: ROLE_ADMIN,
-        expires_at: None,
-        since_policy_seq: None,
-    });
+    // Negative 3: RemovedByOwner signed by non-owner in pre-commit policy fails OwnerRemovalRecordInvalid.
     v.error(
         "non_owner_remover",
         frozen.verify(

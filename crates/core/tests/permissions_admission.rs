@@ -9,8 +9,10 @@ use gotthard_core::{
     history::{unwrap_chain, HistoryChain, WrapVerification},
     item::{open_item, seal_item, ContentType, SealedItem},
     permissions::{
-        ContentOps, ContentRule, GroupCaps, OwnerRemovalCommitment, OwnerRemovalRecord, RoleDef,
-        SpaceCommitAad, SpacePolicy, Subject, ROLE_ADMIN, ROLE_GUEST, ROLE_OWNER, SPACE_POLICY_EXT,
+        Assignment, ContentOps, ContentRule, DemotionFrontier, GroupCaps, OwnerRemovalAuthority,
+        OwnerRemovalCause, OwnerRemovalRecord, RoleDef, SpaceCommitAad, SpacePolicy, Subject,
+        TenantAnchor, VerifiedOwnerRemoval, ROLE_ADMIN, ROLE_GUEST, ROLE_MEMBER, ROLE_OWNER,
+        SPACE_POLICY_EXT,
     },
     roster::{RosterEntry, RosterView, SignerKind, RECOVERY_DELAY_SECS},
     space::{HistoryAccess, Space, SpaceEvent, SpaceRule},
@@ -138,6 +140,8 @@ fn guest_cannot_add_remove_or_change_rule() {
                 &bob.device,
                 bob.account.author_ref().roster_version,
                 carol.device.account,
+                &mut dir,
+                sample(T),
             )
             .err(),
         Some(CoreError::PermissionDenied(
@@ -151,6 +155,8 @@ fn guest_cannot_add_remove_or_change_rule() {
                 &bob.device,
                 bob.account.author_ref().roster_version,
                 DENY,
+                &mut dir,
+                sample(T),
             )
             .err(),
         Some(CoreError::PermissionDenied(
@@ -159,7 +165,13 @@ fn guest_cannot_add_remove_or_change_rule() {
     );
     assert_eq!(
         bob_space
-            .close_space(&bob.p, &bob.device, bob.account.author_ref().roster_version)
+            .close_space(
+                &bob.p,
+                &bob.device,
+                bob.account.author_ref().roster_version,
+                &mut dir,
+                sample(T),
+            )
             .err(),
         Some(CoreError::PermissionDenied(
             PermissionReason::MissingCapability
@@ -299,6 +311,8 @@ fn admin_can_manage_members_and_rules_but_not_owners_or_role_defs() {
             &admin.device,
             admin.account.author_ref().roster_version,
             DENY,
+            &mut dir,
+            sample(T),
         )
         .unwrap();
     owner_space
@@ -315,6 +329,8 @@ fn admin_can_manage_members_and_rules_but_not_owners_or_role_defs() {
             Subject::Account(member.device.account),
             ROLE_GUEST,
             None,
+            &mut dir,
+            sample(T),
             &mut sink,
         )
         .unwrap();
@@ -344,6 +360,8 @@ fn admin_can_manage_members_and_rules_but_not_owners_or_role_defs() {
                 &admin.device,
                 admin.account.author_ref().roster_version,
                 owner.device.account,
+                &mut dir,
+                sample(T),
             )
             .err(),
         Some(CoreError::PermissionDenied(
@@ -359,6 +377,8 @@ fn admin_can_manage_members_and_rules_but_not_owners_or_role_defs() {
                 Subject::Account(owner.device.account),
                 ROLE_ADMIN,
                 None,
+                &mut dir,
+                sample(T),
                 &mut VecSink::default(),
             )
             .err(),
@@ -375,6 +395,8 @@ fn admin_can_manage_members_and_rules_but_not_owners_or_role_defs() {
                 Subject::Account(member.device.account),
                 ROLE_OWNER,
                 None,
+                &mut dir,
+                sample(T),
                 &mut VecSink::default(),
             )
             .err(),
@@ -398,6 +420,8 @@ fn admin_can_manage_members_and_rules_but_not_owners_or_role_defs() {
                 &admin.device,
                 admin.account.author_ref().roster_version,
                 custom_role.clone(),
+                &mut dir,
+                sample(T),
             )
             .err(),
         Some(CoreError::PermissionDenied(
@@ -410,6 +434,8 @@ fn admin_can_manage_members_and_rules_but_not_owners_or_role_defs() {
                 &admin.p,
                 &admin.device,
                 admin.account.author_ref().roster_version,
+                &mut dir,
+                sample(T),
             )
             .err(),
         Some(CoreError::PermissionDenied(
@@ -424,6 +450,8 @@ fn admin_can_manage_members_and_rules_but_not_owners_or_role_defs() {
             &owner.device,
             owner.account.author_ref().roster_version,
             custom_role,
+            &mut dir,
+            sample(T),
         )
         .unwrap();
     admin_space
@@ -436,6 +464,8 @@ fn admin_can_manage_members_and_rules_but_not_owners_or_role_defs() {
             &owner.p,
             &owner.device,
             owner.account.author_ref().roster_version,
+            &mut dir,
+            sample(T),
         )
         .unwrap();
     admin_space
@@ -489,6 +519,8 @@ fn owner_can_remove_other_owner_and_emits_owner_removed_event() {
             &owner1.device,
             owner1.account.author_ref().roster_version,
             owner2.device.account,
+            &mut dir,
+            sample(T),
             &mut s1_sink,
         )
         .unwrap();
@@ -500,16 +532,17 @@ fn owner_can_remove_other_owner_and_emits_owner_removed_event() {
     assert_eq!(record.tbs.epoch, s1.epoch());
     assert_eq!(record.tbs.removed_owner, owner2.device.account);
     assert_eq!(record.tbs.removed_by, owner1.device.account);
+    assert_eq!(record.tbs.cause, OwnerRemovalCause::RemovedByOwner);
     assert!(s1_sink.0.contains(&SecurityEvent::OwnerRemoved {
         space: s1.id(),
         account: owner2.device.account,
         by: owner1.device.account,
     }));
 
-    // Remaining member verifies commit AD pre-merge, merges, emits OwnerRemoved, and can
-    // verify the durable OwnerRemovalRecord post-merge.
+    // Remaining member verifies commit AD pre-merge, merges, emits OwnerRemoved, receives
+    // OwnerRemovalCommitted with epoch + record_hash (I2), and verifies the durable record.
     let mut obs_sink = VecSink::default();
-    s_obs
+    let obs_events = s_obs
         .process_with_events(&observer.p, &rm.commit, &mut dir, sample(T), &mut obs_sink)
         .unwrap();
     assert!(obs_sink.0.contains(&SecurityEvent::OwnerRemoved {
@@ -517,6 +550,18 @@ fn owner_can_remove_other_owner_and_emits_owner_removed_event() {
         account: owner2.device.account,
         by: owner1.device.account,
     }));
+    let (committed_epoch, committed_hash) = obs_events
+        .iter()
+        .find_map(|e| match *e {
+            SpaceEvent::OwnerRemovalCommitted {
+                epoch,
+                account,
+                record_hash,
+            } if account == owner2.device.account => Some((epoch, record_hash)),
+            _ => None,
+        })
+        .expect("OwnerRemovalCommitted event must supply epoch and record_hash");
+    assert_eq!(committed_epoch, s_obs.epoch());
     assert!(s_obs
         .policy()
         .assignment(&Subject::Account(owner2.device.account))
@@ -532,12 +577,11 @@ fn owner_can_remove_other_owner_and_emits_owner_removed_event() {
         rosters: &mut dir,
         membership: &membership,
     };
-    let hash = record.object_hash(observer.p.crypto()).unwrap();
-    let verified_hash = record
+    let verified = record
         .verify(
             s_obs.id(),
-            s_obs.epoch(),
-            Some(hash),
+            committed_epoch,
+            Some(committed_hash),
             Some(&pre_policy),
             &mut auth_dir,
             sample(T),
@@ -545,7 +589,13 @@ fn owner_can_remove_other_owner_and_emits_owner_removed_event() {
             &mut VecSink::default(),
         )
         .unwrap();
-    assert_eq!(verified_hash, hash);
+    assert_eq!(
+        verified,
+        VerifiedOwnerRemoval {
+            object_hash: committed_hash,
+            authority: OwnerRemovalAuthority::OwnerAuthorized,
+        }
+    );
     let _ = c1;
 }
 
@@ -636,12 +686,9 @@ fn p2_owner_removal_without_signed_record_in_commit_rejected() {
     );
     assert_eq!(s_obs.epoch(), epoch_before);
 
-    // Also reject a SpaceCommitAad naming the wrong removed_owner.
+    // Also reject a SpaceCommitAad with the wrong number of hashes (e.g. 2 hashes for 1 owner).
     let wrong_aad = SpaceCommitAad {
-        owner_removals: vec![OwnerRemovalCommitment {
-            removed_owner: observer.device.account,
-            record_hash: [0xAB; 32],
-        }],
+        owner_removal_hashes: vec![[0xAB; 32], [0xCD; 32]],
         frontiers: Vec::new(),
     }
     .tls_serialize_detached()
@@ -711,6 +758,8 @@ fn p2_removed_owner_notified_through_received_removal_commit() {
             &owner1.device,
             owner1.account.author_ref().roster_version,
             owner2.device.account,
+            &mut dir,
+            sample(T),
         )
         .unwrap();
     assert_eq!(rm.owner_removal_records.len(), 1);
@@ -734,6 +783,8 @@ fn p2_removed_owner_notified_through_received_removal_commit() {
             &owner1.device,
             owner1.account.author_ref().roster_version,
             DENY,
+            &mut dir,
+            sample(T),
         )
         .unwrap();
     assert!(s2
@@ -761,6 +812,7 @@ fn p2_owner_removal_record_visible_to_late_joiner_walking_history() {
         .unwrap();
     let pre_removal_policy = s1.policy().clone();
 
+    let mut dir = dir_of(&mut [&mut owner1, &mut owner2, &mut late]);
     // Epoch 2: owner1 removes owner2 and seals OwnerRemovalRecord into epoch 2 space history.
     let rm = s1
         .remove_person(
@@ -768,6 +820,8 @@ fn p2_owner_removal_record_visible_to_late_joiner_walking_history() {
             &owner1.device,
             owner1.account.author_ref().roster_version,
             owner2.device.account,
+            &mut dir,
+            sample(T),
         )
         .unwrap();
     let removal_epoch = s1.epoch();
@@ -797,8 +851,6 @@ fn p2_owner_removal_record_visible_to_late_joiner_walking_history() {
             sample(T),
         )
         .unwrap();
-
-    let mut dir = dir_of(&mut [&mut owner1, &mut owner2, &mut late]);
     let s_late = Space::join(
         &late.p,
         &late.device,
@@ -912,6 +964,8 @@ fn removing_or_demoting_last_owner_rejected_keeps_epoch() {
                 Subject::Account(owner.device.account),
                 ROLE_ADMIN,
                 None,
+                &mut dir,
+                sample(T),
                 &mut VecSink::default(),
             )
             .err(),
@@ -1237,6 +1291,8 @@ fn dormant_assignment_preserved_across_total_loss_recovery_and_restored_on_rejoi
                 .effective(sample(t_matured))
                 .version,
             DENY,
+            &mut dir,
+            sample(t_matured),
         )
         .unwrap();
     s1.process(&owner1.p, &rule_c.commit, &mut dir, sample(t_matured))
@@ -1246,8 +1302,36 @@ fn dormant_assignment_preserved_across_total_loss_recovery_and_restored_on_rejoi
 
 #[test]
 fn subspace_copies_policy_once_parent_edits_do_not_propagate() {
-    let owner = new_client();
+    let mut owner = new_client();
+    let mut admin = new_client();
+    let mut guest = new_client();
     let mut parent = Space::create(&owner.p, &owner.device, ALLOW, sample(T)).unwrap();
+
+    // M4: populate parent with other members (admin + guest) and a custom role before creating
+    // the sub-space so C1's assignment stripping is exercised alongside P7 role/setting cloning.
+    parent
+        .add_person_with_role(
+            &owner.p,
+            &owner.device,
+            owner.account.author_ref().roster_version,
+            admin.account.roster(),
+            vec![admin.device.key_package(&admin.p).unwrap()],
+            ROLE_ADMIN,
+            sample(T),
+        )
+        .unwrap();
+    parent
+        .add_person_with_role(
+            &owner.p,
+            &owner.device,
+            owner.account.author_ref().roster_version,
+            guest.account.roster(),
+            vec![guest.device.key_package(&guest.p).unwrap()],
+            ROLE_GUEST,
+            sample(T),
+        )
+        .unwrap();
+    let mut dir = dir_of(&mut [&mut owner, &mut admin, &mut guest]);
 
     // Add a custom role in parent before creating sub-space.
     let custom = RoleDef {
@@ -1265,17 +1349,35 @@ fn subspace_copies_policy_once_parent_edits_do_not_propagate() {
             &owner.device,
             owner.account.author_ref().roster_version,
             custom.clone(),
+            &mut dir,
+            sample(T),
         )
         .unwrap();
-    assert_eq!(parent.policy().policy_seq, 1);
+    assert_eq!(parent.policy().policy_seq, 3);
 
-    // P7: sub-space copies parent's policy once with policy_seq = 0 and pending = None.
+    // P7 + C1: sub-space copies parent's roles and settings once with policy_seq = 0,
+    // pending = None, and ONLY the creator's owner assignment (no other parent members).
     let mut sub =
         Space::create_subspace(&parent, &owner.p, &owner.device, DENY, sample(T)).unwrap();
     assert_ne!(sub.id(), parent.id());
     assert_eq!(sub.policy().policy_seq, 0);
     assert_eq!(sub.policy().pending, None);
     assert_eq!(sub.policy().role(12), Some(&custom));
+    assert_eq!(sub.policy().assignments.len(), 1);
+    assert_eq!(
+        sub.policy()
+            .assignment(&Subject::Account(owner.device.account))
+            .map(|a| a.role_id),
+        Some(ROLE_OWNER)
+    );
+    assert!(sub
+        .policy()
+        .assignment(&Subject::Account(admin.device.account))
+        .is_none());
+    assert!(sub
+        .policy()
+        .assignment(&Subject::Account(guest.device.account))
+        .is_none());
 
     // Later edit to parent does NOT propagate to sub-space.
     let parent_only_role = RoleDef {
@@ -1290,6 +1392,8 @@ fn subspace_copies_policy_once_parent_edits_do_not_propagate() {
             &owner.device,
             owner.account.author_ref().roster_version,
             parent_only_role,
+            &mut dir,
+            sample(T),
         )
         .unwrap();
     assert!(parent.policy().role(13).is_some());
@@ -1307,6 +1411,8 @@ fn subspace_copies_policy_once_parent_edits_do_not_propagate() {
         &owner.device,
         owner.account.author_ref().roster_version,
         sub_only_role,
+        &mut dir,
+        sample(T),
     )
     .unwrap();
     assert!(sub.policy().role(14).is_some());
@@ -1339,6 +1445,7 @@ fn owner_demotion_via_assign_role_emits_role_changed_and_passes_receiver() {
         sample(T),
     )
     .unwrap();
+    let pre_policy = s1.policy().clone();
 
     let mut s1_sink = VecSink::default();
     let demote = s1
@@ -1349,11 +1456,23 @@ fn owner_demotion_via_assign_role_emits_role_changed_and_passes_receiver() {
             Subject::Account(owner2.device.account),
             ROLE_ADMIN,
             None,
+            &mut dir,
+            sample(T),
             &mut s1_sink,
         )
         .unwrap();
-    // Demotion keeps owner2 in the space, so it emits RoleChanged (not OwnerRemovalRecord).
-    assert!(demote.owner_removal_records.is_empty());
+    // Demotion gap fix (T2a r1): demoting an owner creates the same durable signed P2
+    // OwnerRemovalRecord and OwnerRemoved event as removing one, alongside RoleChanged.
+    assert_eq!(demote.owner_removal_records.len(), 1);
+    let rec = &demote.owner_removal_records[0];
+    assert_eq!(rec.tbs.removed_owner, owner2.device.account);
+    assert_eq!(rec.tbs.removed_by, owner1.device.account);
+    assert_eq!(rec.tbs.cause, OwnerRemovalCause::RemovedByOwner);
+    assert!(s1_sink.0.contains(&SecurityEvent::OwnerRemoved {
+        space: s1.id(),
+        account: owner2.device.account,
+        by: owner1.device.account,
+    }));
     assert!(s1_sink.0.contains(&SecurityEvent::RoleChanged {
         space: s1.id(),
         subject: Subject::Account(owner2.device.account),
@@ -1366,6 +1485,23 @@ fn owner_demotion_via_assign_role_emits_role_changed_and_passes_receiver() {
         .process_with_events(&owner2.p, &demote.commit, &mut dir, sample(T), &mut s2_sink)
         .unwrap();
     assert!(events.contains(&SpaceEvent::PolicyChanged));
+    let (epoch, committed_hash) = events
+        .iter()
+        .find_map(|e| match *e {
+            SpaceEvent::OwnerRemovalCommitted {
+                epoch,
+                account,
+                record_hash,
+            } if account == owner2.device.account => Some((epoch, record_hash)),
+            _ => None,
+        })
+        .expect("OwnerRemovalCommitted emitted on owner demotion");
+    assert_eq!(epoch, s2.epoch());
+    assert!(s2_sink.0.contains(&SecurityEvent::OwnerRemoved {
+        space: s2.id(),
+        account: owner2.device.account,
+        by: owner1.device.account,
+    }));
     assert!(s2_sink.0.contains(&SecurityEvent::RoleChanged {
         space: s2.id(),
         subject: Subject::Account(owner2.device.account),
@@ -1378,6 +1514,29 @@ fn owner_demotion_via_assign_role_emits_role_changed_and_passes_receiver() {
             .map(|a| a.role_id),
         Some(ROLE_ADMIN)
     );
+    let membership = [SpaceMembershipInterval {
+        space: s2.id(),
+        account: owner1.device.account,
+        first_epoch: 0,
+        last_epoch: s2.epoch(),
+    }];
+    let mut auth_dir = SpaceAuthorDirectory {
+        rosters: &mut dir,
+        membership: &membership,
+    };
+    let verified = rec
+        .verify(
+            s2.id(),
+            epoch,
+            Some(committed_hash),
+            Some(&pre_policy),
+            &mut auth_dir,
+            sample(T),
+            owner2.p.crypto(),
+            &mut VecSink::default(),
+        )
+        .unwrap();
+    assert_eq!(verified.authority, OwnerRemovalAuthority::OwnerAuthorized);
 }
 
 #[test]
@@ -1550,10 +1709,1482 @@ fn r1_auto_promote_rejoin_without_stamping_policy_diff_rejected() {
                 group_caps: GroupCaps::EMPTY,
                 content: Vec::new(),
             },
+            &mut dir,
+            sample(t_matured),
         )
         .unwrap();
     s_obs
         .process(&observer.p, &follow.commit, &mut dir, sample(t_matured))
         .unwrap();
     assert!(s_obs.policy().role(21).is_some());
+}
+
+// ---------------------------------------------------------------------------
+// T2a Review Round 1 regression tests (C1, I1-I5, Privacy, Demotion, M1-M4)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn c1_subspace_guest_cannot_add_parent_outsider_via_sync_person() {
+    // C1 reproduced scenario 1: parent has guests G and H; owner creates sub-space and adds
+    // only G; G calls sync_person(H) -> rejected (both sender and forged raw receiver commit).
+    let mut owner = new_client();
+    let mut guest_g = new_client();
+    let mut guest_h = new_client();
+
+    let mut parent = Space::create(&owner.p, &owner.device, ALLOW, sample(T)).unwrap();
+    parent
+        .add_person_with_role(
+            &owner.p,
+            &owner.device,
+            owner.account.author_ref().roster_version,
+            guest_g.account.roster(),
+            vec![guest_g.device.key_package(&guest_g.p).unwrap()],
+            ROLE_GUEST,
+            sample(T),
+        )
+        .unwrap();
+    parent
+        .add_person_with_role(
+            &owner.p,
+            &owner.device,
+            owner.account.author_ref().roster_version,
+            guest_h.account.roster(),
+            vec![guest_h.device.key_package(&guest_h.p).unwrap()],
+            ROLE_GUEST,
+            sample(T),
+        )
+        .unwrap();
+
+    let mut sub_owner =
+        Space::create_subspace(&parent, &owner.p, &owner.device, ALLOW, sample(T)).unwrap();
+    let add_g = sub_owner
+        .add_person_with_role(
+            &owner.p,
+            &owner.device,
+            owner.account.author_ref().roster_version,
+            guest_g.account.roster(),
+            vec![guest_g.device.key_package(&guest_g.p).unwrap()],
+            ROLE_GUEST,
+            sample(T),
+        )
+        .unwrap();
+    let mut dir = dir_of(&mut [&mut owner, &mut guest_g, &mut guest_h]);
+    let mut sub_g = Space::join(
+        &guest_g.p,
+        &guest_g.device,
+        add_g.welcome.as_ref().unwrap(),
+        &mut dir,
+        sample(T),
+    )
+    .unwrap();
+
+    // Sender-side: sync_person(H) rejected as UnknownAccount (H is not in sub-space or its policy).
+    assert_eq!(
+        sub_g
+            .sync_person(
+                &guest_g.p,
+                &guest_g.device,
+                guest_g.account.author_ref().roster_version,
+                guest_h.account.roster(),
+                vec![guest_h.device.key_package(&guest_h.p).unwrap()],
+                sample(T),
+            )
+            .err(),
+        Some(CoreError::AdmissionDenied(
+            gotthard_core::AdmissionReason::UnknownAccount
+        ))
+    );
+
+    // Receiver-side: forged raw MLS Add of H by guest G rejected with MissingCapability.
+    let epoch_before = sub_owner.epoch();
+    let mut raw_g = MlsGroup::load(guest_g.p.storage(), &GroupId::from_slice(&sub_owner.id().0))
+        .unwrap()
+        .unwrap();
+    let forged = raw_g
+        .commit_builder()
+        .propose_adds(vec![guest_h.device.key_package(&guest_h.p).unwrap()])
+        .force_self_update(true)
+        .load_psks(guest_g.p.storage())
+        .unwrap()
+        .build(
+            guest_g.p.rand(),
+            guest_g.p.crypto(),
+            guest_g.device.signer(),
+            |_| true,
+        )
+        .unwrap()
+        .stage_commit(&guest_g.p)
+        .unwrap()
+        .commit()
+        .tls_serialize_detached()
+        .unwrap();
+    raw_g.clear_pending_commit(guest_g.p.storage()).unwrap();
+    assert_eq!(
+        sub_owner.process(&owner.p, &forged, &mut dir, sample(T)),
+        Err(CoreError::PermissionDenied(
+            PermissionReason::MissingCapability
+        ))
+    );
+    assert_eq!(sub_owner.epoch(), epoch_before);
+}
+
+#[test]
+fn c1_subspace_parent_outsider_cannot_rejoin_external() {
+    // C1 reproduced scenario 2: H is in parent, never added to sub-space; even with the
+    // sub-space's GroupInfo, H cannot self-admit via rejoin_external (ExternalJoinNotAllowed).
+    let mut owner = new_client();
+    let mut guest_h = new_client();
+
+    let mut parent = Space::create(&owner.p, &owner.device, ALLOW, sample(T)).unwrap();
+    parent
+        .add_person_with_role(
+            &owner.p,
+            &owner.device,
+            owner.account.author_ref().roster_version,
+            guest_h.account.roster(),
+            vec![guest_h.device.key_package(&guest_h.p).unwrap()],
+            ROLE_GUEST,
+            sample(T),
+        )
+        .unwrap();
+
+    let sub_owner =
+        Space::create_subspace(&parent, &owner.p, &owner.device, ALLOW, sample(T)).unwrap();
+    let gi = sub_owner
+        .export_group_info(&owner.p, &owner.device)
+        .unwrap();
+    let mut dir = dir_of(&mut [&mut owner, &mut guest_h]);
+
+    assert_eq!(
+        Space::rejoin_external(&guest_h.p, &guest_h.device, &gi, &mut dir, sample(T)).err(),
+        Some(CoreError::AdmissionDenied(
+            gotthard_core::AdmissionReason::ExternalJoinNotAllowed
+        ))
+    );
+}
+
+#[test]
+fn c1_role_assign_without_member_add_cannot_bootstrap_outsider() {
+    // C1 reproduced scenario 3: in a business space, a custom role holding ROLE_ASSIGN
+    // (without MEMBER_ADD) cannot assign a role to an outsider who has no MLS leaf, and
+    // therefore cannot bootstrap them via sync_person.
+    let mut owner = new_client();
+    let mut assigner = new_client();
+    let mut outsider = new_client();
+
+    let valid_pk = [
+        0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07,
+        0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07,
+        0x51, 0x1a,
+    ];
+    let biz_policy = SpacePolicy::genesis(
+        owner.device.account,
+        false,
+        Some(TenantAnchor {
+            tenant_id: [0x55; 32],
+            signature_key: valid_pk.to_vec(),
+        }),
+    )
+    .unwrap();
+    let mut s_owner =
+        Space::create_with_policy(&owner.p, &owner.device, ALLOW, biz_policy, sample(T)).unwrap();
+    let mut dir = dir_of(&mut [&mut owner, &mut assigner, &mut outsider]);
+
+    // Define a role with ROLE_ASSIGN only (no MEMBER_ADD).
+    let role_assign_only = RoleDef {
+        role_id: 20,
+        name: b"role-assigner".to_vec(),
+        group_caps: GroupCaps::ROLE_ASSIGN,
+        content: vec![ContentRule {
+            kind: Vec::new(),
+            ops: ContentOps::ALL_KNOWN,
+        }],
+    };
+    s_owner
+        .define_role(
+            &owner.p,
+            &owner.device,
+            owner.account.author_ref().roster_version,
+            role_assign_only,
+            &mut dir,
+            sample(T),
+        )
+        .unwrap();
+    let c_add = s_owner
+        .add_person_with_role(
+            &owner.p,
+            &owner.device,
+            owner.account.author_ref().roster_version,
+            assigner.account.roster(),
+            vec![assigner.device.key_package(&assigner.p).unwrap()],
+            20,
+            sample(T),
+        )
+        .unwrap();
+    let mut s_assigner = Space::join(
+        &assigner.p,
+        &assigner.device,
+        c_add.welcome.as_ref().unwrap(),
+        &mut dir,
+        sample(T),
+    )
+    .unwrap();
+
+    // Direct add fails with MissingCapability.
+    assert_eq!(
+        s_assigner
+            .add_person(
+                &assigner.p,
+                &assigner.device,
+                assigner.account.author_ref().roster_version,
+                outsider.account.roster(),
+                vec![outsider.device.key_package(&outsider.p).unwrap()],
+                sample(T),
+            )
+            .err(),
+        Some(CoreError::PermissionDenied(
+            PermissionReason::MissingCapability
+        ))
+    );
+
+    // Assigning a role to the non-member outsider fails with InvalidPolicyDiff.
+    assert_eq!(
+        s_assigner
+            .assign_role(
+                &assigner.p,
+                &assigner.device,
+                assigner.account.author_ref().roster_version,
+                Subject::Account(outsider.device.account),
+                ROLE_GUEST,
+                None,
+                &mut dir,
+                sample(T),
+                &mut VecSink::default(),
+            )
+            .err(),
+        Some(CoreError::PermissionDenied(
+            PermissionReason::InvalidPolicyDiff
+        ))
+    );
+
+    // Receiver-side: forged raw MLS commit inserting outsider into 0xF0A2 without an Add
+    // is rejected by owner with InvalidPolicyDiff.
+    let epoch_before = s_owner.epoch();
+    let mut forged_policy = s_assigner.policy().clone();
+    forged_policy.policy_seq += 1;
+    forged_policy.assignments.push(Assignment {
+        subject: Subject::Account(outsider.device.account),
+        role_id: ROLE_GUEST,
+        expires_at: None,
+        since_policy_seq: None,
+    });
+    let mut raw_a = MlsGroup::load(assigner.p.storage(), &GroupId::from_slice(&s_owner.id().0))
+        .unwrap()
+        .unwrap();
+    let forged = raw_a
+        .commit_builder()
+        .propose_group_context_extensions(raw_space_extensions(ALLOW, &forged_policy))
+        .unwrap()
+        .force_self_update(true)
+        .load_psks(assigner.p.storage())
+        .unwrap()
+        .build(
+            assigner.p.rand(),
+            assigner.p.crypto(),
+            assigner.device.signer(),
+            |_| true,
+        )
+        .unwrap()
+        .stage_commit(&assigner.p)
+        .unwrap()
+        .commit()
+        .tls_serialize_detached()
+        .unwrap();
+    raw_a.clear_pending_commit(assigner.p.storage()).unwrap();
+    assert_eq!(
+        s_owner.process(&owner.p, &forged, &mut dir, sample(T)),
+        Err(CoreError::PermissionDenied(
+            PermissionReason::InvalidPolicyDiff
+        ))
+    );
+    assert_eq!(s_owner.epoch(), epoch_before);
+}
+
+#[test]
+fn c1_genesis_policy_rejects_non_creator_account_assignment() {
+    let owner = new_client();
+    let outsider = new_client();
+    let mut bad_genesis = SpacePolicy::genesis(owner.device.account, true, None).unwrap();
+    bad_genesis.assignments.push(Assignment {
+        subject: Subject::Account(outsider.device.account),
+        role_id: ROLE_GUEST,
+        expires_at: None,
+        since_policy_seq: None,
+    });
+    bad_genesis.validate().unwrap();
+    assert_eq!(
+        Space::create_with_policy(&owner.p, &owner.device, ALLOW, bad_genesis, sample(T)).err(),
+        Some(CoreError::PermissionDenied(
+            PermissionReason::InvalidPolicyDiff
+        ))
+    );
+}
+
+#[test]
+fn i1_voluntary_owner_leave_committed_by_guest_reports_unproven_voluntary_leave() {
+    // I1 + M2: owner2 voluntarily leaves via leave_space, guest commits via
+    // self_update_with_events (emitting OwnerRemoved + DevicesRemoved to guest's sink).
+    // Receivers admit and receive OwnerRemovalCommitted; verifying the record against the
+    // pre-commit policy succeeds with OwnerRemovalAuthority::UnprovenVoluntaryLeave (never
+    // silent OwnerAuthorized), while a forged RemovedByOwner record by guest is rejected.
+    let mut owner1 = new_client();
+    let mut owner2 = new_client();
+    let mut guest = new_client();
+
+    let mut s1 = Space::create(&owner1.p, &owner1.device, ALLOW, sample(T)).unwrap();
+    let c1 = s1
+        .add_person_with_role(
+            &owner1.p,
+            &owner1.device,
+            owner1.account.author_ref().roster_version,
+            owner2.account.roster(),
+            vec![owner2.device.key_package(&owner2.p).unwrap()],
+            ROLE_OWNER,
+            sample(T),
+        )
+        .unwrap();
+    let c2 = s1
+        .add_person_with_role(
+            &owner1.p,
+            &owner1.device,
+            owner1.account.author_ref().roster_version,
+            guest.account.roster(),
+            vec![guest.device.key_package(&guest.p).unwrap()],
+            ROLE_GUEST,
+            sample(T),
+        )
+        .unwrap();
+    let mut dir = dir_of(&mut [&mut owner1, &mut owner2, &mut guest]);
+    let mut s2 = Space::join(
+        &owner2.p,
+        &owner2.device,
+        c1.welcome.as_ref().unwrap(),
+        &mut dir,
+        sample(T),
+    )
+    .unwrap();
+    s2.process(&owner2.p, &c2.commit, &mut dir, sample(T))
+        .unwrap();
+    let mut sg = Space::join(
+        &guest.p,
+        &guest.device,
+        c2.welcome.as_ref().unwrap(),
+        &mut dir,
+        sample(T),
+    )
+    .unwrap();
+
+    let pre_policy = s1.policy().clone();
+    let props = s2.leave_space(&owner2.p, &owner2.device).unwrap();
+    assert_eq!(props.len(), 1);
+    s1.process(&owner1.p, &props[0], &mut dir, sample(T))
+        .unwrap();
+    sg.process(&guest.p, &props[0], &mut dir, sample(T))
+        .unwrap();
+
+    // Guest commits via self_update_with_events (M2): must emit OwnerRemoved + DevicesRemoved.
+    let mut guest_sink = VecSink::default();
+    let commit = sg
+        .self_update_with_events(
+            &guest.p,
+            &guest.device,
+            &mut dir,
+            sample(T),
+            &mut guest_sink,
+        )
+        .unwrap();
+    assert_eq!(commit.owner_removal_records.len(), 1);
+    let record = &commit.owner_removal_records[0];
+    assert_eq!(record.tbs.cause, OwnerRemovalCause::VoluntaryLeave);
+    assert_eq!(record.tbs.removed_owner, owner2.device.account);
+    assert_eq!(record.tbs.removed_by, guest.device.account);
+    assert!(guest_sink.0.contains(&SecurityEvent::OwnerRemoved {
+        space: sg.id(),
+        account: owner2.device.account,
+        by: guest.device.account,
+    }));
+    assert!(guest_sink.0.iter().any(|e| matches!(
+        e,
+        SecurityEvent::DevicesRemoved { account, .. } if *account == owner2.device.account
+    )));
+
+    // Owner1 processes guest's commit and receives epoch + record_hash via OwnerRemovalCommitted.
+    let mut o1_sink = VecSink::default();
+    let events = s1
+        .process_with_events(&owner1.p, &commit.commit, &mut dir, sample(T), &mut o1_sink)
+        .unwrap();
+    let (epoch, committed_hash) = events
+        .iter()
+        .find_map(|e| match *e {
+            SpaceEvent::OwnerRemovalCommitted {
+                epoch,
+                account,
+                record_hash,
+            } if account == owner2.device.account => Some((epoch, record_hash)),
+            _ => None,
+        })
+        .expect("OwnerRemovalCommitted must be emitted");
+
+    let membership = [SpaceMembershipInterval {
+        space: s1.id(),
+        account: guest.device.account,
+        first_epoch: 0,
+        last_epoch: epoch,
+    }];
+    let mut auth_dir = SpaceAuthorDirectory {
+        rosters: &mut dir,
+        membership: &membership,
+    };
+    let verified = record
+        .verify(
+            s1.id(),
+            epoch,
+            Some(committed_hash),
+            Some(&pre_policy),
+            &mut auth_dir,
+            sample(T),
+            owner1.p.crypto(),
+            &mut VecSink::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        verified,
+        VerifiedOwnerRemoval {
+            object_hash: committed_hash,
+            authority: OwnerRemovalAuthority::UnprovenVoluntaryLeave,
+        }
+    );
+
+    // Forging a RemovedByOwner record signed by guest MUST still be rejected.
+    let (forged_forced, forged_hash) = OwnerRemovalRecord::sign(
+        s1.id(),
+        epoch,
+        owner2.device.account,
+        OwnerRemovalCause::RemovedByOwner,
+        guest.device.signer(),
+        guest.account.author_ref(),
+        &guest.p,
+    )
+    .unwrap();
+    assert_eq!(
+        forged_forced.verify(
+            s1.id(),
+            epoch,
+            Some(forged_hash),
+            Some(&pre_policy),
+            &mut auth_dir,
+            sample(T),
+            owner1.p.crypto(),
+            &mut VecSink::default(),
+        ),
+        Err(CoreError::PermissionDenied(
+            PermissionReason::OwnerRemovalRecordInvalid
+        ))
+    );
+}
+
+#[test]
+fn i2_and_privacy_owner_removal_commit_exposes_hash_not_account_and_rejects_mismatched_record() {
+    let mut owner1 = new_client();
+    let mut owner2 = new_client();
+    let mut obs = new_client();
+
+    let mut s1 = Space::create(&owner1.p, &owner1.device, ALLOW, sample(T)).unwrap();
+    let _c1 = s1
+        .add_person_with_role(
+            &owner1.p,
+            &owner1.device,
+            owner1.account.author_ref().roster_version,
+            owner2.account.roster(),
+            vec![owner2.device.key_package(&owner2.p).unwrap()],
+            ROLE_OWNER,
+            sample(T),
+        )
+        .unwrap();
+    let c2 = s1
+        .add_person(
+            &owner1.p,
+            &owner1.device,
+            owner1.account.author_ref().roster_version,
+            obs.account.roster(),
+            vec![obs.device.key_package(&obs.p).unwrap()],
+            sample(T),
+        )
+        .unwrap();
+    let mut dir = dir_of(&mut [&mut owner1, &mut owner2, &mut obs]);
+    let mut s_obs = Space::join(
+        &obs.p,
+        &obs.device,
+        c2.welcome.as_ref().unwrap(),
+        &mut dir,
+        sample(T),
+    )
+    .unwrap();
+    let pre_policy = s1.policy().clone();
+
+    let rm = s1
+        .remove_person(
+            &owner1.p,
+            &owner1.device,
+            owner1.account.author_ref().roster_version,
+            owner2.device.account,
+            &mut dir,
+            sample(T),
+        )
+        .unwrap();
+
+    // Privacy: removed_owner AccountId MUST NOT appear in clear anywhere in the wire commit.
+    assert!(
+        !rm.commit
+            .windows(owner2.device.account.0.len())
+            .any(|w| w == owner2.device.account.0),
+        "removed owner AccountId leaked in clear in MLS commit bytes"
+    );
+
+    // I2: receiver gets exact (epoch, account, record_hash) from process_with_events.
+    let events = s_obs
+        .process_with_events(
+            &obs.p,
+            &rm.commit,
+            &mut dir,
+            sample(T),
+            &mut VecSink::default(),
+        )
+        .unwrap();
+    let (epoch, committed_hash) = events
+        .iter()
+        .find_map(|e| match *e {
+            SpaceEvent::OwnerRemovalCommitted {
+                epoch,
+                account,
+                record_hash,
+            } if account == owner2.device.account => Some((epoch, record_hash)),
+            _ => None,
+        })
+        .expect("OwnerRemovalCommitted must be returned");
+
+    // A different valid OwnerRemovalRecord signed by owner1 (with a fresh nonce!) MUST fail
+    // against committed_hash, proving both post-merge hash binding (I2) and nonce blinding.
+    let (other_record, other_hash) = OwnerRemovalRecord::sign(
+        s_obs.id(),
+        epoch,
+        owner2.device.account,
+        OwnerRemovalCause::RemovedByOwner,
+        owner1.device.signer(),
+        owner1.account.author_ref(),
+        &owner1.p,
+    )
+    .unwrap();
+    assert_ne!(other_hash, committed_hash);
+    assert_ne!(
+        other_record.tbs.nonce,
+        rm.owner_removal_records[0].tbs.nonce
+    );
+
+    let membership = [SpaceMembershipInterval {
+        space: s_obs.id(),
+        account: owner1.device.account,
+        first_epoch: 0,
+        last_epoch: epoch,
+    }];
+    let mut auth_dir = SpaceAuthorDirectory {
+        rosters: &mut dir,
+        membership: &membership,
+    };
+    assert_eq!(
+        other_record.verify(
+            s_obs.id(),
+            epoch,
+            Some(committed_hash),
+            Some(&pre_policy),
+            &mut auth_dir,
+            sample(T),
+            obs.p.crypto(),
+            &mut VecSink::default(),
+        ),
+        Err(CoreError::PermissionDenied(
+            PermissionReason::OwnerRemovalRecordInvalid
+        ))
+    );
+}
+
+#[test]
+fn i3_incomplete_leave_and_dual_owner_leave_never_block_self_update() {
+    // I3 scenario A: a 2-device guest sends only 1 of 2 leave proposals. self_update MUST
+    // skip the incomplete leave and advance the epoch cleanly instead of failing IncompleteDeviceSet.
+    let mut server = HonestServer::default();
+    let mut owner1 = TestClient::first_device(&mut server, sample(T)).0;
+    let mut owner2 = TestClient::first_device(&mut server, sample(T)).0;
+    let mut guest = TestClient::first_device(&mut server, sample(T)).0;
+    let guest_d2 = guest.add_own_device(&mut server, sample(T));
+
+    let mut s1 = Space::create(&owner1.p, &owner1.device, ALLOW, sample(T)).unwrap();
+    let c1 = s1
+        .add_person_with_role(
+            &owner1.p,
+            &owner1.device,
+            owner1.account.author_ref().roster_version,
+            owner2.account.roster(),
+            vec![owner2.device.key_package(&owner2.p).unwrap()],
+            ROLE_OWNER,
+            sample(T),
+        )
+        .unwrap();
+    let c2 = s1
+        .add_person_with_role(
+            &owner1.p,
+            &owner1.device,
+            owner1.account.author_ref().roster_version,
+            guest.account.roster(),
+            vec![
+                guest.device.key_package(&guest.p).unwrap(),
+                guest_d2.device.key_package(&guest_d2.p).unwrap(),
+            ],
+            ROLE_GUEST,
+            sample(T),
+        )
+        .unwrap();
+    let mut dir = dir_of(&mut [&mut owner1, &mut owner2, &mut guest]);
+    let mut s2 = Space::join(
+        &owner2.p,
+        &owner2.device,
+        c1.welcome.as_ref().unwrap(),
+        &mut dir,
+        sample(T),
+    )
+    .unwrap();
+    s2.process(&owner2.p, &c2.commit, &mut dir, sample(T))
+        .unwrap();
+    let mut sg = Space::join(
+        &guest.p,
+        &guest.device,
+        c2.welcome.as_ref().unwrap(),
+        &mut dir,
+        sample(T),
+    )
+    .unwrap();
+
+    // Guest generates 2 leave proposals, but server delivers ONLY ONE of them.
+    let guest_props = sg.leave_space(&guest.p, &guest.device).unwrap();
+    assert_eq!(guest_props.len(), 2);
+    s1.process(&owner1.p, &guest_props[0], &mut dir, sample(T))
+        .unwrap();
+    s2.process(&owner2.p, &guest_props[0], &mut dir, sample(T))
+        .unwrap();
+
+    // Owner1's routine self_update MUST succeed (skipping incomplete guest leave).
+    let refresh = s1
+        .self_update(&owner1.p, &owner1.device, &mut dir, sample(T))
+        .unwrap();
+    s2.process(&owner2.p, &refresh.commit, &mut dir, sample(T))
+        .unwrap();
+    sg.process(&guest.p, &refresh.commit, &mut dir, sample(T))
+        .unwrap();
+    assert!(s1.member_devices().contains(&guest.device.id));
+    assert!(s1.member_devices().contains(&guest_d2.device.id));
+
+    // I3 scenario B: BOTH owners propose leave_space in the same epoch; guest's
+    // self_update_with_events MUST succeed by committing one owner's leave and retaining the
+    // other owner (preserving last-owner invariant without deadlocking key refresh).
+    let o1_props = s1.leave_space(&owner1.p, &owner1.device).unwrap();
+    let o2_props = s2.leave_space(&owner2.p, &owner2.device).unwrap();
+    sg.process(&guest.p, &o1_props[0], &mut dir, sample(T))
+        .unwrap();
+    sg.process(&guest.p, &o2_props[0], &mut dir, sample(T))
+        .unwrap();
+    s1.process(&owner1.p, &o2_props[0], &mut dir, sample(T))
+        .unwrap();
+    s2.process(&owner2.p, &o1_props[0], &mut dir, sample(T))
+        .unwrap();
+
+    let mut guest_sink = VecSink::default();
+    let c_dual = sg
+        .self_update_with_events(
+            &guest.p,
+            &guest.device,
+            &mut dir,
+            sample(T),
+            &mut guest_sink,
+        )
+        .unwrap();
+    assert_eq!(c_dual.owner_removal_records.len(), 1);
+    let left_owner = c_dual.owner_removal_records[0].tbs.removed_owner;
+    assert!(guest_sink.0.contains(&SecurityEvent::OwnerRemoved {
+        space: sg.id(),
+        account: left_owner,
+        by: guest.device.account,
+    }));
+    // Both owners process the commit; exactly one owner left and one owner remains.
+    s1.process(&owner1.p, &c_dual.commit, &mut dir, sample(T))
+        .unwrap();
+    s2.process(&owner2.p, &c_dual.commit, &mut dir, sample(T))
+        .unwrap();
+    let remaining_owners = sg
+        .policy()
+        .assignments
+        .iter()
+        .filter(|a| a.role_id == ROLE_OWNER)
+        .count();
+    assert_eq!(remaining_owners, 1);
+}
+
+#[test]
+fn i4_duplicate_leave_proposals_deduplicated_in_both_delivery_orders() {
+    // I4: 2-device account X (x1, x2) both call leave_space. Owner receives x1's proposals
+    // first then x2's; guest receives x2's proposals first then x1's. Test both committers
+    // (owner commits in space A; guest commits in space B) — neither peer is stranded.
+    for guest_commits in [false, true] {
+        let mut server = HonestServer::default();
+        let mut owner = TestClient::first_device(&mut server, sample(T)).0;
+        let mut guest = TestClient::first_device(&mut server, sample(T)).0;
+        let mut x = TestClient::first_device(&mut server, sample(T)).0;
+        let x2 = x.add_own_device(&mut server, sample(T));
+
+        let mut s_owner = Space::create(&owner.p, &owner.device, ALLOW, sample(T)).unwrap();
+        let c1 = s_owner
+            .add_person_with_role(
+                &owner.p,
+                &owner.device,
+                owner.account.author_ref().roster_version,
+                guest.account.roster(),
+                vec![guest.device.key_package(&guest.p).unwrap()],
+                ROLE_GUEST,
+                sample(T),
+            )
+            .unwrap();
+        let c2 = s_owner
+            .add_person(
+                &owner.p,
+                &owner.device,
+                owner.account.author_ref().roster_version,
+                x.account.roster(),
+                vec![
+                    x.device.key_package(&x.p).unwrap(),
+                    x2.device.key_package(&x2.p).unwrap(),
+                ],
+                sample(T),
+            )
+            .unwrap();
+        let mut dir = dir_of(&mut [&mut owner, &mut guest, &mut x]);
+        let mut s_guest = Space::join(
+            &guest.p,
+            &guest.device,
+            c1.welcome.as_ref().unwrap(),
+            &mut dir,
+            sample(T),
+        )
+        .unwrap();
+        s_guest
+            .process(&guest.p, &c2.commit, &mut dir, sample(T))
+            .unwrap();
+        let mut s_x1 = Space::join(
+            &x.p,
+            &x.device,
+            c2.welcome.as_ref().unwrap(),
+            &mut dir,
+            sample(T),
+        )
+        .unwrap();
+        let mut s_x2 = Space::join(
+            &x2.p,
+            &x2.device,
+            c2.welcome.as_ref().unwrap(),
+            &mut dir,
+            sample(T),
+        )
+        .unwrap();
+
+        let p_x1 = s_x1.leave_space(&x.p, &x.device).unwrap();
+        let p_x2 = s_x2.leave_space(&x2.p, &x2.device).unwrap();
+        assert_eq!(p_x1.len(), 2);
+        assert_eq!(p_x2.len(), 2);
+
+        // Opposite delivery orders: owner gets p_x1 then p_x2; guest gets p_x2 then p_x1.
+        for p in p_x1.iter().chain(p_x2.iter()) {
+            s_owner.process(&owner.p, p, &mut dir, sample(T)).unwrap();
+        }
+        for p in p_x2.iter().chain(p_x1.iter()) {
+            s_guest.process(&guest.p, p, &mut dir, sample(T)).unwrap();
+        }
+
+        // Duplicate from the same sender for the same target is still rejected (bounded).
+        assert!(s_owner
+            .process(&owner.p, &p_x1[0], &mut dir, sample(T))
+            .is_err());
+
+        if guest_commits {
+            let commit = s_guest
+                .self_update(&guest.p, &guest.device, &mut dir, sample(T))
+                .unwrap();
+            s_owner
+                .process(&owner.p, &commit.commit, &mut dir, sample(T))
+                .unwrap();
+        } else {
+            let commit = s_owner
+                .self_update(&owner.p, &owner.device, &mut dir, sample(T))
+                .unwrap();
+            s_guest
+                .process(&guest.p, &commit.commit, &mut dir, sample(T))
+                .unwrap();
+        }
+
+        assert_eq!(s_owner.epoch(), s_guest.epoch());
+        assert!(!s_owner.member_devices().contains(&x.device.id));
+        assert!(!s_owner.member_devices().contains(&x2.device.id));
+        assert!(!s_guest.member_devices().contains(&x.device.id));
+        assert!(!s_guest.member_devices().contains(&x2.device.id));
+    }
+}
+
+#[test]
+fn i5_local_commit_runs_admission_and_clears_pending_on_error() {
+    // I5 reproduced scenario: owner gives an AgentDevice role of ROLE_OWNER to member M's
+    // device; admin calls remove_person(M). commit() MUST run admit_with_context before
+    // merging, reject with CeilingExceeded, clear the pending commit, and keep admin at the
+    // same epoch as owner (no fork, subsequent valid commit works).
+    let mut owner = new_client();
+    let mut admin = new_client();
+    let mut member = new_client();
+
+    let mut s_owner = Space::create(&owner.p, &owner.device, ALLOW, sample(T)).unwrap();
+    let c1 = s_owner
+        .add_person_with_role(
+            &owner.p,
+            &owner.device,
+            owner.account.author_ref().roster_version,
+            admin.account.roster(),
+            vec![admin.device.key_package(&admin.p).unwrap()],
+            ROLE_ADMIN,
+            sample(T),
+        )
+        .unwrap();
+    let c2 = s_owner
+        .add_person(
+            &owner.p,
+            &owner.device,
+            owner.account.author_ref().roster_version,
+            member.account.roster(),
+            vec![member.device.key_package(&member.p).unwrap()],
+            sample(T),
+        )
+        .unwrap();
+    let mut dir = dir_of(&mut [&mut owner, &mut admin, &mut member]);
+    let mut s_admin = Space::join(
+        &admin.p,
+        &admin.device,
+        c1.welcome.as_ref().unwrap(),
+        &mut dir,
+        sample(T),
+    )
+    .unwrap();
+    s_admin
+        .process(&admin.p, &c2.commit, &mut dir, sample(T))
+        .unwrap();
+
+    // Owner assigns ROLE_OWNER to member's device as an AgentDevice with expiry.
+    let c3 = s_owner
+        .assign_role(
+            &owner.p,
+            &owner.device,
+            owner.account.author_ref().roster_version,
+            Subject::AgentDevice(member.device.id),
+            ROLE_OWNER,
+            Some(T + 10_000),
+            &mut dir,
+            sample(T),
+            &mut VecSink::default(),
+        )
+        .unwrap();
+    s_admin
+        .process(&admin.p, &c3.commit, &mut dir, sample(T))
+        .unwrap();
+
+    let epoch_before = s_admin.epoch();
+    assert_eq!(s_owner.epoch(), epoch_before);
+
+    // Admin tries to remove member -> MUST fail CeilingExceeded via commit()'s admission check
+    // without merging or leaving a stale pending commit.
+    assert_eq!(
+        s_admin
+            .remove_person(
+                &admin.p,
+                &admin.device,
+                admin.account.author_ref().roster_version,
+                member.device.account,
+                &mut dir,
+                sample(T),
+            )
+            .err(),
+        Some(CoreError::PermissionDenied(
+            PermissionReason::CeilingExceeded
+        ))
+    );
+    assert_eq!(s_admin.epoch(), epoch_before);
+
+    // Subsequent valid commit by admin works cleanly and owner accepts it.
+    let ok_rule = s_admin
+        .change_rule(
+            &admin.p,
+            &admin.device,
+            admin.account.author_ref().roster_version,
+            DENY,
+            &mut dir,
+            sample(T),
+        )
+        .unwrap();
+    s_owner
+        .process(&owner.p, &ok_rule.commit, &mut dir, sample(T))
+        .unwrap();
+    assert_eq!(s_owner.rule(), DENY);
+    assert_eq!(s_owner.epoch(), s_admin.epoch());
+}
+
+#[test]
+fn demoting_owner_without_p2_record_in_commit_rejected() {
+    // Item 7 (Demotion gap): raw MLS commit demoting owner2 to ROLE_ADMIN (or reverting to
+    // default ROLE_MEMBER) without SpaceCommitAad is rejected with OwnerRemovalRecordInvalid.
+    let mut owner1 = new_client();
+    let mut owner2 = new_client();
+
+    let mut s1 = Space::create(&owner1.p, &owner1.device, ALLOW, sample(T)).unwrap();
+    let c1 = s1
+        .add_person_with_role(
+            &owner1.p,
+            &owner1.device,
+            owner1.account.author_ref().roster_version,
+            owner2.account.roster(),
+            vec![owner2.device.key_package(&owner2.p).unwrap()],
+            ROLE_OWNER,
+            sample(T),
+        )
+        .unwrap();
+    let mut dir = dir_of(&mut [&mut owner1, &mut owner2]);
+    let mut s2 = Space::join(
+        &owner2.p,
+        &owner2.device,
+        c1.welcome.as_ref().unwrap(),
+        &mut dir,
+        sample(T),
+    )
+    .unwrap();
+    let epoch_before = s2.epoch();
+
+    let mut raw_s1 = MlsGroup::load(owner1.p.storage(), &GroupId::from_slice(&s1.id().0))
+        .unwrap()
+        .unwrap();
+    let mut demoted_policy = s1.policy().clone();
+    demoted_policy.policy_seq += 1;
+    demoted_policy
+        .assignments
+        .iter_mut()
+        .find(|a| a.subject == Subject::Account(owner2.device.account))
+        .unwrap()
+        .role_id = ROLE_ADMIN;
+
+    let forged_demote = raw_s1
+        .commit_builder()
+        .propose_group_context_extensions(raw_space_extensions(ALLOW, &demoted_policy))
+        .unwrap()
+        .force_self_update(true)
+        .load_psks(owner1.p.storage())
+        .unwrap()
+        .build(
+            owner1.p.rand(),
+            owner1.p.crypto(),
+            owner1.device.signer(),
+            |_| true,
+        )
+        .unwrap()
+        .stage_commit(&owner1.p)
+        .unwrap()
+        .commit()
+        .tls_serialize_detached()
+        .unwrap();
+    raw_s1.clear_pending_commit(owner1.p.storage()).unwrap();
+
+    assert_eq!(
+        s2.process(&owner2.p, &forged_demote, &mut dir, sample(T)),
+        Err(CoreError::PermissionDenied(
+            PermissionReason::OwnerRemovalRecordInvalid
+        ))
+    );
+    assert_eq!(s2.epoch(), epoch_before);
+}
+
+#[test]
+fn m1_unexpected_commit_aad_and_unverified_frontiers_rejected() {
+    let mut owner1 = new_client();
+    let mut owner2 = new_client();
+    let mut guest = new_client();
+
+    let mut s1 = Space::create(&owner1.p, &owner1.device, ALLOW, sample(T)).unwrap();
+    let _c1 = s1
+        .add_person_with_role(
+            &owner1.p,
+            &owner1.device,
+            owner1.account.author_ref().roster_version,
+            owner2.account.roster(),
+            vec![owner2.device.key_package(&owner2.p).unwrap()],
+            ROLE_OWNER,
+            sample(T),
+        )
+        .unwrap();
+    let c2 = s1
+        .add_person_with_role(
+            &owner1.p,
+            &owner1.device,
+            owner1.account.author_ref().roster_version,
+            guest.account.roster(),
+            vec![guest.device.key_package(&guest.p).unwrap()],
+            ROLE_GUEST,
+            sample(T),
+        )
+        .unwrap();
+    let mut dir = dir_of(&mut [&mut owner1, &mut owner2, &mut guest]);
+    let _sg = Space::join(
+        &guest.p,
+        &guest.device,
+        c2.welcome.as_ref().unwrap(),
+        &mut dir,
+        sample(T),
+    )
+    .unwrap();
+    let epoch_before = s1.epoch();
+
+    let mut raw_g = MlsGroup::load(guest.p.storage(), &GroupId::from_slice(&s1.id().0))
+        .unwrap()
+        .unwrap();
+
+    // 1. Plain commit with empty SpaceCommitAad (2 bytes: 0x00, 0x00) -> rejected.
+    let empty_aad = SpaceCommitAad::default().tls_serialize_detached().unwrap();
+    assert_eq!(empty_aad.len(), 2);
+    let c_empty_aad = raw_g
+        .commit_builder()
+        .with_aad(empty_aad)
+        .force_self_update(true)
+        .load_psks(guest.p.storage())
+        .unwrap()
+        .build(
+            guest.p.rand(),
+            guest.p.crypto(),
+            guest.device.signer(),
+            |_| true,
+        )
+        .unwrap()
+        .stage_commit(&guest.p)
+        .unwrap()
+        .commit()
+        .tls_serialize_detached()
+        .unwrap();
+    raw_g.clear_pending_commit(guest.p.storage()).unwrap();
+    assert_eq!(
+        s1.process(&owner1.p, &c_empty_aad, &mut dir, sample(T)),
+        Err(CoreError::PermissionDenied(
+            PermissionReason::OwnerRemovalRecordInvalid
+        ))
+    );
+    assert_eq!(s1.epoch(), epoch_before);
+
+    // 2. Plain commit with invented DemotionFrontier -> rejected.
+    let fake_frontier_aad = SpaceCommitAad {
+        owner_removal_hashes: Vec::new(),
+        frontiers: vec![DemotionFrontier {
+            account: owner2.device.account,
+            cutoff_epoch: epoch_before,
+            frontier_root: [0x11; 32],
+            count: 1,
+        }],
+    }
+    .tls_serialize_detached()
+    .unwrap();
+    let c_fake_frontier = raw_g
+        .commit_builder()
+        .with_aad(fake_frontier_aad)
+        .force_self_update(true)
+        .load_psks(guest.p.storage())
+        .unwrap()
+        .build(
+            guest.p.rand(),
+            guest.p.crypto(),
+            guest.device.signer(),
+            |_| true,
+        )
+        .unwrap()
+        .stage_commit(&guest.p)
+        .unwrap()
+        .commit()
+        .tls_serialize_detached()
+        .unwrap();
+    raw_g.clear_pending_commit(guest.p.storage()).unwrap();
+    assert_eq!(
+        s1.process(&owner1.p, &c_fake_frontier, &mut dir, sample(T)),
+        Err(CoreError::PermissionDenied(
+            PermissionReason::OwnerRemovalRecordInvalid
+        ))
+    );
+    assert_eq!(s1.epoch(), epoch_before);
+}
+
+#[test]
+fn m3_receiver_rejects_add_exceeding_actor_ceiling() {
+    // M3 mutation 1: default_role is set to ROLE_ADMIN; a plain member (with members_manage=true)
+    // has MEMBER_ADD but its ceiling is ROLE_MEMBER < ROLE_ADMIN. A forged raw MLS Add without
+    // any 0xF0A2 diff tries to add a new person at default_role (ROLE_ADMIN) -> receiver
+    // MUST reject via check_ceiling_for_role with CeilingExceeded.
+    let mut owner = new_client();
+    let mut member = new_client();
+    let mut newcomer = new_client();
+
+    let mut init_policy = SpacePolicy::genesis(owner.device.account, true, None).unwrap();
+    init_policy.default_role = ROLE_ADMIN;
+    init_policy.validate().unwrap();
+
+    let mut s_owner =
+        Space::create_with_policy(&owner.p, &owner.device, ALLOW, init_policy, sample(T)).unwrap();
+    let c1 = s_owner
+        .add_person_with_role(
+            &owner.p,
+            &owner.device,
+            owner.account.author_ref().roster_version,
+            member.account.roster(),
+            vec![member.device.key_package(&member.p).unwrap()],
+            ROLE_MEMBER,
+            sample(T),
+        )
+        .unwrap();
+    let mut dir = dir_of(&mut [&mut owner, &mut member, &mut newcomer]);
+    let _s_member = Space::join(
+        &member.p,
+        &member.device,
+        c1.welcome.as_ref().unwrap(),
+        &mut dir,
+        sample(T),
+    )
+    .unwrap();
+    let epoch_before = s_owner.epoch();
+
+    let mut raw_m = MlsGroup::load(member.p.storage(), &GroupId::from_slice(&s_owner.id().0))
+        .unwrap()
+        .unwrap();
+    let forged_add = raw_m
+        .commit_builder()
+        .propose_adds(vec![newcomer.device.key_package(&newcomer.p).unwrap()])
+        .force_self_update(true)
+        .load_psks(member.p.storage())
+        .unwrap()
+        .build(
+            member.p.rand(),
+            member.p.crypto(),
+            member.device.signer(),
+            |_| true,
+        )
+        .unwrap()
+        .stage_commit(&member.p)
+        .unwrap()
+        .commit()
+        .tls_serialize_detached()
+        .unwrap();
+    raw_m.clear_pending_commit(member.p.storage()).unwrap();
+
+    assert_eq!(
+        s_owner.process(&owner.p, &forged_add, &mut dir, sample(T)),
+        Err(CoreError::PermissionDenied(
+            PermissionReason::CeilingExceeded
+        ))
+    );
+    assert_eq!(s_owner.epoch(), epoch_before);
+}
+
+#[test]
+fn m3_receiver_uses_pre_commit_policy_not_post_commit_policy() {
+    // M3 mutation 2: owner2 demotes ITSELF to ROLE_GUEST AND changes 0xF0A1 SpaceRule to DENY
+    // in the same commit (with a valid P2 OwnerRemovalRecord). Under pre-commit policy, owner2
+    // holds ROLE_OWNER (has RULE_HISTORY + ROLE_ASSIGN) -> receiver MUST ACCEPT. If admission
+    // mistakenly checked post-commit policy (where owner2 is a guest), this would fail.
+    let mut owner1 = new_client();
+    let mut owner2 = new_client();
+
+    let mut s1 = Space::create(&owner1.p, &owner1.device, ALLOW, sample(T)).unwrap();
+    let c1 = s1
+        .add_person_with_role(
+            &owner1.p,
+            &owner1.device,
+            owner1.account.author_ref().roster_version,
+            owner2.account.roster(),
+            vec![owner2.device.key_package(&owner2.p).unwrap()],
+            ROLE_OWNER,
+            sample(T),
+        )
+        .unwrap();
+    let mut dir = dir_of(&mut [&mut owner1, &mut owner2]);
+    let s2 = Space::join(
+        &owner2.p,
+        &owner2.device,
+        c1.welcome.as_ref().unwrap(),
+        &mut dir,
+        sample(T),
+    )
+    .unwrap();
+
+    let mut next_policy = s2.policy().clone();
+    next_policy.policy_seq += 1;
+    next_policy
+        .assignments
+        .iter_mut()
+        .find(|a| a.subject == Subject::Account(owner2.device.account))
+        .unwrap()
+        .role_id = ROLE_GUEST;
+    let (_rec, rec_hash) = OwnerRemovalRecord::sign(
+        s2.id(),
+        s2.epoch() + 1,
+        owner2.device.account,
+        OwnerRemovalCause::RemovedByOwner,
+        owner2.device.signer(),
+        owner2.account.author_ref(),
+        &owner2.p,
+    )
+    .unwrap();
+    let aad = SpaceCommitAad {
+        owner_removal_hashes: vec![rec_hash],
+        frontiers: Vec::new(),
+    }
+    .tls_serialize_detached()
+    .unwrap();
+
+    let mut raw_s2 = MlsGroup::load(owner2.p.storage(), &GroupId::from_slice(&s1.id().0))
+        .unwrap()
+        .unwrap();
+    let combined_commit = raw_s2
+        .commit_builder()
+        .propose_group_context_extensions(raw_space_extensions(DENY, &next_policy))
+        .unwrap()
+        .with_aad(aad)
+        .force_self_update(true)
+        .load_psks(owner2.p.storage())
+        .unwrap()
+        .build(
+            owner2.p.rand(),
+            owner2.p.crypto(),
+            owner2.device.signer(),
+            |_| true,
+        )
+        .unwrap()
+        .stage_commit(&owner2.p)
+        .unwrap()
+        .commit()
+        .tls_serialize_detached()
+        .unwrap();
+    raw_s2.clear_pending_commit(owner2.p.storage()).unwrap();
+
+    let events = s1
+        .process(&owner1.p, &combined_commit, &mut dir, sample(T))
+        .unwrap();
+    assert!(events.contains(&SpaceEvent::RuleChanged));
+    assert!(events.contains(&SpaceEvent::PolicyChanged));
+    assert_eq!(s1.rule(), DENY);
+    assert_eq!(
+        s1.policy()
+            .assignment(&Subject::Account(owner2.device.account))
+            .map(|a| a.role_id),
+        Some(ROLE_GUEST)
+    );
+}
+
+#[test]
+fn m3_receiver_rejects_removal_leaving_stale_policy_assignment() {
+    // M3 mutation 3: raw MLS Remove by owner1 targeting owner2's leaf WITHOUT updating 0xF0A2
+    // (leaving owner2's ROLE_OWNER assignment behind to dodge P2 record) -> receiver MUST
+    // reject with InvalidPolicyDiff and preserve epoch.
+    let mut owner1 = new_client();
+    let mut owner2 = new_client();
+    let mut obs = new_client();
+
+    let mut s1 = Space::create(&owner1.p, &owner1.device, ALLOW, sample(T)).unwrap();
+    let _c1 = s1
+        .add_person_with_role(
+            &owner1.p,
+            &owner1.device,
+            owner1.account.author_ref().roster_version,
+            owner2.account.roster(),
+            vec![owner2.device.key_package(&owner2.p).unwrap()],
+            ROLE_OWNER,
+            sample(T),
+        )
+        .unwrap();
+    let c2 = s1
+        .add_person(
+            &owner1.p,
+            &owner1.device,
+            owner1.account.author_ref().roster_version,
+            obs.account.roster(),
+            vec![obs.device.key_package(&obs.p).unwrap()],
+            sample(T),
+        )
+        .unwrap();
+    let mut dir = dir_of(&mut [&mut owner1, &mut owner2, &mut obs]);
+    let mut s_obs = Space::join(
+        &obs.p,
+        &obs.device,
+        c2.welcome.as_ref().unwrap(),
+        &mut dir,
+        sample(T),
+    )
+    .unwrap();
+    let epoch_before = s_obs.epoch();
+
+    let mut raw_s1 = MlsGroup::load(owner1.p.storage(), &GroupId::from_slice(&s1.id().0))
+        .unwrap()
+        .unwrap();
+    let owner2_idx = raw_s1
+        .members()
+        .find(|m| {
+            gotthard_core::device::identity_of(&m.credential).unwrap().0 == owner2.device.account
+        })
+        .unwrap()
+        .index;
+    let stale_remove = raw_s1
+        .commit_builder()
+        .propose_removals(vec![owner2_idx])
+        .force_self_update(true)
+        .load_psks(owner1.p.storage())
+        .unwrap()
+        .build(
+            owner1.p.rand(),
+            owner1.p.crypto(),
+            owner1.device.signer(),
+            |_| true,
+        )
+        .unwrap()
+        .stage_commit(&owner1.p)
+        .unwrap()
+        .commit()
+        .tls_serialize_detached()
+        .unwrap();
+    raw_s1.clear_pending_commit(owner1.p.storage()).unwrap();
+
+    assert_eq!(
+        s_obs.process(&obs.p, &stale_remove, &mut dir, sample(T)),
+        Err(CoreError::PermissionDenied(
+            PermissionReason::InvalidPolicyDiff
+        ))
+    );
+    assert_eq!(s_obs.epoch(), epoch_before);
+}
+
+#[test]
+fn m3_external_join_under_auto_promote_requires_existing_leaf() {
+    // M3 mutation 4 + C1: under auto_promote == true, a dormant account whose leaves were all
+    // dropped via Q2.13 hygiene CANNOT rejoin by external commit (no existing leaf ->
+    // ExternalJoinNotAllowed, preventing bypass of since_policy_seq stamping). Meanwhile, an
+    // account that DOES already hold a leaf CAN external-join a second device cleanly.
+    let mut server = HonestServer::default();
+    let mut owner1 = TestClient::first_device(&mut server, sample(T)).0;
+    let (mut admin_old, code) = TestClient::first_device(&mut server, sample(T));
+
+    let mut init_policy = SpacePolicy::genesis(owner1.device.account, false, None).unwrap();
+    init_policy.auto_promote = true;
+    init_policy.assignments[0].since_policy_seq = Some(0);
+    init_policy.validate().unwrap();
+
+    let mut s1 =
+        Space::create_with_policy(&owner1.p, &owner1.device, ALLOW, init_policy, sample(T))
+            .unwrap();
+    let _c1 = s1
+        .add_person_with_role(
+            &owner1.p,
+            &owner1.device,
+            owner1.account.author_ref().roster_version,
+            admin_old.account.roster(),
+            vec![admin_old.device.key_package(&admin_old.p).unwrap()],
+            ROLE_ADMIN,
+            sample(T),
+        )
+        .unwrap();
+    let mut dir = dir_of(&mut [&mut owner1, &mut admin_old]);
+
+    // Admin recovers onto a brand-new device and Q2.13 hygiene drops admin_old's leaf.
+    let admin_new_p = openmls_libcrux_crypto::Provider::new().unwrap();
+    let admin_new_dev = Device::generate(&admin_new_p, admin_old.device.account).unwrap();
+    let view = dir.get_mut(&admin_old.device.account).unwrap();
+    let tip = view.history().last().unwrap();
+    let mut rec_roster = tip.roster.clone();
+    rec_roster.version += 1;
+    rec_roster.prev = tip.hash(owner1.p.crypto()).unwrap();
+    rec_roster.devices = vec![RosterEntry {
+        device: admin_new_dev.id,
+        signature_key: admin_new_dev.public_key().to_vec(),
+        added_at: T + 10,
+    }];
+    rec_roster.removals = vec![gotthard_core::roster::RemovalSeal {
+        device: admin_old.device.id,
+        signature_key: admin_old.device.public_key().to_vec(),
+        authored_root: None,
+        authored_count: 0,
+    }];
+    let rec_signer = code
+        .bind(
+            &rec_roster.recovery_signers[0].signature_key,
+            owner1.p.crypto(),
+        )
+        .unwrap();
+    view.apply(
+        rec_roster.sign(&rec_signer, SignerKind::Recovery).unwrap(),
+        sample(T + 10),
+        owner1.p.crypto(),
+    )
+    .unwrap();
+    let t_matured = T + 10 + RECOVERY_DELAY_SECS;
+
+    s1.drop_revoked_devices(
+        &owner1.p,
+        &owner1.device,
+        owner1.account.author_ref().roster_version,
+        dir.get_mut(&admin_old.device.account).unwrap(),
+        sample(t_matured),
+        &mut VecSink::default(),
+    )
+    .unwrap()
+    .expect("revoked leaf dropped");
+
+    let gi = s1.export_group_info(&owner1.p, &owner1.device).unwrap();
+    assert_eq!(
+        Space::rejoin_external(
+            &admin_new_p,
+            &admin_new_dev,
+            &gi,
+            &mut dir,
+            sample(t_matured)
+        )
+        .err(),
+        Some(CoreError::AdmissionDenied(
+            gotthard_core::AdmissionReason::ExternalJoinNotAllowed
+        ))
+    );
+
+    // By contrast, owner1 (who DOES have an existing leaf) adds a second device and that
+    // second device joins cleanly via external commit under auto_promote == true.
+    let owner1_d2 = owner1.add_own_device(&mut server, sample(t_matured));
+    dir.insert(owner1.device.account, owner1.account.roster().clone());
+    let gi2 = s1.export_group_info(&owner1.p, &owner1.device).unwrap();
+    let (_s_o2, ext_commit) = Space::rejoin_external(
+        &owner1_d2.p,
+        &owner1_d2.device,
+        &gi2,
+        &mut dir,
+        sample(t_matured),
+    )
+    .unwrap();
+    s1.process(&owner1.p, &ext_commit, &mut dir, sample(t_matured))
+        .unwrap();
+    assert!(s1.member_devices().contains(&owner1_d2.device.id));
 }

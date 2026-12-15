@@ -33,10 +33,11 @@ impl RosterDirectory for BTreeMap<AccountId, RosterView> {
 }
 
 /// Authenticated permission-relevant effects extracted by [`admit_with_context`] so
-/// `Space::process_with_events` can emit `OwnerRemoved` and `RoleChanged` after merge.
+/// `Space::process_with_events` can emit `OwnerRemoved`, `OwnerRemovalCommitted`, and
+/// `RoleChanged` after merge.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AdmitOutcome {
-    pub(crate) removed_owners: Vec<AccountId>,
+    pub(crate) owner_removals: Vec<(AccountId, [u8; 32])>,
     pub(crate) role_changes: Vec<(Subject, u16)>,
     pub(crate) committer: Option<(AccountId, DeviceId)>,
     pub(crate) committer_subject: Option<Subject>,
@@ -322,7 +323,8 @@ pub(crate) fn admit_with_context(
             let denied = AdmissionDenied(ExternalJoinNotAllowed);
             let (account, id) = identity_of(path.credential()).map_err(|_| denied.clone())?;
             let key = path.signature_key().as_slice();
-            let mut present = old_policy.assignment(&Subject::Account(account)).is_some();
+            // C1 / spec/01 line 32: external join requires an existing leaf in the pre-commit group.
+            let mut present = false;
             for m in group.members() {
                 let (owner, device) = identity_of(&m.credential)?;
                 present |= owner == account;
@@ -384,7 +386,7 @@ pub(crate) fn admit_with_context(
         let committer_subject =
             external_committer.map(|(acct, dev)| resolve_subject(&old_policy, acct, dev));
         return Ok(AdmitOutcome {
-            removed_owners: Vec::new(),
+            owner_removals: Vec::new(),
             role_changes: Vec::new(),
             committer: external_committer,
             committer_subject,
@@ -544,18 +546,16 @@ pub(crate) fn admit_with_context(
         }
     }
 
-    // 5. P2 durable owner-removal record pre-merge commitment check (`SpaceCommitAad`, spec/01 I2).
-    if removed_owners_set.is_empty() {
+    // 5. P2 durable owner-removal/demotion record pre-merge commitment check
+    //    (`SpaceCommitAad`, spec/01 I2, T2a r1 privacy + M1).
+    let owner_removals = if removed_owners_set.is_empty() {
+        // M1: commits without owner removals/demotions (or T5 frontiers) MUST carry empty AD.
         if !commit_aad.is_empty() {
-            let aad: SpaceCommitAad = decode_exact(commit_aad)
-                .map_err(|_| PermissionDenied(PermissionReason::OwnerRemovalRecordInvalid))?;
-            aad.validate()?;
-            if !aad.owner_removals.is_empty() {
-                return Err(PermissionDenied(
-                    PermissionReason::OwnerRemovalRecordInvalid,
-                ));
-            }
+            return Err(PermissionDenied(
+                PermissionReason::OwnerRemovalRecordInvalid,
+            ));
         }
+        Vec::new()
     } else {
         if commit_aad.is_empty() {
             return Err(PermissionDenied(
@@ -565,17 +565,25 @@ pub(crate) fn admit_with_context(
         let aad: SpaceCommitAad = decode_exact(commit_aad)
             .map_err(|_| PermissionDenied(PermissionReason::OwnerRemovalRecordInvalid))?;
         aad.validate()?;
-        let committed_owners: BTreeSet<AccountId> =
-            aad.owner_removals.iter().map(|c| c.removed_owner).collect();
-        if committed_owners != removed_owners_set {
+        // M1: frontiers are populated in T5; reject unverified frontiers in T2a.
+        if !aad.frontiers.is_empty() {
             return Err(PermissionDenied(
                 PermissionReason::OwnerRemovalRecordInvalid,
             ));
         }
-    }
+        if aad.owner_removal_hashes.len() != removed_owners_set.len() {
+            return Err(PermissionDenied(
+                PermissionReason::OwnerRemovalRecordInvalid,
+            ));
+        }
+        removed_owners_set
+            .into_iter()
+            .zip(aad.owner_removal_hashes)
+            .collect()
+    };
 
     Ok(AdmitOutcome {
-        removed_owners: removed_owners_set.into_iter().collect(),
+        owner_removals,
         role_changes,
         committer: Some(committer),
         committer_subject: Some(committer_subject),

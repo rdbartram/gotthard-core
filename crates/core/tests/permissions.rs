@@ -982,6 +982,7 @@ fn last_owner_invariant_blocks_zero_owner_state() {
         &both_live,
     )
     .unwrap();
+    assert_eq!(diff.removed_owners, vec![owner]);
     assert!(diff.demoted_or_removed_accounts.contains(&owner));
     assert!(!diff.demoted_or_removed_accounts.contains(&admin));
 }
@@ -1129,7 +1130,9 @@ fn subspace_copy_resets_seq_and_pending() {
     assert_eq!(sub.members_manage, parent.members_manage);
     assert_eq!(sub.auto_promote, parent.auto_promote);
     assert_eq!(sub.tenant, parent.tenant);
-    // Creator holds ROLE_OWNER in the new sub-space, and all account since_policy_seq values are fresh.
+    // Creator holds ROLE_OWNER in the new sub-space; C1: parent members and agents are NOT
+    // copied as dormant assignments (other people get assignments only when added).
+    assert_eq!(sub.assignments.len(), 1);
     assert_eq!(
         sub.assignment(&Subject::Account(sub_creator))
             .unwrap()
@@ -1142,24 +1145,16 @@ fn subspace_copy_resets_seq_and_pending() {
             .since_policy_seq,
         Some(0)
     );
-    assert_eq!(
-        sub.assignment(&Subject::Account(member))
-            .unwrap()
-            .since_policy_seq,
-        Some(0)
-    );
-    assert_eq!(
-        sub.assignment(&Subject::AgentDevice(agent))
-            .unwrap()
-            .since_policy_seq,
-        None
-    );
+    assert!(sub.assignment(&Subject::Account(parent_owner)).is_none());
+    assert!(sub.assignment(&Subject::Account(member)).is_none());
+    assert!(sub.assignment(&Subject::AgentDevice(agent)).is_none());
 
-    // Non-auto_promote parent clears since_policy_seq on sub-space copy and inserts unlisted creator as owner.
+    // Non-auto_promote parent clears since_policy_seq on sub-space copy and inserts ONLY creator as owner.
     let fam_parent = SpacePolicy::genesis(parent_owner, true, None).unwrap();
     let fam_sub = fam_parent.copy_for_subspace(acct(8), 0).unwrap();
     assert_eq!(fam_sub.policy_seq, 0);
     assert_eq!(fam_sub.pending, None);
+    assert_eq!(fam_sub.assignments.len(), 1);
     assert_eq!(
         fam_sub
             .assignment(&Subject::Account(acct(8)))
@@ -1586,5 +1581,84 @@ fn dormant_untouched_account_not_reported_on_unrelated_policy_change() {
     assert_eq!(
         diff_rm.demoted_or_removed_subjects,
         BTreeSet::from([Subject::Account(dormant_admin)])
+    );
+}
+
+#[test]
+fn dormant_admin_demoted_to_guest_and_dormant_member_removed_report_exact_sets() {
+    // #37 final review m1: verify exact demoted_or_removed_accounts / subjects sets for
+    // (1) a dormant admin changed to guest (exercises capability-loss path on non-live
+    //     explicit assignment), and
+    // (2) a dormant member (explicit ROLE_MEMBER == default_role entry) whose assignment is
+    //     removed while not live (exercises removed_dormant_entry path, where capability
+    //     comparison alone would see ROLE_MEMBER -> default ROLE_MEMBER and miss it).
+    let owner = acct(1);
+    let dormant_admin = acct(2);
+    let dormant_member = acct(3);
+    let live_only_owner = BTreeSet::from([owner]);
+
+    let mut base = SpacePolicy::genesis(owner, false, None).unwrap();
+    base.assignments.push(Assignment {
+        subject: Subject::Account(dormant_admin),
+        role_id: ROLE_ADMIN,
+        expires_at: None,
+        since_policy_seq: None,
+    });
+    base.assignments.push(Assignment {
+        subject: Subject::Account(dormant_member),
+        role_id: ROLE_MEMBER,
+        expires_at: None,
+        since_policy_seq: None,
+    });
+    base.validate().unwrap();
+
+    // 1. Dormant admin changed to guest while offline -> exact set {dormant_admin}.
+    let mut demoted_admin = base.clone();
+    demoted_admin.policy_seq = 1;
+    demoted_admin
+        .assignments
+        .iter_mut()
+        .find(|a| a.subject == Subject::Account(dormant_admin))
+        .unwrap()
+        .role_id = ROLE_GUEST;
+    let diff1 = check_policy_diff(
+        &base,
+        &demoted_admin,
+        &Subject::Account(owner),
+        &live_only_owner,
+        &live_only_owner,
+    )
+    .unwrap();
+    assert_eq!(
+        diff1.demoted_or_removed_accounts,
+        BTreeSet::from([dormant_admin])
+    );
+    assert_eq!(
+        diff1.demoted_or_removed_subjects,
+        BTreeSet::from([Subject::Account(dormant_admin)])
+    );
+
+    // 2. Dormant member (holding explicit ROLE_MEMBER == default_role) removed while offline
+    //    -> exact set {dormant_member} (caught specifically by removed_dormant_entry).
+    let mut removed_member = demoted_admin.clone();
+    removed_member.policy_seq = 2;
+    removed_member
+        .assignments
+        .retain(|a| a.subject != Subject::Account(dormant_member));
+    let diff2 = check_policy_diff(
+        &demoted_admin,
+        &removed_member,
+        &Subject::Account(owner),
+        &live_only_owner,
+        &live_only_owner,
+    )
+    .unwrap();
+    assert_eq!(
+        diff2.demoted_or_removed_accounts,
+        BTreeSet::from([dormant_member])
+    );
+    assert_eq!(
+        diff2.demoted_or_removed_subjects,
+        BTreeSet::from([Subject::Account(dormant_member)])
     );
 }

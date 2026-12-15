@@ -1074,6 +1074,7 @@ impl TestClient {
                         SpaceEvent::Application(_) => "Application",
                         SpaceEvent::RuleChanged => "RuleChanged",
                         SpaceEvent::PolicyChanged => "PolicyChanged",
+                        SpaceEvent::OwnerRemovalCommitted { .. } => "OwnerRemovalCommitted",
                         SpaceEvent::BroadcastPendingVeto(message) => {
                             self.broadcast_batch_veto(s, &message, batch)?;
                             continue;
@@ -1479,6 +1480,11 @@ impl TestClient {
         id: SpaceId,
         other: AccountId,
     ) -> Result<(), CoreError> {
+        let mut dir = BTreeMap::new();
+        dir.insert(
+            other,
+            load_roster(s, &self.p, other, self.device.id, self.now)?,
+        );
         let result = {
             let space = self.spaces.get_mut(&id).ok_or(CoreError::NotInRoster)?;
             space.remove_person(
@@ -1486,6 +1492,8 @@ impl TestClient {
                 &self.device,
                 self.account.author_ref().roster_version,
                 other,
+                &mut dir,
+                self.now,
             )?
         };
         if let Some(wrap) = &result.history_wrap {
