@@ -1,3 +1,5 @@
+#[path = "support/wraps.rs"]
+mod wrap_fixture;
 use gotthard_core::{
     history::{
         unwrap_chain, wrap, ArchiveEntry, HistoryChain, HistoryKey, HistoryWalker, WalkStep,
@@ -17,6 +19,7 @@ use proptest::prelude::*;
 use std::collections::BTreeMap;
 use std::time::Instant;
 use tls_codec::{Serialize as _, TlsSerialize, TlsSize, VLByteSlice};
+use wrap_fixture::{genesis_author, WrapFixture};
 
 const T: gotthard_core::TimeSample = gotthard_testkit::sample(100_000);
 const ALLOW: SpaceRule = SpaceRule {
@@ -40,9 +43,123 @@ fn directory(clients: &mut [&mut TestClient]) -> Directory {
 }
 
 fn advance_epoch(space: &mut Space, owner: &TestClient) -> WrappedHistoryKey {
-    let commit = space.stage_update(&owner.p, &owner.device).unwrap();
+    let commit = space
+        .stage_update(
+            &owner.p,
+            &owner.device,
+            owner.account.author_ref().roster_version,
+        )
+        .unwrap();
     space.merge_pending_commit_at(&owner.p, T).unwrap();
     commit.history_wrap.expect("self-update must emit wrap")
+}
+
+#[test]
+fn late_joiner_requires_independent_epoch_membership_for_old_wraps() {
+    let mut server = HonestServer::default();
+    let (mut alice, _) = TestClient::first_device(&mut server, T);
+    let (mut bob, _) = TestClient::first_device(&mut server, T);
+    let space = alice.create_space(&mut server, ALLOW);
+    let item = alice.post_item(&mut server, space, b"before join");
+    alice.update_space(&mut server, space).unwrap();
+    alice
+        .add_person(&mut server, space, bob.device.account)
+        .unwrap();
+    bob.sync(&mut server, T).unwrap();
+    assert_eq!(
+        bob.read_item(&mut server, space, item),
+        Err(CoreError::AuthorUnknown)
+    );
+    assert!(bob.spaces[&space].history().get(space, 0).is_none());
+    // Simulate the caller providing the independently authenticated Add/Remove history.
+    bob.historical_membership
+        .extend_from_slice(&alice.historical_membership);
+    assert_eq!(
+        bob.read_item(&mut server, space, item).unwrap(),
+        b"before join"
+    );
+}
+
+#[test]
+fn wrap_without_or_with_bad_author_sig_rejected() {
+    let a = client();
+    let mut space = Space::create(&a.p, &a.device, ALLOW, T).unwrap();
+    let valid = advance_epoch(&mut space, &a);
+    let key = space.current_history_key().unwrap();
+    let wire = valid.tls_serialize_detached().unwrap();
+    let unsigned_len = wire.len() - tls_codec::Size::tls_serialized_len(&valid.author);
+    assert_eq!(
+        gotthard_core::decode_exact::<WrappedHistoryKey>(&wire[..unsigned_len]),
+        Err(CoreError::Codec)
+    );
+    let mut forged = valid.clone();
+    forged.author.sig[0] ^= 1;
+    let mut fixture = WrapFixture::new(&a.device, space.id());
+    // A wrong history key would fail AEAD. The signature error must occur first.
+    let wrong_key = HistoryKey::from_bytes(space.id(), key.epoch, [0x66; 32]);
+    assert_eq!(
+        unwrap_chain(
+            &wrong_key,
+            std::slice::from_ref(&forged),
+            0,
+            a.p.crypto(),
+            &mut fixture.verification()
+        )
+        .err(),
+        Some(CoreError::AuthorSignatureInvalid)
+    );
+    for candidates in [[forged.clone(), valid.clone()], [valid.clone(), forged]] {
+        let recovered = unwrap_chain(
+            key,
+            &candidates,
+            0,
+            a.p.crypto(),
+            &mut fixture.verification(),
+        )
+        .unwrap();
+        assert!(recovered[1].as_bytes() == space.history().get(space.id(), 0).unwrap().as_bytes());
+    }
+}
+
+#[test]
+fn wrap_signed_by_device_not_in_roster_rejected() {
+    use gotthard_core::{
+        authorship::{SpaceAuthorDirectory, SpaceMembershipInterval},
+        device::Device,
+        history::WrapVerification,
+        VecSink,
+    };
+    let mut a = client();
+    let mut space = Space::create(&a.p, &a.device, ALLOW, T).unwrap();
+    let valid = advance_epoch(&mut space, &a);
+    let old = space.history().get(space.id(), 0).unwrap();
+    let new = space.current_history_key().unwrap();
+    let unlisted = Device::generate(&a.p, a.device.account).unwrap();
+    let forged = wrap(old, new, &a.p, unlisted.signer(), genesis_author(&unlisted)).unwrap();
+    let membership = space.membership_at_current_epoch().unwrap();
+    let mut sink = VecSink::default();
+    let mut check = WrapVerification {
+        authors: SpaceAuthorDirectory {
+            rosters: a.account.roster(),
+            membership: &membership,
+        },
+        now: T,
+        sink: &mut sink,
+    };
+    assert_eq!(
+        unwrap_chain(new, &[forged], 0, a.p.crypto(), &mut check).err(),
+        Some(CoreError::AuthorUnknown)
+    );
+    let prior_only = [SpaceMembershipInterval {
+        first_epoch: 0,
+        last_epoch: 0,
+        ..membership[0]
+    }];
+    check.authors.membership = &prior_only;
+    assert_eq!(
+        unwrap_chain(new, &[valid], 0, a.p.crypto(), &mut check).err(),
+        Some(CoreError::AuthorUnknown)
+    );
 }
 
 #[test]
@@ -62,7 +179,14 @@ fn member_reads_keys_of_all_previous_epochs_via_wrap_chain() {
     assert_eq!(expected.len(), 5);
 
     let newest = expected[4].clone();
-    let recovered = unwrap_chain(&newest, &wraps, 0, a.p.crypto()).unwrap();
+    let recovered = unwrap_chain(
+        &newest,
+        &wraps,
+        0,
+        a.p.crypto(),
+        &mut WrapFixture::new(&a.device, newest.space).verification(),
+    )
+    .unwrap();
     assert_eq!(recovered.len(), 5);
 
     for (i, key) in recovered.iter().enumerate() {
@@ -93,9 +217,15 @@ fn missing_wrap_reports_gap_epoch() {
     wraps.retain(|w| !(w.from_epoch == 2 && w.to_epoch == 3));
 
     let newest = space.current_history_key().unwrap().clone();
-    let err = unwrap_chain(&newest, &wraps, 0, a.p.crypto())
-        .err()
-        .expect("missing wrap must fail");
+    let err = unwrap_chain(
+        &newest,
+        &wraps,
+        0,
+        a.p.crypto(),
+        &mut WrapFixture::new(&a.device, newest.space).verification(),
+    )
+    .err()
+    .expect("missing wrap must fail");
     assert_eq!(err, CoreError::HistoryGap { epoch: 2 });
 }
 
@@ -111,19 +241,31 @@ fn wrap_from_other_space_rejected() {
     let h_a1 = space_a.current_history_key().unwrap().clone();
 
     // Unmodified wrap from space B is filtered out (leaves a gap, never yields a key).
-    let err = unwrap_chain(&h_a1, std::slice::from_ref(&wrap_b), 0, a.p.crypto())
-        .err()
-        .expect("wrap from other space must fail");
+    let err = unwrap_chain(
+        &h_a1,
+        std::slice::from_ref(&wrap_b),
+        0,
+        a.p.crypto(),
+        &mut WrapFixture::new(&a.device, h_a1.space).verification(),
+    )
+    .err()
+    .expect("wrap from other space must fail");
     assert_eq!(err, CoreError::HistoryGap { epoch: 0 });
 
     // Even if a malicious server rewrites the plaintext space header to space A,
     // HKDF info + AEAD AAD reject it.
     let mut spliced = wrap_b;
     spliced.space = space_a.id();
-    let err = unwrap_chain(&h_a1, &[spliced], 0, a.p.crypto())
-        .err()
-        .expect("spliced wrap must fail AEAD");
-    assert_eq!(err, CoreError::HistoryWrapInvalid);
+    let err = unwrap_chain(
+        &h_a1,
+        &[spliced],
+        0,
+        a.p.crypto(),
+        &mut WrapFixture::new(&a.device, h_a1.space).verification(),
+    )
+    .err()
+    .expect("spliced wrap must fail AEAD");
+    assert_eq!(err, CoreError::AuthorSignatureInvalid);
 }
 
 #[test]
@@ -135,22 +277,30 @@ fn wrap_with_swapped_epochs_rejected() {
     let h1 = space.current_history_key().unwrap().clone();
 
     // Direct wrap with swapped epochs must fail precondition check.
-    let err = wrap(&h1, &h0, &a.p).expect_err("swapped epochs in wrap must fail");
+    let err = wrap(&h1, &h0, &a.p, a.device.signer(), a.account.author_ref())
+        .expect_err("swapped epochs in wrap must fail");
     assert_eq!(err, CoreError::HistoryWrapInvalid);
 
     // Non-consecutive epochs must also fail.
     let _ = advance_epoch(&mut space, &a);
     let h2 = space.current_history_key().unwrap().clone();
-    let err = wrap(&h0, &h2, &a.p).expect_err("non-consecutive epochs in wrap must fail");
+    let err = wrap(&h0, &h2, &a.p, a.device.signer(), a.account.author_ref())
+        .expect_err("non-consecutive epochs in wrap must fail");
     assert_eq!(err, CoreError::HistoryWrapInvalid);
 
     // Swapping from_epoch and to_epoch on an existing wrap is ignored as non-edge
     // (leaves a gap, never yields a key).
     let mut swapped = valid_wrap;
     std::mem::swap(&mut swapped.from_epoch, &mut swapped.to_epoch);
-    let err = unwrap_chain(&h1, &[swapped], 0, a.p.crypto())
-        .err()
-        .expect("swapped wrap headers must fail");
+    let err = unwrap_chain(
+        &h1,
+        &[swapped],
+        0,
+        a.p.crypto(),
+        &mut WrapFixture::new(&a.device, h1.space).verification(),
+    )
+    .err()
+    .expect("swapped wrap headers must fail");
     assert_eq!(err, CoreError::HistoryGap { epoch: 0 });
 }
 
@@ -168,6 +318,7 @@ fn allow_rule_new_person_reads_history() {
         .add_person(
             &a.p,
             &a.device,
+            a.account.author_ref().roster_version,
             b.account.roster(),
             vec![b.device.key_package(&b.p).unwrap()],
             T,
@@ -190,7 +341,14 @@ fn allow_rule_new_person_reads_history() {
     let h2_b = space_b.current_history_key().unwrap().clone();
     assert!(h2_a.as_bytes() == h2_b.as_bytes());
 
-    let recovered = unwrap_chain(&h2_b, &[w01, w12], 0, b.p.crypto()).unwrap();
+    let recovered = unwrap_chain(
+        &h2_b,
+        &[w01, w12],
+        0,
+        b.p.crypto(),
+        &mut WrapFixture::new(&a.device, h2_b.space).verification(),
+    )
+    .unwrap();
     assert_eq!(recovered.len(), 3);
     assert!(recovered[0].as_bytes() == h2_a.as_bytes());
     assert!(recovered[1].as_bytes() == h1.as_bytes());
@@ -209,6 +367,7 @@ fn deny_rule_new_person_cannot_read_pre_join_keys() {
         .add_person(
             &a.p,
             &a.device,
+            a.account.author_ref().roster_version,
             b.account.roster(),
             vec![b.device.key_package(&b.p).unwrap()],
             T,
@@ -231,7 +390,9 @@ fn deny_rule_new_person_cannot_read_pre_join_keys() {
     assert_eq!(space_b.epoch(), 2);
 
     // Later commits still emit wraps for existing members (R2).
-    let post = space_a.stage_update(&a.p, &a.device).unwrap();
+    let post = space_a
+        .stage_update(&a.p, &a.device, a.account.author_ref().roster_version)
+        .unwrap();
     space_a.merge_pending_commit_at(&a.p, T).unwrap();
     let w23 = post
         .history_wrap
@@ -243,15 +404,28 @@ fn deny_rule_new_person_cannot_read_pre_join_keys() {
     let wraps = [w01, w23];
 
     // Bob can walk down to his join epoch (2).
-    let post_join = unwrap_chain(&h3_b, &wraps, 2, b.p.crypto()).unwrap();
+    let post_join = unwrap_chain(
+        &h3_b,
+        &wraps,
+        2,
+        b.p.crypto(),
+        &mut WrapFixture::new(&a.device, h3_b.space).verification(),
+    )
+    .unwrap();
     assert_eq!(post_join.len(), 2);
     assert_eq!(post_join[0].epoch, 3);
     assert_eq!(post_join[1].epoch, 2);
 
     // Walking past the join break (1 -> 2) hits HistoryGap { epoch: 1 }.
-    let err = unwrap_chain(&h3_b, &wraps, 0, b.p.crypto())
-        .err()
-        .expect("new person under Deny must not reach pre-join epochs");
+    let err = unwrap_chain(
+        &h3_b,
+        &wraps,
+        0,
+        b.p.crypto(),
+        &mut WrapFixture::new(&a.device, h3_b.space).verification(),
+    )
+    .err()
+    .expect("new person under Deny must not reach pre-join epochs");
     assert_eq!(err, CoreError::HistoryGap { epoch: 1 });
 }
 
@@ -320,7 +494,14 @@ fn deny_rule_existing_persons_new_device_reads_pre_join_via_archive() {
         .spaces
         .get_mut(&space_id)
         .unwrap()
-        .sync_person(&a1.p, &a1.device, a1.account.roster(), vec![a2_kp], T)
+        .sync_person(
+            &a1.p,
+            &a1.device,
+            a1.account.author_ref().roster_version,
+            a1.account.roster(),
+            vec![a2_kp],
+            T,
+        )
         .unwrap()
         .expect("sync_person must commit for new device");
     assert!(
@@ -339,6 +520,7 @@ fn removed_person_cannot_derive_post_removal_history_key() {
         .add_person(
             &a.p,
             &a.device,
+            a.account.author_ref().roster_version,
             b.account.roster(),
             vec![b.device.key_package(&b.p).unwrap()],
             T,
@@ -358,7 +540,12 @@ fn removed_person_cannot_derive_post_removal_history_key() {
 
     // Alice removes Bob at epoch 2.
     let remove_b = space_a
-        .remove_person(&a.p, &a.device, b.device.account)
+        .remove_person(
+            &a.p,
+            &a.device,
+            a.account.author_ref().roster_version,
+            b.device.account,
+        )
         .unwrap();
     let w12 = remove_b
         .history_wrap
@@ -372,7 +559,9 @@ fn removed_person_cannot_derive_post_removal_history_key() {
     assert!(space_b.history().get(space_a.id(), 2).is_none());
 
     // Alice advances to epoch 3.
-    let post = space_a.stage_update(&a.p, &a.device).unwrap();
+    let post = space_a
+        .stage_update(&a.p, &a.device, a.account.author_ref().roster_version)
+        .unwrap();
     space_a.merge_pending_commit_at(&a.p, T).unwrap();
     let w23 = post.history_wrap.expect("post-removal commit emits wrap");
 
@@ -380,12 +569,26 @@ fn removed_person_cannot_derive_post_removal_history_key() {
     assert!(space_b.process(&b.p, &post.commit, &mut dir, T).is_err());
     let fake_h2 = HistoryKey::from_bytes(space_a.id(), 2, h1_b.as_bytes().try_into().unwrap());
     assert_eq!(
-        unwrap_chain(&fake_h2, &[w12], 1, b.p.crypto()).err(),
+        unwrap_chain(
+            &fake_h2,
+            &[w12],
+            1,
+            b.p.crypto(),
+            &mut WrapFixture::new(&a.device, fake_h2.space).verification()
+        )
+        .err(),
         Some(CoreError::HistoryWrapInvalid)
     );
     let fake_h3 = HistoryKey::from_bytes(space_a.id(), 3, h1_b.as_bytes().try_into().unwrap());
     assert_eq!(
-        unwrap_chain(&fake_h3, &[w23], 2, b.p.crypto()).err(),
+        unwrap_chain(
+            &fake_h3,
+            &[w23],
+            2,
+            b.p.crypto(),
+            &mut WrapFixture::new(&a.device, fake_h3.space).verification()
+        )
+        .err(),
         Some(CoreError::HistoryWrapInvalid)
     );
 }
@@ -394,6 +597,7 @@ fn removed_person_cannot_derive_post_removal_history_key() {
 fn unwrap_chain_of_10k_epochs_completes() {
     const N: usize = 10_000;
     let p = Provider::new().unwrap();
+    let device = gotthard_core::device::Device::generate(&p, AccountId([7; 32])).unwrap();
     let space = SpaceId::random(p.rand()).unwrap();
 
     let mut keys = Vec::with_capacity(N + 1);
@@ -406,7 +610,16 @@ fn unwrap_chain_of_10k_epochs_completes() {
 
     let mut wraps = Vec::with_capacity(N);
     for e in 0..N {
-        wraps.push(wrap(&keys[e], &keys[e + 1], &p).unwrap());
+        wraps.push(
+            wrap(
+                &keys[e],
+                &keys[e + 1],
+                &p,
+                device.signer(),
+                genesis_author(&device),
+            )
+            .unwrap(),
+        );
     }
 
     // Walk in paginated chunks of at most MAX_HISTORY_WALK (4096) edges per call.
@@ -418,7 +631,14 @@ fn unwrap_chain_of_10k_epochs_completes() {
         let target = cur
             .epoch
             .saturating_sub(gotthard_core::MAX_HISTORY_WALK as u64);
-        let chunk = unwrap_chain(&cur, &wraps, target, p.crypto()).unwrap();
+        let chunk = unwrap_chain(
+            &cur,
+            &wraps,
+            target,
+            p.crypto(),
+            &mut WrapFixture::new(&device, cur.space).verification(),
+        )
+        .unwrap();
         cur = chunk.last().unwrap().clone();
         recovered.extend(chunk.into_iter().skip(1));
     }
@@ -444,34 +664,63 @@ fn unwrap_chain_of_10k_epochs_completes() {
 #[test]
 fn history_walk_over_limit_in_one_call_rejected() {
     let p = Provider::new().unwrap();
+    let device = gotthard_core::device::Device::generate(&p, AccountId([7; 32])).unwrap();
     let space = SpaceId::random(p.rand()).unwrap();
     let max = gotthard_core::MAX_HISTORY_WALK;
 
     // Exactly MAX_HISTORY_WALK edges fits one call; MAX_HISTORY_WALK + 1 is rejected with LimitExceeded.
     let newest = HistoryKey::from_bytes(space, max as u64 + 1, [0x42; 32]);
     assert_eq!(
-        unwrap_chain(&newest, &[], 0, p.crypto()).err(),
+        unwrap_chain(
+            &newest,
+            &[],
+            0,
+            p.crypto(),
+            &mut WrapFixture::new(&device, newest.space).verification()
+        )
+        .err(),
         Some(CoreError::LimitExceeded {
             what: "history edges"
         })
     );
     // At exactly MAX_HISTORY_WALK edges (from max + 1 down to 1), limit passes and reaches HistoryGap.
     assert_eq!(
-        unwrap_chain(&newest, &[], 1, p.crypto()).err(),
+        unwrap_chain(
+            &newest,
+            &[],
+            1,
+            p.crypto(),
+            &mut WrapFixture::new(&device, newest.space).verification()
+        )
+        .err(),
         Some(CoreError::HistoryGap { epoch: max as u64 })
     );
 
     // MAX_WRAP_CANDIDATES_PER_EDGE (16) candidates on one edge is accepted; 17 is rejected with LimitExceeded.
     let h0 = HistoryKey::from_bytes(space, 0, [0x10; 32]);
     let h1 = HistoryKey::from_bytes(space, 1, [0x20; 32]);
-    let w = wrap(&h0, &h1, &p).unwrap();
+    let w = wrap(&h0, &h1, &p, device.signer(), genesis_author(&device)).unwrap();
     let at_cap = vec![w.clone(); gotthard_core::MAX_WRAP_CANDIDATES_PER_EDGE];
-    let ok = unwrap_chain(&h1, &at_cap, 0, p.crypto()).unwrap();
+    let ok = unwrap_chain(
+        &h1,
+        &at_cap,
+        0,
+        p.crypto(),
+        &mut WrapFixture::new(&device, h1.space).verification(),
+    )
+    .unwrap();
     assert_eq!(ok.len(), 2);
 
     let over_cap = vec![w; gotthard_core::MAX_WRAP_CANDIDATES_PER_EDGE + 1];
     assert_eq!(
-        unwrap_chain(&h1, &over_cap, 0, p.crypto()).err(),
+        unwrap_chain(
+            &h1,
+            &over_cap,
+            0,
+            p.crypto(),
+            &mut WrapFixture::new(&device, h1.space).verification()
+        )
+        .err(),
         Some(CoreError::LimitExceeded {
             what: "wrap candidates"
         })
@@ -507,12 +756,13 @@ proptest! {
         prop_assume!(space_bytes != other_space_bytes);
 
         let p = Provider::new().unwrap();
+    let device = gotthard_core::device::Device::generate(&p, AccountId([7; 32])).unwrap();
         let space = SpaceId(space_bytes);
         let other_space = SpaceId(other_space_bytes);
         let older = HistoryKey::from_bytes(space, epoch, older_bytes);
         let newer = HistoryKey::from_bytes(space, epoch + 1, newer_bytes);
 
-        let wrapped = wrap(&older, &newer, &p).unwrap();
+        let wrapped = wrap(&older, &newer, &p, device.signer(), genesis_author(&device)).unwrap();
 
         // 1. Every other label in labels::ALL must fail to open the ciphertext.
         let aad = ProbeWrapAad {
@@ -562,8 +812,8 @@ proptest! {
         wrong_space_wrap.space = other_space;
         let other_newer = HistoryKey::from_bytes(other_space, epoch + 1, newer_bytes);
         prop_assert_eq!(
-            unwrap_chain(&other_newer, &[wrong_space_wrap], epoch, p.crypto()).err(),
-            Some(CoreError::HistoryWrapInvalid)
+            unwrap_chain(&other_newer, &[wrong_space_wrap], epoch, p.crypto(), &mut WrapFixture::new(&device, other_newer.space).verification()).err(),
+            Some(CoreError::AuthorSignatureInvalid)
         );
 
         // 3. Opening under shifted epochs (even with rewritten header) must fail.
@@ -572,8 +822,8 @@ proptest! {
         shifted_wrap.to_epoch = epoch + 2;
         let shifted_newer = HistoryKey::from_bytes(space, epoch + 2, newer_bytes);
         prop_assert_eq!(
-            unwrap_chain(&shifted_newer, &[shifted_wrap], epoch + 1, p.crypto()).err(),
-            Some(CoreError::HistoryWrapInvalid)
+            unwrap_chain(&shifted_newer, &[shifted_wrap], epoch + 1, p.crypto(), &mut WrapFixture::new(&device, shifted_newer.space).verification()).err(),
+            Some(CoreError::AuthorSignatureInvalid)
         );
     }
 }
@@ -585,19 +835,37 @@ fn zz_losing_stage_wrap_poisons_chain() {
     let a = client();
     let mut sp = Space::create(&a.p, &a.device, ALLOW, T).unwrap();
     let h0 = sp.current_history_key().unwrap().clone();
-    let lost = sp.stage_update(&a.p, &a.device).unwrap();
+    let lost = sp
+        .stage_update(&a.p, &a.device, a.account.author_ref().roster_version)
+        .unwrap();
     sp.clear_pending_commit(&a.p).unwrap();
-    let won = sp.stage_update(&a.p, &a.device).unwrap();
+    let won = sp
+        .stage_update(&a.p, &a.device, a.account.author_ref().roster_version)
+        .unwrap();
     sp.merge_pending_commit_at(&a.p, T).unwrap();
     let h1 = sp.current_history_key().unwrap().clone();
     let w_ok = won.history_wrap.unwrap();
     let w_lost = lost.history_wrap.unwrap();
 
     // Walking succeeds whether the losing wrap comes before or after the winning wrap.
-    let ok = unwrap_chain(&h1, &[w_ok.clone(), w_lost.clone()], 0, a.p.crypto()).unwrap();
+    let ok = unwrap_chain(
+        &h1,
+        &[w_ok.clone(), w_lost.clone()],
+        0,
+        a.p.crypto(),
+        &mut WrapFixture::new(&a.device, h1.space).verification(),
+    )
+    .unwrap();
     assert_eq!(ok.len(), 2);
     assert!(ok[1].as_bytes() == h0.as_bytes());
-    let ok_rev = unwrap_chain(&h1, &[w_lost.clone(), w_ok.clone()], 0, a.p.crypto()).unwrap();
+    let ok_rev = unwrap_chain(
+        &h1,
+        &[w_lost.clone(), w_ok.clone()],
+        0,
+        a.p.crypto(),
+        &mut WrapFixture::new(&a.device, h1.space).verification(),
+    )
+    .unwrap();
     assert_eq!(ok_rev.len(), 2);
     assert!(ok_rev[1].as_bytes() == h0.as_bytes());
 
@@ -617,11 +885,12 @@ fn zz_losing_stage_wrap_poisons_chain() {
 #[test]
 fn zz_irrelevant_foreign_wrap_kills_walk() {
     let p = Provider::new().unwrap();
+    let device = gotthard_core::device::Device::generate(&p, AccountId([7; 32])).unwrap();
     let s = SpaceId::random(p.rand()).unwrap();
     let t = SpaceId::random(p.rand()).unwrap();
     let k0 = HistoryKey::from_bytes(s, 0, [1; 32]);
     let k1 = HistoryKey::from_bytes(s, 1, [2; 32]);
-    let w = wrap(&k0, &k1, &p).unwrap();
+    let w = wrap(&k0, &k1, &p, device.signer(), genesis_author(&device)).unwrap();
 
     let mut far = w.clone();
     far.from_epoch = 900;
@@ -643,6 +912,7 @@ fn zz_irrelevant_foreign_wrap_kills_walk() {
         &[far, foreign, malformed, wrong_ver_other_space, w],
         0,
         p.crypto(),
+        &mut WrapFixture::new(&device, k1.space).verification(),
     )
     .unwrap();
     assert_eq!(chain.len(), 2);
@@ -655,7 +925,9 @@ fn zz_archive_swap_across_space_and_epoch_opens() {
     let a = client();
     let s1 = Space::create(&a.p, &a.device, ALLOW, T).unwrap();
     let mut s2 = Space::create(&a.p, &a.device, ALLOW, T).unwrap();
-    let _c = s2.stage_update(&a.p, &a.device).unwrap();
+    let _c = s2
+        .stage_update(&a.p, &a.device, a.account.author_ref().roster_version)
+        .unwrap();
     s2.merge_pending_commit_at(&a.p, T).unwrap();
     let gi = s1.export_group_info(&a.p, &a.device).unwrap();
     let e_s1_0 = a
@@ -713,12 +985,20 @@ fn zz_rule_switch_then_add() {
     let a = client();
     let mut b = client();
     let mut sa = Space::create(&a.p, &a.device, DENY, T).unwrap();
-    let ch = sa.change_rule(&a.p, &a.device, ALLOW).unwrap();
+    let ch = sa
+        .change_rule(
+            &a.p,
+            &a.device,
+            a.account.author_ref().roster_version,
+            ALLOW,
+        )
+        .unwrap();
     assert!(ch.history_wrap.is_some());
     let add_b = sa
         .add_person(
             &a.p,
             &a.device,
+            a.account.author_ref().roster_version,
             b.account.roster(),
             vec![b.device.key_package(&b.p).unwrap()],
             T,
@@ -727,11 +1007,13 @@ fn zz_rule_switch_then_add() {
     assert!(add_b.history_wrap.is_some());
 
     let mut sa2 = Space::create(&a.p, &a.device, ALLOW, T).unwrap();
-    sa2.change_rule(&a.p, &a.device, DENY).unwrap();
+    sa2.change_rule(&a.p, &a.device, a.account.author_ref().roster_version, DENY)
+        .unwrap();
     let add_b2 = sa2
         .add_person(
             &a.p,
             &a.device,
+            a.account.author_ref().roster_version,
             b.account.roster(),
             vec![b.device.key_package(&b.p).unwrap()],
             T,
@@ -751,6 +1033,7 @@ fn zz_committer_receiver_keys_agree() {
         .add_person(
             &a.p,
             &a.device,
+            a.account.author_ref().roster_version,
             b.account.roster(),
             vec![b.device.key_package(&b.p).unwrap()],
             T,
@@ -769,15 +1052,25 @@ fn zz_committer_receiver_keys_agree() {
         .add_person(
             &a.p,
             &a.device,
+            a.account.author_ref().roster_version,
             c.account.roster(),
             vec![c.device.key_package(&c.p).unwrap()],
             T,
         )
         .unwrap();
     sb.process(&b.p, &add_c.commit, &mut dir, T).unwrap();
-    let rule = sa.change_rule(&a.p, &a.device, DENY).unwrap();
+    let rule = sa
+        .change_rule(&a.p, &a.device, a.account.author_ref().roster_version, DENY)
+        .unwrap();
     sb.process(&b.p, &rule.commit, &mut dir, T).unwrap();
-    let rm = sa.remove_person(&a.p, &a.device, c.device.account).unwrap();
+    let rm = sa
+        .remove_person(
+            &a.p,
+            &a.device,
+            a.account.author_ref().roster_version,
+            c.device.account,
+        )
+        .unwrap();
     sb.process(&b.p, &rm.commit, &mut dir, T).unwrap();
     for e in 1..=sa.epoch() {
         assert!(
@@ -791,7 +1084,14 @@ fn zz_committer_receiver_keys_agree() {
         .into_iter()
         .flatten()
         .collect();
-    let chain = unwrap_chain(&hb, &wraps, 1, b.p.crypto()).unwrap();
+    let chain = unwrap_chain(
+        &hb,
+        &wraps,
+        1,
+        b.p.crypto(),
+        &mut WrapFixture::new(&a.device, hb.space).verification(),
+    )
+    .unwrap();
     assert_eq!(chain.len() as u64, sa.epoch());
 }
 
@@ -799,7 +1099,9 @@ fn zz_committer_receiver_keys_agree() {
 fn history_walker_pages_10k_epochs_and_tracks_cursor() {
     const N: usize = 10_000;
     let p = Provider::new().unwrap();
+    let device = gotthard_core::device::Device::generate(&p, AccountId([7; 32])).unwrap();
     let space = SpaceId::random(p.rand()).unwrap();
+    let mut fixture = WrapFixture::new(&device, space);
 
     let mut keys = Vec::with_capacity(N + 1);
     for epoch in 0..=N as u64 {
@@ -810,7 +1112,16 @@ fn history_walker_pages_10k_epochs_and_tracks_cursor() {
     }
     let mut wraps = Vec::with_capacity(N);
     for e in 0..N {
-        wraps.push(wrap(&keys[e], &keys[e + 1], &p).unwrap());
+        wraps.push(
+            wrap(
+                &keys[e],
+                &keys[e + 1],
+                &p,
+                device.signer(),
+                genesis_author(&device),
+            )
+            .unwrap(),
+        );
     }
 
     let mut walker = HistoryWalker::new(keys[N].clone(), &wraps, 0).unwrap();
@@ -820,7 +1131,10 @@ fn history_walker_pages_10k_epochs_and_tracks_cursor() {
 
     let mut recovered = vec![keys[N].clone()];
     let mut pages = 0usize;
-    while let Some(page) = walker.next_page(p.crypto()).unwrap() {
+    while let Some(page) = walker
+        .next_page(p.crypto(), &mut fixture.verification())
+        .unwrap()
+    {
         assert!(page.len() <= gotthard_core::MAX_HISTORY_WALK);
         recovered.extend(page);
         pages += 1;
@@ -828,7 +1142,10 @@ fn history_walker_pages_10k_epochs_and_tracks_cursor() {
     assert_eq!(pages, 3); // 4096 + 4096 + 1808 = 10_000
     assert!(walker.is_done());
     assert_eq!(walker.cursor_epoch(), 0);
-    assert!(walker.next_page(p.crypto()).unwrap().is_none());
+    assert!(walker
+        .next_page(p.crypto(), &mut fixture.verification())
+        .unwrap()
+        .is_none());
     assert_eq!(recovered.len(), N + 1);
     for (i, key) in recovered.iter().enumerate() {
         let epoch = (N - i) as u64;
@@ -840,7 +1157,9 @@ fn history_walker_pages_10k_epochs_and_tracks_cursor() {
 #[test]
 fn history_walker_custom_page_size_and_deny_break_resume() {
     let p = Provider::new().unwrap();
+    let device = gotthard_core::device::Device::generate(&p, AccountId([7; 32])).unwrap();
     let space = SpaceId::random(p.rand()).unwrap();
+    let mut fixture = WrapFixture::new(&device, space);
     let keys: Vec<HistoryKey> = (0u64..=6)
         .map(|ep| HistoryKey::from_bytes(space, ep, [ep as u8 + 1; 32]))
         .collect();
@@ -850,7 +1169,16 @@ fn history_walker_custom_page_size_and_deny_break_resume() {
         if ep == 2 {
             continue;
         }
-        wraps.push(wrap(&keys[ep], &keys[ep + 1], &p).unwrap());
+        wraps.push(
+            wrap(
+                &keys[ep],
+                &keys[ep + 1],
+                &p,
+                device.signer(),
+                genesis_author(&device),
+            )
+            .unwrap(),
+        );
     }
 
     // Invalid page sizes rejected.
@@ -881,7 +1209,9 @@ fn history_walker_custom_page_size_and_deny_break_resume() {
 
     // First page covers 6 -> 5 -> 4.
     assert_eq!(
-        walker.next_page_into(&mut chain, p.crypto()).unwrap(),
+        walker
+            .next_page_into(&mut chain, p.crypto(), &mut fixture.verification())
+            .unwrap(),
         WalkStep::More
     );
     assert_eq!(walker.cursor_epoch(), 4);
@@ -892,7 +1222,9 @@ fn history_walker_custom_page_size_and_deny_break_resume() {
 
     // Second page covers 4 -> 3, then hits the missing Deny break at epoch 2.
     assert_eq!(
-        walker.next_page_into(&mut chain, p.crypto()).unwrap(),
+        walker
+            .next_page_into(&mut chain, p.crypto(), &mut fixture.verification())
+            .unwrap(),
         WalkStep::Gap { epoch: 2 }
     );
     assert_eq!(walker.cursor_epoch(), 3);
@@ -902,12 +1234,16 @@ fn history_walker_custom_page_size_and_deny_break_resume() {
     // Supplying the archived pre-break key for epoch 2 lets the same walker resume cleanly.
     chain.insert(keys[2].clone());
     assert_eq!(
-        walker.next_page_into(&mut chain, p.crypto()).unwrap(),
+        walker
+            .next_page_into(&mut chain, p.crypto(), &mut fixture.verification())
+            .unwrap(),
         WalkStep::More
     );
     assert_eq!(walker.cursor_epoch(), 1);
     assert_eq!(
-        walker.next_page_into(&mut chain, p.crypto()).unwrap(),
+        walker
+            .next_page_into(&mut chain, p.crypto(), &mut fixture.verification())
+            .unwrap(),
         WalkStep::Done
     );
     assert!(walker.is_done());
@@ -917,21 +1253,29 @@ fn history_walker_custom_page_size_and_deny_break_resume() {
     }
 
     // Tampered wrap on an edge still fails even if chain already holds the target epoch key.
-    let mut bad_wrap = wrap(&keys[0], &keys[1], &p).unwrap();
+    let mut bad_wrap = wrap(
+        &keys[0],
+        &keys[1],
+        &p,
+        device.signer(),
+        genesis_author(&device),
+    )
+    .unwrap();
     bad_wrap.ct[0] ^= 0xff;
     let bad_wraps = [bad_wrap];
     let mut bad_walker = HistoryWalker::new(keys[1].clone(), &bad_wraps, 0).unwrap();
     let mut prefilled = HistoryChain::new();
     prefilled.insert(keys[0].clone());
     assert_eq!(
-        bad_walker.next_page_into(&mut prefilled, p.crypto()),
-        Err(CoreError::HistoryWrapInvalid)
+        bad_walker.next_page_into(&mut prefilled, p.crypto(), &mut fixture.verification()),
+        Err(CoreError::AuthorSignatureInvalid)
     );
 }
 
 #[test]
 fn unwrap_chain_rejects_oversized_wrap_slice() {
     let p = Provider::new().unwrap();
+    let device = gotthard_core::device::Device::generate(&p, AccountId([7; 32])).unwrap();
     let space = SpaceId::random(p.rand()).unwrap();
     let other_space = SpaceId::random(p.rand()).unwrap();
     let h0 = HistoryKey::from_bytes(space, 0, [0x11; 32]);
@@ -943,11 +1287,21 @@ fn unwrap_chain_rejects_oversized_wrap_slice() {
         to_epoch: 1,
         nonce: [0; 12],
         ct: Vec::new(),
+        author: wrap(&h0, &h1, &p, device.signer(), genesis_author(&device))
+            .unwrap()
+            .author,
     };
     let mut oversized = vec![dummy; MAX_WRAP_SLICE_PER_CALL];
-    oversized.push(wrap(&h0, &h1, &p).unwrap());
+    oversized.push(wrap(&h0, &h1, &p, device.signer(), genesis_author(&device)).unwrap());
     assert_eq!(
-        unwrap_chain(&h1, &oversized, 0, p.crypto()).err(),
+        unwrap_chain(
+            &h1,
+            &oversized,
+            0,
+            p.crypto(),
+            &mut WrapFixture::new(&device, h1.space).verification()
+        )
+        .err(),
         Some(CoreError::LimitExceeded { what: "wrap slice" })
     );
 }
@@ -955,19 +1309,49 @@ fn unwrap_chain_rejects_oversized_wrap_slice() {
 #[test]
 fn next_page_into_keeps_progress_before_mid_page_error() {
     let p = Provider::new().unwrap();
+    let device = gotthard_core::device::Device::generate(&p, AccountId([7; 32])).unwrap();
     let space = SpaceId::random(p.rand()).unwrap();
+    let mut fixture = WrapFixture::new(&device, space);
     let keys: Vec<HistoryKey> = (0u64..=4)
         .map(|ep| HistoryKey::from_bytes(space, ep, [ep as u8 + 10; 32]))
         .collect();
 
     // Valid edges 4 -> 3 and 3 -> 2, tampered edge 2 -> 1, valid edge 1 -> 0.
-    let mut bad_2_to_1 = wrap(&keys[1], &keys[2], &p).unwrap();
+    let mut bad_2_to_1 = wrap(
+        &keys[1],
+        &keys[2],
+        &p,
+        device.signer(),
+        genesis_author(&device),
+    )
+    .unwrap();
     bad_2_to_1.ct[0] ^= 0xff;
     let wraps = vec![
-        wrap(&keys[0], &keys[1], &p).unwrap(),
+        wrap(
+            &keys[0],
+            &keys[1],
+            &p,
+            device.signer(),
+            genesis_author(&device),
+        )
+        .unwrap(),
         bad_2_to_1,
-        wrap(&keys[2], &keys[3], &p).unwrap(),
-        wrap(&keys[3], &keys[4], &p).unwrap(),
+        wrap(
+            &keys[2],
+            &keys[3],
+            &p,
+            device.signer(),
+            genesis_author(&device),
+        )
+        .unwrap(),
+        wrap(
+            &keys[3],
+            &keys[4],
+            &p,
+            device.signer(),
+            genesis_author(&device),
+        )
+        .unwrap(),
     ];
 
     // next_page_into keeps keys recovered and cursor progress made before the mid-page error.
@@ -977,8 +1361,8 @@ fn next_page_into_keeps_progress_before_mid_page_error() {
         .unwrap();
     let mut chain = HistoryChain::new();
     assert_eq!(
-        walker.next_page_into(&mut chain, p.crypto()),
-        Err(CoreError::HistoryWrapInvalid)
+        walker.next_page_into(&mut chain, p.crypto(), &mut fixture.verification()),
+        Err(CoreError::AuthorSignatureInvalid)
     );
     assert_eq!(walker.cursor_epoch(), 2);
     for ep in [4u64, 3, 2] {
@@ -996,8 +1380,10 @@ fn next_page_into_keeps_progress_before_mid_page_error() {
         .with_page_size(4)
         .unwrap();
     assert_eq!(
-        atomic_walker.next_page(p.crypto()).err(),
-        Some(CoreError::HistoryWrapInvalid)
+        atomic_walker
+            .next_page(p.crypto(), &mut fixture.verification())
+            .err(),
+        Some(CoreError::AuthorSignatureInvalid)
     );
     assert_eq!(atomic_walker.cursor_epoch(), 4);
 }

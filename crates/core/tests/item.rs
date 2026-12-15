@@ -262,6 +262,10 @@ fn first_epoch_item_opens_after_ten_epochs() {
         .unwrap();
     charlie.sync(&mut server, sample(20)).unwrap();
     assert_eq!(charlie.spaces[&space].epoch(), 12);
+    // Alice observed the earlier epochs that Charlie's Welcome does not cover.
+    charlie
+        .historical_membership
+        .extend_from_slice(&alice.historical_membership);
     assert_eq!(charlie.read_item(&mut server, space, item_id).unwrap(), pt);
 }
 
@@ -595,7 +599,7 @@ fn read_item_reports_history_failure() {
     }
     assert_eq!(
         a.read_item(&mut s, sp, item),
-        Err(CoreError::HistoryWrapInvalid)
+        Err(CoreError::AuthorSignatureInvalid)
     );
 }
 

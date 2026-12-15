@@ -113,16 +113,44 @@ fn item_cases(v: &mut Vectors) {
 }
 
 fn history_cases(v: &mut Vectors) {
+    use gotthard_core::authorship::{
+        ciphertext_hash, sign_object, AuthorRef, SignedKind, SpaceAuthorDirectory,
+        SpaceMembershipInterval,
+    };
     let p = SeededProvider::new("history_wrap");
     let space = SpaceId(p.draw());
     let keys: Vec<_> = (7..=9)
         .map(|e| HistoryKey::from_bytes(space, e, p.draw()))
         .collect();
+    let identity = Identity::new();
+    let author = AuthorRef {
+        account: AccountId([1; 32]),
+        device: DeviceId([2; 16]),
+        roster_version: 0,
+    };
+    let mut roster = RosterView::genesis(
+        identity.roster(&p, author.account, author.device),
+        p.crypto(),
+    )
+    .unwrap();
+    let mut verification = WrapVerification {
+        authors: SpaceAuthorDirectory {
+            rosters: &mut roster,
+            membership: &[SpaceMembershipInterval {
+                space,
+                account: author.account,
+                first_epoch: 7,
+                last_epoch: 9,
+            }],
+        },
+        now: gotthard_testkit::sample(1700000000),
+        sink: &mut gotthard_core::VecSink::default(),
+    };
     let mut edges = Vec::new();
     for pair in keys.windows(2) {
         let (older, newer) = (&pair[0], &pair[1]);
         let case = format!("edge_{}_{}", older.epoch, newer.epoch);
-        let edge = wrap(older, newer, &p).unwrap();
+        let edge = wrap(older, newer, &p, &identity.signer, author).unwrap();
         let aad = [
             &PROTOCOL_VERSION.to_be_bytes()[..],
             &space.0,
@@ -136,19 +164,49 @@ fn history_cases(v: &mut Vectors) {
         v.bytes(&case, "nonce", &edge.nonce);
         v.bytes(&case, "newer_key", newer.as_bytes());
         v.bytes(&case, "plaintext", older.as_bytes());
+        v.bytes(&case, "author_public_key", identity.signer.public());
+        v.bytes(&case, "author_signature", &wire(&edge.author));
         edges.push(decode_exact(&v.sealed(&case, &wire(&edge))).unwrap());
     }
-    let recovered = unwrap_chain(&keys[2], &edges, 7, p.crypto()).unwrap();
+    let recovered = unwrap_chain(&keys[2], &edges, 7, p.crypto(), &mut verification).unwrap();
     assert_eq!(recovered.len(), 3);
     for (opened, expected) in recovered.iter().zip(keys.iter().rev()) {
         assert_eq!((opened.space, opened.epoch), (space, expected.epoch));
         assert!(opened.as_bytes() == expected.as_bytes());
     }
     edges[0].ct[0] ^= 1;
-    edges[0] = decode_exact(&v.sealed("corrupt_older_edge", &wire(&edges[0]))).unwrap();
+    let case = "corrupt_older_edge";
+    edges[0] = decode_exact(&v.sealed(case, &wire(&edges[0]))).unwrap();
     v.error(
-        "corrupt_older_edge",
-        unwrap_chain(&keys[2], &edges, 7, p.crypto()),
+        case,
+        unwrap_chain(&keys[2], &edges, 7, p.crypto(), &mut verification),
+        CoreError::AuthorSignatureInvalid,
+    );
+
+    // Authenticate the same damaged ciphertext to exercise the AEAD failure separately.
+    let edge = &mut edges[0];
+    let aad = [
+        &edge.version_tag.to_be_bytes()[..],
+        &space.0,
+        &edge.from_epoch.to_be_bytes(),
+        &edge.to_epoch.to_be_bytes(),
+    ]
+    .concat();
+    edge.author = sign_object(
+        SignedKind::HistoryWrap,
+        &aad,
+        ciphertext_hash(&edge.nonce, &edge.ct, p.crypto()).unwrap(),
+        &identity.signer,
+        author,
+        p.crypto(),
+    )
+    .unwrap()
+    .0;
+    let case = "authenticated_corrupt_older_edge";
+    *edge = decode_exact(&v.sealed(case, &wire(edge))).unwrap();
+    v.error(
+        case,
+        unwrap_chain(&keys[2], &edges, 7, p.crypto(), &mut verification),
         CoreError::HistoryWrapInvalid,
     );
 }
@@ -919,6 +977,13 @@ macro_rules! fixtures {
         }
     };
 }
+#[cfg(feature = "kat-gen")]
+#[test]
+#[ignore = "explicitly replaces the reviewed history wrap vectors"]
+fn generate_history_wrap() {
+    Vectors::write("history_wrap", history_cases);
+}
+
 fixtures! {
     item_seal => item_cases, history_wrap => history_cases, archive_entry => archive_cases,
     roster_sign => roster_cases, pending_veto => pending_veto_cases, labels => label_cases,

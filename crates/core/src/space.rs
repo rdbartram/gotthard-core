@@ -321,7 +321,12 @@ impl Space {
             .member_at(self.group.own_leaf_index())
             .ok_or(CoreError::NotInRoster)?;
         check_member(&own, dir, now)?;
-        let commit = self.stage(p, device, vec![], vec![], None, true)?;
+        let roster_version = dir
+            .view(&device.account)
+            .ok_or(CoreError::AuthorUnknown)?
+            .effective(now)
+            .version;
+        let commit = self.stage(p, device, roster_version, vec![], vec![], None, true)?;
         let pending = self.group.pending_commit().ok_or_else(|| mls(()))?;
         if let Err(error) = admit(pending, &self.group, dir, now) {
             self.clear_pending_commit(p)?;
@@ -372,6 +377,28 @@ impl Space {
             .export_group_info(p.crypto(), device.signer(), true)
             .map_err(mls)?;
         encode(&info)
+    }
+
+    /// Membership records for the currently authenticated MLS epoch.
+    /// Retain authenticated records across epochs to verify historical wraps.
+    /// A Welcome supplies records only from the epoch at which the device joins.
+    pub fn membership_at_current_epoch(
+        &self,
+    ) -> Result<Vec<crate::authorship::SpaceMembershipInterval>, CoreError> {
+        let accounts = self
+            .group
+            .members()
+            .map(|m| identity_of(&m.credential).map(|(account, _)| account))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        Ok(accounts
+            .into_iter()
+            .map(|account| crate::authorship::SpaceMembershipInterval {
+                space: self.id,
+                account,
+                first_epoch: self.epoch(),
+                last_epoch: self.epoch(),
+            })
+            .collect())
     }
 
     /// Device IDs currently listed as members of this space's MLS group.
@@ -603,6 +630,7 @@ impl Space {
         &mut self,
         p: &impl OpenMlsProvider,
         device: &Device,
+        roster_version: u64,
         person: &mut RosterView,
         kps: Vec<KeyPackage>,
         now: TimeSample,
@@ -619,7 +647,7 @@ impl Space {
             return Err(AdmissionDenied(IncompleteDeviceSet));
         }
         self.activity.observe(now);
-        self.commit(p, device, kps, vec![], None, &mut NoopSink)
+        self.commit(p, device, roster_version, kps, vec![], None, &mut NoopSink)
     }
 
     fn validate_packages(
@@ -641,9 +669,10 @@ impl Space {
         &mut self,
         p: &impl OpenMlsProvider,
         device: &Device,
+        roster_version: u64,
         account: AccountId,
     ) -> Result<SpaceCommit, CoreError> {
-        self.remove_person_with_events(p, device, account, &mut NoopSink)
+        self.remove_person_with_events(p, device, roster_version, account, &mut NoopSink)
     }
 
     /// Report the removed devices after the local commit merges.
@@ -651,6 +680,7 @@ impl Space {
         &mut self,
         p: &impl OpenMlsProvider,
         device: &Device,
+        roster_version: u64,
         account: AccountId,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<SpaceCommit, CoreError> {
@@ -663,25 +693,28 @@ impl Space {
         if remove.is_empty() {
             return Err(AdmissionDenied(UnknownAccount));
         }
-        self.commit(p, device, vec![], remove, None, sink)
+        self.commit(p, device, roster_version, vec![], remove, None, sink)
     }
 
     pub fn sync_person(
         &mut self,
         p: &impl OpenMlsProvider,
         device: &Device,
+        roster_version: u64,
         person: &mut RosterView,
         kps: Vec<KeyPackage>,
         now: TimeSample,
     ) -> Result<Option<SpaceCommit>, CoreError> {
-        self.sync_person_with_events(p, device, person, kps, now, &mut NoopSink)
+        self.sync_person_with_events(p, device, roster_version, person, kps, now, &mut NoopSink)
     }
 
     /// Report removals from a successful sync against the effective roster.
+    #[allow(clippy::too_many_arguments)]
     pub fn sync_person_with_events(
         &mut self,
         p: &impl OpenMlsProvider,
         device: &Device,
+        roster_version: u64,
         person: &mut RosterView,
         kps: Vec<KeyPackage>,
         now: TimeSample,
@@ -718,29 +751,41 @@ impl Space {
             return Ok(None);
         }
         self.activity.observe(now);
-        self.commit(p, device, add, remove, None, sink).map(Some)
+        self.commit(p, device, roster_version, add, remove, None, sink)
+            .map(Some)
     }
 
     pub fn change_rule(
         &mut self,
         p: &impl OpenMlsProvider,
         device: &Device,
+        roster_version: u64,
         rule: SpaceRule,
     ) -> Result<SpaceCommit, CoreError> {
-        self.commit(p, device, vec![], vec![], Some(rule), &mut NoopSink)
+        self.commit(
+            p,
+            device,
+            roster_version,
+            vec![],
+            vec![],
+            Some(rule),
+            &mut NoopSink,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit(
         &mut self,
         p: &impl OpenMlsProvider,
         device: &Device,
+        roster_version: u64,
         add: Vec<KeyPackage>,
         remove: Vec<LeafNodeIndex>,
         rule: Option<SpaceRule>,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<SpaceCommit, CoreError> {
         let removals = self.removal_events(remove.iter().copied(), device.id, sink)?;
-        let commit = self.stage(p, device, add, remove, rule, false)?;
+        let commit = self.stage(p, device, roster_version, add, remove, rule, false)?;
         self.merge_pending_commit(p)?;
         for event in removals {
             sink.emit(event)
@@ -757,14 +802,17 @@ impl Space {
         &mut self,
         p: &impl OpenMlsProvider,
         device: &Device,
+        roster_version: u64,
     ) -> Result<SpaceCommit, CoreError> {
-        self.stage(p, device, vec![], vec![], None, false)
+        self.stage(p, device, roster_version, vec![], vec![], None, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stage(
         &mut self,
         p: &impl OpenMlsProvider,
         device: &Device,
+        roster_version: u64,
         add: Vec<KeyPackage>,
         remove: Vec<LeafNodeIndex>,
         rule: Option<SpaceRule>,
@@ -832,7 +880,13 @@ impl Space {
             let history_wrap = if deny_join {
                 None
             } else {
-                Some(wrap(&h_prev, &h_next, p)?)
+                Some(wrap(
+                    &h_prev,
+                    &h_next,
+                    p,
+                    device.signer(),
+                    device.author_ref(roster_version),
+                )?)
             };
             let commit = encode(bundle.commit())?;
             let welcome = bundle.to_welcome_msg().as_ref().map(encode).transpose()?;
@@ -1195,7 +1249,7 @@ mod tests {
         let mut space = Space::create(&p, &device, SpaceRule::default(), now).unwrap();
         assert_eq!(space.epoch(), 0);
 
-        space.stage_update(&p, &device).unwrap();
+        space.stage_update(&p, &device, 0).unwrap();
         assert_eq!(space.pending_history_key.as_ref().map(|k| k.epoch), Some(1));
         // Simulate a desynced pending_history_key epoch: merge must reject before merging the group.
         space.pending_history_key = Some(HistoryKey::from_bytes(space.id(), 99, [0x11; 32]));
