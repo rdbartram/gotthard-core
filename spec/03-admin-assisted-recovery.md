@@ -21,7 +21,7 @@ A person who has lost their devices and their recovery code can still get back i
 - The **tenant recovery key** is an Ed25519 key pair. Its public key is a second recovery signer, `RecoverySigner { kind = tenant_recovery }`, in each roster of the tenant's people ([02](02-device-group.md) roster format).
 - It enters a person's roster only through a **device-signed** roster update, so the person's own device consents; the server cannot add it.
 - It is held on the tenant admins' devices (how it reaches several admins is Q3.5). Later it can be held on a customer HSM or security key (D-022 item 8), which must support Ed25519.
-- The operator never holds it or any share of it.
+- It is an admin-held key, never a service secret: the operator never holds it or any share of it, and no server or machine secret can sign with it. The immediate path therefore always needs a tenant admin's device.
 
 ### Flow
 
