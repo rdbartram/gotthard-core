@@ -1,0 +1,235 @@
+(* GOT-42 T7: spec/01 authorship and spec/02 Q2.16. One trusted account/space,
+   one listed signer, one recovery signer and one device dropped at Loss.
+   Public channel, active server. H(e), the old archive key and the recovery
+   signing key are public; the dropped device's signing key leaks at Loss.
+
+   A pkey identifies a roster device and its verification key. The object AAD
+   stands for a single authenticated space epoch. ObjectHash binds the whole
+   tagged signature input. Hashes, signatures and AEAD are ideal. Neither
+   byte encodings, MLS membership admission nor removal Merkle proofs are
+   re-proved here. A trusted installed manifest models successful verification
+   against the device-signed roster's removal root.
+
+   Ordinary removal installs the survivor's preaccepted object hash. A
+   recovery removal starts with no seal and installs one only after the
+   post-release builder completes. These are separate roster outcomes.
+
+   The bounded index has two successive one-hash pages. append is an
+   injective commitment to (previous root, next hash); counts are checked
+   separately. This abstracts the accumulator's peaks and bagging. Matching
+   one-hash entries can differ in their outer envelope/epoch label but have
+   identical predecessor and page, so their ObjectHash tie-break cannot affect
+   the rebuilt list. Three public input slots admit forks, extensions, missing
+   entries, permutations and duplicates. Failure returns no partial manifest.
+   The availability query supplies both authentic pages and an arbitrary third
+   entry. Withholding either authentic page can still deny service.
+
+   historyTier represents integrity of an honestly written and opened history
+   payload, not confidentiality from its recipient. Only the honest pre-Loss
+   writer inserts commitments. The network supplies archive entries separately.
+   Excludes the spec's thief-written seal and pre-seal theft-window residuals.
+   Each CI mutation selects one changed check in an otherwise identical model. *)
+
+free net:channel.
+type skey.
+type pkey.
+fun pk(skey):pkey.
+fun sign(bitstring,skey):bitstring.
+reduc forall b:bitstring, k:skey; verify(sign(b,k),pk(k),b) = true.
+fun hash(bitstring):bitstring.
+fun enc(bitstring,bitstring,bitstring):bitstring. (* key, aad/nonce, plaintext *)
+reduc forall k:bitstring, a:bitstring, p:bitstring; dec(enc(k,a,p),k,a) = p.
+
+const baseline,A1,A2,A3,A4,A5,A6,A7,A8:bitstring.
+const version,itemSig,itemKind,archiveKind,rosterVersion,objectAAD:bitstring.
+const emptyRoot,noManifest,held,ordinary,installed:bitstring.
+fun append(bitstring,bitstring):bitstring.
+fun one(bitstring):bitstring [data].
+fun two(bitstring,bitstring):bitstring [data].
+table historyTier(bitstring,nat,pkey,bitstring,nat).
+table published(pkey,bitstring).
+
+event Authored(pkey,bitstring).
+event Accepted(pkey,bitstring).
+event AcceptedRemoved(pkey,bitstring,bitstring).
+event Held(pkey,bitstring).
+event Covered(pkey,bitstring).
+event CoveredPostRelease(pkey,bitstring).
+event EscrowedBeforeLoss(pkey,bitstring).
+event IndexCommitted(bitstring,nat,pkey,bitstring,nat).
+event Opened(bitstring,nat,pkey,bitstring,nat).
+event Loss(pkey).
+event ListedRead(pkey,bitstring).
+event OrdinaryRead(pkey,bitstring).
+event EscrowSnapshot(pkey,bitstring,nat,bitstring).
+event Rebuilt(pkey,bitstring,nat,bitstring).
+event RebuildWithInjection(bitstring,bitstring).
+event HonestReadAfterRelease(pkey,bitstring).
+event BackdatedRead(pkey,bitstring).
+event OldLabelResult(pkey,bitstring,bool).
+
+query k:pkey,h:bitstring; (* fails: A1 A2 A3 A4 A5 A6 *)
+  event(Accepted(k,h)) ==> event(Authored(k,h)).
+query k:pkey,h:bitstring,s:bitstring; (* fails: A3 A4 A5 A6 *)
+  event(AcceptedRemoved(k,h,s)) ==> event(Authored(k,h)) && event(Covered(k,h)).
+query k:pkey,h:bitstring; (* fails: A4 A5 *)
+  event(Accepted(k,h)) && event(CoveredPostRelease(k,h))
+  ==> event(Authored(k,h)) && event(EscrowedBeforeLoss(k,h)).
+query k:pkey,h:bitstring; (* fails: A4 A5 *)
+  event(CoveredPostRelease(k,h)) ==> event(EscrowedBeforeLoss(k,h)).
+query k:pkey,h:bitstring; (* fails: A6 *)
+  event(AcceptedRemoved(k,h,held)) ==> false.
+query g:bitstring,a:nat,k:pkey,r:bitstring,n:nat; (* fails: A7 *)
+  event(Opened(g,a,k,r,n)) ==> event(IndexCommitted(g,a,k,r,n)).
+query want:bitstring,got:bitstring; (* fails: A4 A5 A8 *)
+  event(RebuildWithInjection(want,got)) ==> want = got.
+(* Even when some pages are withheld, every nonempty result for the opened
+   root and count reproduces the entire ordered snapshot. *)
+query k:pkey,r:bitstring,n:nat,list:bitstring; (* fails: A4 A5 *)
+  event(Rebuilt(k,r,n,list)) ==> event(EscrowSnapshot(k,r,n,list)).
+query k:pkey,h:bitstring; (* fails: A3 A4 A5 A6 *)
+  event(BackdatedRead(k,h)) ==> false.
+
+(* This witness is specifically a post-Loss signed extension (2 -> 3), labelled
+   0, with a_loss = 1. The same candidate batch includes both honest pages. *)
+query k:pkey,h:bitstring; (* fails: A5 *)
+  event(OldLabelResult(k,h,true)) ==> false.
+query k:pkey,h:bitstring,b:bool; event(OldLabelResult(k,h,b)). (* sanity *)
+query k:pkey,h:bitstring; event(OrdinaryRead(k,h)). (* sanity *)
+query k:pkey,h:bitstring; event(ListedRead(k,h)). (* sanity *)
+query k:pkey,h:bitstring; event(Held(k,h)). (* sanity *)
+query k:pkey,h:bitstring; event(HonestReadAfterRelease(k,h)). (* sanity *)
+query x:bitstring; event(RebuildWithInjection(x,x)). (* sanity *)
+
+letfun statement(g:bitstring,k:pkey,n:bitstring,ct:bitstring) =
+  (itemSig,version,itemKind,g,k,rosterVersion,objectAAD,hash((n,ct))).
+
+letfun entry(k:skey,ka:bitstring,g:bitstring,epoch:nat,
+             before:bitstring,count:nat,h:bitstring) =
+  let body = (before,count,h,append(before,h),count+1) in
+  let ct = enc(ka,(g,epoch),body) in
+  (epoch,ct,sign((itemSig,version,archiveKind,g,pk(k),epoch,hash(ct)),k)).
+
+(* Even A5 checks the archive signature, decrypts the entry, and verifies the
+   append and count. Its only authority error is substituting a label cutoff. *)
+letfun validEntry(w:bitstring,ka:bitstring,g:bitstring,k:pkey) =
+  let (a:nat,ct:bitstring,sig:bitstring) = w in
+  if verify(sig,k,(itemSig,version,archiveKind,g,k,a,hash(ct))) then
+  let (b:bitstring,i:nat,h:bitstring,r:bitstring,j:nat) = dec(ct,ka,(g,a)) in
+  if r = append(b,h) && j = i+1 then (a,b,i,h,r,j).
+
+letfun predecessor(w:bitstring,ka:bitstring,g:bitstring,k:pkey,r:bitstring,j:nat) =
+  let (a:nat,b:bitstring,i:nat,h:bitstring,=r,=j) = validEntry(w,ka,g,k) in
+  (b,i,h).
+
+letfun selectStep(x:bitstring,y:bitstring,z:bitstring,ka:bitstring,g:bitstring,
+                  k:pkey,r:bitstring,n:nat) =
+  let s = predecessor(x,ka,g,k,r,n) in s else
+  let s = predecessor(y,ka,g,k,r,n) in s else predecessor(z,ka,g,k,r,n).
+
+letfun walk(x:bitstring,y:bitstring,z:bitstring,ka:bitstring,g:bitstring,
+            k:pkey,r:bitstring,n:nat) =
+  let (b:bitstring,i:nat,last:bitstring) = selectStep(x,y,z,ka,g,k,r,n) in
+  if i = 0 then (if b = emptyRoot then one(last)) else
+  let (=emptyRoot,=0,first:bitstring) = selectStep(x,y,z,ka,g,k,b,i) in
+  two(first,last).
+
+letfun rebuild(mode:bitstring,x:bitstring,y:bitstring,z:bitstring,ka:bitstring,
+               g:bitstring,k:pkey,r:bitstring,n:nat) =
+  (* A8: abort on an irrelevant first candidate instead of checking the rest. *)
+  let complete = (if mode = A8 then
+     (let s = predecessor(x,ka,g,k,r,n) in walk(x,y,z,ka,g,k,r,n))
+     else walk(x,y,z,ka,g,k,r,n)) in complete else noManifest.
+
+letfun build(mode:bitstring,x:bitstring,y:bitstring,z:bitstring,ka:bitstring,
+             g:bitstring,k:pkey,r:bitstring,n:nat,lossEpoch:nat) =
+  if mode = A4 then one(x) else
+  if mode = A5 then
+    (let (label:nat,b:bitstring,i:nat,h:bitstring,after:bitstring,j:nat) = validEntry(x,ka,g,k) in
+     (if label <= lossEpoch then one(h) else noManifest) else noManifest)
+  else rebuild(mode,x,y,z,ka,g,k,r,n).
+
+let Publish(k:pkey,list:bitstring) =
+  let two(a:bitstring,b:bitstring) = list in
+    event Covered(k,a); event CoveredPostRelease(k,a);
+    event Covered(k,b); event CoveredPostRelease(k,b); insert published(k,list)
+  else let one(h:bitstring) = list in
+    event Covered(k,h); event CoveredPostRelease(k,h); insert published(k,list).
+
+let Builder(mode:bitstring,g:bitstring,k:pkey,ka:bitstring,lossEpoch:nat) =
+  get historyTier(=g,a:nat,=k,r:bitstring,n:nat) in
+  if a = lossEpoch || mode = A7 then
+  event Opened(g,lossEpoch,k,r,n);
+  in(net,(x:bitstring,y:bitstring,z:bitstring));
+  let list = build(mode,x,y,z,ka,g,k,r,n,lossEpoch) in
+  if list <> noManifest then event Rebuilt(k,r,n,list); Publish(k,list).
+
+letfun contains(list:bitstring,h:bitstring) =
+  let two(a:bitstring,b:bitstring) = list in (h = a || h = b) else
+  let one(=h) = list in true else false.
+
+let Read(mode:bitstring,g:bitstring,he:bitstring,live:pkey,dead:pkey,rec:pkey,
+         state:bitstring,list:bitstring,honest:bitstring,backdated:bitstring) =
+  in(net,(k:pkey,n:bitstring,ct:bitstring,s:bitstring));
+  if k = live || k = dead || (mode = A2 && k = rec) then
+  let tbs = statement(g,k,n,ct) in
+  if (if mode = A1 then true else verify(s,k,tbs)) then
+  let h = hash(tbs) in
+  if k = dead && state = held && mode <> A6 then event Held(k,h)
+  else if k <> dead || (state <> held && (contains(list,h) || mode = A3))
+                    || (state = held && mode = A6) then
+    let plaintext = dec(ct,he,(objectAAD,n)) in
+    event Accepted(k,h);
+    if k = dead then
+      (event AcceptedRemoved(k,h,state);
+       if h = backdated then event BackdatedRead(k,h)
+       else if h = honest && state = installed then event HonestReadAfterRelease(k,h)
+       else if state = ordinary then event OrdinaryRead(k,h))
+    else event ListedRead(k,h).
+
+process
+  let mode = baseline in
+  new g:bitstring; new skLive:skey; new skD:skey; new skRec:skey;
+  new he:bitstring; new ka:bitstring;
+  let k = pk(skD) in let live = pk(skLive) in let rec = pk(skRec) in
+  out(net,(g,k,live,skRec,he,ka));
+  (* The honest live author can sign attacker-chosen plaintexts. *)
+  ( !(in(net,m:bitstring); new n:bitstring;
+      let ct = enc(he,(objectAAD,n),m) in let t = statement(g,live,n,ct) in
+      event Authored(live,hash(t)); out(net,(live,n,ct,sign(t,skLive))))
+  | new n1:bitstring; new m1:bitstring; new n2:bitstring; new m2:bitstring;
+    let ct1 = enc(he,(objectAAD,n1),m1) in let t1 = statement(g,k,n1,ct1) in
+    let h1 = hash(t1) in event Authored(k,h1);
+    out(net,(k,n1,ct1,sign(t1,skD)));
+    let e1 = entry(skD,ka,g,0,emptyRoot,0,h1) in
+    event EscrowedBeforeLoss(k,h1); out(net,e1);
+    let r1 = append(emptyRoot,h1) in
+    event EscrowSnapshot(k,r1,1,one(h1));
+    event IndexCommitted(g,0,k,r1,1); insert historyTier(g,0,k,r1,1);
+    let ct2 = enc(he,(objectAAD,n2),m2) in let t2 = statement(g,k,n2,ct2) in
+    let h2 = hash(t2) in event Authored(k,h2);
+    out(net,(k,n2,ct2,sign(t2,skD)));
+    let e2 = entry(skD,ka,g,1,r1,1,h2) in
+    event EscrowedBeforeLoss(k,h2); out(net,e2);
+    let r2 = append(r1,h2) in
+    event EscrowSnapshot(k,r2,2,two(h1,h2));
+    event IndexCommitted(g,1,k,r2,2); insert historyTier(g,1,k,r2,2);
+    in(net,outcome:bitstring);
+    event Loss(k); out(net,skD);
+    (* A concrete fresh post-loss object in the old space epoch. The network
+       can now sign it and insert a self-signed entry with label 0 or 1. *)
+    new n3:bitstring; new m3:bitstring; out(net,(n3,m3));
+    let h3 = hash(statement(g,k,n3,enc(he,(objectAAD,n3),m3))) in
+    if outcome = ordinary then
+      (event Covered(k,h1); !Read(mode,g,he,live,k,rec,ordinary,one(h1),h1,h3))
+    else
+    ( !Builder(mode,g,k,ka,1)
+    | !Read(mode,g,he,live,k,rec,held,noManifest,h2,h3)
+    | !(get published(=k,list:bitstring) in Read(mode,g,he,live,k,rec,installed,list,h2,h3))
+    | !(in(net,injected:bitstring);
+        let rebuilt = build(mode,injected,e1,e2,ka,g,k,r2,2,1) in
+        event RebuildWithInjection(two(h1,h2),rebuilt);
+        if injected = entry(skD,ka,g,0,r2,2,h3) then
+        event OldLabelResult(k,h3,contains(rebuilt,h3)))
+    )
+  )

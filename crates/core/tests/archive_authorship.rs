@@ -606,7 +606,7 @@ fn archive_entry_signed_by_other_account_rejected() {
 }
 
 #[test]
-fn archive_entry_removed_device_fails_closed_outside_recovery_and_for_earlier_removals() {
+fn archive_entry_removed_device_fails_closed_including_recovery() {
     let mut server = HonestServer::default();
     let (mut alice1, code) = TestClient::first_device(&mut server, sample(1_000));
     let account = alice1.device.account;
@@ -711,51 +711,95 @@ fn archive_entry_removed_device_fails_closed_outside_recovery_and_for_earlier_re
     let (mut recovered, _) =
         TestClient::recover(&mut server, &code, account, t_rec_start, t_rec_done).unwrap();
 
-    // 1. Normal open_archive STILL fails closed on entry_by_alice2 (removed unsealed).
-    assert_eq!(
-        recovered
-            .account
-            .open_archive(
-                &entry_by_alice2,
-                account,
-                entry_by_alice2.account_epoch,
-                space,
-                k_s.epoch,
-                t_rec_done,
-                recovered.p.crypto(),
-                &mut sink,
-            )
-            .err(),
-        Some(CoreError::AuthorRemovedUnsealed)
-    );
+    // 1. All three archive open paths fail closed with AuthorRemovedUnsealed on BOTH
+    //    entry_by_alice2 (immediate recovery predecessor v3) AND entry_by_alice1 (removed earlier
+    //    at v3) until T6b installs post-release escrowed-index removal seals.
+    for unsealed in [&entry_by_alice2, &entry_by_alice1] {
+        assert_eq!(
+            recovered
+                .account
+                .open_archive(
+                    unsealed,
+                    account,
+                    unsealed.account_epoch,
+                    space,
+                    k_s.epoch,
+                    t_rec_done,
+                    recovered.p.crypto(),
+                    &mut sink,
+                )
+                .err(),
+            Some(CoreError::AuthorRemovedUnsealed)
+        );
+        assert_eq!(
+            recovered
+                .account
+                .open_all_archives(
+                    std::slice::from_ref(unsealed),
+                    t_rec_done,
+                    recovered.p.crypto(),
+                    &mut sink,
+                )
+                .err(),
+            Some(CoreError::AuthorRemovedUnsealed)
+        );
+        assert_eq!(
+            recovered
+                .account
+                .archives_to_rejoin(
+                    std::slice::from_ref(unsealed),
+                    t_rec_done,
+                    recovered.p.crypto(),
+                    &mut sink,
+                )
+                .err(),
+            Some(CoreError::AuthorRemovedUnsealed)
+        );
+    }
 
-    // 2. Recovery open_all_archives accepts entry_by_alice2 (immediate recovery predecessor v3),
-    //    but REJECTS entry_by_alice1 (removed earlier at v3, absent from v3 predecessor!).
-    let opened = recovered
-        .account
-        .open_all_archives(
-            std::slice::from_ref(&entry_by_alice2),
-            t_rec_done,
-            recovered.p.crypto(),
-            &mut sink,
-        )
+    // 2. Positive control: an archive entry sealed by the recovered active device (v4) opens
+    //    cleanly on open_archive, open_all_archives, and archives_to_rejoin.
+    let new_space = recovered.create_space(&mut server, SpaceRule::default());
+    let new_key = recovered.spaces[&new_space]
+        .current_history_key()
+        .unwrap()
+        .clone();
+    let new_gi = recovered.spaces[&new_space]
+        .export_group_info(&recovered.p, &recovered.device)
         .unwrap();
-    assert_eq!(opened.len(), 1);
+    let entry_by_recovered = recovered
+        .account
+        .seal_archive(&recovered.p, &new_key, &new_gi)
+        .unwrap();
     assert_eq!(
         recovered
             .account
             .open_all_archives(
-                &[entry_by_alice1],
+                std::slice::from_ref(&entry_by_recovered),
                 t_rec_done,
                 recovered.p.crypto(),
                 &mut sink,
             )
-            .err(),
-        Some(CoreError::AuthorRemovedUnsealed)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        recovered
+            .account
+            .archives_to_rejoin(
+                &[entry_by_recovered],
+                t_rec_done,
+                recovered.p.crypto(),
+                &mut sink,
+            )
+            .unwrap()
+            .len(),
+        1
     );
 
     // 3. After a subsequent non-recovery roster update (pairing a new device -> v5 Device-signed),
-    //    even open_all_archives rejects unsealed entry_by_alice2.
+    //    unsealed entries from dropped devices still fail closed.
     let t_pair = sample(200_000 + RECOVERY_DELAY_SECS + 100);
     let _paired = recovered.add_own_device(&mut server, t_pair);
     assert_eq!(
@@ -765,6 +809,101 @@ fn archive_entry_removed_device_fails_closed_outside_recovery_and_for_earlier_re
             .err(),
         Some(CoreError::AuthorRemovedUnsealed)
     );
+}
+
+#[test]
+fn archive_entry_uploaded_after_recovery_by_dropped_device_rejected() {
+    let mut server = HonestServer::default();
+    let (mut stolen, code) = TestClient::first_device(&mut server, sample(1_000));
+    let account = stolen.device.account;
+    let legit_space = stolen.create_space(&mut server, SpaceRule::default());
+    let _ = stolen.post_item(&mut server, legit_space, b"pre-loss");
+
+    // Victim loses `stolen` and recovers onto `recovered` (v1, SignerKind::Recovery).
+    // Keep `stolen` alive to simulate a thief who still holds H_acct(0) and its signing key.
+    let t_start = sample(100_000);
+    let t_done = sample(100_000 + RECOVERY_DELAY_SECS);
+    let (mut recovered, _) =
+        TestClient::recover(&mut server, &code, account, t_start, t_done).unwrap();
+
+    // AFTER recovery completes, the dropped/stolen device builds a malicious space and uploads
+    // a validly signed ArchiveEntry at pre-loss account_epoch 0 using its still-held H_acct(0)
+    // and signing key.
+    let attacker_space = stolen.create_space(&mut server, SpaceRule::default());
+    let attacker_key = stolen.spaces[&attacker_space]
+        .current_history_key()
+        .unwrap()
+        .clone();
+    let attacker_gi = stolen.spaces[&attacker_space]
+        .export_group_info(&stolen.p, &stolen.device)
+        .unwrap();
+    let post_recovery_entry = stolen
+        .account
+        .seal_archive(&stolen.p, &attacker_key, &attacker_gi)
+        .unwrap();
+    server.put_blob(
+        gotthard_testkit::archive_blob_key(account, attacker_space, attacker_key.epoch),
+        post_recovery_entry.tls_serialize_detached().unwrap(),
+    );
+
+    // Recovered device MUST reject the dropped device's post-recovery archive entry across
+    // all archive openers with AuthorRemovedUnsealed and zero HKDF / AEAD calls.
+    let counting_p = Provider::new().unwrap();
+    let counting = CountingCrypto::new(counting_p.crypto());
+    let mut sink = VecSink::default();
+
+    assert_eq!(
+        recovered
+            .account
+            .open_archive(
+                &post_recovery_entry,
+                account,
+                post_recovery_entry.account_epoch,
+                attacker_space,
+                attacker_key.epoch,
+                t_done,
+                &counting,
+                &mut sink,
+            )
+            .err(),
+        Some(CoreError::AuthorRemovedUnsealed)
+    );
+    assert_eq!(counting.verify_sigs(), 1);
+    assert_eq!(counting.hkdf_expands(), 0);
+    assert_eq!(counting.aead_decrypts(), 0);
+
+    counting.reset();
+    assert_eq!(
+        recovered
+            .account
+            .open_all_archives(
+                std::slice::from_ref(&post_recovery_entry),
+                t_done,
+                &counting,
+                &mut sink,
+            )
+            .err(),
+        Some(CoreError::AuthorRemovedUnsealed)
+    );
+    assert_eq!(counting.verify_sigs(), 1);
+    assert_eq!(counting.hkdf_expands(), 0);
+    assert_eq!(counting.aead_decrypts(), 0);
+
+    counting.reset();
+    assert_eq!(
+        recovered
+            .account
+            .archives_to_rejoin(&[post_recovery_entry], t_done, &counting, &mut sink,)
+            .err(),
+        Some(CoreError::AuthorRemovedUnsealed)
+    );
+    assert_eq!(counting.verify_sigs(), 1);
+    assert_eq!(counting.hkdf_expands(), 0);
+    assert_eq!(counting.aead_decrypts(), 0);
+
+    // And the recovered client never rejoined either unsealed space.
+    assert!(!recovered.spaces.contains_key(&attacker_space));
+    assert!(!recovered.spaces.contains_key(&legit_space));
 }
 
 #[test]

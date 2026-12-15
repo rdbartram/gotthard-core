@@ -236,47 +236,6 @@ impl RosterView {
     }
 }
 
-impl RosterView {
-    /// True ONLY when this view's current effective roster was installed by
-    /// [`SignerKind::Recovery`] and `author` was still listed (with the same device ID
-    /// and signature key from `author.roster_version`) in the immediate predecessor roster
-    /// (`version - 1`). Used on dedicated total-loss recovery archive paths (F1/T5).
-    pub(crate) fn is_recovery_predecessor_author(
-        &self,
-        author: crate::authorship::AuthorRef,
-    ) -> bool {
-        if self.current.roster.account != author.account
-            || self.current.signer_kind != SignerKind::Recovery
-        {
-            return false;
-        }
-        let Some(prev) = self.history.last() else {
-            return false;
-        };
-        if prev.roster.version.checked_add(1) != Some(self.current.roster.version) {
-            return false;
-        }
-        let Some(target) = self
-            .history()
-            .find(|signed| signed.roster.version == author.roster_version)
-        else {
-            return false;
-        };
-        let Some(entry) = target
-            .roster
-            .devices
-            .iter()
-            .find(|entry| entry.device == author.device)
-        else {
-            return false;
-        };
-        prev.roster
-            .devices
-            .iter()
-            .any(|d| d.device == author.device && d.signature_key == entry.signature_key)
-    }
-}
-
 impl crate::authorship::AuthorDirectory for RosterView {
     fn status(
         &mut self,

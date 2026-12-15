@@ -734,6 +734,20 @@ pub(crate) fn seal_archive_with_key(
     ))
 }
 
+/// Verify same-account authorship for an account archive entry before any history key lookup,
+/// HKDF, or AEAD decryption (`spec/02` "Account archive entries").
+///
+/// Archive entries intentionally do **not** use [`crate::authorship::SpaceAuthorDirectory`]:
+/// `spec/02` requires a stricter rule than space membership — the signer must be an effective
+/// device of the **same account** (`entry.author.account == account_id`).
+///
+/// The same-account check runs **before** [`crate::authorship::verify_object`], so an entry
+/// claiming a different account returns [`CoreError::AuthorUnknown`] without consulting
+/// `roster` (and therefore without advancing roster maturity or emitting roster events).
+///
+/// Fails closed via [`crate::authorship::verify_object`]: removed devices without a removal
+/// seal (including a device dropped by total-loss recovery) return
+/// [`CoreError::AuthorRemovedUnsealed`] until T6b escrowed-index coverage is supplied.
 #[allow(clippy::too_many_arguments)]
 fn verify_archive_author(
     crypto: &impl OpenMlsCrypto,
@@ -743,17 +757,14 @@ fn verify_archive_author(
     roster: &mut crate::roster::RosterView,
     now: crate::TimeSample,
     sink: &mut dyn crate::SecurityEventSink,
-    allow_recovery_predecessor: bool,
 ) -> Result<(), CoreError> {
-    use crate::authorship::{
-        ciphertext_hash, verify_object_or_hold, AuthorRef, AuthorVerification, SignedKind,
-    };
+    use crate::authorship::{ciphertext_hash, verify_object, SignedKind};
 
     if entry.author.account != account_id {
         return Err(CoreError::AuthorUnknown);
     }
     let ct_hash = ciphertext_hash(&entry.nonce, &entry.ct, crypto)?;
-    match verify_object_or_hold(
+    verify_object(
         SignedKind::ArchiveEntry,
         aad,
         ct_hash,
@@ -762,22 +773,8 @@ fn verify_archive_author(
         now,
         crypto,
         sink,
-    )? {
-        AuthorVerification::Accepted(_) => Ok(()),
-        AuthorVerification::Held(_) => {
-            let author = AuthorRef {
-                account: entry.author.account,
-                device: entry.author.device,
-                roster_version: entry.author.roster_version,
-            };
-            if allow_recovery_predecessor && roster.is_recovery_predecessor_author(author) {
-                Ok(())
-            } else {
-                Err(CoreError::AuthorRemovedUnsealed)
-            }
-        }
-        AuthorVerification::NeedsCoverage { .. } => Err(CoreError::AuthorNotCovered),
-    }
+    )?;
+    Ok(())
 }
 
 fn decrypt_archive_with_key(
@@ -832,6 +829,13 @@ fn decrypt_archive_with_key(
     Ok((key, payload.group_info))
 }
 
+/// Open a signed [`ArchiveEntry`] from `history` after verifying same-account authorship.
+///
+/// Check order: protocol version, wire bound, same-account check (`entry.author.account ==
+/// account_id`, returning `AuthorUnknown` without consulting `roster`), detached signature and
+/// effective-device verification via `verify_object` (failing closed with
+/// `AuthorRemovedUnsealed` / `AuthorNotCovered`), and only then `H_acct` lookup, HKDF, and AEAD.
+/// Archive entries intentionally do not use `SpaceAuthorDirectory` (see `verify_archive_author`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_archive_from_chain(
     crypto: &impl OpenMlsCrypto,
@@ -842,7 +846,6 @@ pub(crate) fn open_archive_from_chain(
     roster: &mut crate::roster::RosterView,
     now: crate::TimeSample,
     sink: &mut dyn crate::SecurityEventSink,
-    allow_recovery_predecessor: bool,
 ) -> Result<(HistoryKey, Vec<u8>), CoreError> {
     check_version(entry.version_tag)?;
     crate::limits::wire(entry.ct.len())?;
@@ -853,16 +856,7 @@ pub(crate) fn open_archive_from_chain(
         entry.space_epoch,
     )?;
     // Verify authorship BEFORE history key lookup, HKDF, or AEAD (spec/01, spec/02).
-    verify_archive_author(
-        crypto,
-        account_id,
-        entry,
-        &aad,
-        roster,
-        now,
-        sink,
-        allow_recovery_predecessor,
-    )?;
+    verify_archive_author(crypto, account_id, entry, &aad, roster, now, sink)?;
     let account_key =
         history
             .get(account_group_id, entry.account_epoch)
@@ -891,7 +885,7 @@ pub(crate) fn open_archive_with_key(
         entry.space,
         entry.space_epoch,
     )?;
-    verify_archive_author(crypto, account_id, entry, &aad, roster, now, sink, false)?;
+    verify_archive_author(crypto, account_id, entry, &aad, roster, now, sink)?;
     decrypt_archive_with_key(crypto, &info, &aad, account_key, entry)
 }
 

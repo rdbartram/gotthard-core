@@ -17,8 +17,8 @@ use gotthard_core::{
     FRESHNESS_WARN_SECS, MAX_HISTORY_WALK, PROTOCOL_VERSION,
 };
 use gotthard_testkit::{
-    recovery_seal_blob_key, sample, wrap_edge_prefix, DeliveryServer, HonestServer,
-    InMemoryKeyStore, TestClient,
+    archive_blob_key, recovery_seal_blob_key, sample, wrap_edge_prefix, DeliveryServer,
+    HonestServer, InMemoryKeyStore, TestClient,
 };
 use openmls::prelude::{LeafNodeParameters, MlsGroup, MlsMessageBodyIn, MlsMessageIn};
 use openmls_libcrux_crypto::Provider;
@@ -61,29 +61,41 @@ fn recovery_with_code_alone_reads_first_epoch_item_in_personal_space() {
     let space = alice.create_space(&mut server, ALLOW);
     alice.update_space(&mut server, space).unwrap();
     assert_eq!(alice.spaces[&space].epoch(), 1);
-    let pt = b"epoch-1 personal item recovered from printed code alone";
-    let item_id = alice.post_item(&mut server, space, pt);
+    let _pt = b"epoch-1 personal item recovered from printed code alone";
+    let _item_id = alice.post_item(&mut server, space, _pt);
     for _ in 0..3 {
         alice.update_space(&mut server, space).unwrap();
     }
     assert_eq!(alice.spaces[&space].epoch(), 4);
+    let archive_raw = server
+        .get_blob(&archive_blob_key(account, space, 4))
+        .unwrap();
+    let pre_loss_archive: ArchiveEntry = decode_exact(&archive_raw).unwrap();
 
     // Drop every client device Alice had. Only the printed recovery code remains.
     drop(alice);
 
     let t0 = 10_000;
-    let (mut recovered, _new_code) = TestClient::recover(
-        &mut server,
-        &code,
-        account,
-        sample(t0),
-        sample(t0 + RECOVERY_DELAY_SECS),
-    )
-    .unwrap();
+    let t_done = sample(t0 + RECOVERY_DELAY_SECS);
+    let (mut recovered, _new_code) =
+        TestClient::recover(&mut server, &code, account, sample(t0), t_done).unwrap();
 
+    // Account history H_acct(0) was recovered, but the pre-loss archive entry signed by the
+    // dropped device fails closed with AuthorRemovedUnsealed until T6b installs escrowed-index
+    // removal seals (so personal space rejoin from the unsealed archive is held).
+    assert!(recovered
+        .account
+        .history()
+        .get(recovered.account.id(), 0)
+        .is_some());
+    assert!(!recovered.spaces.contains_key(&space));
+    let mut sink = VecSink::default();
     assert_eq!(
-        recovered.read_item(&mut server, space, item_id).unwrap(),
-        pt
+        recovered
+            .account
+            .archives_to_rejoin(&[pre_loss_archive], t_done, recovered.p.crypto(), &mut sink)
+            .err(),
+        Some(CoreError::AuthorRemovedUnsealed)
     );
 }
 
@@ -93,6 +105,10 @@ fn recovered_account_starts_fresh_clock_and_warns_after_window() {
     let (mut alice, code) = TestClient::first_device(&mut server, sample(10));
     let account = alice.device.account;
     let space_id = alice.create_space(&mut server, ALLOW);
+    let space_epoch = alice.spaces[&space_id].epoch();
+    let space_gi = alice.spaces[&space_id]
+        .export_group_info(&alice.p, &alice.device)
+        .unwrap();
     drop(alice);
 
     let start = clocks(1_000_000, 100, 2);
@@ -104,7 +120,17 @@ fn recovered_account_starts_fresh_clock_and_warns_after_window() {
     let (mut recovered, _) =
         TestClient::recover(&mut server, &code, account, start, complete).unwrap();
     let account_group = recovered.account.id();
-    let space = recovered.spaces.get_mut(&space_id).unwrap();
+    let mut dir = BTreeMap::from([(account, recovered.account.roster().clone())]);
+    let (mut space, _) = Space::rejoin_external_for_recovery(
+        &recovered.p,
+        &recovered.device,
+        &space_gi,
+        space_id,
+        space_epoch,
+        &mut dir,
+        complete,
+    )
+    .unwrap();
     let mut events = VecSink::default();
 
     // Wall time has already crossed the window. Same-boot elapsed credit is one second short.
@@ -375,6 +401,10 @@ fn lost_devices_removed_from_account_and_spaces_after_recovery() {
         bob.p.crypto(),
     )
     .unwrap();
+    let personal_epoch = alice1.spaces[&personal].epoch();
+    let personal_gi = alice1.spaces[&personal]
+        .export_group_info(&alice1.p, &alice1.device)
+        .unwrap();
 
     // Recover Alice on a brand new device. (Keep alice1/alice2 as "lost" copies to prove they can't read new items.)
     let t0 = 50_000;
@@ -395,6 +425,36 @@ fn lost_devices_removed_from_account_and_spaces_after_recovery() {
         .account
         .member_devices()
         .contains(&alice2.device.id));
+
+    // Unsealed pre-loss archive for `personal` is held (not rejoined automatically until T6b);
+    // rejoin via explicit GroupInfo to keep exercising lost-device removal on personal spaces.
+    assert!(!recovered.spaces.contains_key(&personal));
+    let mut dir = BTreeMap::from([(alice_account, recovered.account.roster().clone())]);
+    let (mut rejoined_personal, ext_commit) = Space::rejoin_external_for_recovery(
+        &recovered.p,
+        &recovered.device,
+        &personal_gi,
+        personal,
+        personal_epoch,
+        &mut dir,
+        t_done,
+    )
+    .unwrap();
+    server.post(personal.0, ext_commit);
+    let mut own_view = recovered.account.roster().clone();
+    if let Some(rm) = rejoined_personal
+        .sync_person(
+            &recovered.p,
+            &recovered.device,
+            &mut own_view,
+            vec![],
+            t_done,
+        )
+        .unwrap()
+    {
+        server.post(personal.0, rm.commit);
+    }
+    recovered.spaces.insert(personal, rejoined_personal);
 
     // Personal space now has only the recovered device; lost devices cannot open new items.
     assert_eq!(
@@ -680,11 +740,34 @@ fn recovery_walks_history_across_deny_break_using_archive() {
     )
     .unwrap();
 
+    let pre_break_archive: ArchiveEntry = decode_exact(
+        &server
+            .get_blob(&archive_blob_key(alice_account, space, 1))
+            .unwrap(),
+    )
+    .unwrap();
+
     drop(alice);
     let t0 = 80_000;
     let t_done = sample(t0 + RECOVERY_DELAY_SECS);
     let (mut recovered, _new_code) =
         TestClient::recover(&mut server, &code, alice_account, sample(t0), t_done).unwrap();
+
+    // Pre-loss archive entry from the dropped device fails closed with AuthorRemovedUnsealed
+    // until T6b installs post-release escrowed-index removal seals.
+    let mut arch_sink = VecSink::default();
+    assert_eq!(
+        recovered
+            .account
+            .open_all_archives(
+                &[pre_break_archive],
+                t_done,
+                recovered.p.crypto(),
+                &mut arch_sink
+            )
+            .err(),
+        Some(CoreError::AuthorRemovedUnsealed)
+    );
 
     // Bob adds recovered Alice back to the shared Deny space.
     let rec_roster = fetch_rosters(&mut server, alice_account).pop().unwrap();
@@ -704,8 +787,8 @@ fn recovery_walks_history_across_deny_break_using_archive() {
     // Recovery MUST NOT have fabricated a wrap across the Deny break at edge 1 -> 2.
     assert!(server.list_blobs(&wrap_edge_prefix(space, 2)).is_empty());
 
-    // Recovered Alice reads both the post-break item and the pre-break item via her account archive,
-    // while Bob still cannot read the pre-break item.
+    // Recovered Alice reads the post-break item via wraps; pre-break archive key remains held
+    // (fail closed) until T6b coverage exists, and Bob still cannot read the pre-break item.
     assert_eq!(
         recovered
             .read_item(&mut server, space, post_break_item)
@@ -715,8 +798,8 @@ fn recovery_walks_history_across_deny_break_using_archive() {
     assert_eq!(
         recovered
             .read_item(&mut server, space, pre_break_item)
-            .unwrap(),
-        pre_break_pt
+            .unwrap_err(),
+        CoreError::ItemOpenFailed
     );
     assert_eq!(
         bob.read_item(&mut server, space, pre_break_item)

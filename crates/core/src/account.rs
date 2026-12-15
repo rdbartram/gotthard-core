@@ -635,8 +635,16 @@ impl Account {
     /// Open every archive entry in `entries` under this account's recovered `HistoryChain`.
     ///
     /// Bounds `entries.len()` by `MAX_HISTORY_WALK` before allocating. Verifies same-account
-    /// authorship before AEAD decryption; on a recovery-installed effective roster, also accepts
-    /// entries signed by a device listed in the immediate predecessor roster (`version - 1`).
+    /// authorship before `H_acct` lookup, HKDF, or AEAD decryption, failing closed with
+    /// [`CoreError::AuthorRemovedUnsealed`] for any entry signed by a removed device without a
+    /// removal seal (including a device dropped by recovery, until T6b escrowed-index coverage
+    /// exists).
+    ///
+    /// Archive entries intentionally do **not** use [`crate::authorship::SpaceAuthorDirectory`]:
+    /// `spec/02` ("Account archive entries") requires the stricter rule that the author be a
+    /// device of the same account (`entry.author.account == self.account`). That same-account
+    /// check runs before roster lookup, so a wrong-account entry returns
+    /// [`CoreError::AuthorUnknown`] without consulting `self.roster` or emitting roster events.
     pub fn open_all_archives(
         &mut self,
         entries: &[ArchiveEntry],
@@ -657,7 +665,6 @@ impl Account {
                 &mut self.roster,
                 now,
                 sink,
-                true,
             )?;
             out.push((entry.space, key, group_info));
         }
@@ -666,7 +673,10 @@ impl Account {
 
     /// Return the latest verified archive entry per space for rejoining after recovery.
     ///
-    /// Rejects conflicting entries for the same `(space, epoch)` with [`CoreError::HistoryWrapInvalid`].
+    /// Delegates authorship verification to [`Self::open_all_archives`] (failing closed with
+    /// [`CoreError::AuthorRemovedUnsealed`] for unsealed entries from removed/dropped devices
+    /// until T6b coverage exists) and rejects conflicting entries for the same `(space, epoch)`
+    /// with [`CoreError::HistoryWrapInvalid`].
     pub fn archives_to_rejoin(
         &mut self,
         entries: &[ArchiveEntry],
@@ -757,7 +767,13 @@ impl Account {
     /// Open an account archive entry after verifying it matches the expected
     /// `(account, account_epoch, space, space_epoch)` and carries a valid same-account
     /// authorship signature from an effective device of this account (failing closed before
-    /// history key lookup or AEAD decryption).
+    /// history key lookup, HKDF, or AEAD decryption).
+    ///
+    /// Archive entries intentionally do **not** use [`crate::authorship::SpaceAuthorDirectory`]:
+    /// `spec/02` ("Account archive entries") requires a stricter same-account rule rather than
+    /// space membership. The same-account check (`e.author.account == account_id`) runs before
+    /// roster lookup, so a wrong-account entry returns [`CoreError::AuthorUnknown`] without
+    /// consulting `self.roster` or emitting roster transition events.
     #[allow(clippy::too_many_arguments)]
     pub fn open_archive(
         &mut self,
@@ -787,7 +803,6 @@ impl Account {
             &mut self.roster,
             now,
             sink,
-            false,
         )
     }
 
