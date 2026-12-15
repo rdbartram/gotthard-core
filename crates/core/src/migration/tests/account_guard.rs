@@ -64,6 +64,25 @@ impl Side {
         assert_eq!(pending.predecessor, *self.stored().group_id());
         revoked
     }
+    /// Stage as a client that skips its own checks, keeping the staged commit on `self`.
+    fn stage_unchecked_for_confirm(&mut self, target: u8, now: TimeSample) -> Vec<u8> {
+        let mut group = self.stored();
+        let extensions = group.extensions().clone();
+        let wire = stage(
+            &self.actor.p,
+            &ALLOW,
+            MigrationHistory::account(),
+            &mut group,
+            &self.actor.device,
+            GroupId::from_slice(&[target; 32]),
+            SUITE,
+            extensions,
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        self.reload(group, now);
+        wire
+    }
     /// Stage as a client that skips its own checks.
     fn stage_unchecked(&mut self, target: u8) -> Vec<u8> {
         let mut group = self.stored();
@@ -361,17 +380,14 @@ fn refused<T>(result: Result<T, CoreError>) {
 
 #[test]
 fn account_reinit_blocked_on_both_sides() {
-    // Local cool-off alone, with the peer already past its own.
+    // Ordinary new-device cool-off applies at stage; an ordinarily paired receiver accepts.
     let mut f = fixture();
     let early = at(SETTLED - 1);
     let before = f.a.state();
     refused(f.a.stage(1, early));
     assert_eq!(f.a.state(), before);
     let wire = f.a.stage(1, at(SETTLED)).unwrap();
-    let before = f.b.state();
-    refused(f.b.receive(&wire, early));
-    assert_eq!(f.b.state(), before);
-    f.b.receive(&wire, at(SETTLED)).unwrap();
+    f.b.receive(&wire, early).unwrap();
     f.a.confirm(at(SETTLED)).unwrap();
 
     let now = at(SETTLED);
@@ -903,4 +919,366 @@ fn view_and_events_follow_the_result() {
             }
         }
     }
+}
+
+/// Add a tenant-recovered device to `f` and return it along with the time it became effective.
+fn add_tenant_recovered(f: &mut Fixture, access: TenantAccountAccess) -> (Side, u64) {
+    let c = Actor::new(f.a.actor.device.account);
+    let next = f.tenant_roster(|r| {
+        r.devices.push(RosterEntry {
+            device: c.device.id,
+            signature_key: c.device.public_key().to_vec(),
+            added_at: NOW.wall_secs,
+        })
+    });
+    f.a.apply(&next, at(SETTLED));
+    f.b.apply(&next, at(SETTLED));
+    let done = if access == TenantAccountAccess::Delayed {
+        SETTLED + RECOVERY_DELAY_SECS
+    } else {
+        SETTLED
+    };
+    f.a.account.roster().effective(at(done));
+    let (commit, welcome) =
+        f.a.commit_members(vec![c.device.key_package(&c.p).unwrap()], None, at(done));
+    f.b.account
+        .process(&f.b.actor.p, &commit, at(done))
+        .unwrap();
+    let welcome = wire::decode_welcome(&welcome.unwrap(), 4).unwrap();
+    let group = StagedWelcome::new_from_welcome(
+        &c.p,
+        &MlsGroupJoinConfig::builder()
+            .use_ratchet_tree_extension(true)
+            .wire_format_policy(f.a.stored().configuration().wire_format_policy())
+            .build(),
+        welcome,
+        None,
+    )
+    .unwrap()
+    .into_group(&c.p)
+    .unwrap();
+    let account = rebuilt(group, f.a.account.roster().clone(), &c, at(done));
+    (Side { actor: c, account }, done)
+}
+
+#[test]
+fn newly_paired_device_accepts_reinit_while_recovered_device_refused() {
+    // Ordinarily paired device (< 24 h old): refused at stage, accepted on receive and confirm.
+    let mut f = fixture();
+    let mut c = f.pair(at(SETTLED));
+    let before = c.state();
+    refused(c.stage(1, at(SETTLED)));
+    assert_eq!(c.state(), before);
+    let wire = f.a.stage(1, at(SETTLED)).unwrap();
+    c.receive(&wire, at(SETTLED)).unwrap();
+    f.b.receive(&wire, at(SETTLED)).unwrap();
+    f.a.confirm(at(SETTLED)).unwrap();
+
+    // Confirm on an ordinarily paired device (< 24 h old) is also not blocked by ordinary cool-off.
+    let mut f = fixture();
+    let mut c = f.pair(at(SETTLED));
+    c.stage_unchecked_for_confirm(2, at(SETTLED));
+    c.confirm(at(SETTLED)).unwrap();
+
+    // A recovered device in post-recovery cool-off is still refused as committer (stage, confirm,
+    // and peer receive) and as a local receiver until its cool-off elapses on both clocks.
+    for access in [TenantAccountAccess::Delayed, TenantAccountAccess::Immediate] {
+        let mut f = fixture_with(access);
+        let (mut r, done) = add_tenant_recovered(&mut f, access);
+        let ready = done + NEW_DEVICE_COOL_OFF_SECS;
+
+        let before = r.state();
+        refused(r.stage(3, at(done)));
+        assert_eq!(r.state(), before, "{access:?}");
+
+        let r_wire = r.stage_unchecked_for_confirm(3, at(done));
+        let before = r.state();
+        refused(r.confirm(at(done)));
+        assert_eq!(r.state(), before, "{access:?}");
+        let before = f.b.state();
+        refused(f.b.receive(&r_wire, at(done)));
+        assert_eq!(f.b.state(), before, "{access:?}");
+        r.confirm(at(ready)).unwrap();
+        f.b.receive(&r_wire, at(ready)).unwrap();
+
+        // Settled peer commits instead: recovered receiver still waits out its own cool-off.
+        let mut f = fixture_with(access);
+        let (mut r, done) = add_tenant_recovered(&mut f, access);
+        let ready = done + NEW_DEVICE_COOL_OFF_SECS;
+        let a_wire = f.a.stage(4, at(done)).unwrap();
+        let before = r.state();
+        refused(r.receive(&a_wire, at(done)));
+        assert_eq!(r.state(), before, "{access:?}");
+        r.receive(&a_wire, at(ready)).unwrap();
+    }
+}
+
+#[test]
+fn settled_history_joiner_waits_out_committer_cool_off_without_stranding() {
+    // Recover R via user recovery and let R settle long past its own cool-off.
+    let mut f = fixture();
+    let seal = f.a.account.seal_recovery(&f.a.actor.p).unwrap().immediate;
+    let mut view = f.a.account.roster().clone();
+    let chain: Vec<_> = view.history().cloned().collect();
+    let fresh = Actor::new(f.a.actor.device.account);
+    let (proposal, _) =
+        start_recovery(&fresh.p, &f.code, &chain, &fresh.device, at(SETTLED)).unwrap();
+    view.apply(proposal, at(SETTLED), fresh.p.crypto()).unwrap();
+    let opened = crate::recovery::open_immediate_seal(
+        &f.code,
+        &seal,
+        fresh.device.account,
+        fresh.p.crypto(),
+    )
+    .unwrap();
+    let done = SETTLED + RECOVERY_DELAY_SECS;
+    let (account, _) = crate::recovery::complete_recovery(
+        &fresh.p,
+        &fresh.device,
+        &mut view,
+        &[],
+        &opened.group_info,
+        opened.account_group,
+        opened.account_epoch,
+        at(done),
+    )
+    .unwrap();
+    let mut r = Side {
+        actor: fresh,
+        account,
+    };
+
+    // R is long past cool-off and pairs D (also settled) and then C (joining from settled history).
+    let t_d = done + 2 * NEW_DEVICE_COOL_OFF_SECS;
+    let d_actor = Actor::new(r.actor.device.account);
+    let offer_d = r.account.start_pairing(&r.actor.p).unwrap();
+    let kp_d = seal_key_package(
+        &d_actor.p,
+        &offer_d,
+        &d_actor.device.key_package(&d_actor.p).unwrap(),
+    )
+    .unwrap();
+    let approval_d = r
+        .account
+        .approve_device(&r.actor.p, &offer_d, &kp_d, at(t_d))
+        .unwrap();
+    let chain_d: Vec<_> = r.account.roster().history().cloned().collect();
+    let mut d = Side {
+        account: Account::join(
+            &d_actor.p,
+            &d_actor.device,
+            &offer_d,
+            &approval_d.welcome,
+            &chain_d,
+            &approval_d.confirmation,
+            at(t_d),
+        )
+        .unwrap(),
+        actor: d_actor,
+    };
+
+    let t_pair = t_d + 2 * NEW_DEVICE_COOL_OFF_SECS;
+    let c_actor = Actor::new(r.actor.device.account);
+    let offer_c = r.account.start_pairing(&r.actor.p).unwrap();
+    let kp_c = seal_key_package(
+        &c_actor.p,
+        &offer_c,
+        &c_actor.device.key_package(&c_actor.p).unwrap(),
+    )
+    .unwrap();
+    let approval_c = r
+        .account
+        .approve_device(&r.actor.p, &offer_c, &kp_c, at(t_pair))
+        .unwrap();
+    d.apply(&approval_c.roster, at(t_pair));
+    d.account
+        .process(&d.actor.p, &approval_c.commit, at(t_pair))
+        .unwrap();
+    let chain_c: Vec<_> = r.account.roster().history().cloned().collect();
+    let mut c = Side {
+        account: Account::join(
+            &c_actor.p,
+            &c_actor.device,
+            &offer_c,
+            &approval_c.welcome,
+            &chain_c,
+            &approval_c.confirmation,
+            at(t_pair),
+        )
+        .unwrap(),
+        actor: c_actor,
+    };
+
+    // R migrates immediately after pairing C. D is settled and accepts; C rebuilt from settled
+    // history so it sees R in post-recovery cool-off and refuses fail-closed.
+    let t_reinit = t_pair + 10;
+    let wire = r.stage(9, at(t_reinit)).unwrap();
+    let r_pending = r.confirm(at(t_reinit)).unwrap();
+    // D produces a competing ordinary commit at the same epoch before hearing of the ReInit.
+    let d_ordinary = d.account.self_update(&d.actor.p, at(t_reinit)).unwrap();
+
+    let (epoch, before) = (c.account.epoch(), c.state());
+    refused(c.receive(&wire, at(t_reinit)));
+    assert_eq!(c.account.epoch(), epoch);
+    assert_eq!(c.state(), before);
+    assert!(c.stored().is_active());
+
+    // While the valid ReInit is waiting, ordinary commits (local or inbound) are refused so C
+    // cannot advance its epoch and strand itself.
+    let mid = at(t_reinit + 10);
+    let before = c.state();
+    refused(c.account.self_update(&c.actor.p, mid));
+    assert_eq!(c.account.epoch(), epoch);
+    assert_eq!(c.state(), before);
+
+    let e_actor = Actor::new(c.actor.device.account);
+    let offer_e = c.account.start_pairing(&c.actor.p).unwrap();
+    let kp_e = seal_key_package(
+        &e_actor.p,
+        &offer_e,
+        &e_actor.device.key_package(&e_actor.p).unwrap(),
+    )
+    .unwrap();
+    let before = c.state();
+    refused(c.account.approve_device(&c.actor.p, &offer_e, &kp_e, mid));
+    assert_eq!(c.account.epoch(), epoch);
+    assert_eq!(c.state(), before);
+
+    let before = c.state();
+    refused(c.account.process(&c.actor.p, &d_ordinary.commit, mid));
+    assert_eq!(c.account.epoch(), epoch);
+    assert_eq!(c.state(), before);
+
+    // Both clocks must elapse before C accepts.
+    let ready = t_pair + NEW_DEVICE_COOL_OFF_SECS;
+    for (wall, mono) in [(ready, t_pair), (t_pair, ready)] {
+        let live = c.account.roster().clone();
+        refused(c.receive(
+            &wire,
+            TimeSample {
+                wall_secs: at(wall).wall_secs,
+                mono_secs: at(mono).mono_secs,
+                ..NOW
+            },
+        ));
+        *c.account.roster() = live;
+    }
+
+    // Once cool-off has passed, the exact same ReInit wire is accepted and C joins the successor.
+    let mut c_pending = c.receive(&wire, at(ready)).unwrap();
+    let (group, welcome) = r_pending
+        .build(
+            &r.actor.p,
+            &r.actor.device,
+            vec![
+                d.actor.device.key_package(&d.actor.p).unwrap(),
+                c.actor.device.key_package(&c.actor.p).unwrap(),
+            ],
+            |_| Ok(()),
+        )
+        .unwrap();
+    let adopted = c_pending
+        .resume(&c.actor.p, &welcome.unwrap(), |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        adopted.epoch_authenticator().as_slice(),
+        group.epoch_authenticator().as_slice()
+    );
+
+    // An unauthenticated wire does not block ordinary commits; revoking a waiting committer
+    // clears the block so a revoked recovered device cannot lock ordinary commits.
+    let mut f = fixture_with(TenantAccountAccess::Immediate);
+    let (mut rec, rec_done) = add_tenant_recovered(&mut f, TenantAccountAccess::Immediate);
+    // Garbage wire fails before cool-off and never blocks ordinary commits.
+    assert!(f.b.receive(b"not-a-commit", at(rec_done)).is_err());
+    // Valid ReInit from cooling recovered committer blocks ordinary commits until revoked.
+    let rec_wire = rec.stage_unchecked(7);
+    refused(f.b.receive(&rec_wire, at(rec_done)));
+    refused(f.b.account.self_update(&f.b.actor.p, at(rec_done)));
+    let revoked_roster = f.b.revoke(&rec, at(rec_done));
+    f.a.apply(&revoked_roster, at(rec_done));
+    let (rm_commit, _) =
+        f.a.commit_members(vec![], Some(rec.actor.device.id), at(rec_done));
+    f.b.account
+        .process(&f.b.actor.p, &rm_commit, at(rec_done))
+        .unwrap();
+    f.b.account.self_update(&f.b.actor.p, at(rec_done)).unwrap();
+}
+
+#[test]
+fn ordinary_roster_update_does_not_end_post_recovery_cool_off() {
+    for access in [TenantAccountAccess::Delayed, TenantAccountAccess::Immediate] {
+        let mut f = fixture_with(access);
+        let (mut r, done) = add_tenant_recovered(&mut f, access);
+        let during = at(done + 10);
+
+        // An ordinary device-signed roster update lands during R's cool-off so the latest
+        // roster is device-signed while R's introducing roster was recovery-signed.
+        let next = with_new_device(successor(&f.a.tip(), &f.a.actor.p))
+            .sign(f.a.actor.device.signer(), SignerKind::Device)
+            .unwrap();
+        assert_eq!(f.a.apply(&next, during), RosterChange::Applied);
+        assert_eq!(f.b.apply(&next, during), RosterChange::Applied);
+        assert_eq!(r.apply(&next, during), RosterChange::Applied);
+        assert_eq!(f.b.tip().signer_kind, SignerKind::Device);
+
+        let wire = r.stage_unchecked(1);
+        let before = f.b.state();
+        refused(f.b.receive(&wire, during));
+        assert_eq!(f.b.state(), before, "{access:?}");
+
+        let ready = done + NEW_DEVICE_COOL_OFF_SECS;
+        f.b.receive(&wire, at(ready)).unwrap();
+    }
+}
+
+#[test]
+fn duplicate_device_id_is_refused_in_confirm_and_receive() {
+    let now = at(2 * SETTLED);
+    let mut f = fixture();
+    // Create a second keypair sharing B's device ID and rotate B's roster entry to it.
+    // Both keys are known to the chain: K1 was listed, K2 is currently listed.
+    let mut dup = Actor::new(f.a.actor.device.account);
+    dup.device.id = f.b.actor.device.id;
+    let mut next = successor(&f.a.tip(), &f.a.actor.p);
+    let entry = next
+        .devices
+        .iter_mut()
+        .find(|d| d.device == f.b.actor.device.id)
+        .unwrap();
+    entry.signature_key = dup.device.public_key().to_vec();
+    let rotated = next
+        .sign(f.b.actor.device.signer(), SignerKind::Device)
+        .unwrap();
+    assert_eq!(f.a.apply(&rotated, now), RosterChange::Applied);
+    assert_eq!(f.b.apply(&rotated, now), RosterChange::Applied);
+
+    // Add (B, K2) to the MLS group without removing (B, K1), leaving two leaves with B's ID.
+    let (commit, _) =
+        f.a.commit_members(vec![dup.device.key_package(&dup.p).unwrap()], None, now);
+    let mut b_group = f.b.stored();
+    let msg = wire::protocol(&commit)
+        .unwrap()
+        .try_into_protocol_message()
+        .unwrap();
+    let processed = b_group.process_message(&f.b.actor.p, msg).unwrap();
+    let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else {
+        panic!("expected staged commit");
+    };
+    b_group.merge_staged_commit(&f.b.actor.p, *staged).unwrap();
+    f.b.reload(b_group, now);
+    assert_eq!(f.a.stored().members().count(), 3);
+    assert_eq!(f.b.stored().members().count(), 3);
+
+    let wire = f.a.stage_unchecked_for_confirm(5, now);
+    let duplicate = CoreError::AdmissionDenied(crate::AdmissionReason::IncompleteDeviceSet);
+
+    let before = f.a.state();
+    assert_eq!(f.a.confirm(now).err(), Some(duplicate.clone()));
+    assert_eq!(f.a.state(), before);
+
+    let before = f.b.state();
+    assert_eq!(f.b.receive(&wire, now).err(), Some(duplicate));
+    assert_eq!(f.b.state(), before);
 }

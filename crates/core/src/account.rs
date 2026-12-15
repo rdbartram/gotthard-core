@@ -52,6 +52,7 @@ pub struct Account {
     history: HistoryChain,
     // R1 escrow request and released share (snapshot section 7, GOT-42 T9).
     pub(crate) escrow: Option<crate::recovery::EscrowState>,
+    waiting_reinit: Option<reinit::WaitingReinit>,
 }
 
 pub struct AccountUpdate {
@@ -300,6 +301,7 @@ impl Account {
                 index: Arc::default(),
                 peer_index_roots: BTreeMap::new(),
                 escrow: None,
+                waiting_reinit: None,
                 history,
             },
             first,
@@ -574,6 +576,7 @@ impl Account {
                 index: Arc::new(Mutex::new(Arc::new(state.index))),
                 peer_index_roots: state.peers,
                 escrow: state.escrow.take(),
+                waiting_reinit: None,
                 history,
             },
             spaces,
@@ -960,11 +963,31 @@ impl Account {
         )?)
     }
 
+    fn waiting_reinit_active(&self, effective: &DeviceRoster) -> bool {
+        self.waiting_reinit.as_ref().is_some_and(|w| {
+            self.epoch() == w.epoch
+                && self.group.epoch_authenticator().as_slice() == w.authenticator.as_slice()
+                && crate::policy::listed(effective, w.committer_device, &w.committer_key)
+        })
+    }
+
+    fn has_waiting_reinit(&self, now: TimeSample) -> bool {
+        if self.waiting_reinit.is_none() {
+            return false;
+        }
+        let mut view = self.roster.clone();
+        let effective = view.effective(now);
+        self.waiting_reinit_active(effective)
+    }
+
     pub fn self_update(
         &mut self,
         p: &impl OpenMlsProvider,
         now: TimeSample,
     ) -> Result<AccountUpdate, CoreError> {
+        if self.has_waiting_reinit(now) {
+            return Err(CoreError::MigrationRejected);
+        }
         let member = self
             .group
             .member_at(self.group.own_leaf_index())
@@ -1034,6 +1057,7 @@ impl Account {
             index: Arc::default(),
             peer_index_roots: BTreeMap::new(),
             escrow: None,
+            waiting_reinit: None,
             history,
         }
     }
@@ -1404,6 +1428,9 @@ impl Account {
         if self.group.pending_commit().is_some() {
             return Err(mls(()));
         }
+        if self.has_waiting_reinit(now) {
+            return Err(CoreError::MigrationRejected);
+        }
         let requests = self.pending_requests.get_mut().map_err(mls)?;
         if offer.account != self.roster.tip().roster.account
             || !requests.contains(&offer.request_id)
@@ -1599,6 +1626,7 @@ impl Account {
             index: Arc::default(),
             peer_index_roots: BTreeMap::new(),
             escrow: None,
+            waiting_reinit: None,
             history,
         })
     }
@@ -1701,6 +1729,7 @@ impl Account {
                 if let Some(key) = key {
                     self.history.insert(key);
                 }
+                self.waiting_reinit = None;
             }
             ReceiveEffect::Application(bytes) => {
                 self.freshness
@@ -1743,6 +1772,9 @@ impl Account {
         let mut result = Vec::new();
         let effect = match processed.into_content() {
             ProcessedMessageContent::StagedCommitMessage(commit) => {
+                if self.waiting_reinit_active(roster) {
+                    return Err(CoreError::MigrationRejected);
+                }
                 crate::wire::check_staged_commit_tree(&commit, &group, p.crypto())?;
                 result = check_commit(&group, &commit, view, &member)?;
                 let key = if commit.self_removed() {

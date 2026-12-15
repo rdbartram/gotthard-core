@@ -137,11 +137,14 @@ impl RosterView {
     }
 
     /// Refuse account-group ReInit while this device's own effective view is unsettled
-    /// (spec/02, Account-group migration): a pending user or tenant recovery, a recovery
-    /// veto retained under the effective parent, or the local device's cool-off.
-    /// Both the committer and every receiver call this before merging the commit.
+    /// Precondition check for staging an account-group ReInit (spec/02, Account-group
+    /// migration): refuses a pending user or tenant recovery, a recovery veto retained
+    /// under the effective parent, or the local device's ordinary new-device cool-off.
     ///
-    /// The cool-off check covers any newly added local device, not only a recovered one.
+    /// Ordinary new-device cool-off is enforced only by the staging committer. Confirmation
+    /// and receipt instead call [`Self::check_account_reinit_unsettled`] together with
+    /// [`Self::in_post_recovery_cool_off`] so an ordinarily paired device (< 24 h old) can
+    /// still accept another device's winning ReInit.
     /// A refusal is retryable: nothing but the local clock advances here.
     pub fn check_account_reinit(
         &mut self,
@@ -150,11 +153,20 @@ impl RosterView {
     ) -> Result<(), CoreError> {
         // Advance first: a proposal that has matured is the effective parent, not pending.
         let cooling = self.in_cool_off(local_device, now);
+        if cooling {
+            return Err(CoreError::MigrationRejected);
+        }
+        self.check_account_reinit_unsettled()
+    }
+
+    /// Refuses a pending user or tenant recovery or a retained recovery veto on a view
+    /// already advanced to the current time. Shared by staging, confirmation and receipt.
+    pub(crate) fn check_account_reinit_unsettled(&self) -> Result<(), CoreError> {
         let recovering = self
             .pending
             .as_ref()
             .is_some_and(|p| p.signed.signer_kind == SignerKind::Recovery);
-        if cooling || recovering || self.has_recovery_veto() {
+        if recovering || self.has_recovery_veto() {
             return Err(CoreError::MigrationRejected);
         }
         Ok(())
