@@ -137,19 +137,52 @@ For the local pre-acceptance exception, freeze the accepting device's authentica
 
 ### Space permissions state (draft for Ryan)
 
-> **Draft for Ryan (space permissions, T3b/T5).** Snapshot section `9` (`SPACE_PERMISSIONS_STATE`) follows section 8 (`LINEAGE_TABLE`) once the permissions format is enabled; until then, section 9 is omitted. When enabled, a snapshot with empty permissions state encodes an empty canonical section 9.
+> **Draft for Ryan (space permissions, T3b/T5, I3, m6).** Snapshot section `9` (`SPACE_PERMISSIONS_STATE`) follows section 8 (`LINEAGE_TABLE`). **Enablement signal (m6):** section 9 is tied to the protocol-v2 space-permissions activation (once T3b ships, all v2 snapshots carry all nine mandatory sections 1–9, and an eight-section snapshot is refused with `Codec`, requiring a fresh bootstrap—matching the section 8 rule above; no silent omission). When empty, section 9 encodes `SpacePermissionsSection { entries: [] }` (one zero byte `0x00`).
 
-Per space, in strictly ascending 32-byte `space_id` order, section 9 persists three rollback-protected tables:
+```text
+struct {
+    uint64 wall_secs;
+    uint64 elapsed_secs;
+} TwoClockObservation;
 
-1. **Pending-takeover two-clock observations (P3/P4):** for each active `PendingTakeover`, its 32-byte digest and the local two-clock `first_seen` observation (wall seconds and accumulated elapsed credit in the section 2 observation format), so the 72-hour notice timer survives restarts without resetting or skipping.
-2. **Verified epoch-policy history (content-layer & `Allow` history walking):**
-   - a deduplicated table of `(policy_hash[32], SpacePolicy)` entries (sorted by `policy_hash`, each decoded and validated against [01](01-history-keys.md#space-permissions-roles-and-group-change-authority-0xf0a2-draft-for-ryan) bounds); and
-   - an ordered list of `(uint64 epoch, opaque policy_hash[32])` mappings (strictly ascending `epoch`) referencing entries in the deduplicated table, verified against `from_policy_hash` (Q-P3) during history walks or captured locally at each merged epoch.
-3. **P5 demotion frontiers and privileged-operation accumulator peaks:**
-   - active `DemotionFrontier` records `(account[32], cutoff_epoch, frontier_root[32], count)` in strictly ascending `(account, cutoff_epoch)` order, bounded by `MAX_SPACE_ACCOUNTS`; and
-   - per-account O3 accumulator peaks (`account[32]`, `uint64 count`, at most `64 × 32` peak bytes) for privileged content operations, backed by the same append-only sealed side store and no-cap rule as [section 6](#authored-object-index-got-42) (Q-P4). On open, recompute each account's peaks from the side store and treat any mismatch as rollback (`StateRollbackRefused`).
+struct {
+    opaque pending_hash[32];             /* SHA-256(tls(PendingTakeover)) */
+    TwoClockObservation first_seen;
+} PendingTakeoverObservation;
 
-Check all declared counts against their bounds and remaining bytes before allocation. Reject duplicate, out-of-order, or dangling references and any trailing bytes with `Codec`. Restore consumes no new time sample and pins section 9 to the same monotonic platform counter generation as sections 1–8.
+struct {
+    opaque account[32];
+    uint64 cutoff_epoch;                 /* latest demotion/removal cutoff for account */
+    opaque frontier_root[32];
+    uint64 count;
+} DemotionFrontierRecord;
+
+struct {
+    opaque account[32];
+    uint64 count;
+    opaque peaks<V>;                     /* count.count_ones() * 32 bytes (<= 64 * 32 = 2,048 bytes) */
+} PrivilegedIndexPeaks;
+
+struct {
+    opaque space[32];
+    optional<PendingTakeoverObservation> pending_observation;
+    opaque policy_history_root[32];      /* O3 accumulator root over verified (epoch, policy_hash) side-store records */
+    uint64 policy_history_count;
+    DemotionFrontierRecord frontiers<V>; /* strictly ascending account; at most MAX_SPACE_ACCOUNTS (1,024) */
+    PrivilegedIndexPeaks priv_peaks<V>;  /* strictly ascending account; at most MAX_SPACE_ACCOUNTS (1,024) */
+} SpacePermissionsEntry;
+
+struct {
+    SpacePermissionsEntry entries<V>;    /* strictly ascending space; 1:1 with authenticated live space inventory */
+} SpacePermissionsSection;
+```
+
+- **Concrete bounds and side-store split (I3):**
+  1. **Pending-takeover two-clock observations (P3/P4):** `pending_observation` is `Some` iff the space's live `SpacePolicy.pending` is `Some` and `pending_hash == SHA-256(tls(pending))`, preserving the 72-hour notice timer across restarts without resetting or skipping. (Because ReInit is refused while `pending` is set, `space` is always the live space ID.)
+  2. **Verified epoch-policy history (content-layer & `Allow` history walking):** the unbounded `(epoch → policy_hash)` mappings and deduplicated `(policy_hash → SpacePolicy)` blobs live in the append-only sealed **side store** (outside `MAX_SNAPSHOT_BYTES`, identical to [section 6](#authored-object-index-got-42)), pinned by `(policy_history_root, policy_history_count)` in section 9. On open, recompute the accumulator root from the side store (validating every `SpacePolicy` against [01](01-history-keys.md#space-permissions-roles-and-group-change-authority-0xf0a2-draft-for-ryan) bounds and `SHA-256(tls(policy)) == policy_hash`) and treat any mismatch as rollback (`StateRollbackRefused`).
+  3. **P5 demotion frontiers (one latest record per account, I3):** `frontiers` retains **at most one `DemotionFrontierRecord` per account** (the latest demotion/removal `cutoff_epoch` for that account), in strictly ascending `account` order, so `frontiers.len() <= MAX_SPACE_ACCOUNTS (1,024)` is exact and bounded. Soundness: because each account's privileged-op accumulator is monotonic and honest clients reject any backdated op outside an earlier frontier, any op rejected under an earlier demotion at `e1` never enters the accumulator and remains rejected under a later frontier at `e2 > e1`.
+  4. **Privileged-op accumulator peaks (Q-P4):** `priv_peaks` stores per-account O3 accumulator peaks (strictly ascending `account`, at most `MAX_SPACE_ACCOUNTS = 1,024`, `peaks.len() == count.count_ones() * 32 <= 2,048` bytes), backed by the same append-only sealed side store and no-cap rule as [section 6](#authored-object-index-got-42). On open, recompute each account's peaks from the side store and treat any mismatch as rollback (`StateRollbackRefused`).
+- Check all declared byte lengths and element counts against their bounds and remaining bytes before allocation. Reject duplicate, out-of-order, or extra entries, invalid `peaks` lengths, mismatched live space inventories, and any trailing bytes with `Codec`. Restore consumes no new time sample and pins section 9 to the same monotonic platform counter generation as sections 1–8.
 
 ## Save and open
 

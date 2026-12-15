@@ -39,8 +39,10 @@ Check admission against the receiver's authenticated [roster views](02-device-gr
 ##### `0xF0A2 SpacePolicy` wire format and defaults
 
 ```text
+opaque Hash32[32];
+
 struct {
-    opaque kind<V>;              /* empty = "*"; at most MAX_CONTENT_KIND_BYTES (64) */
+    opaque kind<V>;              /* empty = "*"; 1-byte ContentType (1..=6) for built-in kinds; <= MAX_CONTENT_KIND_BYTES (64) */
     uint8 ops;                   /* bitmask of ContentOps */
 } ContentRule;
 
@@ -48,15 +50,15 @@ struct {
     uint16 role_id;              /* 1=owner, 2=admin, 3=member, 4=guest, >=5 custom */
     opaque name<V>;              /* UTF-8; at most MAX_ROLE_NAME_BYTES (64) */
     uint64 group_caps;           /* bitmask of GroupCaps */
-    ContentRule content<V>;      /* at most MAX_CONTENT_RULES_PER_ROLE (32) */
+    ContentRule content<V>;      /* at most MAX_CONTENT_RULES_PER_ROLE (32), unique kind per role */
 } RoleDef;
 
 struct {
     uint8 subject_kind;          /* account(1): 32-byte AccountId; agent_device(2): 16-byte DeviceId */
     opaque subject<V>;
     uint16 role_id;
-    optional<uint64> expires_at; /* mandatory when subject_kind == agent_device(2) */
-    optional<uint64> since_epoch;/* required for member accounts when auto_promote == 1 */
+    optional<uint64> expires_at;       /* mandatory when subject_kind == agent_device(2) */
+    optional<uint64> since_policy_seq; /* policy_seq at join (survives ReInit, I4); required for member accounts when auto_promote == 1 */
 } Assignment;
 
 struct {
@@ -71,12 +73,12 @@ struct {
     opaque target[32];           /* AccountId */
     uint16 role_id;              /* admin(2) for P3; owner(1) for P4 */
     uint64 policy_seq;           /* policy_seq at proposal */
-    optional<opaque log_hash[32]>; /* tenant Change log entry hash for P3 */
+    optional<Hash32> log_hash;   /* tenant Change log entry hash for P3; None for P4 */
 } PendingTakeover;
 
 struct {
     uint16 policy_version;       /* 1 for this draft */
-    uint64 policy_seq;           /* 0 at creation; +1 strictly on every 0xF0A2 change */
+    uint64 policy_seq;           /* 0 at creation; +1 strictly on every 0xF0A2 change; preserved across ReInit */
     RoleDef roles<V>;            /* 1..=MAX_ROLES (32), unique role_id */
     uint16 default_role;         /* must name a role in roles (default: member(3)) */
     Assignment assignments<V>;   /* at most MAX_GROUP_LEAVES (4,096), unique subject */
@@ -99,21 +101,41 @@ struct {
   - bit 8 (`1 << 8`): `share.outside` — create share links or external item grants ([05](05-share-links.md)), subject to label checks.
 - **Content operation bits (`ContentOps: uint8`):**
   - bit 0 (`1 << 0`): `create`; bit 1 (`1 << 1`): `update.own`; bit 2 (`1 << 2`): `update.any`; bit 3 (`1 << 3`): `delete.own`; bit 4 (`1 << 4`): `delete.any`; bit 5 (`1 << 5`): `annotate`.
+- **Content kind selector encoding (I5, draft for Ryan):**
+  - Empty `kind` (`len == 0`) means `"*"` (wildcard matching all recognised content types).
+  - Each built-in `ContentType` (`mail(1)` through `contact(6)`) is encoded as the exact 1-byte selector `[uint8(ContentType)]` (`[0x01]`..`[0x06]`).
+  - Any other non-empty byte sequence (up to `MAX_CONTENT_KIND_BYTES = 64`) is an unrecognised future selector: preserved byte-for-byte on re-encode, included in ceiling checks, and treated as **not granted** (fail closed) on older clients. Duplicate `kind` selectors within a single `RoleDef` are rejected (`Codec`).
 - **Default roles:**
   - `owner(1)`: all `GroupCaps` (`0..=8`), `*`: all `ContentOps` (`0..=5`). Immutable.
   - `admin(2)`: `member.add`, `member.remove`, `role.assign`, `rule.history`, `space.settings`, `space.migrate`, `share.outside` (no `role.define`, no `space.close`); `*`: all `ContentOps` (`0..=5`).
-  - `member(3)`: `share.outside`, plus `member.add` and `member.remove` when `members_manage == 1` (P1; defaults to `1` in family spaces and `0` in business spaces; ceilings still restrict members to managing members and guests only); `*`: `create`, `update.own`, `delete.own`, `annotate`.
+  - `member(3)`: wire-encoded `group_caps` holds **`share.outside` (`1 << 8`) only** (m1). When `members_manage == 1` (P1; defaults to `1` in family spaces and `0` in business spaces), `effective_caps` dynamically adds `member.add` and `member.remove` to `member(3)` without rewriting its wire `group_caps`; ceilings still restrict members to managing members and guests only. Content: `*`: `create`, `update.own`, `delete.own`, `annotate`.
   - `guest(4)`: no `GroupCaps`; no `ContentOps` (`ops = 0`, P6: guests cannot `annotate` by default; owners with `role.define` may grant `annotate` on `guest` or a custom role).
-- **Unknown bits and kinds:** unrecognized `GroupCaps` bits, `ContentOps` bits, and `ContentRule.kind` selectors are treated as **not granted** on older clients, compared across the full raw `uint64`/`uint8` bitmask for subset ceilings so unknown capabilities cannot be silently escalated, and preserved byte-for-byte when re-encoding `SpacePolicy`.
-- **Business vs. family encoding (I3, draft for Ryan):** a space is a business space iff `SpacePolicy.tenant` is `Some(TenantAnchor)` and a family space iff `tenant` is `None`. Ordinary policy diffs MUST reject adding a `TenantAnchor` to a family space or modifying an existing `TenantAnchor` directly; rotating an existing `Some(TenantAnchor)` uses the chained `TenantAnchorRotation` flow in [03](03-admin-assisted-recovery.md#space-admin-appointment-p3-draft-for-ryan). (Open for Ryan: confirm family spaces never convert to business spaces via a policy diff.)
-- **Only non-default assignments are listed**, except when `auto_promote == 1`, where every current member account MUST be listed with its `since_epoch` so "longest-standing" is agreed by all members.
+- **Subset ceiling definition (m2, draft for Ryan):** a role `sub` is within an actor's ceiling `sup` (`sub <= sup`) iff **both** hold:
+  1. `sub.effective_group_caps` is a bitwise subset of `sup.effective_group_caps` across the **full raw `uint64`** (`(sub & sup) == sub`, including unknown bits); and
+  2. for every `ContentRule(k, sub_ops)` in `sub.content`, `sub_ops` is a bitwise subset across the **full raw `uint8`** (including unknown bits) of `sup`'s effective ops for selector `k`, where `sup`'s effective ops for `k == ""` (`"*"`) is `sup`'s wildcard rule ops only, and for non-empty `k` is `sup`'s wildcard ops OR `sup`'s exact rule ops for `k`.
+  Violation fails with `PermissionDenied(CeilingExceeded)`.
+- **Unknown bits and kinds:** unrecognized `GroupCaps` bits, `ContentOps` bits, and `ContentRule.kind` selectors are treated as **not granted** on older clients, compared across the full raw `uint64`/`uint8` bitmask for subset ceilings above so unknown capabilities cannot be silently escalated, and preserved byte-for-byte when re-encoding `SpacePolicy`.
+- **Business vs. family encoding (I3, draft for Ryan):** a space is a business space iff `SpacePolicy.tenant` is `Some(TenantAnchor)` and a family space iff `tenant` is `None`. Ordinary policy diffs MUST reject adding a `TenantAnchor` to a family space or modifying/removing an existing `TenantAnchor` directly (`PermissionDenied(InvalidPolicyDiff)`); rotating an existing `Some(TenantAnchor)` uses the chained `TenantAnchorRotation` flow in [03](03-admin-assisted-recovery.md#space-admin-appointment-p3-draft-for-ryan). (Draft for Ryan: family spaces never convert to business spaces via a policy diff.)
+- **Only non-default assignments are listed**, except when `auto_promote == 1`, where every current member account MUST be listed with its `since_policy_seq` (I4: `policy_seq` at join, which survives ReInit monotonically unlike epoch) so "longest-standing" is agreed by all members. Existing `since_policy_seq` values are immutable once recorded (`InvalidPolicyDiff`).
 
 ##### Group-change admission, hygiene, invariants, P2, P4, P7 and cool-off
 
 - **Pre-commit capability check and post-commit invariants:** every proposal in a commit (inline or by reference) is checked against the committer's effective capabilities in the **pre-commit** `SpacePolicy`. A GroupContextExtensions proposal MUST keep the exact extension type set and `RequiredCapabilities` created for the space; changing `0xF0A1` requires `rule.history`; changing `0xF0A2` is checked as a diff with `new.policy_seq == old.policy_seq + 1`. Invariants are checked on the **post-commit** state; rejection preserves the epoch.
 - **Last-owner invariant and dormant assignments:** reject any commit whose post-commit `SpacePolicy` has zero `owner` assignments (covering removal, demotion and self-leave unless the same commit names another owner). When hygiene removes all leaves of an account (device loss or recovery in progress), its assignment remains **dormant** in `SpacePolicy` and is automatically restored when a recovered device rejoins via device sync; only `member.remove` or self-leave clears an assignment.
+- **Combined commit `authenticated_data` (`SpaceCommitAad`, I2, draft for Ryan):** MLS provides one opaque `authenticated_data` field per commit, while removing an owner triggers both P2 (`OwnerRemovalRecord` commitment) and P5 (`DemotionFrontier`). A space commit that removes an owner or removes/demotes any account MUST encode `authenticated_data` as one exact-consumption TLS struct (and commits with neither leave `authenticated_data` empty):
+  ```text
+  struct {
+      opaque removed_owner[32];    /* AccountId */
+      opaque record_hash[32];      /* ObjectHash = Hash(AuthorSigInput) of OwnerRemovalRecord */
+  } OwnerRemovalCommitment;
+
+  struct {
+      OwnerRemovalCommitment owner_removals<V>; /* strictly ascending removed_owner; <= MAX_SPACE_ACCOUNTS */
+      DemotionFrontiers frontiers;              /* strictly ascending account; <= MAX_SPACE_ACCOUNTS */
+  } SpaceCommitAad;
+  ```
 - **Equal owners and P2 durable owner-removal record (I2, draft for Ryan):** owners are equal (`member.remove` ceiling is `<=`), so any owner may remove another owner while at least one owner remains. Every commit that removes an `owner` MUST:
-  1. construct a signed `OwnerRemovalRecord`:
+  1. construct a signed `OwnerRemovalRecord` before staging the commit (independent of the new epoch's history key `H(epoch)`):
      ```text
      struct {
          uint16 version_tag = PROTOCOL_VERSION;
@@ -121,12 +143,19 @@ struct {
          uint64 epoch;             /* the removal commit's new epoch */
          opaque removed_owner[32]; /* AccountId */
          opaque removed_by[32];    /* AccountId */
-         AuthorSig author;         /* signed under gotthard/v1/item-sig (Q-P2) */
+     } OwnerRemovalTBS;
+
+     struct {
+         OwnerRemovalTBS tbs;
+         AuthorSig author;         /* SignedKind = owner_removal(6) under gotthard/v1/item-sig (Q-P2) */
      } OwnerRemovalRecord;
      ```
-  2. seal `OwnerRemovalRecord` into the removal epoch's space history; and
-  3. carry its `ObjectHash` in the removal commit's MLS `authenticated_data`.
-  Receivers — including the removed owner processing the commit that removes them — verify the `OwnerRemovalRecord` commitment in the commit's authenticated data before merging (rejecting missing or invalid commitments with `OwnerRemovalRecordInvalid`) and emit `OwnerRemoved { space, account, by }`. Late joiners walking `Allow` history verify the signed `OwnerRemovalRecord` from space history.
+     with `AuthorSigInput` fields `kind = owner_removal(6)`, `object_aad = tls(OwnerRemovalTBS)`, and `ct_hash = Hash(tls(OwnerRemovalTBS))`. Its commitment hash is `record_hash = ObjectHash = Hash(AuthorSigInput)`;
+  2. carry `(removed_owner, record_hash)` inside `SpaceCommitAad.owner_removals` in the removal commit's MLS `authenticated_data`; and
+  3. after merging the commit and deriving `H(epoch)`, seal `tls(OwnerRemovalRecord)` as an encrypted space-history item in `epoch` so metadata stays hidden from the server (D-021).
+  - **Pre-merge verification (deterministic):** every receiver (including the removed owner) decodes `SpaceCommitAad` exactly before merging and verifies that `owner_removals` is strictly ordered by `removed_owner` and matches the exact set of `owner` accounts removed by the commit (rejecting missing, extra, out-of-order, or malformed entries with `PermissionDenied(OwnerRemovalRecordInvalid)`), then merges and emits `OwnerRemoved { space, account, by }`.
+  - **Post-merge verification (remaining members and late joiners):** remaining members (and late joiners walking `Allow` history) fetch and decrypt the sealed `OwnerRemovalRecord` from epoch `epoch`, verify its `AuthorSig` (`kind = owner_removal(6)`), check `Hash(AuthorSigInput) == record_hash` from the commit's `SpaceCommitAad`, and verify `(space, epoch, removed_owner, removed_by)` match the commit. Because an MLS merge cannot be rolled back, a withheld or invalid record discovered post-merge raises a client audit warning and leaves the record unverified until a valid record matching `record_hash` is fetched.
+  - **Removed owner:** the removed owner cannot derive `H(epoch)` for the removal epoch; for the removed owner, the authenticated MLS removal commit together with `SpaceCommitAad.owner_removals` is the sole authenticated evidence triggering `OwnerRemoved`.
 - **Hygiene rights (any member, always — no capability required):**
   1. **Self-leave:** removing all leaves of one's own account (unless that would violate the last-owner invariant).
   2. **Device sync for an existing member:** adding devices in that account's effective roster, rejoining after recovery, and external rejoin of one's own account ([02](02-device-group.md)).
@@ -134,26 +163,27 @@ struct {
   4. **Expired-assignee removal:** removing an assignee whose `expires_at` has passed.
   After an authenticated removal commit passes admission and merges, report one `DevicesRemoved` event per affected account with the space ID, account ID, sorted removed device IDs and committing device ID.
 - **Agent devices:** an agent device may hold its own `Assignment` (`subject_kind = agent_device(2)`, 16-byte `DeviceId`, mandatory `expires_at`). An agent device never inherits its person's account role.
-- **Definition of "live" owner or admin (m2, n3, draft for Ryan):** an `owner` or `admin` account is **live** iff it has at least one non-removed device leaf in the space that has committed or sent an authenticated MLS message (a commit or an application message decrypted and verified by the receiver, including a freshness heartbeat tracked by `GroupActivity`) within `RECOVERY_DELAY_SECS` (72 h).
+- **Definition of "live" owner or admin (proposer-side check, m2/n3/I1, draft for Ryan):** an `owner` or `admin` account is **live** iff it has at least one non-removed device leaf in the space that has committed or sent an authenticated MLS message (a commit or an application message decrypted and verified by the proposing client, including a freshness heartbeat tracked by `GroupActivity`) within `RECOVERY_DELAY_SECS` (72 h).
   - Only an authenticated MLS message from that device counts as activity; server-relayed presence or "last seen" signals NEVER count (n3).
   - The 72 h window is measured with the same local two-clock rule as `PendingTakeover` (local elapsed credit plus local wall time from local first observation, ignoring server timestamps) (n3).
   - An account whose leaves were all removed (dormant assignment) or silent beyond 72 h is not live while keeping its dormant assignment.
-- **Optional auto-promotion (P4, Q-P1, draft for Ryan):** when `SpacePolicy.auto_promote == 1` and no `owner` is live, any member may propose `PendingTakeover { kind = auto_promote(2), role_id = owner(1), ... }` for the longest-standing live member account (`min(since_epoch, account_id)`). Auto-promotion reuses the exact same 72 h two-clock `PendingTakeover` notice, cancel and activation flow as P3 ([03](03-admin-assisted-recovery.md#space-admin-appointment-p3-draft-for-ryan)), emitting `TakeoverPending`, `TakeoverCancelled`, and `TakeoverActivated`, and preserves dormant owner assignments.
-- **Sub-space one-time copy (P7, draft for Ryan):** a sub-space is its own MLS group. At creation it clones the parent's `SpacePolicy` once with `policy_seq = 0`, `pending = None`, and fresh `since_epoch` entries (if `auto_promote == 1`). Subsequent parent edits do not propagate.
+  - **Proposer-only liveness (I1, draft for Ryan):** because liveness depends on local message receipt and local clocks, **only the proposing client** checks liveness before staging a P3 or P4 proposal. Receivers NEVER reject a P3/P4 proposal commit on receiver-local liveness (which would fork the MLS group); instead, receivers admit on deterministic agreed group state only, enforce their own `matured()` at activation, and rely on any returning manager's deterministic cancel commit as the safety valve.
+- **Optional auto-promotion (P4, Q-P1, I1, I4, draft for Ryan):** when `SpacePolicy.auto_promote == 1` and the proposing client observes no **live** `owner`, any member may propose `PendingTakeover { kind = auto_promote(2), role_id = owner(1), ... }` for the longest-standing member account with at least one current MLS leaf (excluding existing `owner(1)` accounts), ordered deterministically by `min(since_policy_seq, account_id)` (I4: `since_policy_seq` survives ReInit monotonically). Receivers verify deterministically that `auto_promote == 1`, no `pending` is active, `role_id == owner(1)`, no one is removed or demoted, and `target` equals `min(since_policy_seq, account_id)` among non-owner accounts currently holding MLS leaves. Auto-promotion reuses the exact same 72 h two-clock `PendingTakeover` notice, cancel (by any `owner`), and activation flow as P3 ([03](03-admin-assisted-recovery.md#space-admin-appointment-p3-draft-for-ryan)), emitting `TakeoverPending`, `TakeoverCancelled`, and `TakeoverActivated`, and preserves dormant owner assignments.
+- **Sub-space one-time copy (P7, draft for Ryan):** a sub-space is its own MLS group. At creation it clones the parent's `SpacePolicy` once with `policy_seq = 0`, `pending = None`, and fresh `since_policy_seq = Some(0)` entries (if `auto_promote == 1`). Subsequent parent edits do not propagate.
 - **Cool-off interaction (draft for Ryan):** during `NEW_DEVICE_COOL_OFF_SECS`, the **sending** client blocks privileged space commits from a newly added device. Receivers do NOT enforce cool-off on incoming commits so all members agree on admission.
 
-##### Content-layer capability enforcement (draft for Ryan)
+##### Content-layer capability enforcement (I5, draft for Ryan)
 
 ```text
 enum { create(1), update(2), delete(3), annotate(4), (255) } ContentOp;
 ```
 
-- Authenticated item and chunked-object metadata carries `ContentOp` covered by `AuthorSig`.
+- **Carriage of `ContentOp` (I5, T4 wire decision, draft for Ryan):** in version 2, `ContentOp` is carried as an explicit `uint8 content_op` field in `ItemHeader` (single-shot items below) and `ChunkObjectCommitment` ([06](06-chunked-sealing.md)), so it is authenticated by both AEAD AAD and `AuthorSigInput.object_aad` without multiplying `SignedKind` values. (Alternative for Ryan's T4 review: split `SignedKind` per operation.)
 - Every reader checks content capabilities **after** `AuthorSig` verification and **before** AEAD decryption, against the `SpacePolicy` of the epoch the item was **sealed in**:
   1. Resolve the acting subject as `Subject::AgentDevice(author.device)` if present in `SpacePolicy.assignments`, otherwise `Subject::Account(author.account)`.
-  2. Match the item's content kind against `ContentRule.kind` (exact match or empty `"*"` wildcard) and check the required `ContentOps` bit (`create`, `update.own`/`update.any`, `delete.own`/`delete.any`, or `annotate`; P6: guest `annotate` is off by default and owner-grantable).
+  2. Encode the item's `ContentType` as its 1-byte selector `[uint8(ContentType)]` (I5), match it against `ContentRule.kind` (exact 1-byte match or empty `"*"` wildcard), and check the required `ContentOps` bit (`create`, `update.own`/`update.any`, `delete.own`/`delete.any`, or `annotate`; P6: guest `annotate` is off by default and owner-grantable).
   3. For `update.own` and `delete.own`, "own" means the `AccountId` that signed revision 1 of the item, so any device of that account keeps ownership.
-  4. Unknown operations, unknown kinds, or missing capabilities fail closed (`PermissionDenied`). A later demotion does not invalidate an item sealed in an earlier epoch while the author held the capability (subject to the P5 frontier below).
+  4. Unknown operations, unknown kinds, or missing capabilities fail closed (`PermissionDenied(MissingCapability)`). A later demotion does not invalidate an item sealed in an earlier epoch while the author held the capability (subject to the P5 frontier below).
 
 ##### P5 privileged-operation frontier and retired-lineage / held-op rules (draft for Ryan)
 
@@ -168,17 +198,17 @@ struct {
 } DemotionFrontier;
 
 struct {
-    DemotionFrontier entries<V>; /* at most MAX_SPACE_ACCOUNTS (1,024) */
+    DemotionFrontier entries<V>; /* strictly ascending account; at most MAX_SPACE_ACCOUNTS (1,024) */
 } DemotionFrontiers;
 ```
 
 - **Reusing the O3 unbounded accumulator (Q-P4, draft for Ryan):** `DemotionFrontier` reuses the [spec/02 O3 accumulator and paged `RemovalManifest`](02-device-group.md#removal-seals-got-42-g5) verbatim, with **no entry cap** and **no recent-epoch window**.
-- **Committer and receiver admission:** every commit that removes or demotes one or more accounts (losing any privileged content op, or losing `create`/`annotate` on removal) MUST carry `DemotionFrontiers` in the commit's MLS `authenticated_data` with one entry per affected account (no missing or spurious entries) and `cutoff_epoch == pre_commit_epoch`, and upload the corresponding paged manifest(s). Receivers verify the `authenticated_data` before merging and persist active frontiers in [snapshot section 9](07-state-store.md#space-permissions-state-draft-for-ryan).
+- **Committer and receiver admission:** every commit that removes or demotes one or more accounts (losing any privileged content op, or losing `create`/`annotate` on removal) MUST carry `DemotionFrontiers` inside `SpaceCommitAad` in the commit's MLS `authenticated_data` with one entry per affected account in strictly ascending `account` order (no missing or spurious entries) and `cutoff_epoch == pre_commit_epoch`, and upload the corresponding paged manifest(s). Receivers verify `SpaceCommitAad` before merging and persist the latest frontier per account in [snapshot section 9](07-state-store.md#space-permissions-state-draft-for-ryan).
 - **Live-group reader verification:** when verifying a privileged content operation sealed by `account` in epoch `e <= frontier.cutoff_epoch` in a non-retired group, readers require a valid accumulator inclusion proof against `(frontier.frontier_root, frontier.count)` and fail closed with `AuthorNotCovered` on a missing or invalid proof.
 - **Retired-lineage rule (m3, n2, draft for Ryan):** once a space migrates and the old group is recorded as retired in [snapshot section 8](07-state-store.md#lineage), `lineage_root` coverage replaces P5 demotion frontiers for that retired group. Mirroring [Coverage after retirement](#coverage-after-retirement), a privileged operation of a retired group is accepted only when it is either:
   - covered by `lineage_root`; or
-  - covered by `held_root` **and** by the author account's post-release, device-signed removal seal (built solely from the escrowed pre-loss authored index, [02](02-device-group.md#removal-seals-got-42-g5)).
-- **Held privileged operations at release (n2, decided, draft for Ryan):** an operation held under Q2.16 is re-checked **at release** against its author's capabilities **at that time**. If the author was demoted or removed since, the operation is rejected fail-closed (`CapabilityDenied`), in both live and retired groups. Failing closed ensures a release can never revive revoked powers; losing genuine held ops of authors demoted before release is an accepted availability loss.
+  - covered by `held_root` **and** by the author account's post-release, device-signed removal seal (built solely from the escrowed pre-loss index, [02](02-device-group.md#removal-seals-got-42-g5)).
+- **Held privileged operations at release (n2, m3, decided, draft for Ryan):** an operation held under Q2.16 is re-checked **at release** against its author's capabilities **at that time**. If the author was demoted or removed since, the operation is rejected fail-closed (`PermissionDenied(MissingCapability)`), in both live and retired groups. Failing closed ensures a release can never revive revoked powers; losing genuine held ops of authors demoted before release is an accepted availability loss.
 
 ##### Epoch policy binding for history walkers (Q-P3, draft for Ryan)
 
@@ -301,7 +331,7 @@ struct {
 Every authored object carries a signature by its author device's roster and MLS signature key (Ed25519) under `gotthard/v1/item-sig` (G0 decision 4, GOT-42 G1).
 
 ```
-enum { item(1), chunked_object(2), history_wrap(3), archive_entry(4), history_bridge(5), (255) } SignedKind;
+enum { item(1), chunked_object(2), history_wrap(3), archive_entry(4), history_bridge(5), owner_removal(6), (255) } SignedKind; /* owner_removal(6): draft for Ryan (Q-P2) */
 
 struct {
     opaque label<V> = "gotthard/v1/item-sig";
@@ -335,10 +365,10 @@ Let `e_r` be the last content-bearing epoch of the predecessor. Once a ReInit pr
 
 #### Agreed migration
 
-1. Only the ReInit committer proposes the successor. For a space, check its `space.migrate` capability under the predecessor policy at `e_r`. Authenticate the intended membership under the migration admission rules. For an account group also apply the local recovery guards in [02](02-device-group.md#account-group-migration). Use a fresh 32-byte group ID and an explicitly supported migration pair that meets the local suite and version floors.
+1. Only the ReInit committer proposes the successor. For a space, check its `space.migrate` capability under the predecessor policy at `e_r` and **refuse ReInit while `SpacePolicy.pending` is `Some(...)`** (`PermissionDenied(InvalidPolicyDiff)`, draft for Ryan, m5 — an active 72 h takeover notice must be cancelled or activated before migrating so its local `first_seen` observation keyed by `space_id` is never lost across ReInit). Authenticate the intended membership under the migration admission rules. For an account group also apply the local recovery guards in [02](02-device-group.md#account-group-migration). Use a fresh 32-byte group ID and an explicitly supported migration pair that meets the local suite and version floors.
 2. Commit a single by-value native MLS ReInit proposal in a private commit. Preserve the old extensions, including byte-identical SpacePolicy where present, with one new Lineage (replace an existing Lineage and nest its exact bytes). Every C3 device advertises `0xF0A3` in its leaf capabilities. Include it in the successor's required capabilities, and enforce the extension whitelist on creation, join, external rejoin and staged commits. Preserve the other required capabilities. Later commits must retain the exact Lineage bytes.
 3. Before merging, each member takes the proposal from **its own staged commit** (the committer uses its pending commit). Compare the first six Lineage fields below with local predecessor state, including the MLS epoch authenticator at `e_r` and the commitment computed from its own history key. Compare the presence and exact bytes of `prev_lineage` with the old extension. Reject an authenticated parameter mismatch with `SuccessorForkDetected` before suspension. The two roots, ordinary count and author-table digest are the migrator's accountable claims. Differences from a member's accepted history can produce an advisory `LineageMismatch` and do not veto migration.
-4. After admission, suspend the predecessor and obtain resumption information using that same proposal. Only the authenticated committer builds the successor, alone at epoch 0. Members resume using the ReInit resumption PSK from the suspended epoch and the **epoch-1 Welcome**. Before adoption verify MLS version, group ID, suite, exact negotiated GroupContext extensions (including **5th check (draft for Ryan):** byte-equal `0xF0A2 SpacePolicy` with `policy_seq` continuing, and **6th check:** deterministic `0xF0A3 Lineage` fields including `old_key_commitment`, rejecting mismatches with `SuccessorForkDetected`), epoch, membership (D4 stragglers keep dormant `SpacePolicy` assignments), and continuity of the committer's credential and signing key under the approved migration pair. Reject an external join into the suspended group. An unrelated Welcome or PSK cannot establish succession.
+4. After admission, suspend the predecessor and obtain resumption information using that same proposal. Only the authenticated committer builds the successor, alone at epoch 0. Members resume using the ReInit resumption PSK from the suspended epoch and the **epoch-1 Welcome**. Before adoption verify MLS version, group ID, suite, exact negotiated GroupContext extensions (including **5th check (draft for Ryan, m5):** byte-identical `0xF0A2 SpacePolicy` preserving `policy_seq` so subsequent diffs continue at `policy_seq + 1` with `pending == None`, and **6th check:** deterministic `0xF0A3 Lineage` fields including `old_key_commitment`, rejecting mismatches with `SuccessorForkDetected`), epoch, membership (D4 stragglers keep dormant `SpacePolicy` assignments), and continuity of the committer's credential and signing key under the approved migration pair. Reject an external join into the suspended group. An unrelated Welcome or PSK cannot establish succession.
 5. Atomically record one authenticated successor per predecessor with the MLS state ([07](07-state-store.md#lineage)). Replaying the same transition is idempotent. Refuse a conflicting authenticated binding with `SuccessorForkDetected` and retain the first binding. Rejection does not install any new state or reactivate a suspended group. Isolated members may only discover a fork when they later exchange authenticated evidence.
 
 #### Encoding and opening
@@ -419,6 +449,7 @@ Under `Allow`, a successor history key that reaches epoch 1 also reaches the bri
 - **Backdating by a genuine device before its removal.** A device of a member account that holds `H(e)` can sign new objects claiming epoch `e`. These are attributable to that device. Once the device is removed, objects not covered by its removal seal are rejected ([02](02-device-group.md#removal-seals-got-42-g5)). Objects it signed and that a sealing device had accepted stay valid.
 - **Forged guest writes consume server storage (draft for Ryan, space permissions).** Because `SpacePolicy` is encrypted inside the MLS GroupContext (D-021), the server cannot reject unauthorized content writes by a guest; honest readers reject them before AEAD decryption, so the residual is storage abuse only.
 - **Per-device 72-hour notice split for P3/P4 takeovers (draft for Ryan, space permissions).** Each receiver measures the 72 h `PendingTakeover` delay from its own local first observation, so a server that times deliveries can split members' views (as in [02](02-device-group.md) Q2.5a) until S0b key transparency closes the split.
+- **Fabricated `from_policy_hash` by a malicious wrap author (draft for Ryan, space permissions, m7).** Under Q-P3, `from_policy_hash` is attested by the wrap author's `AuthorSig`. A malicious member authoring (or repairing) a history wrap can bind a fabricated historical `SpacePolicy` that a late joiner cannot independently cross-check against pre-join MLS GroupContexts; the claim is signed and attributable to that author device, not prevented.
 
 ## Open questions
 
@@ -429,8 +460,8 @@ Under `Allow`, a successor history key that reaches epoch 1 also reaches the bri
 - **Q1.5 Item key info.** Decision for review. Use the 16-byte random `ItemId` and a separate `uint32 item_version`. The writer assigns a fresh version for each revision of an item. The entire header enters both the HKDF info and the AEAD associated data, so a key shared for one version cannot decrypt another version in the same epoch. Detecting rollback to an older authentic revision requires a trusted version reference—supplied from an authenticated source such as the [04](04-index-segment.md) manifest or an MLS announcement, never from an untrusted server listing—checked for exact equality via `open_item_with_ref` (preferred, binding the full `TrustedItemRef` including epoch and content type) or `open_item_version` with the authenticated format and revision.
 - **Q1.6 Suite migration.** Resolved by the ReInit and history bridge contract above. Under `Allow`, compromise of a reachable successor history key also exposes covered pre-migration history.
 - **Q1.7 Authorship of wraps and items. Resolved (GOT-42):** see [Authorship signatures](#authorship-signatures-q17-resolved). It replaces the membership-digest chain with seal-at-removal (GOT-42 G5).
-- **Q1.8 (Q-P2, draft for Ryan — blocks T3a, T7) Signing domain for `OwnerRemovalRecord`, `Appointment`, and `TenantAnchorRotation`.** Confirm whether these three structs reuse `gotthard/v1/item-sig` with dedicated `SignedKind` values (no new label in [00](00-overview.md#6-label-registry)), or whether to register a dedicated label (parallel to `gotthard/v1/admin-approval` from GOT-42 T11).
-- **Q1.9 (Q-P3, draft for Ryan — blocks T5) Epoch policy hash carrier for history walkers.** Confirm carrying `from_policy_hash[32]` (`SHA-256(tls(SpacePolicy))` at `from_epoch`) inside v2 `HistoryWrapAAD` / `WrappedHistoryKey` (authenticated by wrap AAD and `AuthorSig`) so joiners walking `Allow` history verify each historical epoch's `SpacePolicy` without reviving `MembershipDigest`.
+- **Q1.8 (Q-P2, draft for Ryan — blocks T3a, T7) Signing domains for `OwnerRemovalRecord`, `Appointment`, and `TenantAnchorRotation`.** Draft splits them: `OwnerRemovalRecord` is device-signed and reuses `gotthard/v1/item-sig` with `SignedKind::OwnerRemoval = 6` (`owner_removal(6)`); `Appointment` (`tag = 1`) and `TenantAnchorRotation` (`tag = 2`) are signed by `TenantAnchor.signature_key` and use the new draft label `gotthard/v1/space-authority` ([00](00-overview.md#6-label-registry), [03](03-admin-assisted-recovery.md#space-admin-appointment-p3-draft-for-ryan)). Needs Ryan's sign-off because the label registry was frozen at G0.
+- **Q1.9 (Q-P3, draft for Ryan — blocks T5) Epoch policy hash carrier for history walkers.** Confirm carrying `from_policy_hash[32]` (`SHA-256(tls(SpacePolicy))` at `from_epoch`) inside v2 `HistoryWrapAAD` / `WrappedHistoryKey` (authenticated by wrap AAD and `AuthorSig`) so joiners walking `Allow` history verify each historical epoch's `SpacePolicy` without reviving `MembershipDigest` (with the m7 malicious-wrap-author insider residual documented in Non-goals above).
 
 ## Model
 
