@@ -809,14 +809,25 @@ fn agy04_rejoin_external_rejects_unauthenticated_leaf_and_existing_group_id() {
     );
 
     // Attacker creates a 1-leaf group with GroupId == space_id (exact AGY-04 PoC),
-    // carrying the exact SpaceRule GroupContext extensions.
+    // carrying valid SpaceRule + SpacePolicy GroupContext extensions.
+    let attacker_policy =
+        gotthard_core::permissions::SpacePolicy::genesis(attacker_dev.account, true, None).unwrap();
     let space_exts = Extensions::from_vec(vec![
         Extension::RequiredCapabilities(openmls::prelude::RequiredCapabilitiesExtension::new(
-            &[openmls::prelude::ExtensionType::Unknown(0xF0A1)],
+            &[
+                openmls::prelude::ExtensionType::Unknown(0xF0A1),
+                openmls::prelude::ExtensionType::Unknown(
+                    gotthard_core::permissions::SPACE_POLICY_EXT,
+                ),
+            ],
             &[],
             &[],
         )),
         Extension::Unknown(0xF0A1, openmls::prelude::UnknownExtension(vec![1])),
+        Extension::Unknown(
+            gotthard_core::permissions::SPACE_POLICY_EXT,
+            openmls::prelude::UnknownExtension(attacker_policy.tls_serialize_detached().unwrap()),
+        ),
     ])
     .unwrap();
     let cfg = MlsGroupCreateConfig::builder()
@@ -827,7 +838,12 @@ fn agy04_rejoin_external_rejects_unauthenticated_leaf_and_existing_group_id() {
             openmls::prelude::Capabilities::builder()
                 .credentials(vec![openmls::prelude::CredentialType::Basic])
                 .ciphersuites(vec![GOTTHARD_SUITE])
-                .extensions(vec![openmls::prelude::ExtensionType::Unknown(0xF0A1)])
+                .extensions(vec![
+                    openmls::prelude::ExtensionType::Unknown(0xF0A1),
+                    openmls::prelude::ExtensionType::Unknown(
+                        gotthard_core::permissions::SPACE_POLICY_EXT,
+                    ),
+                ])
                 .build(),
         )
         .with_group_context_extensions(space_exts)
@@ -2532,16 +2548,22 @@ fn space_policy_input_hardening() {
         decode_exact::<Subject>(&wrong_acct_len),
         Err(CoreError::Codec)
     );
-    let mut wrong_dev_len = vec![2u8, 32u8];
-    wrong_dev_len.extend_from_slice(&[0xBB; 32]);
+    let mut over_acct_len = vec![1u8, 33u8];
+    over_acct_len.extend_from_slice(&[0xAA; 33]);
     assert_eq!(
-        decode_exact::<Subject>(&wrong_dev_len),
+        decode_exact::<Subject>(&over_acct_len),
         Err(CoreError::LimitExceeded { what: "TLS vector" })
     );
-    let mut short_dev_len = vec![2u8, 15u8];
-    short_dev_len.extend_from_slice(&[0xBB; 15]);
+    let mut legacy_agent_kind = vec![2u8, 16u8];
+    legacy_agent_kind.extend_from_slice(&[0xBB; 16]);
     assert_eq!(
-        decode_exact::<Subject>(&short_dev_len),
+        decode_exact::<Subject>(&legacy_agent_kind),
+        Err(CoreError::Codec)
+    );
+    let mut legacy_agent_long = vec![2u8, 32u8];
+    legacy_agent_long.extend_from_slice(&[0xBB; 32]);
+    assert_eq!(
+        decode_exact::<Subject>(&legacy_agent_long),
         Err(CoreError::Codec)
     );
 
@@ -2593,7 +2615,6 @@ fn space_policy_input_hardening() {
         too_many_assignments.assignments.push(Assignment {
             subject: Subject::Account(AccountId(id)),
             role_id: if i == 0 { ROLE_OWNER } else { ROLE_ADMIN },
-            expires_at: None,
             since_policy_seq: None,
         });
     }

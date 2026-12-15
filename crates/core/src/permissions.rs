@@ -3,21 +3,31 @@
 
 use crate::{
     account::check_ed25519_key,
-    authorship::hash_32,
+    authorship::{
+        hash_32, object_hash, sign_object, verify_object, AuthorDirectory, AuthorRef, AuthorSig,
+        SignedKind, SpaceAuthorDirectory,
+    },
+    check_version,
     limits::{
         self, MAX_CONTENT_KIND_BYTES, MAX_CONTENT_RULES_PER_ROLE, MAX_GROUP_LEAVES, MAX_ROLES,
-        MAX_ROLE_NAME_BYTES, MAX_WIRE_MESSAGE_BYTES,
+        MAX_ROLE_NAME_BYTES, MAX_SPACE_ACCOUNTS, MAX_WIRE_MESSAGE_BYTES,
     },
     wire::{bounded_length, over_limit},
-    AccountId, CoreError, DeviceId, PermissionReason,
+    AccountId, CoreError, PermissionReason, SecurityEventSink, SpaceId, TimeSample,
+    PROTOCOL_VERSION,
 };
-use openmls_traits::crypto::OpenMlsCrypto;
+use openmls_traits::{
+    crypto::OpenMlsCrypto, random::OpenMlsRand, signatures::Signer, OpenMlsProvider,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
     ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign},
 };
-use tls_codec::{Deserialize, Error as TlsError, Serialize, Size, VLByteSlice};
+use tls_codec::{
+    Deserialize, Error as TlsError, Serialize, Size, TlsDeserialize, TlsSerialize, TlsSize,
+    VLByteSlice,
+};
 
 /// Private-use MLS GroupContext extension type for [`SpacePolicy`] (`spec/01`).
 pub const SPACE_POLICY_EXT: u16 = 0xF0A2;
@@ -455,20 +465,20 @@ impl Deserialize for RoleDef {
 }
 
 /// Subject of a role [`Assignment`] (`spec/01`).
+///
+/// The `subject_kind` wire byte is preserved and only `account(1)` (32-byte `AccountId`)
+/// is accepted; every device of an account shares the account's role. An AI agent is an
+/// ordinary account with its own role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Subject {
-    /// Person account (`subject_kind = 1`, 32-byte `AccountId`).
+    /// Account (`subject_kind = 1`, 32-byte `AccountId`).
     Account(AccountId),
-    /// Standalone agent device (`subject_kind = 2`, 16-byte `DeviceId`); never inherits
-    /// its person's account role and requires an explicit `expires_at`.
-    AgentDevice(DeviceId),
 }
 
 impl Size for Subject {
     fn tls_serialized_len(&self) -> usize {
         match self {
             Self::Account(id) => 1 + VLByteSlice(&id.0).tls_serialized_len(),
-            Self::AgentDevice(id) => 1 + VLByteSlice(&id.0).tls_serialized_len(),
         }
     }
 }
@@ -478,11 +488,6 @@ impl Serialize for Subject {
         match self {
             Self::Account(id) => {
                 let mut written = 1u8.tls_serialize(writer)?;
-                written += VLByteSlice(&id.0).tls_serialize(writer)?;
-                Ok(written)
-            }
-            Self::AgentDevice(id) => {
-                let mut written = 2u8.tls_serialize(writer)?;
                 written += VLByteSlice(&id.0).tls_serialize(writer)?;
                 Ok(written)
             }
@@ -499,11 +504,6 @@ impl Deserialize for Subject {
                 let arr: [u8; 32] = raw.try_into().map_err(|_| TlsError::InvalidInput)?;
                 Ok(Self::Account(AccountId(arr)))
             }
-            2 => {
-                let raw = read_bounded_bytes(bytes, 16)?;
-                let arr: [u8; 16] = raw.try_into().map_err(|_| TlsError::InvalidInput)?;
-                Ok(Self::AgentDevice(DeviceId(arr)))
-            }
             _ => Err(TlsError::InvalidInput),
         }
     }
@@ -514,7 +514,6 @@ impl Deserialize for Subject {
 pub struct Assignment {
     pub subject: Subject,
     pub role_id: u16,
-    pub expires_at: Option<u64>,
     /// `SpacePolicy.policy_seq` at join (survives ReInit monotonically, `spec/01` I4).
     /// Required for every live member account when `auto_promote` is enabled.
     pub since_policy_seq: Option<u64>,
@@ -524,7 +523,6 @@ impl Size for Assignment {
     fn tls_serialized_len(&self) -> usize {
         self.subject.tls_serialized_len()
             + self.role_id.tls_serialized_len()
-            + option_len(&self.expires_at)
             + option_len(&self.since_policy_seq)
     }
 }
@@ -533,7 +531,6 @@ impl Serialize for Assignment {
     fn tls_serialize<W: Write>(&self, writer: &mut W) -> Result<usize, TlsError> {
         let mut written = self.subject.tls_serialize(writer)?;
         written += self.role_id.tls_serialize(writer)?;
-        written += write_option(&self.expires_at, writer)?;
         written += write_option(&self.since_policy_seq, writer)?;
         Ok(written)
     }
@@ -543,12 +540,10 @@ impl Deserialize for Assignment {
     fn tls_deserialize<R: Read>(bytes: &mut R) -> Result<Self, TlsError> {
         let subject = Subject::tls_deserialize(bytes)?;
         let role_id = u16::tls_deserialize(bytes)?;
-        let expires_at = read_option(bytes)?;
         let since_policy_seq = read_option(bytes)?;
         Ok(Self {
             subject,
             role_id,
-            expires_at,
             since_policy_seq,
         })
     }
@@ -757,7 +752,6 @@ impl SpacePolicy {
             assignments: vec![Assignment {
                 subject: Subject::Account(creator),
                 role_id: ROLE_OWNER,
-                expires_at: None,
                 since_policy_seq: None,
             }],
             members_manage,
@@ -767,50 +761,6 @@ impl SpacePolicy {
         };
         policy.validate()?;
         Ok(policy)
-    }
-
-    /// One-time policy copy for a new sub-space (P7): clones roles, settings, tenant
-    /// anchor, and assignments, resets `policy_seq = 0`, clears `pending = None`, sets
-    /// fresh `since_policy_seq` entries (`Some(since_policy_seq)`) if `auto_promote` is
-    /// enabled, and ensures `creator` holds `ROLE_OWNER`.
-    pub fn copy_for_subspace(
-        &self,
-        creator: AccountId,
-        since_policy_seq: u64,
-    ) -> Result<Self, CoreError> {
-        self.validate()?;
-        let mut cloned = self.clone();
-        cloned.policy_seq = 0;
-        cloned.pending = None;
-        let fresh_since = cloned.auto_promote.then_some(since_policy_seq);
-        let mut creator_found = false;
-        for assignment in &mut cloned.assignments {
-            match assignment.subject {
-                Subject::Account(id) if id == creator => {
-                    assignment.role_id = ROLE_OWNER;
-                    assignment.expires_at = None;
-                    assignment.since_policy_seq = fresh_since;
-                    creator_found = true;
-                }
-                Subject::Account(_) => {
-                    assignment.since_policy_seq = fresh_since;
-                }
-                Subject::AgentDevice(_) => {
-                    assignment.since_policy_seq = None;
-                }
-            }
-        }
-        if !creator_found {
-            limits::group_leaves(cloned.assignments.len().saturating_add(1))?;
-            cloned.assignments.push(Assignment {
-                subject: Subject::Account(creator),
-                role_id: ROLE_OWNER,
-                expires_at: None,
-                since_policy_seq: fresh_since,
-            });
-        }
-        cloned.validate()?;
-        Ok(cloned)
     }
 
     /// Decode a canonical TLS-encoded [`SpacePolicy`] with exact byte consumption and
@@ -841,25 +791,18 @@ impl SpacePolicy {
 
     /// Resolve the effective role definition for `subject`.
     ///
-    /// - `Subject::Account` uses its explicit assignment if present, otherwise `default_role`.
-    /// - `Subject::AgentDevice` uses ONLY its explicit assignment and never inherits
-    ///   `default_role` or any person's account role.
+    /// Every device of an account shares the account's role: explicit assignment if present,
+    /// otherwise `default_role`.
     ///
-    /// **Caller contract (M4):** `SpacePolicy` carries no clock and no MLS leaf list.
-    /// Callers MUST verify MLS membership (T2a) before querying `Subject::Account`, and
-    /// MUST check [`Assignment::expires_at`] against trusted local time (T2b) before
-    /// granting capabilities to a `Subject::AgentDevice`.
+    /// **Caller contract (M4):** `SpacePolicy` carries no MLS leaf list. Callers MUST verify
+    /// MLS membership before querying `Subject::Account`.
     pub fn role_for(&self, subject: &Subject) -> Option<&RoleDef> {
-        match subject {
-            Subject::Account(_) => {
-                let role_id = self
-                    .assignment(subject)
-                    .map(|a| a.role_id)
-                    .unwrap_or(self.default_role);
-                self.role(role_id)
-            }
-            Subject::AgentDevice(_) => self.assignment(subject).and_then(|a| self.role(a.role_id)),
-        }
+        let Subject::Account(_) = subject;
+        let role_id = self
+            .assignment(subject)
+            .map(|a| a.role_id)
+            .unwrap_or(self.default_role);
+        self.role(role_id)
     }
 
     /// Effective group-change capabilities of `role` under `members_manage`.
@@ -914,7 +857,46 @@ impl SpacePolicy {
         hash_32(&bytes, crypto)
     }
 
-    /// Validate structural bounds, uniqueness, built-in owner immutability, agent expiry,
+    /// Returns `true` iff `account` is currently the sole `ROLE_OWNER` account in `self`.
+    pub fn is_sole_owner(&self, account: AccountId) -> bool {
+        let mut owners = self
+            .assignments
+            .iter()
+            .filter(|a| matches!(a.subject, Subject::Account(_)) && a.role_id == ROLE_OWNER);
+        matches!(owners.next(), Some(a) if a.subject == Subject::Account(account))
+            && owners.next().is_none()
+    }
+
+    /// Verify that `target_role` (evaluated under `target_members_manage`) is within `actor`'s
+    /// pre-commit capability ceiling (both full `GroupCaps` and full `ContentRule` subset).
+    pub(crate) fn check_ceiling_for_role(
+        &self,
+        actor: &Subject,
+        target_role: &RoleDef,
+        target_members_manage: bool,
+    ) -> Result<(), CoreError> {
+        let actor_role = self.role_for(actor);
+        let actor_caps = self.effective_caps(actor);
+        let actor_content: &[ContentRule] = actor_role.map(|r| r.content.as_slice()).unwrap_or(&[]);
+        check_role_ceiling(
+            target_role,
+            target_members_manage,
+            actor_caps,
+            actor_content,
+        )
+    }
+
+    /// Verify that `target_role_id` in `self` is within `actor`'s pre-commit capability ceiling.
+    pub(crate) fn check_ceiling(
+        &self,
+        actor: &Subject,
+        target_role_id: u16,
+    ) -> Result<(), CoreError> {
+        let target_role = self.role(target_role_id).ok_or(CoreError::Codec)?;
+        self.check_ceiling_for_role(actor, target_role, self.members_manage)
+    }
+
+    /// Validate structural bounds, uniqueness, built-in owner immutability,
     /// Ed25519 tenant key validity, pending-takeover consistency, and the last-owner
     /// invariant.
     pub fn validate(&self) -> Result<(), CoreError> {
@@ -978,25 +960,14 @@ impl SpacePolicy {
             if !role_map.contains_key(&assignment.role_id) {
                 return Err(CoreError::Codec);
             }
-            match assignment.subject {
-                Subject::AgentDevice(_) => {
-                    if assignment.expires_at.is_none() {
-                        return Err(deny(PermissionReason::AgentExpiryRequired));
-                    }
-                    if assignment.since_policy_seq.is_some() {
-                        return Err(deny(PermissionReason::InvalidPolicyDiff));
-                    }
+            let Subject::Account(_) = assignment.subject;
+            if let Some(since) = assignment.since_policy_seq {
+                if !self.auto_promote || since > self.policy_seq {
+                    return Err(deny(PermissionReason::InvalidPolicyDiff));
                 }
-                Subject::Account(_) => {
-                    if let Some(since) = assignment.since_policy_seq {
-                        if !self.auto_promote || since > self.policy_seq {
-                            return Err(deny(PermissionReason::InvalidPolicyDiff));
-                        }
-                    }
-                    if assignment.role_id == ROLE_OWNER {
-                        owner_accounts += 1;
-                    }
-                }
+            }
+            if assignment.role_id == ROLE_OWNER {
+                owner_accounts += 1;
             }
         }
 
@@ -1044,14 +1015,16 @@ impl SpacePolicy {
 /// (P2 owner-removal records, T5 P5 demotion frontiers, and `RoleChanged` events).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PolicyDiff {
-    /// Accounts holding `ROLE_OWNER` that were removed from the space in this diff (P2).
+    /// Accounts holding `ROLE_OWNER` that were removed or demoted in this diff (P2).
     pub removed_owners: Vec<AccountId>,
+    /// Subset of `removed_owners` that were demoted to a non-owner role rather than removed
+    /// from the space (T2a r2 demotion notice).
+    pub demoted_owners: BTreeSet<AccountId>,
     /// Accounts that were removed from the space (`pre_live_accounts - post_live_accounts`
     /// or dropped from explicit assignments) or lost any group or content capability in
     /// this diff (T5 P5 frontiers).
     pub demoted_or_removed_accounts: BTreeSet<AccountId>,
-    /// All subjects (both `Account`s and `AgentDevice`s, M5) that were removed/expired-out
-    /// or lost any group or content capability in this diff.
+    /// All subjects that were removed or lost any group or content capability in this diff.
     pub demoted_or_removed_subjects: BTreeSet<Subject>,
     /// `(subject, new_role_id)` for every explicit assignment role change in this diff.
     pub role_changes: Vec<(Subject, u16)>,
@@ -1106,17 +1079,16 @@ fn check_role_ceiling(
 /// `actor`, given the pre-commit (`pre_live_accounts`) and post-commit (`post_live_accounts`)
 /// sets of accounts holding MLS leaves in the space.
 ///
-/// **Caller contract (M4, R1):** callers (T2a `policy::admit` and T2b agent expiry checks) MUST
-/// authenticate `actor` as an active space member (an unknown account would otherwise resolve
-/// to `default_role`) and MUST reject expired `Subject::AgentDevice` actors against trusted
-/// local time before invoking this diff check. In addition, while `auto_promote == true`, T2a
-/// admission MUST refuse any commit that gives an account outside `pre_live_accounts` its first
-/// MLS leaf unless that same commit carries a `0xF0A2` diff stamping
-/// `since_policy_seq == Some(new.policy_seq)` (`PermissionDenied(InvalidPolicyDiff)`).
+/// **Caller contract (M4, R1):** callers (T2a `policy::admit`) MUST authenticate `actor` as an
+/// active space member (an unknown account would otherwise resolve to `default_role`) before
+/// invoking this diff check. In addition, while `auto_promote == true`, T2a admission MUST
+/// refuse any commit that gives an account outside `pre_live_accounts` its first MLS leaf unless
+/// that same commit carries a `0xF0A2` diff stamping `since_policy_seq == Some(new.policy_seq)`
+/// (`PermissionDenied(InvalidPolicyDiff)`).
 ///
 /// Enforces:
-/// - full validation of `old` and `new` (including last-owner invariant, agent expiry, and
-///   `since_policy_seq` validity);
+/// - full validation of `old` and `new` (including last-owner invariant and `since_policy_seq`
+///   validity);
 /// - `new.policy_seq == old.policy_seq + 1`;
 /// - immutability of `ROLE_OWNER` (`ImmutableOwnerRole`);
 /// - no `tenant` addition/modification/removal (`InvalidPolicyDiff`, I3) and no `pending`
@@ -1129,13 +1101,34 @@ fn check_role_ceiling(
 ///   values for continuously live accounts;
 /// - complete P5 demotion/removal reporting in `demoted_or_removed_accounts` (including
 ///   removed default-role members via `pre_live_accounts - post_live_accounts`, I1) and
-///   `demoted_or_removed_subjects` (including removed/expired-out/demoted agent devices, M5).
+///   `demoted_or_removed_subjects`.
 pub fn check_policy_diff(
     old: &SpacePolicy,
     new: &SpacePolicy,
     actor: &Subject,
     pre_live_accounts: &BTreeSet<AccountId>,
     post_live_accounts: &BTreeSet<AccountId>,
+) -> Result<PolicyDiff, CoreError> {
+    check_policy_diff_with_hygiene(
+        old,
+        new,
+        actor,
+        pre_live_accounts,
+        post_live_accounts,
+        &BTreeSet::new(),
+    )
+}
+
+/// Like [`check_policy_diff`], also permitting removal of explicit assignments for accounts
+/// in `self_left_accounts` (accounts that proposed removing all of their own leaves via
+/// self-leave hygiene, committed by any member; last-owner invariant still applies).
+pub(crate) fn check_policy_diff_with_hygiene(
+    old: &SpacePolicy,
+    new: &SpacePolicy,
+    actor: &Subject,
+    pre_live_accounts: &BTreeSet<AccountId>,
+    post_live_accounts: &BTreeSet<AccountId>,
+    self_left_accounts: &BTreeSet<AccountId>,
 ) -> Result<PolicyDiff, CoreError> {
     old.validate()?;
     new.validate()?;
@@ -1311,7 +1304,7 @@ pub fn check_policy_diff(
                             return Err(deny(PermissionReason::InvalidPolicyDiff));
                         }
                     }
-                    if old_a.role_id != new_a.role_id || old_a.expires_at != new_a.expires_at {
+                    if old_a.role_id != new_a.role_id {
                         if !actor_caps.has(GroupCaps::ROLE_ASSIGN) {
                             return Err(deny(PermissionReason::MissingCapability));
                         }
@@ -1319,8 +1312,12 @@ pub fn check_policy_diff(
                         let new_r = new_roles[&new_a.role_id];
                         check_role_ceiling(old_r, old.members_manage, actor_caps, actor_content)?;
                         check_role_ceiling(new_r, new.members_manage, actor_caps, actor_content)?;
-                        if old_a.role_id != new_a.role_id {
-                            diff.role_changes.push((subject, new_a.role_id));
+                        diff.role_changes.push((subject, new_a.role_id));
+                        // Demoting an owner produces the same P2 record as removing one (T2a r1).
+                        let Subject::Account(acct) = subject;
+                        if old_a.role_id == ROLE_OWNER && new_a.role_id != ROLE_OWNER {
+                            diff.removed_owners.push(acct);
+                            diff.demoted_owners.insert(acct);
                         }
                     }
                 }
@@ -1328,52 +1325,29 @@ pub fn check_policy_diff(
             (None, Some(new_a)) => {
                 any_change = true;
                 let new_r = new_roles[&new_a.role_id];
+                // C1: an ordinary policy diff may add a Subject::Account assignment ONLY
+                // if that account is live after the commit (never creating a bogus dormant
+                // entry for an outsider who has never joined).
+                let Subject::Account(acct) = subject;
+                if !post_live_accounts.contains(&acct) {
+                    return Err(deny(PermissionReason::InvalidPolicyDiff));
+                }
                 let materialized_for_auto_promote = auto_promote_enabled_now
-                    && matches!(subject, Subject::Account(_))
                     && new_a.role_id == old.default_role
-                    && new_a.expires_at.is_none()
                     && new_a.since_policy_seq == Some(new.policy_seq);
-                if new.auto_promote
-                    && matches!(subject, Subject::Account(_))
-                    && new_a.since_policy_seq != Some(new.policy_seq)
-                {
+                if new.auto_promote && new_a.since_policy_seq != Some(new.policy_seq) {
                     return Err(deny(PermissionReason::InvalidPolicyDiff));
                 }
                 if !materialized_for_auto_promote {
-                    match subject {
-                        Subject::AgentDevice(_) => {
-                            if !actor_caps.has(GroupCaps::MEMBER_ADD) {
-                                return Err(deny(PermissionReason::MissingCapability));
-                            }
-                            check_role_ceiling(
-                                new_r,
-                                new.members_manage,
-                                actor_caps,
-                                actor_content,
-                            )?;
-                        }
-                        Subject::Account(_) => {
-                            let has_add = actor_caps.has(GroupCaps::MEMBER_ADD);
-                            let has_assign = actor_caps.has(GroupCaps::ROLE_ASSIGN);
-                            if !has_add && !has_assign {
-                                return Err(deny(PermissionReason::MissingCapability));
-                            }
-                            check_role_ceiling(
-                                new_r,
-                                new.members_manage,
-                                actor_caps,
-                                actor_content,
-                            )?;
-                            if !has_add {
-                                let old_def = old_roles[&old.default_role];
-                                check_role_ceiling(
-                                    old_def,
-                                    old.members_manage,
-                                    actor_caps,
-                                    actor_content,
-                                )?;
-                            }
-                        }
+                    let has_add = actor_caps.has(GroupCaps::MEMBER_ADD);
+                    let has_assign = actor_caps.has(GroupCaps::ROLE_ASSIGN);
+                    if !has_add && !has_assign {
+                        return Err(deny(PermissionReason::MissingCapability));
+                    }
+                    check_role_ceiling(new_r, new.members_manage, actor_caps, actor_content)?;
+                    if !has_add {
+                        let old_def = old_roles[&old.default_role];
+                        check_role_ceiling(old_def, old.members_manage, actor_caps, actor_content)?;
                     }
                     diff.added_subjects.push(subject);
                     diff.role_changes.push((subject, new_a.role_id));
@@ -1395,19 +1369,25 @@ pub fn check_policy_diff(
                     check_role_ceiling(old_r, old.members_manage, actor_caps, actor_content)?;
                     check_role_ceiling(new_def, new.members_manage, actor_caps, actor_content)?;
                     diff.role_changes.push((subject, new.default_role));
+                    // Reverting an owner to a non-owner default role is a demotion (T2a r1).
+                    let Subject::Account(acct) = subject;
+                    if old_a.role_id == ROLE_OWNER && new.default_role != ROLE_OWNER {
+                        diff.removed_owners.push(acct);
+                        diff.demoted_owners.insert(acct);
+                    }
                 } else {
-                    // Removed from the space (or AgentDevice removed).
+                    // Removed from the space.
                     // Self-leave hygiene requires no capability (last-owner invariant already enforced).
-                    if subject != *actor {
+                    let Subject::Account(acct) = subject;
+                    let is_self_leave = subject == *actor || self_left_accounts.contains(&acct);
+                    if !is_self_leave {
                         if !actor_caps.has(GroupCaps::MEMBER_REMOVE) {
                             return Err(deny(PermissionReason::MissingCapability));
                         }
                         check_role_ceiling(old_r, old.members_manage, actor_caps, actor_content)?;
                     }
-                    if let Subject::Account(acct) = subject {
-                        if old_a.role_id == ROLE_OWNER {
-                            diff.removed_owners.push(acct);
-                        }
+                    if old_a.role_id == ROLE_OWNER {
+                        diff.removed_owners.push(acct);
                     }
                     diff.removed_subjects.push(subject);
                 }
@@ -1422,14 +1402,11 @@ pub fn check_policy_diff(
 
     // Compute demoted or removed accounts (I1, R2: ONLY accounts that left the live set in
     // this commit, lost their explicit assignment while not live, or lost capabilities;
-    // untouched dormant accounts and newly joining accounts are never reported) and demoted or
-    // removed subjects (M5: includes removed/expired-out/demoted agent devices) for P5 frontier
+    // untouched dormant accounts and newly joining accounts are never reported) for P5 frontier
     // coverage (T5).
     let mut candidate_accounts: BTreeSet<AccountId> = pre_live_accounts.iter().copied().collect();
-    for subject in old_assignments.keys() {
-        if let Subject::Account(acct) = subject {
-            candidate_accounts.insert(*acct);
-        }
+    for &Subject::Account(acct) in old_assignments.keys() {
+        candidate_accounts.insert(acct);
     }
 
     for acct in candidate_accounts {
@@ -1460,31 +1437,327 @@ pub fn check_policy_diff(
         }
     }
 
-    // M5: include removed/expired-out or demoted agent devices in demoted_or_removed_subjects.
-    for &subj in old_assignments.keys() {
-        if !matches!(subj, Subject::AgentDevice(_)) {
-            continue;
-        }
-        if !new_assignments.contains_key(&subj) {
-            diff.demoted_or_removed_subjects.insert(subj);
-            continue;
-        }
-        let old_caps = old.effective_caps(&subj);
-        let new_caps = new.effective_caps(&subj);
-        let old_content = old
-            .role_for(&subj)
-            .map(|r| r.content.as_slice())
-            .unwrap_or(&[]);
-        let new_content = new
-            .role_for(&subj)
-            .map(|r| r.content.as_slice())
-            .unwrap_or(&[]);
-        if !old_caps.is_subset_of(new_caps) || !content_rules_subset_of(old_content, new_content) {
-            diff.demoted_or_removed_subjects.insert(subj);
-        }
+    Ok(diff)
+}
+
+/// Signed cause marker inside [`OwnerRemovalTBS`] (`spec/01` P2, T2a r1 I1).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub enum OwnerRemovalCause {
+    /// Removed or demoted by an owner holding the required capability and ceiling.
+    RemovedByOwner = 1,
+    /// Voluntary self-leave proposed by the owner's own account and committed by any member.
+    VoluntaryLeave = 2,
+}
+
+/// Authenticated commitment extracted from an admitted MLS commit (`SpaceCommitAad`)
+/// for a single removed or demoted `ROLE_OWNER` (`spec/01` P2, T2a r2 R3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnerRemovalCommitment {
+    pub epoch: u64,
+    pub account: AccountId,
+    pub by: AccountId,
+    pub cause: OwnerRemovalCause,
+    pub record_hash: [u8; 32],
+}
+
+/// How the committer's authority and commit binding were established when verifying an
+/// [`OwnerRemovalRecord`] (`spec/01` P2, T2a r1 I1, T2a r2 R3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerRemovalAuthority {
+    /// Verified against both `commitment` and `pre_commit_policy`: `(epoch, removed_owner,
+    /// removed_by, cause, record_hash)` matched the admitted MLS commit and the committer
+    /// held owner-level authority (`member.remove` or `role.assign` with `ROLE_OWNER`
+    /// ceiling).
+    OwnerAuthorized,
+    /// Verified against `commitment`: the admitted MLS commit itself observed a valid
+    /// voluntary self-leave proposal from `removed_owner`, proving
+    /// [`OwnerRemovalCause::VoluntaryLeave`] (R3).
+    ProvenVoluntaryLeave,
+    /// No `commitment` from the MLS commit was supplied (e.g. a late joiner walking history)
+    /// and the record asserts [`OwnerRemovalCause::VoluntaryLeave`]. Because the record alone
+    /// does not carry the leaver's MLS `Proposal::Remove`, a verifier without the commit
+    /// receives this explicit status and never accepts silently as owner-authorized (I1, R3).
+    UnprovenVoluntaryLeave,
+    /// No `commitment` from the MLS commit was supplied (e.g. a late joiner walking history)
+    /// for a [`OwnerRemovalCause::RemovedByOwner`] record; authorship (and `pre_commit_policy`,
+    /// if provided) were verified, but binding to the MLS commit's `SpaceCommitAad` was not
+    /// checked (R3).
+    CommitmentNotChecked,
+    /// `commitment` matched the MLS commit for a [`OwnerRemovalCause::RemovedByOwner`] record,
+    /// but no `pre_commit_policy` was supplied to re-check owner capability/ceiling.
+    PolicyNotChecked,
+}
+
+/// Verified outcome of [`OwnerRemovalRecord::verify`] (`spec/01` P2, T2a r1 I1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedOwnerRemoval {
+    /// `ObjectHash = Hash(AuthorSigInput)` matching [`SpaceCommitAad::owner_removal_hashes`].
+    pub object_hash: [u8; 32],
+    /// How the committer's authority was established.
+    pub authority: OwnerRemovalAuthority,
+}
+
+/// Authenticated payload of a P2 durable [`OwnerRemovalRecord`] (`spec/01` I2, T2a r1).
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub struct OwnerRemovalTBS {
+    pub version_tag: u16,
+    pub space: SpaceId,
+    /// The removal or demotion commit's new MLS epoch.
+    pub epoch: u64,
+    pub removed_owner: AccountId,
+    pub removed_by: AccountId,
+    /// Signed marker distinguishing forced removal/demotion from voluntary self-leave (I1).
+    pub cause: OwnerRemovalCause,
+    /// Fresh 32-byte provider random nonce so the server cannot guess `record_hash` from
+    /// unencrypted MLS commit `authenticated_data` (T2a r1 privacy).
+    pub nonce: [u8; 32],
+}
+
+/// Durable signed owner-removal/demotion record sealed into the removal epoch's space history
+/// (`spec/01` P2, I2, Q-P2, T2a r1).
+///
+/// Signed under `gotthard/v1/item-sig` with `SignedKind::OwnerRemoval` (6),
+/// `object_aad = tls(tbs)`, and `ct_hash = Hash(tls(tbs))`.
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub struct OwnerRemovalRecord {
+    pub tbs: OwnerRemovalTBS,
+    pub author: AuthorSig,
+}
+
+impl OwnerRemovalRecord {
+    /// Sign a durable `OwnerRemovalRecord` for `removed_owner` at removal/demotion epoch `epoch`
+    /// using a fresh 32-byte provider random nonce, returning `(record, object_hash)` where
+    /// `object_hash = Hash(AuthorSigInput)` is committed inside
+    /// [`SpaceCommitAad::owner_removal_hashes`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign(
+        space: SpaceId,
+        epoch: u64,
+        removed_owner: AccountId,
+        cause: OwnerRemovalCause,
+        signer: &impl Signer,
+        author: AuthorRef,
+        p: &impl OpenMlsProvider,
+    ) -> Result<(Self, [u8; 32]), CoreError> {
+        let nonce: [u8; 32] = p
+            .rand()
+            .random_array()
+            .map_err(|_| CoreError::Mls("random nonce generation failed"))?;
+        let tbs = OwnerRemovalTBS {
+            version_tag: PROTOCOL_VERSION,
+            space,
+            epoch,
+            removed_owner,
+            removed_by: author.account,
+            cause,
+            nonce,
+        };
+        let aad = tbs.tls_serialize_detached().map_err(|_| CoreError::Codec)?;
+        let ct_hash = hash_32(&aad, p.crypto())?;
+        let (sig, hash) = sign_object(
+            SignedKind::OwnerRemoval,
+            &aad,
+            ct_hash,
+            signer,
+            author,
+            p.crypto(),
+        )?;
+        Ok((Self { tbs, author: sig }, hash))
     }
 
-    Ok(diff)
+    /// Recompute `ObjectHash = Hash(AuthorSigInput)` for commitment comparison.
+    pub fn object_hash(&self, crypto: &impl OpenMlsCrypto) -> Result<[u8; 32], CoreError> {
+        let aad = self
+            .tbs
+            .tls_serialize_detached()
+            .map_err(|_| CoreError::Codec)?;
+        let ct_hash = hash_32(&aad, crypto)?;
+        object_hash(
+            SignedKind::OwnerRemoval,
+            &aad,
+            ct_hash,
+            self.author.author_ref(),
+            crypto,
+        )
+    }
+
+    /// Verify a fetched or history-walked [`OwnerRemovalRecord`] against its expected
+    /// `(space, epoch)`, optional authenticated [`OwnerRemovalCommitment`] from
+    /// `SpaceEvent::OwnerRemovalCommitted`, optional pre-commit [`SpacePolicy`], and
+    /// authenticated space author directory.
+    ///
+    /// - When `commitment` is `Some(c)` (members who processed the removal/demotion commit):
+    ///   enforces `c.epoch == expected_epoch`, `tbs.removed_owner == c.account`,
+    ///   `tbs.removed_by == c.by`, `tbs.cause == c.cause`, and `object_hash == c.record_hash`,
+    ///   rejecting any mismatch (including an eviction signed as `VoluntaryLeave` or a record
+    ///   naming a different owner) with `PermissionDenied(OwnerRemovalRecordInvalid)` (R3).
+    /// - When `commitment` is `None` (e.g. a late joiner walking history without the commit):
+    ///   reports [`OwnerRemovalAuthority::UnprovenVoluntaryLeave`] for `VoluntaryLeave` or
+    ///   [`OwnerRemovalAuthority::CommitmentNotChecked`] for `RemovedByOwner`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify(
+        &self,
+        expected_space: SpaceId,
+        expected_epoch: u64,
+        commitment: Option<&OwnerRemovalCommitment>,
+        pre_commit_policy: Option<&SpacePolicy>,
+        dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<VerifiedOwnerRemoval, CoreError> {
+        check_version(self.tbs.version_tag)?;
+        if self.tbs.space != expected_space
+            || self.tbs.epoch != expected_epoch
+            || self.author.account != self.tbs.removed_by
+        {
+            return Err(deny(PermissionReason::OwnerRemovalRecordInvalid));
+        }
+        if let Some(c) = commitment {
+            if c.epoch != expected_epoch
+                || self.tbs.removed_owner != c.account
+                || self.tbs.removed_by != c.by
+                || self.tbs.cause != c.cause
+            {
+                return Err(deny(PermissionReason::OwnerRemovalRecordInvalid));
+            }
+        }
+        if let Some(policy) = pre_commit_policy {
+            let target_is_owner = policy
+                .assignment(&Subject::Account(self.tbs.removed_owner))
+                .is_some_and(|a| a.role_id == ROLE_OWNER);
+            if !target_is_owner {
+                return Err(deny(PermissionReason::OwnerRemovalRecordInvalid));
+            }
+            if self.tbs.cause == OwnerRemovalCause::RemovedByOwner {
+                let actor = Subject::Account(self.tbs.removed_by);
+                let caps = policy.effective_caps(&actor);
+                let has_cap =
+                    caps.has(GroupCaps::MEMBER_REMOVE) || caps.has(GroupCaps::ROLE_ASSIGN);
+                if !has_cap || policy.check_ceiling(&actor, ROLE_OWNER).is_err() {
+                    return Err(deny(PermissionReason::OwnerRemovalRecordInvalid));
+                }
+            }
+        }
+        let authority = match (self.tbs.cause, commitment, pre_commit_policy) {
+            (OwnerRemovalCause::RemovedByOwner, Some(_), Some(_)) => {
+                OwnerRemovalAuthority::OwnerAuthorized
+            }
+            (OwnerRemovalCause::RemovedByOwner, Some(_), None) => {
+                OwnerRemovalAuthority::PolicyNotChecked
+            }
+            (OwnerRemovalCause::RemovedByOwner, None, _) => {
+                OwnerRemovalAuthority::CommitmentNotChecked
+            }
+            (OwnerRemovalCause::VoluntaryLeave, Some(_), _) => {
+                OwnerRemovalAuthority::ProvenVoluntaryLeave
+            }
+            (OwnerRemovalCause::VoluntaryLeave, None, _) => {
+                OwnerRemovalAuthority::UnprovenVoluntaryLeave
+            }
+        };
+        let aad = self
+            .tbs
+            .tls_serialize_detached()
+            .map_err(|_| CoreError::Codec)?;
+        let ct_hash = hash_32(&aad, crypto)?;
+        let mut epoch_dir = dir.at(expected_space, expected_epoch);
+        let verified = verify_object(
+            SignedKind::OwnerRemoval,
+            &aad,
+            ct_hash,
+            &self.author,
+            &mut epoch_dir,
+            now,
+            crypto,
+            sink,
+        )?;
+        if let Some(c) = commitment {
+            if verified.object_hash != c.record_hash {
+                return Err(deny(PermissionReason::OwnerRemovalRecordInvalid));
+            }
+        }
+        Ok(VerifiedOwnerRemoval {
+            object_hash: verified.object_hash,
+            authority,
+        })
+    }
+}
+
+/// Privileged-operation frontier commitment for a removed or demoted account (`spec/01` P5).
+/// Populated in T5; carried inside [`SpaceCommitAad::frontiers`] (empty in T2a).
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub struct DemotionFrontier {
+    pub account: AccountId,
+    pub cutoff_epoch: u64,
+    pub frontier_root: [u8; 32],
+    pub count: u64,
+}
+
+/// Combined MLS commit `authenticated_data` envelope for space commits carrying P2 owner
+/// removal/demotion record hashes and/or P5 demotion frontiers (`spec/01` I2, T2a r1 privacy).
+///
+/// Carries ONLY opaque 32-byte `record_hash` commitments (never `AccountId`s in clear),
+/// ordered positionally to match the commit's affected owners in ascending `AccountId` order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpaceCommitAad {
+    pub owner_removal_hashes: Vec<[u8; 32]>,
+    pub frontiers: Vec<DemotionFrontier>,
+}
+
+impl SpaceCommitAad {
+    pub fn is_empty(&self) -> bool {
+        self.owner_removal_hashes.is_empty() && self.frontiers.is_empty()
+    }
+
+    /// Validate bounds, distinct record hashes, and strictly ascending frontier accounts.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        limits::space_accounts(self.owner_removal_hashes.len())?;
+        limits::space_accounts(self.frontiers.len())?;
+        let mut seen_hashes = BTreeSet::new();
+        for hash in &self.owner_removal_hashes {
+            if !seen_hashes.insert(hash) {
+                return Err(deny(PermissionReason::OwnerRemovalRecordInvalid));
+            }
+        }
+        for pair in self.frontiers.windows(2) {
+            if pair[0].account >= pair[1].account {
+                return Err(CoreError::Codec);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Size for SpaceCommitAad {
+    fn tls_serialized_len(&self) -> usize {
+        self.owner_removal_hashes.tls_serialized_len() + self.frontiers.tls_serialized_len()
+    }
+}
+
+impl Serialize for SpaceCommitAad {
+    fn tls_serialize<W: Write>(&self, writer: &mut W) -> Result<usize, TlsError> {
+        let mut written = self.owner_removal_hashes.tls_serialize(writer)?;
+        written += self.frontiers.tls_serialize(writer)?;
+        Ok(written)
+    }
+}
+
+impl Deserialize for SpaceCommitAad {
+    fn tls_deserialize<R: Read>(bytes: &mut R) -> Result<Self, TlsError> {
+        let owner_removal_hashes =
+            read_vec_bounded::<[u8; 32], _>(bytes, MAX_SPACE_ACCOUNTS, MAX_WIRE_MESSAGE_BYTES)?;
+        let frontiers = read_vec_bounded::<DemotionFrontier, _>(
+            bytes,
+            MAX_SPACE_ACCOUNTS,
+            MAX_WIRE_MESSAGE_BYTES,
+        )?;
+        Ok(Self {
+            owner_removal_hashes,
+            frontiers,
+        })
+    }
 }
 
 fn read_bool_u8<R: Read>(bytes: &mut R) -> Result<bool, TlsError> {

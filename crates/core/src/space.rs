@@ -1,23 +1,27 @@
-//! Shared MLS groups. The history rule travels in the authenticated GroupContext.
+//! Shared MLS groups. The history rule (`0xF0A1`) and space permission policy (`0xF0A2`)
+//! travel in the authenticated GroupContext.
 use crate::freshness::Freshness;
 use crate::trial::Trial;
 use crate::{
     device::{identity_of, Device},
     events::{NoopSink, SecurityEvent, SecurityEventSink},
     history::{wrap, HistoryChain, HistoryKey, WrappedHistoryKey},
+    limits,
+    maintenance::{changes, check_update, GroupActivity},
+    permissions::{
+        check_policy_diff, check_policy_diff_with_hygiene, Assignment, GroupCaps,
+        OwnerRemovalCause, OwnerRemovalRecord, RoleDef, SpaceCommitAad, SpacePolicy, Subject,
+        ROLE_OWNER, SPACE_POLICY_EXT,
+    },
     policy::{
-        admit, check_add, check_archived_leaf, check_cover, check_group_info_signer, check_member,
-        listed, MembershipBudget, RosterDirectory,
+        admit_with_context, check_add, check_archived_leaf, check_cover, check_group_info_signer,
+        check_member, listed, MembershipBudget, RosterDirectory,
     },
     roster::RosterView,
     AccountId,
     AdmissionReason::*,
-    CoreError::{self, AdmissionDenied},
-    DeviceId, SpaceId, TimeSample, GOTTHARD_SUITE,
-};
-use crate::{
-    limits,
-    maintenance::{changes, check_update, GroupActivity},
+    CoreError::{self, AdmissionDenied, PermissionDenied},
+    DeviceId, PermissionReason, SpaceId, TimeSample, GOTTHARD_SUITE,
 };
 use openmls::prelude::*;
 use openmls_libcrux_crypto::Provider;
@@ -26,12 +30,14 @@ use tls_codec::Serialize;
 
 pub(crate) const LINEAGE: u16 = 0xF0A3;
 pub(crate) const RULE: u16 = 0xF0A1;
+
 pub(crate) fn capabilities() -> Capabilities {
     Capabilities::builder()
         .ciphersuites(vec![GOTTHARD_SUITE])
         .credentials(vec![CredentialType::Basic])
         .extensions(vec![
             ExtensionType::Unknown(RULE),
+            ExtensionType::Unknown(SPACE_POLICY_EXT),
             ExtensionType::Unknown(LINEAGE),
         ])
         .build()
@@ -49,74 +55,96 @@ pub struct SpaceRule {
     pub history_for_new_people: HistoryAccess,
 }
 
+/// Encode the exact space GroupContext extension set:
+/// `RequiredCapabilities([0xF0A1, 0xF0A2])` (plus `0xF0A3` on migrated groups),
+/// `0xF0A1 SpaceRule`, `0xF0A2 SpacePolicy`, and optional `0xF0A3 Lineage`.
+pub(crate) fn space_extensions(
+    rule: SpaceRule,
+    policy: &SpacePolicy,
+) -> Result<Extensions<GroupContext>, CoreError> {
+    space_extensions_with_lineage(rule, policy, None)
+}
+
+pub(crate) fn space_extensions_with_lineage(
+    rule: SpaceRule,
+    policy: &SpacePolicy,
+    lineage: Option<&UnknownExtension>,
+) -> Result<Extensions<GroupContext>, CoreError> {
+    policy.validate()?;
+    let rule_byte = match rule.history_for_new_people {
+        HistoryAccess::Allow => 1,
+        HistoryAccess::Deny => 0,
+    };
+    let policy_bytes = encode(policy)?;
+    let mut required = vec![
+        ExtensionType::Unknown(RULE),
+        ExtensionType::Unknown(SPACE_POLICY_EXT),
+    ];
+    let mut entries = vec![
+        Extension::Unknown(RULE, UnknownExtension(vec![rule_byte])),
+        Extension::Unknown(SPACE_POLICY_EXT, UnknownExtension(policy_bytes)),
+    ];
+    if let Some(body) = lineage {
+        required.push(ExtensionType::Unknown(LINEAGE));
+        entries.push(Extension::Unknown(LINEAGE, body.clone()));
+    }
+    entries.insert(
+        0,
+        Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(&required, &[], &[])),
+    );
+    Extensions::from_vec(entries).map_err(mls)
+}
+
+/// Validate an ordinary GroupContext transition, ensuring `0xF0A3 Lineage` is immutable.
+pub(crate) fn read_space_extensions_ordinary(
+    old: &Extensions<GroupContext>,
+    next: &Extensions<GroupContext>,
+    id: SpaceId,
+) -> Result<(SpaceRule, SpacePolicy), CoreError> {
+    if old.unknown(LINEAGE) != next.unknown(LINEAGE) {
+        return Err(CoreError::SuccessorForkDetected);
+    }
+    read_space_extensions(next, id)
+}
+
+/// Read and strictly validate the exact `[0xF0A1, 0xF0A2]` (plus optional `0xF0A3`)
+/// GroupContext extension set. Rejects missing, malformed, or extra unknown extensions.
+pub(crate) fn read_space_extensions(
+    ctx: &Extensions<GroupContext>,
+    id: SpaceId,
+) -> Result<(SpaceRule, SpacePolicy), CoreError> {
+    let lineage = ctx.unknown(LINEAGE);
+    if ctx.iter().count() != 3 + usize::from(lineage.is_some()) {
+        return Err(CoreError::Codec);
+    }
+    if let Some(body) = lineage {
+        crate::history::bridge::Lineage::decode_for(&body.0, Some(id))?;
+    }
+    let rule_ext = ctx.unknown(RULE).ok_or(CoreError::Codec)?;
+    let history_for_new_people = match rule_ext.0.as_slice() {
+        [1] => HistoryAccess::Allow,
+        [0] => HistoryAccess::Deny,
+        _ => return Err(CoreError::Codec),
+    };
+    let rule = SpaceRule {
+        history_for_new_people,
+    };
+    let policy_ext = ctx.unknown(SPACE_POLICY_EXT).ok_or(CoreError::Codec)?;
+    let policy = SpacePolicy::decode(&policy_ext.0)?;
+    // Check the complete set, including exact RequiredCapabilities and canonical encodings.
+    let expected = space_extensions_with_lineage(rule, &policy, lineage)?;
+    if !expected
+        .iter()
+        .all(|want| ctx.iter().any(|ext| ext == want))
+    {
+        return Err(CoreError::Codec);
+    }
+    Ok((rule, policy))
+}
+
 impl SpaceRule {
-    fn extensions(self) -> Result<Extensions<GroupContext>, CoreError> {
-        self.with_lineage(None)
-    }
-
-    fn with_lineage(
-        self,
-        lineage: Option<&UnknownExtension>,
-    ) -> Result<Extensions<GroupContext>, CoreError> {
-        let byte = match self.history_for_new_people {
-            HistoryAccess::Allow => 1,
-            HistoryAccess::Deny => 0,
-        };
-        let mut entries = vec![Extension::Unknown(RULE, UnknownExtension(vec![byte]))];
-        let mut required = vec![ExtensionType::Unknown(RULE)];
-        if let Some(body) = lineage {
-            required.push(ExtensionType::Unknown(LINEAGE));
-            entries.push(Extension::Unknown(LINEAGE, body.clone()));
-        }
-        entries.insert(
-            0,
-            Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
-                &required,
-                &[],
-                &[],
-            )),
-        );
-        Extensions::from_vec(entries).map_err(mls)
-    }
-
-    pub(crate) fn ordinary(
-        old: &Extensions<GroupContext>,
-        next: &Extensions<GroupContext>,
-        id: SpaceId,
-    ) -> Result<Self, CoreError> {
-        if old.unknown(LINEAGE) != next.unknown(LINEAGE) {
-            return Err(CoreError::SuccessorForkDetected);
-        }
-        Self::read(next, id)
-    }
-
     pub(crate) fn read(ctx: &Extensions<GroupContext>, id: SpaceId) -> Result<Self, CoreError> {
-        let lineage = ctx.unknown(LINEAGE);
-        if ctx.iter().count() != 2 + usize::from(lineage.is_some()) {
-            return Err(CoreError::Codec);
-        }
-        if let Some(body) = lineage {
-            crate::history::bridge::Lineage::decode_for(&body.0, Some(id))?;
-        }
-        let ext = ctx.unknown(RULE).ok_or(CoreError::Codec)?;
-        let history_for_new_people = match ext.0.as_slice() {
-            [1] => HistoryAccess::Allow,
-            [0] => HistoryAccess::Deny,
-            _ => return Err(CoreError::Codec),
-        };
-        let rule = Self {
-            history_for_new_people,
-        };
-        // Check the complete set, including RequiredCapabilities. Only the
-        // rule byte may vary, even when MLS supports additional extensions.
-        let allowed = rule.with_lineage(lineage)?;
-        if !allowed
-            .iter()
-            .all(|expected| ctx.iter().any(|ext| ext == expected))
-        {
-            return Err(CoreError::Codec);
-        }
-        Ok(rule)
+        read_space_extensions(ctx, id).map(|(rule, _)| rule)
     }
 }
 
@@ -127,6 +155,10 @@ pub struct SpaceCommit {
     /// For staged commits (`stage_update`), publish this wrap only after the commit
     /// wins the epoch and `merge_pending_commit_at` succeeds.
     pub history_wrap: Option<WrappedHistoryKey>,
+    /// Durable signed P2 owner-removal records produced when this commit removes one or
+    /// more `ROLE_OWNER` accounts (`spec/01` P2, I2). Publish into the removal epoch's
+    /// space history after merging.
+    pub owner_removal_records: Vec<OwnerRemovalRecord>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -138,8 +170,27 @@ pub enum SpaceEvent {
     PersonAdded(AccountId),
     PersonRemoved(AccountId),
     RuleChanged,
+    PolicyChanged,
+    /// Authenticated P2 owner-removal/demotion commitment from a merged commit (`spec/01` P2,
+    /// T2a r2 R3). Remaining members MUST verify the fetched `OwnerRemovalRecord` against
+    /// `(epoch, account, by, cause, record_hash)` post-merge.
+    OwnerRemovalCommitted {
+        epoch: u64,
+        account: AccountId,
+        by: AccountId,
+        cause: OwnerRemovalCause,
+        record_hash: [u8; 32],
+    },
     Application(Vec<u8>),
     Other,
+}
+
+struct SingleRoster<'a>(&'a mut RosterView);
+
+impl RosterDirectory for SingleRoster<'_> {
+    fn view(&mut self, account: &AccountId) -> Option<&mut RosterView> {
+        (self.0.tip().roster.account == *account).then_some(self.0)
+    }
 }
 
 pub struct Space {
@@ -150,6 +201,7 @@ pub struct Space {
     group: MlsGroup,
     id: SpaceId,
     rule: SpaceRule,
+    policy: SpacePolicy,
     history: HistoryChain,
     pending_history_key: Option<HistoryKey>,
     pub(crate) lineage_floor: Option<u64>,
@@ -174,19 +226,53 @@ fn encode(msg: &impl Serialize) -> Result<Vec<u8>, CoreError> {
 }
 
 impl Space {
+    /// Create a new space with the default family genesis [`SpacePolicy`] (creator as
+    /// `ROLE_OWNER`, `members_manage = true`, `tenant = None`).
     pub fn create(
         p: &impl OpenMlsProvider,
         device: &Device,
         rule: SpaceRule,
         now: TimeSample,
     ) -> Result<Self, CoreError> {
+        let policy = SpacePolicy::genesis(device.account, true, None)?;
+        Self::create_with_policy(p, device, rule, policy, now)
+    }
+
+    /// Create a new space carrying an explicit genesis [`SpacePolicy`] in `0xF0A2`.
+    pub fn create_with_policy(
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        rule: SpaceRule,
+        policy: SpacePolicy,
+        now: TimeSample,
+    ) -> Result<Self, CoreError> {
+        policy.validate()?;
+        if policy.policy_seq != 0 {
+            return Err(PermissionDenied(PermissionReason::InvalidPolicyDiff));
+        }
+        if !policy
+            .assignment(&Subject::Account(device.account))
+            .is_some_and(|a| a.role_id == ROLE_OWNER)
+        {
+            return Err(PermissionDenied(PermissionReason::MissingCapability));
+        }
+        // C1: genesis policies may list ONLY the creator's account assignment (no
+        // non-member accounts that have never joined).
+        if policy
+            .assignments
+            .iter()
+            .any(|a| a.subject != Subject::Account(device.account))
+        {
+            return Err(PermissionDenied(PermissionReason::InvalidPolicyDiff));
+        }
         let id = SpaceId::random(p.rand())?;
+        let exts = space_extensions(rule, &policy)?;
         let config = MlsGroupCreateConfig::builder()
             .ciphersuite(GOTTHARD_SUITE)
             .capabilities(capabilities())
             .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
             .use_ratchet_tree_extension(true)
-            .with_group_context_extensions(rule.extensions()?)
+            .with_group_context_extensions(exts)
             .build();
         let group = MlsGroup::new_with_group_id(
             p,
@@ -209,6 +295,7 @@ impl Space {
             group,
             id,
             rule,
+            policy,
             history,
             pending_history_key: None,
         })
@@ -300,7 +387,6 @@ impl Space {
                 .map_err(|_| CoreError::Codec)?,
         ))
     }
-
     pub(crate) fn encode_freshness(
         &self,
         out: &mut Vec<u8>,
@@ -334,7 +420,7 @@ impl Space {
         }
         Self::check_local_identity(&group, device.account, device.id, device.public_key())?;
         MembershipBudget::retained(&group, &BTreeSet::new())?;
-        let rule = SpaceRule::read(group.extensions(), id)?;
+        let (rule, policy) = read_space_extensions(group.extensions(), id)?;
         let freshness = saved.into_freshness(&group)?;
         let mut history = HistoryChain::new();
         if !suspended {
@@ -349,6 +435,7 @@ impl Space {
             id,
             signer: device.shared_signer(),
             rule,
+            policy,
             freshness,
             history,
             pending_history_key: None,
@@ -411,6 +498,18 @@ impl Space {
             return Err(CoreError::NotInRoster);
         }
         Ok(())
+    }
+
+    fn actor_subject(&self, device: &Device) -> Subject {
+        Subject::Account(device.account)
+    }
+
+    fn current_accounts(&self) -> Result<BTreeSet<AccountId>, CoreError> {
+        let mut accounts = BTreeSet::new();
+        for m in self.group.members() {
+            accounts.insert(identity_of(&m.credential)?.0);
+        }
+        Ok(accounts)
     }
 
     pub fn due_self_update(&self, now: TimeSample) -> bool {
@@ -476,6 +575,293 @@ impl Space {
         )?)
     }
 
+    /// Hygiene right (any member, including guests): propose removing all of the calling
+    /// account's leaves from the space. Rejected with `LastOwnerProtected` if the caller
+    /// is the sole `ROLE_OWNER`.
+    ///
+    /// Returns one private MLS `Proposal::Remove` message per own-account leaf for any
+    /// remaining member to commit via [`Self::commit_pending_proposals`] or [`Self::self_update`].
+    /// Because an MLS proposal only lives for its epoch, a stored leave can be dropped if
+    /// another commit (such as `change_rule`) advances the epoch without consuming it; the
+    /// leaving account MUST call `leave_space` again after any epoch change that did not
+    /// remove it (r1-M2).
+    pub fn leave_space(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        device: &Device,
+    ) -> Result<Vec<Vec<u8>>, CoreError> {
+        Self::check_local_member(&self.group, device.account, device.id, device.public_key())?;
+        if self.policy.is_sole_owner(device.account) {
+            return Err(PermissionDenied(PermissionReason::LastOwnerProtected));
+        }
+        let own_idx = self.group.own_leaf_index();
+        let mut other_own_leaves = Vec::new();
+        for m in self.group.members() {
+            if identity_of(&m.credential)?.0 == device.account && m.index != own_idx {
+                other_own_leaves.push(m.index);
+            }
+        }
+        let mut out = Vec::with_capacity(other_own_leaves.len() + 1);
+        for idx in other_own_leaves {
+            let (msg, _) = self
+                .group
+                .propose_remove_member(p, device.signer(), idx)
+                .map_err(mls)?;
+            out.push(encode(&msg)?);
+        }
+        let leave_msg = self.group.leave_group(p, device.signer()).map_err(mls)?;
+        out.push(encode(&leave_msg)?);
+        Ok(out)
+    }
+
+    /// Commit pending stored proposals (leaf updates and self-leave removals). Any member
+    /// (including guests) may commit self-leave hygiene proposals.
+    ///
+    /// Incomplete or inadmissible stored leave proposals (e.g., missing one device of a
+    /// multi-device account, or leaving zero owners) are skipped so routine key refresh
+    /// remains possible (I3). Duplicate self-leave proposals for the same leaf from different
+    /// devices of the leaving account are deduplicated deterministically (I4).
+    pub fn commit_pending_proposals(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        roster_version: u64,
+        dir: &mut dyn RosterDirectory,
+        now: TimeSample,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<SpaceCommit, CoreError> {
+        let own = self
+            .group
+            .member_at(self.group.own_leaf_index())
+            .ok_or(CoreError::NotInRoster)?;
+        check_member(&own, dir, now)?;
+
+        // Group current member leaves by account.
+        let mut leaves_by_account: BTreeMap<AccountId, BTreeSet<LeafNodeIndex>> = BTreeMap::new();
+        for m in self.group.members() {
+            let (acct, _) = identity_of(&m.credential)?;
+            leaves_by_account.entry(acct).or_default().insert(m.index);
+        }
+
+        // Collect admissible stored Update proposals and deduplicated self-leave Remove proposals.
+        let mut update_refs: Vec<(LeafNodeIndex, Vec<u8>)> = Vec::new();
+        // (target_acct -> (target_idx -> smallest ProposalRef bytes))
+        let mut leave_refs_by_account: BTreeMap<AccountId, BTreeMap<LeafNodeIndex, Vec<u8>>> =
+            BTreeMap::new();
+
+        for q in self.group.pending_proposals() {
+            match q.proposal() {
+                Proposal::Update(_) => {
+                    if let Sender::Member(sender_idx) = q.sender() {
+                        if *sender_idx != self.group.own_leaf_index() {
+                            // R1: leave out stored Updates that admission would refuse
+                            // (e.g. a device since revoked or missing from dir) so routine
+                            // key refresh always succeeds.
+                            if let Ok(member) = check_update(&self.group, q) {
+                                if check_member(&member, dir, now).is_ok() {
+                                    update_refs.push((
+                                        *sender_idx,
+                                        q.proposal_reference_ref().as_slice().to_vec(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                Proposal::Remove(r) => {
+                    let target_idx = r.removed();
+                    let (Sender::Member(prop_idx), Some(target)) =
+                        (q.sender(), self.group.member_at(target_idx))
+                    else {
+                        continue;
+                    };
+                    let (Some(prop_m), Ok((target_acct, _))) = (
+                        self.group.member_at(*prop_idx),
+                        identity_of(&target.credential),
+                    ) else {
+                        continue;
+                    };
+                    // Committer cannot commit their own removal; self-leave must be proposed by target_acct.
+                    if target_acct == device.account {
+                        continue;
+                    }
+                    if identity_of(&prop_m.credential).ok().map(|(a, _)| a) != Some(target_acct) {
+                        continue;
+                    }
+                    // I4: deduplicate distinct proposals for the same leaf deterministically.
+                    let prop_ref = q.proposal_reference_ref().as_slice().to_vec();
+                    let entry = leave_refs_by_account
+                        .entry(target_acct)
+                        .or_default()
+                        .entry(target_idx)
+                        .or_insert_with(|| prop_ref.clone());
+                    if prop_ref < *entry {
+                        *entry = prop_ref;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // I3a: keep ONLY accounts whose stored self-leave proposals cover ALL of their
+        // current leaves AND whose roster view is available in `dir`.
+        let mut complete_leaves: BTreeMap<AccountId, BTreeMap<LeafNodeIndex, Vec<u8>>> =
+            BTreeMap::new();
+        for (acct, proposed) in leave_refs_by_account {
+            let Some(all_leaves) = leaves_by_account.get(&acct) else {
+                continue;
+            };
+            if all_leaves.iter().all(|idx| proposed.contains_key(idx)) && dir.view(&acct).is_some()
+            {
+                complete_leaves.insert(acct, proposed);
+            }
+        }
+
+        // I3b: enforce last-owner invariant across complete self-leaves so two owners
+        // leaving concurrently never deadlock key refresh.
+        let total_owners = self
+            .policy
+            .assignments
+            .iter()
+            .filter(|a| matches!(a.subject, Subject::Account(_)) && a.role_id == ROLE_OWNER)
+            .count();
+        let leaving_owners: Vec<AccountId> = complete_leaves
+            .keys()
+            .copied()
+            .filter(|acct| {
+                self.policy
+                    .assignment(&Subject::Account(*acct))
+                    .is_some_and(|a| a.role_id == ROLE_OWNER)
+            })
+            .collect();
+        if leaving_owners.len() >= total_owners {
+            let keep = total_owners.saturating_sub(1);
+            for skip_owner in leaving_owners.into_iter().skip(keep) {
+                complete_leaves.remove(&skip_owner);
+            }
+        }
+
+        let mut selected_refs: BTreeSet<Vec<u8>> = BTreeSet::new();
+        let mut selected_removed: BTreeSet<LeafNodeIndex> = BTreeSet::new();
+        let mut self_left_accounts: BTreeSet<AccountId> = BTreeSet::new();
+        for (acct, leaf_map) in complete_leaves {
+            self_left_accounts.insert(acct);
+            for (idx, prop_ref) in leaf_map {
+                selected_removed.insert(idx);
+                selected_refs.insert(prop_ref);
+            }
+        }
+        for (sender_idx, prop_ref) in update_refs {
+            if !selected_removed.contains(&sender_idx) {
+                selected_refs.insert(prop_ref);
+            }
+        }
+
+        let mut remaining_accounts = BTreeSet::new();
+        for m in self
+            .group
+            .members()
+            .filter(|m| !selected_removed.contains(&m.index))
+        {
+            remaining_accounts.insert(identity_of(&m.credential)?.0);
+        }
+
+        let mut new_policy: Option<SpacePolicy> = None;
+        let mut removed_owners: Vec<AccountId> = Vec::new();
+        if !self_left_accounts.is_empty() {
+            let mut candidate = self.policy.clone();
+            let mut changed = false;
+            for &acct in &self_left_accounts {
+                if let Some(a) = candidate.assignment(&Subject::Account(acct)) {
+                    if a.role_id == ROLE_OWNER {
+                        removed_owners.push(acct);
+                    }
+                    candidate
+                        .assignments
+                        .retain(|a| a.subject != Subject::Account(acct));
+                    changed = true;
+                }
+            }
+            if changed {
+                candidate.policy_seq = candidate
+                    .policy_seq
+                    .checked_add(1)
+                    .ok_or(PermissionDenied(PermissionReason::InvalidPolicyDiff))?;
+                let actor = self.actor_subject(device);
+                let pre_live = self.current_accounts()?;
+                check_policy_diff_with_hygiene(
+                    &self.policy,
+                    &candidate,
+                    &actor,
+                    &pre_live,
+                    &remaining_accounts,
+                    &self_left_accounts,
+                )?;
+                new_policy = Some(candidate);
+            }
+        }
+        removed_owners.sort_unstable();
+
+        let (records, aad_bytes) = self.build_owner_removal_aad(
+            p,
+            device,
+            roster_version,
+            &removed_owners,
+            OwnerRemovalCause::VoluntaryLeave,
+        )?;
+        let removals = self.removal_events(selected_removed.iter().copied(), device.id, sink)?;
+
+        let commit = self.stage(
+            p,
+            device,
+            roster_version,
+            vec![],
+            vec![],
+            None,
+            new_policy.as_ref(),
+            aad_bytes.clone(),
+            records,
+            true,
+            Some(&selected_refs),
+        )?;
+        let pending = self.group.pending_commit().ok_or_else(|| mls(()))?;
+        let aad_slice = aad_bytes.as_deref().unwrap_or(&[]);
+        let outcome = match admit_with_context(
+            pending,
+            &self.group,
+            Some((device.account, device.id)),
+            aad_slice,
+            dir,
+            now,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.clear_pending_commit(p)?;
+                return Err(error);
+            }
+        };
+        self.merge_pending_commit_at(p, now)?;
+        for event in removals {
+            sink.emit(event);
+        }
+        for (owner, _cause, is_demotion, _) in outcome.owner_removals {
+            sink.emit(if is_demotion {
+                SecurityEvent::OwnerDemoted {
+                    space: self.id,
+                    account: owner,
+                    by: device.account,
+                }
+            } else {
+                SecurityEvent::OwnerRemoved {
+                    space: self.id,
+                    account: owner,
+                    by: device.account,
+                }
+            });
+        }
+        Ok(commit)
+    }
+
     pub fn self_update(
         &mut self,
         p: &impl OpenMlsProvider,
@@ -483,24 +869,25 @@ impl Space {
         dir: &mut dyn RosterDirectory,
         now: TimeSample,
     ) -> Result<SpaceCommit, CoreError> {
-        let own = self
-            .group
-            .member_at(self.group.own_leaf_index())
-            .ok_or(CoreError::NotInRoster)?;
-        check_member(&own, dir, now)?;
+        self.self_update_with_events(p, device, dir, now, &mut NoopSink)
+    }
+
+    /// Like [`Self::self_update`], reporting `DevicesRemoved` and `OwnerRemoved` to `sink`
+    /// when stored self-leave proposals are committed (M2).
+    pub fn self_update_with_events(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        dir: &mut dyn RosterDirectory,
+        now: TimeSample,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<SpaceCommit, CoreError> {
         let roster_version = dir
             .view(&device.account)
             .ok_or(CoreError::AuthorUnknown)?
             .effective(now)
             .version;
-        let commit = self.stage(p, device, roster_version, vec![], vec![], None, true)?;
-        let pending = self.group.pending_commit().ok_or_else(|| mls(()))?;
-        if let Err(error) = admit(pending, &self.group, dir, now) {
-            self.clear_pending_commit(p)?;
-            return Err(error);
-        }
-        self.merge_pending_commit_at(p, now)?;
-        Ok(commit)
+        self.commit_pending_proposals(p, device, roster_version, dir, now, sink)
     }
 
     pub fn merge_pending_commit_at(
@@ -523,6 +910,9 @@ impl Space {
     }
     pub fn rule(&self) -> SpaceRule {
         self.rule
+    }
+    pub fn policy(&self) -> &SpacePolicy {
+        &self.policy
     }
     pub fn history(&self) -> &HistoryChain {
         &self.history
@@ -577,11 +967,6 @@ impl Space {
     }
 
     /// Rejoin a space by MLS external commit from an archived `GroupInfo` (spec/02).
-    ///
-    /// Requires `device` to be in `dir`'s effective roster for `device.account` at `now`,
-    /// `device.account` to already have a leaf in the archived group's ratchet tree,
-    /// and the `GroupInfo` signer leaf to be in the current effective roster
-    /// (non-signer leaves are authenticated against the trusted roster history).
     pub fn rejoin_external(
         p: &impl OpenMlsProvider,
         device: &Device,
@@ -593,14 +978,6 @@ impl Space {
     }
 
     /// Rejoin a space by MLS external commit during post-recovery restore (spec/02).
-    ///
-    /// Binds the `GroupInfo`'s `(group_id, epoch)` to `(expected_space, expected_epoch)`
-    /// from the opened archive entry. Identical to [`Self::rejoin_external`], except when
-    /// `device.account`'s current effective roster was installed by
-    /// [`crate::roster::SignerKind::Recovery`], the `GroupInfo` signer leaf may also match
-    /// that account's immediate predecessor roster (`version - 1`). Once any subsequent
-    /// roster update is installed, or for devices removed earlier than `version - 1`, the
-    /// signer must be in the current effective roster.
     pub fn rejoin_external_for_recovery(
         p: &impl OpenMlsProvider,
         device: &Device,
@@ -631,7 +1008,7 @@ impl Space {
         let recovery = expected.is_some();
         let gi = crate::wire::decode_group_info(group_info, crate::MAX_GROUP_LEAVES)?;
         let id = SpaceId::from_group_id(gi.group_id())?;
-        let rule = SpaceRule::read(gi.group_context().extensions(), id)?;
+        let (rule, policy) = read_space_extensions(gi.group_context().extensions(), id)?;
 
         let denied = AdmissionDenied(ExternalJoinNotAllowed);
         if let Some((expected_space, expected_epoch)) = expected {
@@ -658,11 +1035,8 @@ impl Space {
             .ratchet_tree()
             .ok_or(CoreError::Codec)?
             .ratchet_tree();
-        // Authenticate the GroupInfo signer leaf against the current effective
-        // roster (or, on the recovery path only when the current roster was
-        // installed by Recovery, its immediate predecessor), and non-signer
-        // leaves against the trusted roster history.
         let mut seen = BTreeSet::<(AccountId, DeviceId)>::new();
+        // C1 / spec/01 line 32: external join requires an existing leaf in the GroupInfo tree.
         let mut account_present = false;
         let mut saw_signer = false;
         for leaf in crate::wire::ratchet_tree_leaves(tree)? {
@@ -730,6 +1104,7 @@ impl Space {
                 group,
                 id,
                 rule,
+                policy,
                 history,
                 pending_history_key: None,
             },
@@ -747,7 +1122,7 @@ impl Space {
         let (staged, kp_guard) = crate::wire::stage_welcome(p, welcome, crate::MAX_GROUP_LEAVES)?;
         let result = (|| {
             let id = SpaceId::from_group_id(staged.group_context().group_id())?;
-            let rule = SpaceRule::read(staged.group_context().extensions(), id)?;
+            let (rule, policy) = read_space_extensions(staged.group_context().extensions(), id)?;
             let mut devices = BTreeMap::<AccountId, BTreeSet<DeviceId>>::new();
             let mut own = false;
             for m in staged.members() {
@@ -767,9 +1142,9 @@ impl Space {
                 check_cover(account, &ids, dir, now)?;
             }
             let group = staged.into_group(p).map_err(mls)?;
-            Ok((id, rule, group))
+            Ok((id, rule, policy, group))
         })();
-        let (id, rule, group) = match result {
+        let (id, rule, _policy, group) = match result {
             Ok(ok) => {
                 kp_guard.consume();
                 ok
@@ -791,6 +1166,10 @@ impl Space {
         p: &impl OpenMlsProvider,
     ) -> Result<Self, CoreError> {
         Self::check_local_member(&group, device.account, device.id, device.public_key())?;
+        let (ext_rule, policy) = read_space_extensions(group.extensions(), id)?;
+        if ext_rule != rule {
+            return Err(CoreError::Codec);
+        }
         let h = HistoryKey::current(&group, id, p.crypto())?;
         let mut history = HistoryChain::new();
         history.insert(h);
@@ -804,11 +1183,14 @@ impl Space {
             group,
             id,
             rule,
+            policy,
             history,
             pending_history_key: None,
         })
     }
 
+    /// Add a person with the space's `default_role` (or preserving an existing dormant
+    /// assignment if one exists in `SpacePolicy`).
     pub fn add_person(
         &mut self,
         p: &impl OpenMlsProvider,
@@ -816,6 +1198,28 @@ impl Space {
         roster_version: u64,
         person: &mut RosterView,
         kps: Vec<KeyPackage>,
+        now: TimeSample,
+    ) -> Result<SpaceCommit, CoreError> {
+        let account = person.effective(now).account;
+        let role_id = self
+            .policy
+            .assignment(&Subject::Account(account))
+            .map(|a| a.role_id)
+            .unwrap_or(self.policy.default_role);
+        self.add_person_with_role(p, device, roster_version, person, kps, role_id, now)
+    }
+
+    /// Add a person to the space and assign them `role_id` (requires `member.add` and
+    /// `role_id <= actor`, unless `person` already holds a matching dormant assignment).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_person_with_role(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        roster_version: u64,
+        person: &mut RosterView,
+        kps: Vec<KeyPackage>,
+        role_id: u16,
         now: TimeSample,
     ) -> Result<SpaceCommit, CoreError> {
         limits::devices(kps.len())?;
@@ -829,8 +1233,72 @@ impl Space {
         if ids.len() != person.effective(now).devices.len() {
             return Err(AdmissionDenied(IncompleteDeviceSet));
         }
-        self.activity.observe(now);
-        self.commit(p, device, roster_version, kps, vec![], None, &mut NoopSink)
+
+        let actor = self.actor_subject(device);
+        let existing_assignment = self.policy.assignment(&Subject::Account(account));
+        let is_dormant_same_role = existing_assignment.is_some_and(|a| a.role_id == role_id);
+
+        if !is_dormant_same_role {
+            if !self
+                .policy
+                .effective_caps(&actor)
+                .has(GroupCaps::MEMBER_ADD)
+            {
+                return Err(PermissionDenied(PermissionReason::MissingCapability));
+            }
+            self.policy.check_ceiling(&actor, role_id)?;
+        }
+
+        let needs_policy_update = if is_dormant_same_role {
+            self.policy.auto_promote
+        } else {
+            existing_assignment.is_some()
+                || role_id != self.policy.default_role
+                || self.policy.auto_promote
+        };
+
+        let new_policy = if needs_policy_update {
+            let mut candidate = self.policy.clone();
+            candidate.policy_seq = candidate
+                .policy_seq
+                .checked_add(1)
+                .ok_or(PermissionDenied(PermissionReason::InvalidPolicyDiff))?;
+            let since = candidate.auto_promote.then_some(candidate.policy_seq);
+            let subj = Subject::Account(account);
+            if let Some(a) = candidate.assignments.iter_mut().find(|a| a.subject == subj) {
+                a.role_id = role_id;
+                a.since_policy_seq = since;
+            } else {
+                candidate.assignments.push(Assignment {
+                    subject: subj,
+                    role_id,
+                    since_policy_seq: since,
+                });
+            }
+            let pre_live = self.current_accounts()?;
+            let mut post_live = pre_live.clone();
+            post_live.insert(account);
+            check_policy_diff(&self.policy, &candidate, &actor, &pre_live, &post_live)?;
+            Some(candidate)
+        } else {
+            None
+        };
+
+        self.commit(
+            p,
+            device,
+            roster_version,
+            kps,
+            vec![],
+            None,
+            new_policy.as_ref(),
+            &[],
+            OwnerRemovalCause::RemovedByOwner,
+            false,
+            &mut SingleRoster(person),
+            now,
+            &mut NoopSink,
+        )
     }
 
     fn validate_packages(
@@ -848,23 +1316,32 @@ impl Space {
         Ok(ids)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn remove_person(
         &mut self,
         p: &impl OpenMlsProvider,
         device: &Device,
         roster_version: u64,
         account: AccountId,
+        dir: &mut dyn RosterDirectory,
+        now: TimeSample,
     ) -> Result<SpaceCommit, CoreError> {
-        self.remove_person_with_events(p, device, roster_version, account, &mut NoopSink)
+        self.remove_person_with_events(p, device, roster_version, account, dir, now, &mut NoopSink)
     }
 
-    /// Report the removed devices after the local commit merges.
+    /// Remove all leaves of `account` and clear any explicit role assignment from `0xF0A2`.
+    /// When removing a `ROLE_OWNER` (P2), signs an [`OwnerRemovalRecord`], commits its hash in
+    /// `SpaceCommitAad`, returns it in [`SpaceCommit::owner_removal_records`], and emits
+    /// `SecurityEvent::OwnerRemoved` after merge.
+    #[allow(clippy::too_many_arguments)]
     pub fn remove_person_with_events(
         &mut self,
         p: &impl OpenMlsProvider,
         device: &Device,
         roster_version: u64,
         account: AccountId,
+        dir: &mut dyn RosterDirectory,
+        now: TimeSample,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<SpaceCommit, CoreError> {
         let mut remove = Vec::new();
@@ -876,7 +1353,111 @@ impl Space {
         if remove.is_empty() {
             return Err(AdmissionDenied(UnknownAccount));
         }
-        self.commit(p, device, roster_version, vec![], remove, None, sink)
+
+        let actor = self.actor_subject(device);
+        if account != device.account {
+            if !self
+                .policy
+                .effective_caps(&actor)
+                .has(GroupCaps::MEMBER_REMOVE)
+            {
+                return Err(PermissionDenied(PermissionReason::MissingCapability));
+            }
+            let target_role_id = self
+                .policy
+                .role_for(&Subject::Account(account))
+                .map(|r| r.role_id)
+                .ok_or(CoreError::Codec)?;
+            self.policy.check_ceiling(&actor, target_role_id)?;
+        }
+
+        let removed_owner = self
+            .policy
+            .assignment(&Subject::Account(account))
+            .is_some_and(|a| a.role_id == ROLE_OWNER);
+
+        let new_policy = if self.policy.assignment(&Subject::Account(account)).is_some() {
+            let mut candidate = self.policy.clone();
+            candidate.policy_seq = candidate
+                .policy_seq
+                .checked_add(1)
+                .ok_or(PermissionDenied(PermissionReason::InvalidPolicyDiff))?;
+            candidate
+                .assignments
+                .retain(|a| a.subject != Subject::Account(account));
+            let pre_live = self.current_accounts()?;
+            let mut post_live = pre_live.clone();
+            post_live.remove(&account);
+            check_policy_diff(&self.policy, &candidate, &actor, &pre_live, &post_live)?;
+            Some(candidate)
+        } else {
+            None
+        };
+
+        let removed_owners = if removed_owner {
+            vec![account]
+        } else {
+            Vec::new()
+        };
+
+        self.commit(
+            p,
+            device,
+            roster_version,
+            vec![],
+            remove,
+            None,
+            new_policy.as_ref(),
+            &removed_owners,
+            OwnerRemovalCause::RemovedByOwner,
+            true,
+            dir,
+            now,
+            sink,
+        )
+    }
+
+    /// Q2.13 dropped-device hygiene right (any member, including guests): remove every leaf
+    /// of `person` that is absent from `person.effective(now)` without altering `0xF0A2`
+    /// `SpacePolicy`. If all leaves of `person` are dropped, its role assignment stays
+    /// **dormant** in `SpacePolicy` until a recovered device rejoins.
+    #[allow(clippy::too_many_arguments)]
+    pub fn drop_revoked_devices(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        roster_version: u64,
+        person: &mut RosterView,
+        now: TimeSample,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<Option<SpaceCommit>, CoreError> {
+        let roster = person.effective(now);
+        let mut remove = Vec::new();
+        for m in self.group.members() {
+            let (owner, id) = identity_of(&m.credential)?;
+            if owner == roster.account && !listed(roster, id, &m.signature_key) {
+                remove.push(m.index);
+            }
+        }
+        if remove.is_empty() {
+            return Ok(None);
+        }
+        self.commit(
+            p,
+            device,
+            roster_version,
+            vec![],
+            remove,
+            None,
+            None,
+            &[],
+            OwnerRemovalCause::RemovedByOwner,
+            false,
+            &mut SingleRoster(person),
+            now,
+            sink,
+        )
+        .map(Some)
     }
 
     pub fn sync_person(
@@ -892,6 +1473,8 @@ impl Space {
     }
 
     /// Report removals from a successful sync against the effective roster.
+    /// Also supports restoring an account whose leaves were all dropped by Q2.13 hygiene
+    /// while its assignment remained dormant in `SpacePolicy`.
     #[allow(clippy::too_many_arguments)]
     pub fn sync_person_with_events(
         &mut self,
@@ -917,7 +1500,11 @@ impl Space {
                 }
             }
         }
-        if retained.is_empty() && remove.is_empty() {
+        let has_dormant = self
+            .policy
+            .assignment(&Subject::Account(roster.account))
+            .is_some();
+        if retained.is_empty() && remove.is_empty() && !has_dormant {
             return Err(AdmissionDenied(UnknownAccount));
         }
         supplied.extend(&retained);
@@ -933,18 +1520,67 @@ impl Space {
         if remove.is_empty() && add.is_empty() {
             return Ok(None);
         }
-        self.activity.observe(now);
-        self.commit(p, device, roster_version, add, remove, None, sink)
-            .map(Some)
+        let rejoined_dormant_under_auto_promote =
+            has_dormant && retained.is_empty() && remove.is_empty() && self.policy.auto_promote;
+        let new_policy = if rejoined_dormant_under_auto_promote {
+            let mut candidate = self.policy.clone();
+            candidate.policy_seq = candidate
+                .policy_seq
+                .checked_add(1)
+                .ok_or(PermissionDenied(PermissionReason::InvalidPolicyDiff))?;
+            if let Some(a) = candidate
+                .assignments
+                .iter_mut()
+                .find(|a| a.subject == Subject::Account(roster.account))
+            {
+                a.since_policy_seq = Some(candidate.policy_seq);
+            }
+            let pre_live = self.current_accounts()?;
+            let mut post_live = pre_live.clone();
+            post_live.insert(roster.account);
+            let actor = self.actor_subject(device);
+            check_policy_diff(&self.policy, &candidate, &actor, &pre_live, &post_live)?;
+            Some(candidate)
+        } else {
+            None
+        };
+        self.commit(
+            p,
+            device,
+            roster_version,
+            add,
+            remove,
+            None,
+            new_policy.as_ref(),
+            &[],
+            OwnerRemovalCause::RemovedByOwner,
+            false,
+            &mut SingleRoster(person),
+            now,
+            sink,
+        )
+        .map(Some)
     }
 
+    /// Change the `0xF0A1` history rule (requires `rule.history`).
+    #[allow(clippy::too_many_arguments)]
     pub fn change_rule(
         &mut self,
         p: &impl OpenMlsProvider,
         device: &Device,
         roster_version: u64,
         rule: SpaceRule,
+        dir: &mut dyn RosterDirectory,
+        now: TimeSample,
     ) -> Result<SpaceCommit, CoreError> {
+        let actor = self.actor_subject(device);
+        if !self
+            .policy
+            .effective_caps(&actor)
+            .has(GroupCaps::RULE_HISTORY)
+        {
+            return Err(PermissionDenied(PermissionReason::MissingCapability));
+        }
         self.commit(
             p,
             device,
@@ -952,8 +1588,192 @@ impl Space {
             vec![],
             vec![],
             Some(rule),
+            None,
+            &[],
+            OwnerRemovalCause::RemovedByOwner,
+            true,
+            dir,
+            now,
             &mut NoopSink,
         )
+    }
+
+    /// Assign or update `subject`'s role in `0xF0A2 SpacePolicy` (requires `role.assign`
+    /// and both old and new roles within the actor's ceiling). Demoting a `ROLE_OWNER`
+    /// produces the same signed [`OwnerRemovalRecord`] and commitment as removing one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn assign_role(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        roster_version: u64,
+        subject: Subject,
+        role_id: u16,
+        dir: &mut dyn RosterDirectory,
+        now: TimeSample,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<SpaceCommit, CoreError> {
+        let actor = self.actor_subject(device);
+        let mut candidate = self.policy.clone();
+        candidate.policy_seq = candidate
+            .policy_seq
+            .checked_add(1)
+            .ok_or(PermissionDenied(PermissionReason::InvalidPolicyDiff))?;
+        let omit_default = role_id == candidate.default_role && !candidate.auto_promote;
+        if omit_default {
+            candidate.assignments.retain(|a| a.subject != subject);
+        } else if let Some(a) = candidate
+            .assignments
+            .iter_mut()
+            .find(|a| a.subject == subject)
+        {
+            a.role_id = role_id;
+        } else {
+            let since = candidate.auto_promote.then_some(candidate.policy_seq);
+            candidate.assignments.push(Assignment {
+                subject,
+                role_id,
+                since_policy_seq: since,
+            });
+        }
+        let live = self.current_accounts()?;
+        let diff = check_policy_diff(&self.policy, &candidate, &actor, &live, &live)?;
+        self.commit(
+            p,
+            device,
+            roster_version,
+            vec![],
+            vec![],
+            None,
+            Some(&candidate),
+            &diff.removed_owners,
+            OwnerRemovalCause::RemovedByOwner,
+            true,
+            dir,
+            now,
+            sink,
+        )
+    }
+
+    /// Create or edit a non-`owner` role definition in `0xF0A2 SpacePolicy` (requires
+    /// `role.define` and both old and new capabilities within the actor's ceiling).
+    #[allow(clippy::too_many_arguments)]
+    pub fn define_role(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        roster_version: u64,
+        role: RoleDef,
+        dir: &mut dyn RosterDirectory,
+        now: TimeSample,
+    ) -> Result<SpaceCommit, CoreError> {
+        let actor = self.actor_subject(device);
+        let mut candidate = self.policy.clone();
+        candidate.policy_seq = candidate
+            .policy_seq
+            .checked_add(1)
+            .ok_or(PermissionDenied(PermissionReason::InvalidPolicyDiff))?;
+        if let Some(existing) = candidate
+            .roles
+            .iter_mut()
+            .find(|r| r.role_id == role.role_id)
+        {
+            *existing = role;
+        } else {
+            candidate.roles.push(role);
+        }
+        let live = self.current_accounts()?;
+        check_policy_diff(&self.policy, &candidate, &actor, &live, &live)?;
+        self.commit(
+            p,
+            device,
+            roster_version,
+            vec![],
+            vec![],
+            None,
+            Some(&candidate),
+            &[],
+            OwnerRemovalCause::RemovedByOwner,
+            true,
+            dir,
+            now,
+            &mut NoopSink,
+        )
+    }
+
+    /// Close/archive the space (requires `space.close`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn close_space(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        roster_version: u64,
+        dir: &mut dyn RosterDirectory,
+        now: TimeSample,
+    ) -> Result<SpaceCommit, CoreError> {
+        let actor = self.actor_subject(device);
+        if !self
+            .policy
+            .effective_caps(&actor)
+            .has(GroupCaps::SPACE_CLOSE)
+        {
+            return Err(PermissionDenied(PermissionReason::MissingCapability));
+        }
+        self.commit(
+            p,
+            device,
+            roster_version,
+            vec![],
+            vec![],
+            Some(SpaceRule {
+                history_for_new_people: HistoryAccess::Deny,
+            }),
+            None,
+            &[],
+            OwnerRemovalCause::RemovedByOwner,
+            true,
+            dir,
+            now,
+            &mut NoopSink,
+        )
+    }
+
+    fn build_owner_removal_aad(
+        &self,
+        p: &impl OpenMlsProvider,
+        device: &Device,
+        roster_version: u64,
+        removed_owners: &[AccountId],
+        cause: OwnerRemovalCause,
+    ) -> Result<(Vec<OwnerRemovalRecord>, Option<Vec<u8>>), CoreError> {
+        if removed_owners.is_empty() {
+            return Ok((Vec::new(), None));
+        }
+        let next_epoch = self.epoch().checked_add(1).ok_or(CoreError::Codec)?;
+        let mut sorted: Vec<AccountId> = removed_owners.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut records = Vec::with_capacity(sorted.len());
+        let mut hashes = Vec::with_capacity(sorted.len());
+        for owner in sorted {
+            let (record, hash) = OwnerRemovalRecord::sign(
+                self.id,
+                next_epoch,
+                owner,
+                cause,
+                device.signer(),
+                device.author_ref(roster_version),
+                p,
+            )?;
+            records.push(record);
+            hashes.push(hash);
+        }
+        let aad = SpaceCommitAad {
+            owner_removal_hashes: hashes,
+            frontiers: Vec::new(),
+        };
+        aad.validate()?;
+        Ok((records, Some(encode(&aad)?)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -965,13 +1785,86 @@ impl Space {
         add: Vec<KeyPackage>,
         remove: Vec<LeafNodeIndex>,
         rule: Option<SpaceRule>,
+        policy: Option<&SpacePolicy>,
+        removed_owners: &[AccountId],
+        cause: OwnerRemovalCause,
+        require_own_roster: bool,
+        dir: &mut dyn RosterDirectory,
+        now: TimeSample,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<SpaceCommit, CoreError> {
+        // r1-M4: run the same check_member verification on the committer's own device that
+        // receivers run, so a revoked local device cannot advance itself into an epoch peers
+        // refuse.
+        if require_own_roster || dir.view(&device.account).is_some() {
+            let own = self
+                .group
+                .member_at(self.group.own_leaf_index())
+                .ok_or(CoreError::NotInRoster)?;
+            check_member(&own, dir, now)?;
+        }
         let removals = self.removal_events(remove.iter().copied(), device.id, sink)?;
-        let commit = self.stage(p, device, roster_version, add, remove, rule, false)?;
-        self.merge_pending_commit(p)?;
+        let (records, aad_bytes) =
+            self.build_owner_removal_aad(p, device, roster_version, removed_owners, cause)?;
+        let commit = self.stage(
+            p,
+            device,
+            roster_version,
+            add,
+            remove,
+            rule,
+            policy,
+            aad_bytes.clone(),
+            records,
+            false,
+            None,
+        )?;
+        // I5: every local commit passes the exact receiver admission check before merging;
+        // on error, clear the pending commit so epoch and state stay unchanged.
+        let pending = self.group.pending_commit().ok_or_else(|| mls(()))?;
+        let aad_slice = aad_bytes.as_deref().unwrap_or(&[]);
+        let outcome = match admit_with_context(
+            pending,
+            &self.group,
+            Some((device.account, device.id)),
+            aad_slice,
+            dir,
+            now,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.clear_pending_commit(p)?;
+                return Err(error);
+            }
+        };
+        self.merge_pending_commit_at(p, now)?;
         for event in removals {
             sink.emit(event)
+        }
+        for (owner, _cause, is_demotion, _) in outcome.owner_removals {
+            sink.emit(if is_demotion {
+                SecurityEvent::OwnerDemoted {
+                    space: self.id,
+                    account: owner,
+                    by: device.account,
+                }
+            } else {
+                SecurityEvent::OwnerRemoved {
+                    space: self.id,
+                    account: owner,
+                    by: device.account,
+                }
+            });
+        }
+        if let Some(by_subj) = outcome.committer_subject {
+            for (subj, new_role) in outcome.role_changes {
+                sink.emit(SecurityEvent::RoleChanged {
+                    space: self.id,
+                    subject: subj,
+                    role_id: new_role,
+                    by: by_subj,
+                });
+            }
         }
         Ok(commit)
     }
@@ -987,7 +1880,19 @@ impl Space {
         device: &Device,
         roster_version: u64,
     ) -> Result<SpaceCommit, CoreError> {
-        self.stage(p, device, roster_version, vec![], vec![], None, false)
+        self.stage(
+            p,
+            device,
+            roster_version,
+            vec![],
+            vec![],
+            None,
+            None,
+            None,
+            Vec::new(),
+            false,
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -999,7 +1904,11 @@ impl Space {
         add: Vec<KeyPackage>,
         remove: Vec<LeafNodeIndex>,
         rule: Option<SpaceRule>,
+        policy: Option<&SpacePolicy>,
+        commit_aad: Option<Vec<u8>>,
+        owner_removal_records: Vec<OwnerRemovalRecord>,
         include_updates: bool,
+        selected_refs: Option<&BTreeSet<Vec<u8>>>,
     ) -> Result<SpaceCommit, CoreError> {
         let own = self.group.own_leaf_node().ok_or(CoreError::NotInRoster)?;
         if own.signature_key().as_slice() != device.public_key()
@@ -1018,9 +1927,17 @@ impl Space {
             Some(k) => k.clone(),
             None => HistoryKey::current(&self.group, self.id, p.crypto())?,
         };
-        let rule_update = rule
-            .map(|new| new.with_lineage(self.group.extensions().unknown(LINEAGE)))
-            .transpose()?;
+        let ext_update = if rule.is_some() || policy.is_some() {
+            let next_rule = rule.unwrap_or(self.rule);
+            let next_policy = policy.unwrap_or(&self.policy);
+            Some(space_extensions_with_lineage(
+                next_rule,
+                next_policy,
+                self.group.extensions().unknown(LINEAGE),
+            )?)
+        } else {
+            None
+        };
         let mut builder = self
             .group
             .commit_builder()
@@ -1028,15 +1945,22 @@ impl Space {
             .propose_adds(add)
             .propose_removals(remove)
             .force_self_update(true);
-        if let Some(update) = rule_update {
+        if let Some(update) = ext_update {
             builder = builder
                 .propose_group_context_extensions(update)
                 .map_err(mls)?;
         }
+        if let Some(aad) = commit_aad {
+            builder = builder.with_aad(aad);
+        }
         let bundle = builder
             .load_psks(p.storage())
             .map_err(mls)?
-            .build(p.rand(), p.crypto(), device.signer(), |_| true)
+            .build(p.rand(), p.crypto(), device.signer(), |q| {
+                q.proposal_or_ref_type() == ProposalOrRefType::Proposal
+                    || selected_refs
+                        .is_none_or(|refs| refs.contains(q.proposal_reference_ref().as_slice()))
+            })
             .map_err(mls)?
             .stage_commit(p)
             .map_err(mls)?;
@@ -1044,12 +1968,15 @@ impl Space {
             let staged = self.group.pending_commit().ok_or_else(|| mls(()))?;
             let next_epoch = staged.group_context().epoch().as_u64();
             let h_next = HistoryKey::from_staged(staged, self.id, next_epoch, p.crypto())?;
-            let staged_rule = SpaceRule::ordinary(
+            let (staged_rule, staged_policy) = read_space_extensions_ordinary(
                 self.group.extensions(),
                 staged.group_context().extensions(),
                 self.id,
             )?;
-            let deny_join = self.lineage_break(staged_rule, &self.events(staged, staged_rule)?);
+            let deny_join = self.lineage_break(
+                staged_rule,
+                &self.events(staged, staged_rule, &staged_policy)?,
+            );
             let history_wrap = if deny_join {
                 None
             } else {
@@ -1068,6 +1995,7 @@ impl Space {
                     commit,
                     welcome,
                     history_wrap,
+                    owner_removal_records,
                 },
                 h_next,
             ))
@@ -1093,12 +2021,12 @@ impl Space {
                 return Err(CoreError::HistoryWrapInvalid);
             }
         }
-        let rule = SpaceRule::ordinary(
+        let (rule, policy) = read_space_extensions_ordinary(
             self.group.extensions(),
             pending.group_context().extensions(),
             self.id,
         )?;
-        let deny_break = self.lineage_break(rule, &self.events(pending, rule)?);
+        let deny_break = self.lineage_break(rule, &self.events(pending, rule, &policy)?);
         let parent = (self.epoch(), self.epoch_authenticator().to_vec());
         let ordinary = pending.reinit_proposal().is_none();
         self.group.merge_pending_commit(p).map_err(mls)?;
@@ -1110,7 +2038,9 @@ impl Space {
         }
         self.activity.reconcile(&self.group, &removed, refreshed);
         self.freshness.forget_removed(removed);
-        self.rule = SpaceRule::read(self.group.extensions(), self.id)?;
+        let (rule, policy) = read_space_extensions(self.group.extensions(), self.id)?;
+        self.rule = rule;
+        self.policy = policy;
         let key = match self.pending_history_key.take() {
             Some(k) => k,
             None => HistoryKey::current(&self.group, self.id, p.crypto())?,
@@ -1137,10 +2067,8 @@ impl Space {
         self.process_with_events(p, msg, dir, now, &mut NoopSink)
     }
 
-    /// Report device removals only after authenticating, admitting and merging the commit.
-    /// Before calling `admit`, authenticate the commit in the trial group,
-    /// admit the member sender and resolve trusted rosters through `dir`.
-    /// For an external commit, `admit` checks the joining leaf itself.
+    /// Report device removals, owner removals, and role changes only after authenticating,
+    /// admitting and merging the commit.
     pub fn process_with_events(
         &mut self,
         p: &Provider,
@@ -1162,8 +2090,6 @@ impl Space {
         if message.wire_format() != WireFormat::PrivateMessage && !message.is_external() {
             return Err(AdmissionDenied(ExternalJoinNotAllowed));
         }
-        // Spaces retain no past epochs. Reject misrouted or stale frames
-        // before allocating a trial store. These headers confer no authority.
         if message.group_id() != self.group.group_id() || message.epoch() != self.group.epoch() {
             return Err(mls(()));
         }
@@ -1178,6 +2104,7 @@ impl Space {
             return Err(mls(()));
         }
         let processed = trial.process_message(&scratch.0, message).map_err(mls)?;
+        let commit_aad = processed.aad().to_vec();
         let sender = match *processed.sender() {
             Sender::Member(index) => {
                 let member = self.group.member_at(index).ok_or(CoreError::NotInRoster)?;
@@ -1204,13 +2131,15 @@ impl Space {
                     }
                 }
                 crate::wire::check_staged_commit_tree(&commit, &trial, p.crypto())?;
-                admit(&commit, &self.group, dir, now)?;
-                let rule = SpaceRule::ordinary(
+                let sender_id = sender.as_ref().map(|(_, id)| *id);
+                let outcome =
+                    admit_with_context(&commit, &self.group, sender_id, &commit_aad, dir, now)?;
+                let (rule, policy) = read_space_extensions_ordinary(
                     self.group.extensions(),
                     commit.group_context().extensions(),
                     self.id,
                 )?;
-                let mut events = self.events(&commit, rule)?;
+                let mut events = self.events(&commit, rule, &policy)?;
                 let deny_break = self.lineage_break(rule, &events);
                 let removals = if let Some(path) = commit.update_path_leaf_node() {
                     let (_, by) = identity_of(path.credential())?;
@@ -1254,6 +2183,7 @@ impl Space {
                 }
                 self.freshness.progress(now);
                 self.rule = rule;
+                self.policy = policy;
                 self.pending_history_key = None;
                 if let Some(key) = next_key {
                     self.history.insert(key);
@@ -1261,13 +2191,49 @@ impl Space {
                 for event in removals {
                     sink.emit(event)
                 }
+                let merged_epoch = self.epoch();
+                for (removed_owner, cause, is_demotion, record_hash) in outcome.owner_removals {
+                    if let Some((by_acct, _)) = outcome.committer {
+                        sink.emit(if is_demotion {
+                            SecurityEvent::OwnerDemoted {
+                                space: self.id,
+                                account: removed_owner,
+                                by: by_acct,
+                            }
+                        } else {
+                            SecurityEvent::OwnerRemoved {
+                                space: self.id,
+                                account: removed_owner,
+                                by: by_acct,
+                            }
+                        });
+                        // I2 + R3: return full authenticated commitment so remaining members can
+                        // verify (epoch, account, by, cause, record_hash) post-merge.
+                        events.push(SpaceEvent::OwnerRemovalCommitted {
+                            epoch: merged_epoch,
+                            account: removed_owner,
+                            by: by_acct,
+                            cause,
+                            record_hash,
+                        });
+                    }
+                }
+                if let Some(by_subj) = outcome.committer_subject {
+                    for (subject, role_id) in outcome.role_changes {
+                        sink.emit(SecurityEvent::RoleChanged {
+                            space: self.id,
+                            subject,
+                            role_id,
+                            by: by_subj,
+                        });
+                    }
+                }
                 if let Some(event) = self.record_activity(sender, dir, now, p.crypto(), sink)? {
                     events.push(event);
                 }
                 Ok(events)
             }
             ProcessedMessageContent::ApplicationMessage(data) => {
-                // Persist the authenticated application's receive ratchet.
                 let message = crate::wire::protocol(msg)?
                     .try_into_protocol_message()
                     .map_err(mls)?;
@@ -1295,12 +2261,63 @@ impl Space {
             {
                 check_update(&self.group, &q)?;
                 if sender.is_none()
-                    || self
-                        .group
-                        .pending_proposals()
-                        .any(|p| p.sender() == q.sender())
+                    || self.group.pending_proposals().any(|p| {
+                        p.sender() == q.sender() && matches!(p.proposal(), Proposal::Update(_))
+                    })
                 {
                     return Err(CoreError::Codec);
+                }
+                let message = crate::wire::protocol(msg)?
+                    .try_into_protocol_message()
+                    .map_err(mls)?;
+                self.group.process_message(p, message).map_err(mls)?;
+                self.group
+                    .store_pending_proposal(p.storage(), *q)
+                    .map_err(mls)?;
+                Ok(Vec::new())
+            }
+            ProcessedMessageContent::ProposalMessage(q)
+                if matches!(q.proposal(), Proposal::Remove(_)) =>
+            {
+                // Self-leave hygiene: only accept a Remove proposal targeting the sender's own account.
+                let Some((_, (sender_acct, _))) = &sender else {
+                    return Err(AdmissionDenied(ExternalJoinNotAllowed));
+                };
+                let Proposal::Remove(ref rem) = q.proposal() else {
+                    return Err(CoreError::Codec);
+                };
+                let target_idx = rem.removed();
+                let target = self
+                    .group
+                    .member_at(target_idx)
+                    .ok_or(CoreError::NotInRoster)?;
+                let (target_acct, _) = identity_of(&target.credential)?;
+                if target_acct != *sender_acct {
+                    return Err(PermissionDenied(PermissionReason::MissingCapability));
+                }
+                if self.policy.is_sole_owner(*sender_acct) {
+                    return Err(PermissionDenied(PermissionReason::LastOwnerProtected));
+                }
+                // I4 + R2: keep distinct valid self-leave proposals for the same leaf (even
+                // from the same sender), bounded by MAX_DEVICES_PER_ACCOUNT per target, and
+                // deduplicate deterministically at commit time. Replacing an older proposal
+                // would drop a message whose single-use MLS secret-tree key was already
+                // consumed on receipt, allowing the server to strand a member in the
+                // [A, B] delivery order if a peer commits A.
+                let mut same_target_count = 0usize;
+                for existing in self.group.pending_proposals() {
+                    if existing.proposal_reference_ref() == q.proposal_reference_ref() {
+                        return Err(CoreError::Codec);
+                    }
+                    if matches!(existing.proposal(), Proposal::Remove(r) if r.removed() == target_idx)
+                    {
+                        same_target_count += 1;
+                    }
+                }
+                if same_target_count >= crate::MAX_DEVICES_PER_ACCOUNT {
+                    return Err(CoreError::LimitExceeded {
+                        what: "pending remove proposals",
+                    });
                 }
                 let message = crate::wire::protocol(msg)?
                     .try_into_protocol_message()
@@ -1370,7 +2387,12 @@ impl Space {
             .collect())
     }
 
-    fn events(&self, commit: &StagedCommit, rule: SpaceRule) -> Result<Vec<SpaceEvent>, CoreError> {
+    fn events(
+        &self,
+        commit: &StagedCommit,
+        rule: SpaceRule,
+        policy: &SpacePolicy,
+    ) -> Result<Vec<SpaceEvent>, CoreError> {
         let mut before = BTreeSet::new();
         let mut after = BTreeSet::new();
         let removed: BTreeSet<_> = commit
@@ -1404,6 +2426,9 @@ impl Space {
         if rule != self.rule {
             events.push(SpaceEvent::RuleChanged)
         }
+        if policy != &self.policy {
+            events.push(SpaceEvent::PolicyChanged)
+        }
         if events.is_empty() {
             events.push(SpaceEvent::Other)
         }
@@ -1416,24 +2441,49 @@ mod rule_tests {
     use super::*;
     #[test]
     fn exact_extension_set() {
-        let valid = SpaceRule::default().extensions().unwrap();
+        let policy = SpacePolicy::genesis(AccountId([1; 32]), true, None).unwrap();
+        let valid = space_extensions(SpaceRule::default(), &policy).unwrap();
         let mut entries: Vec<_> = valid.iter().cloned().collect();
         entries.reverse();
-        SpaceRule::read(
+        read_space_extensions(
             &Extensions::from_vec(entries.clone()).unwrap(),
             SpaceId([0; 32]),
         )
         .unwrap();
-        entries.push(Extension::Unknown(RULE + 1, UnknownExtension(vec![1])));
+        // Extra unknown extension rejected.
+        entries.push(Extension::Unknown(
+            SPACE_POLICY_EXT + 2,
+            UnknownExtension(vec![1]),
+        ));
         assert_eq!(
-            SpaceRule::read(&Extensions::from_vec(entries).unwrap(), SpaceId([0; 32])),
+            read_space_extensions(&Extensions::from_vec(entries).unwrap(), SpaceId([0; 32])),
             Err(CoreError::Codec)
         );
-        let missing =
-            Extensions::from_vec(vec![Extension::Unknown(RULE, UnknownExtension(vec![1]))])
-                .unwrap();
+        // Missing 0xF0A2 rejected.
+        let missing_policy = Extensions::from_vec(vec![
+            Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
+                &[ExtensionType::Unknown(RULE)],
+                &[],
+                &[],
+            )),
+            Extension::Unknown(RULE, UnknownExtension(vec![1])),
+        ])
+        .unwrap();
         assert_eq!(
-            SpaceRule::read(&missing, SpaceId([0; 32])),
+            read_space_extensions(&missing_policy, SpaceId([0; 32])),
+            Err(CoreError::Codec)
+        );
+        // Missing RequiredCapabilities rejected.
+        let missing_req = Extensions::from_vec(vec![
+            Extension::Unknown(RULE, UnknownExtension(vec![1])),
+            Extension::Unknown(
+                SPACE_POLICY_EXT,
+                UnknownExtension(policy.tls_serialize_detached().unwrap()),
+            ),
+        ])
+        .unwrap();
+        assert_eq!(
+            read_space_extensions(&missing_req, SpaceId([0; 32])),
             Err(CoreError::Codec)
         );
     }

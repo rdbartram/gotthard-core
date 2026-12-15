@@ -574,6 +574,8 @@ fn removed_person_cannot_derive_post_removal_history_key() {
             &a.device,
             a.account.author_ref().roster_version,
             b.device.account,
+            &mut dir,
+            T,
         )
         .unwrap();
     let w12 = remove_b
@@ -1066,8 +1068,9 @@ fn zz_archive_swap_across_space_and_epoch_opens() {
 // Deny->Allow and Allow->Deny rule switches apply from the next epoch (spec/01 Q1.4).
 #[test]
 fn zz_rule_switch_then_add() {
-    let a = client();
+    let mut a = client();
     let mut b = client();
+    let mut dir = directory(&mut [&mut a, &mut b]);
     let mut sa = Space::create(&a.p, &a.device, DENY, T).unwrap();
     let ch = sa
         .change_rule(
@@ -1075,6 +1078,8 @@ fn zz_rule_switch_then_add() {
             &a.device,
             a.account.author_ref().roster_version,
             ALLOW,
+            &mut dir,
+            T,
         )
         .unwrap();
     assert!(ch.history_wrap.is_some());
@@ -1091,8 +1096,15 @@ fn zz_rule_switch_then_add() {
     assert!(add_b.history_wrap.is_some());
 
     let mut sa2 = Space::create(&a.p, &a.device, ALLOW, T).unwrap();
-    sa2.change_rule(&a.p, &a.device, a.account.author_ref().roster_version, DENY)
-        .unwrap();
+    sa2.change_rule(
+        &a.p,
+        &a.device,
+        a.account.author_ref().roster_version,
+        DENY,
+        &mut dir,
+        T,
+    )
+    .unwrap();
     let add_b2 = sa2
         .add_person(
             &a.p,
@@ -1144,7 +1156,14 @@ fn zz_committer_receiver_keys_agree() {
         .unwrap();
     sb.process(&b.p, &add_c.commit, &mut dir, T).unwrap();
     let rule = sa
-        .change_rule(&a.p, &a.device, a.account.author_ref().roster_version, DENY)
+        .change_rule(
+            &a.p,
+            &a.device,
+            a.account.author_ref().roster_version,
+            DENY,
+            &mut dir,
+            T,
+        )
         .unwrap();
     sb.process(&b.p, &rule.commit, &mut dir, T).unwrap();
     let rm = sa
@@ -1153,6 +1172,8 @@ fn zz_committer_receiver_keys_agree() {
             &a.device,
             a.account.author_ref().roster_version,
             c.device.account,
+            &mut dir,
+            T,
         )
         .unwrap();
     sb.process(&b.p, &rm.commit, &mut dir, T).unwrap();

@@ -207,6 +207,8 @@ fn removed_person_cannot_process_post_removal_commit() {
             &a.device,
             a.account.author_ref().roster_version,
             b.device.account,
+            &mut dir,
+            sample(T),
         )
         .unwrap();
     assert_eq!(
@@ -214,7 +216,14 @@ fn removed_person_cannot_process_post_removal_commit() {
         vec![SpaceEvent::PersonRemoved(b.device.account)]
     );
     let m = x
-        .change_rule(&a.p, &a.device, a.account.author_ref().roster_version, DENY)
+        .change_rule(
+            &a.p,
+            &a.device,
+            a.account.author_ref().roster_version,
+            DENY,
+            &mut dir,
+            sample(T),
+        )
         .unwrap();
     assert!(y.process(&b.p, &m.commit, &mut dir, sample(T)).is_err());
 }
@@ -223,7 +232,14 @@ fn removed_person_cannot_process_post_removal_commit() {
 fn space_rule_change_is_authenticated() {
     let (a, mut x, b, mut y, mut dir) = pair();
     let m = x
-        .change_rule(&a.p, &a.device, a.account.author_ref().roster_version, DENY)
+        .change_rule(
+            &a.p,
+            &a.device,
+            a.account.author_ref().roster_version,
+            DENY,
+            &mut dir,
+            sample(T),
+        )
         .unwrap();
     let mut bad = m.commit.clone();
     *bad.last_mut().unwrap() ^= 1;
@@ -607,6 +623,8 @@ fn whole_person_removal_emits_once_after_authentication() {
             &a.device,
             a.account.author_ref().roster_version,
             b.device.account,
+            &mut dir,
+            sample(T),
             &mut local,
         )
         .unwrap()
@@ -751,9 +769,16 @@ fn shared_space_peer_commits_our_leaf_update_and_checks_the_roster() {
     let proposal = y.propose_leaf_update(&b.p, &b.device).unwrap();
     x.process(&a.p, &proposal, &mut dir, now).unwrap();
     assert!(y.due_self_update(now));
+    // Without b's roster in dir, x still refreshes its own key (T2a r2 R1) and leaves out
+    // b's unverified Update proposal rather than committing it or stalling key refresh.
     let missing = dir.remove(&b.device.account).unwrap();
-    assert!(x.self_update(&a.p, &a.device, &mut dir, now).is_err());
+    let skip_update = x.self_update(&a.p, &a.device, &mut dir, now).unwrap();
     dir.insert(b.device.account, missing);
+    y.process(&b.p, &skip_update.commit, &mut dir, now).unwrap();
+    assert!(y.due_self_update(now));
+    // With b's roster present, a fresh Update proposal is verified and committed cleanly.
+    let proposal2 = y.propose_leaf_update(&b.p, &b.device).unwrap();
+    x.process(&a.p, &proposal2, &mut dir, now).unwrap();
     let update = x.self_update(&a.p, &a.device, &mut dir, now).unwrap();
     y.process(&b.p, &update.commit, &mut dir, now).unwrap();
     assert!(!y.due_self_update(now));

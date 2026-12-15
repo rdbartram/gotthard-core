@@ -34,7 +34,7 @@ Check admission against the receiver's authenticated [roster views](02-device-gr
 
 #### Space permissions, roles and group-change authority (`0xF0A2`, draft for Ryan)
 
-> **Draft for Ryan (space permissions, P1–P7, D5).** This section replaces the pre-permissions "any current member may add, remove or change the history rule" rule with capability-based roles stored in GroupContext extension `0xF0A2`. Read access stays all-or-nothing per MLS group; finer read boundaries use a sub-space.
+> **Draft for Ryan (space permissions, P1–P7, D5).** This section replaces the pre-permissions "any current member may add, remove or change the history rule" rule with capability-based roles stored in GroupContext extension `0xF0A2`. Read access stays all-or-nothing per MLS group; finer read boundaries use a separate space.
 
 ##### `0xF0A2 SpacePolicy` wire format and defaults
 
@@ -54,10 +54,9 @@ struct {
 } RoleDef;
 
 struct {
-    uint8 subject_kind;          /* account(1): 32-byte AccountId; agent_device(2): 16-byte DeviceId */
+    uint8 subject_kind;          /* account(1): 32-byte AccountId; other values rejected — Draft for Ryan (T2a r4) */
     opaque subject<V>;
     uint16 role_id;
-    optional<uint64> expires_at;       /* mandatory when subject_kind == agent_device(2) */
     optional<uint64> since_policy_seq; /* policy_seq at join (survives ReInit, I4); required for member accounts when auto_promote == 1 */
 } Assignment;
 
@@ -71,7 +70,7 @@ enum { tenant_appointment(1), auto_promote(2), (255) } TakeoverKind;
 struct {
     TakeoverKind kind;
     opaque target[32];           /* AccountId */
-    uint16 role_id;              /* admin(2) for P3; owner(1) for P4 */
+    uint16 role_id;              /* owner(1) for both P3 and P4 — Draft for Ryan (T2a r4) */
     uint64 policy_seq;           /* policy_seq at proposal */
     optional<Hash32> log_hash;   /* tenant Change log entry hash for P3; None for P4 */
 } PendingTakeover;
@@ -90,8 +89,8 @@ struct {
 ```
 
 - **Group-change capability bits (`GroupCaps: uint64`):**
-  - bit 0 (`1 << 0`): `member.add` — add a person or agent device; ceiling: assigned role's capabilities MUST be a subset (`<=`) of the actor's.
-  - bit 1 (`1 << 1`): `member.remove` — remove another person or agent device; ceiling: target's capabilities MUST be a subset (`<=`) of the actor's.
+  - bit 0 (`1 << 0`): `member.add` — add a person (Draft for Ryan (T2a r4)); ceiling: assigned role's capabilities MUST be a subset (`<=`) of the actor's.
+  - bit 1 (`1 << 1`): `member.remove` — remove another person (Draft for Ryan (T2a r4)); ceiling: target's capabilities MUST be a subset (`<=`) of the actor's.
   - bit 2 (`1 << 2`): `role.assign` — change a member's role assignment, subject to both ceilings (both old and new role capabilities `<=` actor's).
   - bit 3 (`1 << 3`): `role.define` — create or edit custom roles (and non-`owner` defaults) within the actor's own capability set, and toggle `members_manage` (P1) or `auto_promote` (P4). `owner` (`role_id = 1`) is immutable.
   - bit 4 (`1 << 4`): `rule.history` — change `0xF0A1` (`Allow`/`Deny`), effective from the next epoch only (Q1.4).
@@ -115,7 +114,7 @@ struct {
   2. for every `ContentRule(k, sub_ops)` in `sub.content`, `sub_ops` is a bitwise subset across the **full raw `uint8`** (including unknown bits) of `sup`'s effective ops for selector `k`, where `sup`'s effective ops for `k == ""` (`"*"`) is `sup`'s wildcard rule ops only, and for non-empty `k` is `sup`'s wildcard ops OR `sup`'s exact rule ops for `k`.
   Violation fails with `PermissionDenied(CeilingExceeded)`.
 - **Unknown bits and kinds:** unrecognized `GroupCaps` bits, `ContentOps` bits, and `ContentRule.kind` selectors are treated as **not granted** on older clients, compared across the full raw `uint64`/`uint8` bitmask for subset ceilings above so unknown capabilities cannot be silently escalated, and preserved byte-for-byte when re-encoding `SpacePolicy`.
-- **Business vs. family encoding (I3, draft for Ryan):** a space is a business space iff `SpacePolicy.tenant` is `Some(TenantAnchor)` and a family space iff `tenant` is `None`. Ordinary policy diffs MUST reject adding a `TenantAnchor` to a family space or modifying/removing an existing `TenantAnchor` directly (`PermissionDenied(InvalidPolicyDiff)`); rotating an existing `Some(TenantAnchor)` uses the chained `TenantAnchorRotation` flow in [03](03-admin-assisted-recovery.md#space-admin-appointment-p3-draft-for-ryan). (Draft for Ryan: family spaces never convert to business spaces via a policy diff.)
+- **Business vs. family encoding (I3, draft for Ryan):** a space is a business space iff `SpacePolicy.tenant` is `Some(TenantAnchor)` and a family space iff `tenant` is `None`. Ordinary policy diffs MUST reject adding a `TenantAnchor` to a family space or modifying/removing an existing `TenantAnchor` directly (`PermissionDenied(InvalidPolicyDiff)`); rotating an existing `Some(TenantAnchor)` uses the chained `TenantAnchorRotation` flow in [03](03-admin-assisted-recovery.md#space-owner-appointment-p3-draft-for-ryan-t2a-r4). (Draft for Ryan: family spaces never convert to business spaces via a policy diff.)
 - **Only non-default assignments are listed**, except when `auto_promote == 1`, where **every** current account with an MLS leaf in the space (including owners, admins, members, and guests) MUST be listed with its `since_policy_seq` (I4: `policy_seq` at join, which survives ReInit monotonically unlike epoch) so "longest-standing" is agreed and well-defined across all non-owner accounts. **Join-counter rule (I4, draft for Ryan):**
   - When `auto_promote` is switched from `0` to `1`, every existing live account's `since_policy_seq` MUST equal that commit's new `policy_seq` (ties broken by lowest `account_id`).
   - For any account newly added while `auto_promote == 1`, its `since_policy_seq` MUST equal the admitting commit's new `policy_seq`. Receivers verify this deterministically and reject backdated or mismatched values with `PermissionDenied(InvalidPolicyDiff)`.
@@ -124,28 +123,27 @@ struct {
 ##### Group-change admission, hygiene, invariants, P2, P4, P7 and cool-off
 
 - **Pre-commit capability check and post-commit invariants:** every proposal in a commit (inline or by reference) is checked against the committer's effective capabilities in the **pre-commit** `SpacePolicy`. A GroupContextExtensions proposal MUST keep the exact extension type set and `RequiredCapabilities` created for the space; changing `0xF0A1` requires `rule.history`; changing `0xF0A2` is checked as a diff with `new.policy_seq == old.policy_seq + 1`. Invariants are checked on the **post-commit** state; rejection preserves the epoch.
-- **Last-owner invariant and dormant assignments:** reject any commit whose post-commit `SpacePolicy` has zero `owner` assignments (covering removal, demotion and self-leave unless the same commit names another owner). When hygiene removes all leaves of an account (device loss or recovery in progress), its assignment remains **dormant** in `SpacePolicy` and is automatically restored when a recovered device rejoins via device sync; only `member.remove` or self-leave clears an assignment.
-- **Combined commit `authenticated_data` (`SpaceCommitAad`, I2, draft for Ryan):** MLS provides one opaque `authenticated_data` field per commit, while removing an owner triggers both P2 (`OwnerRemovalRecord` commitment) and P5 (`DemotionFrontier`). A space commit that removes an owner or removes/demotes any account MUST encode `authenticated_data` as one exact-consumption TLS struct (and commits with neither leave `authenticated_data` empty):
+- **Last-owner invariant and dormant assignments:** reject any commit whose post-commit `SpacePolicy` has zero `owner` assignments (covering removal, demotion and self-leave unless the same commit names another owner). When hygiene removes all leaves of an account (device loss or recovery in progress), its assignment remains **dormant** in `SpacePolicy` and is automatically restored when a recovered device rejoins via device sync; only `member.remove` or self-leave clears an assignment. *(Draft for Ryan (T2a r1): genesis policies list only the creator's assignment, and an ordinary policy diff may add a new `account(1)` assignment only when that account is live after the commit, so a policy entry can never fabricate a dormant member for an outsider; external rejoin still requires an existing pre-commit leaf.)*
+- **Combined commit `authenticated_data` (`SpaceCommitAad`, I2, Draft for Ryan (T2a r2)):** MLS provides one opaque `authenticated_data` field per commit, while removing or demoting an owner triggers both P2 (`OwnerRemovalRecord` commitment) and P5 (`DemotionFrontier`). Because MLS `authenticated_data` is unencrypted, `SpaceCommitAad` MUST NOT carry removed or demoted members' `AccountId`s in clear; instead it commits only the opaque 32-byte `record_hash` values in positional order matching the commit's affected `owner` accounts sorted ascending by `AccountId`, and (in T5) positional `DemotionFrontier` entries matching the commit's removed or demoted accounts sorted ascending by `AccountId`. A space commit that removes or demotes an owner or removes/demotes any account MUST encode `authenticated_data` as one exact-consumption TLS struct (and commits with neither leave `authenticated_data` empty):
   ```text
   struct {
-      opaque removed_owner[32];    /* AccountId */
-      opaque record_hash[32];      /* ObjectHash = Hash(AuthorSigInput) of OwnerRemovalRecord */
-  } OwnerRemovalCommitment;
-
-  struct {
-      OwnerRemovalCommitment owner_removals<V>; /* strictly ascending removed_owner; <= MAX_SPACE_ACCOUNTS */
-      DemotionFrontiers frontiers;              /* strictly ascending account; <= MAX_SPACE_ACCOUNTS */
+      Hash32 owner_removal_hashes<V>; /* distinct hashes, one per removed/demoted owner in ascending AccountId order; <= MAX_SPACE_ACCOUNTS */
+      DemotionFrontiers frontiers;    /* positional entries matching removed/demoted accounts in ascending AccountId order; <= MAX_SPACE_ACCOUNTS */
   } SpaceCommitAad;
   ```
-- **Equal owners and P2 durable owner-removal record (I2, draft for Ryan):** owners are equal (`member.remove` ceiling is `<=`), so any owner may remove another owner while at least one owner remains. Every commit that removes an `owner` MUST:
-  1. construct a signed `OwnerRemovalRecord` before staging the commit (independent of the new epoch's history key `H(epoch)`):
+- **Equal owners and P2 durable owner-removal record (I2, Draft for Ryan (T2a r2)):** owners are equal (`member.remove` and `role.assign` ceilings are `<=`), so any owner may remove or demote another owner while at least one owner remains. Every commit that removes **or demotes** an `owner` (including voluntary self-leave committed by any member, or demoting an `owner` to a non-`owner` role, including reverting to a non-owner `default_role`) MUST:
+  1. construct a signed `OwnerRemovalRecord` before staging the commit (independent of the new epoch's history key `H(epoch)`), with a signed `OwnerRemovalCause` marker and a fresh 32-byte provider random `nonce` so the server cannot test guesses against `record_hash`:
      ```text
+     enum { removed_by_owner(1), voluntary_leave(2), (255) } OwnerRemovalCause;
+
      struct {
          uint16 version_tag = PROTOCOL_VERSION;
          opaque space[32];
-         uint64 epoch;             /* the removal commit's new epoch */
+         uint64 epoch;             /* the removal or demotion commit's new epoch */
          opaque removed_owner[32]; /* AccountId */
          opaque removed_by[32];    /* AccountId */
+         OwnerRemovalCause cause;  /* removed_by_owner(1) or voluntary_leave(2) */
+         opaque nonce[32];         /* fresh provider random nonce blinding record_hash */
      } OwnerRemovalTBS;
 
      struct {
@@ -154,25 +152,24 @@ struct {
      } OwnerRemovalRecord;
      ```
      with `AuthorSigInput` fields `kind = owner_removal(6)`, `object_aad = tls(OwnerRemovalTBS)`, and `ct_hash = Hash(tls(OwnerRemovalTBS))`. Its commitment hash is `record_hash = ObjectHash = Hash(AuthorSigInput)`;
-  2. carry `(removed_owner, record_hash)` inside `SpaceCommitAad.owner_removals` in the removal commit's MLS `authenticated_data`; and
+  2. carry `record_hash` inside `SpaceCommitAad.owner_removal_hashes` (ordered by ascending affected `AccountId`) in the commit's MLS `authenticated_data`; and
   3. after merging the commit and deriving `H(epoch)`, seal `tls(OwnerRemovalRecord)` as an encrypted space-history item in `epoch` so metadata stays hidden from the server (D-021).
-  - **Pre-merge verification (deterministic):** every receiver (including the removed owner) decodes `SpaceCommitAad` exactly before merging and verifies that `owner_removals` is strictly ordered by `removed_owner` and matches the exact set of `owner` accounts removed by the commit (rejecting missing, extra, out-of-order, or malformed entries with `PermissionDenied(OwnerRemovalRecordInvalid)`), then merges and emits `OwnerRemoved { space, account, by }`.
-  - **Post-merge verification (remaining members and late joiners):** remaining members (and late joiners walking `Allow` history) fetch and decrypt the sealed `OwnerRemovalRecord` from epoch `epoch`, verify its `AuthorSig` (`kind = owner_removal(6)`), check `Hash(AuthorSigInput) == record_hash` from the commit's `SpaceCommitAad`, and verify `(space, epoch, removed_owner, removed_by)` match the commit. Because an MLS merge cannot be rolled back, a withheld or invalid record discovered post-merge raises a client audit warning and leaves the record unverified until a valid record matching `record_hash` is fetched.
-  - **Removed owner:** the removed owner cannot derive `H(epoch)` for the removal epoch; for the removed owner, the authenticated MLS removal commit together with `SpaceCommitAad.owner_removals` is the sole authenticated evidence triggering `OwnerRemoved`.
+  - **Pre-merge verification (deterministic):** every receiver (including the removed or demoted owner) decodes `SpaceCommitAad` exactly before merging and verifies that `owner_removal_hashes` contains distinct hashes matching the exact count of `owner` accounts removed or demoted by the commit (rejecting missing, extra, duplicate, or malformed entries with `PermissionDenied(OwnerRemovalRecordInvalid)`), then merges, emits `OwnerRemoved { space, account, by }` for removed owners or `OwnerDemoted { space, account, by }` for demoted owners, and returns the authenticated commitment `(epoch, account, by, cause, record_hash)` (`OwnerRemovalCommitted`) to the caller for post-merge verification. A dishonest committer can commit a hash for which no valid record exists. The removal still takes effect, the record can never be verified, and members only see a warning.
+  - **Post-merge verification (remaining members and late joiners):** remaining members fetch and decrypt the sealed `OwnerRemovalRecord` from epoch `epoch`, verify its `AuthorSig` (`kind = owner_removal(6)`), and compare `(space, epoch, removed_owner, removed_by, cause, Hash(AuthorSigInput))` against the commit's authenticated `OwnerRemovalCommitted` commitment, rejecting any mismatch with `PermissionDenied(OwnerRemovalRecordInvalid)` (so an eviction signed as `voluntary_leave(2)` or a record naming a different owner is rejected). For `cause == removed_by_owner(1)`, verify against the pre-commit `SpacePolicy` that the signer held owner-level authority (`member.remove` or `role.assign` with `owner` ceiling), reporting `OwnerAuthorized` when both commitment and policy match. For `cause == voluntary_leave(2)`, any member may commit a self-leave without owner authority: a member who verified the commit's commitment (`cause == voluntary_leave(2)`) receives `ProvenVoluntaryLeave`, whereas a late joiner walking `Allow` history without the MLS commit passes no commitment and receives `UnprovenVoluntaryLeave` (for `voluntary_leave(2)`) or `CommitmentNotChecked` (for `removed_by_owner(1)`), never silently accepting an unchecked record as owner-authorized or proven. Because an MLS merge cannot be rolled back, a withheld or invalid record discovered post-merge raises a client audit warning and leaves the record unverified until a valid record matching `record_hash` is fetched.
+  - **Removed owner:** the removed owner cannot derive `H(epoch)` for the removal epoch; for the removed owner, the authenticated MLS removal commit together with `SpaceCommitAad.owner_removal_hashes` is the sole authenticated evidence triggering `OwnerRemoved`.
 - **Hygiene rights (any member, always — no capability required):**
-  1. **Self-leave:** removing all leaves of one's own account (unless that would violate the last-owner invariant).
+  1. **Self-leave:** removing all leaves of one's own account (unless that would violate the last-owner invariant). When committing stored proposals (`self_update` / `commit_pending_proposals`), committers skip inadmissible stored `Update` proposals (for example, from a device since revoked), skip incomplete or last-owner-violating stored self-leave sets so routine key refresh always remains possible, and deduplicate multiple valid stored `Remove` proposals targeting the same leaf deterministically (picking the smallest `ProposalRef`). Receivers accept distinct valid self-leave `Remove` proposals for the same leaf (bounded per target) rather than replacing earlier ones, so redelivery in any order recovers without losing single-use MLS secret-tree keys. Because an MLS proposal only lives for its epoch, a stored self-leave can be dropped if another commit advances the epoch without consuming it; the leaving account MUST propose again after any epoch change that did not remove it.
   2. **Device sync for an existing member:** adding devices in that account's effective roster, rejoining after recovery, and external rejoin of one's own account ([02](02-device-group.md)).
   3. **Dropped-device removal (Q2.13):** removing a subset of another account's leaves when each removed `(device_id, signature_key)` pair is already absent from that account's locally effective roster (a pending revocation grants no authority).
-  4. **Expired-assignee removal:** removing an assignee whose `expires_at` has passed.
   After an authenticated removal commit passes admission and merges, report one `DevicesRemoved` event per affected account with the space ID, account ID, sorted removed device IDs and committing device ID.
-- **Agent devices:** an agent device may hold its own `Assignment` (`subject_kind = agent_device(2)`, 16-byte `DeviceId`, mandatory `expires_at`). An agent device never inherits its person's account role.
-- **Definition of "live" owner or admin (proposer-side check, m2/n3/I1, draft for Ryan):** an `owner` or `admin` account is **live** iff it has at least one non-removed device leaf in the space that has committed or sent an authenticated MLS message (a commit or an application message decrypted and verified by the proposing client, including a freshness heartbeat tracked by `GroupActivity`) within `RECOVERY_DELAY_SECS` (72 h).
-  - Only an authenticated MLS message from that device counts as activity; server-relayed presence or "last seen" signals NEVER count (n3).
-  - The 72 h window is measured with the same local two-clock rule as `PendingTakeover` (local elapsed credit plus local wall time from local first observation, ignoring server timestamps) (n3).
-  - An account whose leaves were all removed (dormant assignment) or silent beyond 72 h is not live while keeping its dormant assignment.
-  - **Proposer-only liveness (I1, draft for Ryan):** because liveness depends on local message receipt and local clocks, **only the proposing client** checks liveness before staging a P3 or P4 proposal. Receivers NEVER reject a P3/P4 proposal commit on receiver-local liveness (which would fork the MLS group); instead, receivers admit on deterministic agreed group state only, enforce their own `matured()` at activation, and rely on any returning manager's deterministic cancel commit as the safety valve.
-- **Optional auto-promotion (P4, Q-P1, I1, I4, draft for Ryan):** when `SpacePolicy.auto_promote == 1` and the proposing client observes no **live** `owner`, any member may propose `PendingTakeover { kind = auto_promote(2), role_id = owner(1), ... }` for the longest-standing member account with at least one current MLS leaf (excluding existing `owner(1)` accounts), ordered deterministically by `min(since_policy_seq, account_id)` (I4: `since_policy_seq` survives ReInit monotonically). Receivers verify deterministically that `auto_promote == 1`, no `pending` is active, `role_id == owner(1)`, no one is removed or demoted, and `target` equals `min(since_policy_seq, account_id)` among non-owner accounts currently holding MLS leaves. Auto-promotion reuses the exact same 72 h two-clock `PendingTakeover` notice, cancel (by any `owner`), and activation flow as P3 ([03](03-admin-assisted-recovery.md#space-admin-appointment-p3-draft-for-ryan)), emitting `TakeoverPending`, `TakeoverCancelled`, and `TakeoverActivated`, and preserves dormant owner assignments.
-- **Sub-space one-time copy (P7, draft for Ryan):** a sub-space is its own MLS group. At creation it clones the parent's `SpacePolicy` once with `policy_seq = 0`, `pending = None`, and fresh `since_policy_seq = Some(0)` entries (if `auto_promote == 1`; ties among initial sub-space members therefore break purely by lowest `account_id`). Subsequent parent edits do not propagate.
+- **AI agents (Draft for Ryan (T2a r4)):** an AI agent is an ordinary account; the app removes it when its time is up. Every device of an account shares the account's role; `subject_kind` values other than `account(1)` are rejected (`Codec`).
+- **Optional auto-promotion (P4, Q-P1, I4, Draft for Ryan (T2a r4)):** off by default (`auto_promote == 0`); the last owner still cannot leave (`LastOwnerProtected`). Auto-promotion may start **only when no account holding `owner(1)` in `SpacePolicy` currently has an MLS leaf in the group** (silence never counts; there is no `"live"` activity window or proposer-only liveness rule). Any member may then propose `PendingTakeover { kind = auto_promote(2), role_id = owner(1), ... }` for the longest-standing member account with at least one current MLS leaf (excluding existing `owner(1)` accounts), ordered deterministically by `min(since_policy_seq, account_id)` (I4: `since_policy_seq` survives ReInit monotonically).
+  - **Deterministic receiver checks at both proposal and activation:** every receiver verifies from agreed MLS group state and `SpacePolicy` that `auto_promote == 1`, no account holding `owner(1)` currently holds an MLS leaf in the group, `role_id == owner(1)`, no one is removed or demoted, and (at proposal) no `pending` is active and `target` equals `min(since_policy_seq, account_id)` among non-owner accounts with MLS leaves. Any failure returns `PermissionDenied(TakeoverNotEligible)`.
+  - **72-hour two-clock notice, recovery during notice, and dormant owners:** auto-promotion reuses the 72-hour two-clock `PendingTakeover` notice, cancel, and activation flow of [03](03-admin-assisted-recovery.md#space-owner-appointment-p3-draft-for-ryan-t2a-r4), emitting `TakeoverPending`, `TakeoverCancelled`, and `TakeoverActivated`. If a dormant owner recovers and regains an MLS leaf during the 72-hour window, they may commit a cancel (clearing `pending`), and even without an explicit cancel every receiver refuses activation (`TakeoverNotEligible`) because an `owner` now holds an MLS leaf. Auto-promotion preserves dormant `owner(1)` assignments, so an owner who recovers after activation returns as an equal co-owner (P2) alongside the promoted owner.
+  - **Known limits and interaction with Q2.13 / external rejoin (Draft for Ryan (T2a r4), for T3b):**
+    1. Because `member.remove` cannot target an owner without owner ceiling, the last owner cannot self-leave, and `propose_expiry` requires another device of the owner's own account, only Q2.13 dropped-device hygiene can remove the last owner's MLS leaves (after account recovery, key rotation, or device replacement). A sole owner who loses all devices permanently with no recovery code leaves their stale leaf in the group indefinitely, so P4 does not trigger in that case.
+    2. If a sole owner rotates a device key or replaces a device on their account roster before syncing the replacement device into the space, any space member can drop the old leaf via Q2.13 without adding the new device, temporarily leaving zero owner leaves and allowing P4 to be proposed against an owner who still has an active device on their roster. Furthermore, because external rejoin currently requires an existing pre-commit leaf, a dormant owner with zero leaves depends on an honest member's hygiene `Add` to rejoin during the 72 h window (T3b should evaluate gating P4 or permitting dormant-owner external rejoin).
+- **Nested spaces (P7):** a sub-space is an ordinary space, and any link to a parent belongs to the app.
 - **Cool-off interaction (draft for Ryan):** during `NEW_DEVICE_COOL_OFF_SECS`, the **sending** client blocks privileged space commits from a newly added device. Receivers do NOT enforce cool-off on incoming commits so all members agree on admission.
 
 ##### Content-layer capability enforcement (I5, draft for Ryan)
@@ -183,30 +180,29 @@ enum { create(1), update(2), delete(3), annotate(4), (255) } ContentOp;
 
 - **Carriage of `ContentOp` (I5, T4 wire decision, draft for Ryan):** in version 2, `ContentOp` is carried as an explicit `uint8 content_op` field in `ItemHeader` (single-shot items below) and `ChunkObjectCommitment` ([06](06-chunked-sealing.md)), so it is authenticated by both AEAD AAD and `AuthorSigInput.object_aad` without multiplying `SignedKind` values. (Alternative for Ryan's T4 review: split `SignedKind` per operation.)
 - Every reader checks content capabilities **after** `AuthorSig` verification and **before** AEAD decryption, against the `SpacePolicy` of the epoch the item was **sealed in**:
-  1. Resolve the acting subject as `Subject::AgentDevice(author.device)` if present in `SpacePolicy.assignments`, otherwise `Subject::Account(author.account)`.
+  1. Resolve the acting subject as `Subject::Account(author.account)` (every device of an account shares the account's role, Draft for Ryan (T2a r4)).
   2. Encode the item's `ContentType` as its 1-byte selector `[uint8(ContentType)]` (I5), match it against `ContentRule.kind` (exact 1-byte match or empty `"*"` wildcard), and check the required `ContentOps` bit (`create`, `update.own`/`update.any`, `delete.own`/`delete.any`, or `annotate`; P6: guest `annotate` is off by default and owner-grantable).
   3. For `update.own` and `delete.own`, "own" means the `AccountId` that signed revision 1 of the item, so any device of that account keeps ownership.
   4. Unknown operations, unknown kinds, or missing capabilities fail closed (`PermissionDenied(MissingCapability)`). A later demotion does not invalidate an item sealed in an earlier epoch while the author held the capability (subject to the P5 frontier below).
 
-##### P5 privileged-operation frontier and retired-lineage / held-op rules (draft for Ryan)
+##### P5 privileged-operation frontier and retired-lineage / held-op rules (Draft for Ryan (T2a r2))
 
-To bound backdating of privileged content operations (such as `update.any` or `delete.any`) by a removed or demoted member holding past `H(e)`:
+To bound backdating of privileged content operations (such as `update.any` or `delete.any`) by a removed or demoted member holding past `H(e)`, without exposing affected `AccountId`s in unencrypted MLS commit `authenticated_data` (R4):
 
 ```text
 struct {
-    opaque account[32];
     uint64 cutoff_epoch;       /* pre-commit epoch of the removal/demotion */
     opaque frontier_root[32];  /* spec/02 O3 accumulator root over privileged ObjectHashes */
     uint64 count;              /* exact entry count in the accumulator */
 } DemotionFrontier;
 
 struct {
-    DemotionFrontier entries<V>; /* strictly ascending account; at most MAX_SPACE_ACCOUNTS (1,024) */
+    DemotionFrontier entries<V>; /* positional order matching affected accounts sorted ascending by AccountId; at most MAX_SPACE_ACCOUNTS (1,024) */
 } DemotionFrontiers;
 ```
 
 - **Reusing the O3 unbounded accumulator (Q-P4, draft for Ryan):** `DemotionFrontier` reuses the [spec/02 O3 accumulator and paged `RemovalManifest`](02-device-group.md#removal-seals-got-42-g5) verbatim, with **no entry cap** and **no recent-epoch window**.
-- **Committer and receiver admission:** every commit that removes or demotes one or more accounts (losing any privileged content op, or losing `create`/`annotate` on removal) MUST carry `DemotionFrontiers` inside `SpaceCommitAad` in the commit's MLS `authenticated_data` with one entry per affected account in strictly ascending `account` order (no missing or spurious entries) and `cutoff_epoch == pre_commit_epoch`, and upload the corresponding paged manifest(s). Receivers verify `SpaceCommitAad` before merging and persist the latest frontier per account in [snapshot section 9](07-state-store.md#space-permissions-state-draft-for-ryan).
+- **Committer and receiver admission (Draft for Ryan (T2a r2)):** every commit that removes or demotes one or more accounts (losing any privileged content op, or losing `create`/`annotate` on removal) MUST carry `DemotionFrontiers` inside `SpaceCommitAad` in the commit's MLS `authenticated_data` with one entry per affected account in positional order matching the commit's removed/demoted accounts sorted ascending by `AccountId` (no `account[32]` in clear, no missing or spurious entries) and `cutoff_epoch == pre_commit_epoch`, and upload the corresponding paged manifest(s). Receivers derive the affected accounts deterministically from the encrypted MLS commit and `0xF0A2 SpacePolicy` diff, match each positional `DemotionFrontier` entry to its account, verify `SpaceCommitAad` before merging, and persist the latest frontier per account in [snapshot section 9](07-state-store.md#space-permissions-state-draft-for-ryan).
 - **Live-group reader verification:** when verifying a privileged content operation sealed by `account` in epoch `e <= frontier.cutoff_epoch` in a non-retired group, readers require a valid accumulator inclusion proof against `(frontier.frontier_root, frontier.count)` and fail closed with `AuthorNotCovered` on a missing or invalid proof.
 - **Retired-lineage rule (m3, n2, draft for Ryan):** once a space migrates and the old group is recorded as retired in [snapshot section 8](07-state-store.md#lineage), `lineage_root` coverage replaces P5 demotion frontiers for that retired group. Mirroring [Coverage after retirement](#coverage-after-retirement), a privileged operation of a retired group is accepted only when it is either:
   - covered by `lineage_root`; or

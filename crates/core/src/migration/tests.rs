@@ -774,6 +774,7 @@ fn lineage_extensions(group: &MlsGroup, p: &Provider) -> Extensions<GroupContext
         RequiredCapabilitiesExtension::new(
             &[
                 ExtensionType::Unknown(0xf0a1),
+                ExtensionType::Unknown(crate::permissions::SPACE_POLICY_EXT),
                 ExtensionType::Unknown(0xf0a3),
             ],
             &[],
