@@ -1585,6 +1585,173 @@ fn space_policy_cases(v: &mut Vectors) {
     );
 }
 
+/// Space permissions T2a: P2 durable `OwnerRemovalRecord` (`SignedKind::OwnerRemoval = 6`
+/// under `gotthard/v1/item-sig`) and combined `SpaceCommitAad` (`spec/01` I2).
+fn owner_removal_record_cases(v: &mut Vectors) {
+    use gotthard_core::{
+        authorship::{encode_author_sig_input, SignedKind},
+        permissions::{
+            Assignment, OwnerRemovalCommitment, OwnerRemovalRecord, SpaceCommitAad, SpacePolicy,
+            Subject, ROLE_ADMIN, ROLE_OWNER,
+        },
+        PermissionReason,
+    };
+
+    let p = SeededProvider::new("owner_removal_record");
+    let id = Identity::new();
+    let space = SpaceId(p.draw());
+    let removed_by = AccountId(p.draw());
+    let removed_owner = AccountId(p.draw());
+    let device = DeviceId(p.draw());
+    let epoch = 4u64;
+    let author = AuthorRef {
+        account: removed_by,
+        device,
+        roster_version: 0,
+    };
+    let mut roster = RosterView::genesis(id.roster(&p, removed_by, device), p.crypto()).unwrap();
+    let membership = [SpaceMembershipInterval {
+        space,
+        account: removed_by,
+        first_epoch: 0,
+        last_epoch: epoch,
+    }];
+    let mut dir = SpaceAuthorDirectory {
+        rosters: &mut roster,
+        membership: &membership,
+    };
+    let now = TimeSample {
+        wall_secs: 1_700_000_000,
+        mono_secs: 1,
+        boot_id: [1; 16],
+    };
+
+    let mut pre_policy = SpacePolicy::genesis(removed_by, true, None).unwrap();
+    pre_policy.assignments.push(Assignment {
+        subject: Subject::Account(removed_owner),
+        role_id: ROLE_OWNER,
+        expires_at: None,
+        since_policy_seq: None,
+    });
+    pre_policy.validate().unwrap();
+
+    v.bytes("inputs", "space", &space.0);
+    v.bytes("inputs", "removed_by", &removed_by.0);
+    v.bytes("inputs", "removed_owner", &removed_owner.0);
+    v.bytes("inputs", "device", &device.0);
+    v.bytes("inputs", "public_key", id.signer.public());
+
+    let (record, record_hash) =
+        OwnerRemovalRecord::sign(space, epoch, removed_owner, &id.signer, author, p.crypto())
+            .unwrap();
+    let tbs_bytes = wire(&record.tbs);
+    let ct_hash: [u8; 32] = p
+        .crypto()
+        .hash(GOTTHARD_SUITE.hash_algorithm(), &tbs_bytes)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let signed_input =
+        encode_author_sig_input(SignedKind::OwnerRemoval, &tbs_bytes, ct_hash, author).unwrap();
+    let aad = SpaceCommitAad {
+        owner_removals: vec![OwnerRemovalCommitment {
+            removed_owner,
+            record_hash,
+        }],
+        frontiers: Vec::new(),
+    };
+
+    let case = "owner_removal";
+    v.text(case, "expect", "ok");
+    v.bytes(case, "signed_input", &signed_input);
+    v.bytes(case, "object_hash", &record_hash);
+    v.bytes(case, "signature", &record.author.sig);
+    v.bytes(case, "commit_aad", &wire(&aad));
+    let frozen: OwnerRemovalRecord = decode_exact(&v.sealed(case, &wire(&record))).unwrap();
+    let verified = frozen
+        .verify(
+            space,
+            epoch,
+            Some(record_hash),
+            Some(&pre_policy),
+            &mut dir,
+            now,
+            p.crypto(),
+            &mut VecSink::default(),
+        )
+        .unwrap();
+    assert_eq!(verified, record_hash);
+    let frozen_aad: SpaceCommitAad = decode_exact(&wire(&aad)).unwrap();
+    frozen_aad.validate().unwrap();
+    assert_eq!(frozen_aad, aad);
+
+    // Negative 1: tampered removed_owner fails AuthorSig verification.
+    let mut tampered = frozen.clone();
+    tampered.tbs.removed_owner.0[0] ^= 0x01;
+    v.error(
+        "tampered_removed_owner",
+        tampered.verify(
+            space,
+            epoch,
+            None,
+            None,
+            &mut dir,
+            now,
+            p.crypto(),
+            &mut VecSink::default(),
+        ),
+        CoreError::AuthorSignatureInvalid,
+    );
+
+    // Negative 2: mismatched commitment hash in SpaceCommitAad fails OwnerRemovalRecordInvalid.
+    let mut bad_hash = record_hash;
+    bad_hash[0] ^= 0xFF;
+    v.error(
+        "wrong_commitment_hash",
+        frozen.verify(
+            space,
+            epoch,
+            Some(bad_hash),
+            Some(&pre_policy),
+            &mut dir,
+            now,
+            p.crypto(),
+            &mut VecSink::default(),
+        ),
+        CoreError::PermissionDenied(PermissionReason::OwnerRemovalRecordInvalid),
+    );
+
+    // Negative 3: remover lacking owner ceiling in pre-commit policy fails OwnerRemovalRecordInvalid.
+    let mut non_owner_policy = SpacePolicy::genesis(removed_owner, false, None).unwrap();
+    non_owner_policy.assignments.push(Assignment {
+        subject: Subject::Account(removed_by),
+        role_id: ROLE_ADMIN,
+        expires_at: None,
+        since_policy_seq: None,
+    });
+    v.error(
+        "non_owner_remover",
+        frozen.verify(
+            space,
+            epoch,
+            Some(record_hash),
+            Some(&non_owner_policy),
+            &mut dir,
+            now,
+            p.crypto(),
+            &mut VecSink::default(),
+        ),
+        CoreError::PermissionDenied(PermissionReason::OwnerRemovalRecordInvalid),
+    );
+}
+
+#[cfg(feature = "kat-gen")]
+#[test]
+#[ignore = "explicitly replaces the reviewed owner_removal_record vectors"]
+fn generate_owner_removal_record() {
+    Vectors::write("owner_removal_record", owner_removal_record_cases);
+}
+
 #[cfg(feature = "kat-gen")]
 #[test]
 #[ignore = "explicitly replaces the reviewed space_policy vectors"]
@@ -1604,7 +1771,7 @@ fixtures! {
     removal_manifest => removal_manifest_cases, roster_sign => roster_cases, pending_veto => pending_veto_cases, labels => label_cases,
     chunked_item => chunked::cases, heartbeat => heartbeat_frame::cases,
     author_sig => author_cases, admin_approval => admin_approval_cases,
-    space_policy => space_policy_cases
+    space_policy => space_policy_cases, owner_removal_record => owner_removal_record_cases
 }
 
 #[test]

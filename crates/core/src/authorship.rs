@@ -47,6 +47,8 @@ pub enum SignedKind {
     ChunkedObject = 2,
     HistoryWrap = 3,
     ArchiveEntry = 4,
+    /// Durable P2 owner-removal record (`spec/01` P2, Q-P2; kind 5 reserved for C3 HistoryBridge).
+    OwnerRemoval = 6,
 }
 
 /// Identifies the signing device and the roster version that authorizes its key.
@@ -79,6 +81,16 @@ pub struct AuthorSig {
     pub device: DeviceId,
     pub roster_version: u64,
     pub sig: Vec<u8>,
+}
+
+impl AuthorSig {
+    pub fn author_ref(&self) -> AuthorRef {
+        AuthorRef {
+            account: self.account,
+            device: self.device,
+            roster_version: self.roster_version,
+        }
+    }
 }
 
 impl Deserialize for AuthorSig {

@@ -961,6 +961,7 @@ impl TestClient {
                         SpaceEvent::PersonRemoved(_) => "PersonRemoved",
                         SpaceEvent::Application(_) => "Application",
                         SpaceEvent::RuleChanged => "RuleChanged",
+                        SpaceEvent::PolicyChanged => "PolicyChanged",
                         SpaceEvent::BroadcastPendingVeto(message) => {
                             self.broadcast_batch_veto(s, &message, batch)?;
                             continue;

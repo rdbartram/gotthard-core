@@ -795,14 +795,25 @@ fn agy04_rejoin_external_rejects_unauthenticated_leaf_and_existing_group_id() {
     );
 
     // Attacker creates a 1-leaf group with GroupId == space_id (exact AGY-04 PoC),
-    // carrying the exact SpaceRule GroupContext extensions.
+    // carrying valid SpaceRule + SpacePolicy GroupContext extensions.
+    let attacker_policy =
+        gotthard_core::permissions::SpacePolicy::genesis(attacker_dev.account, true, None).unwrap();
     let space_exts = Extensions::from_vec(vec![
         Extension::RequiredCapabilities(openmls::prelude::RequiredCapabilitiesExtension::new(
-            &[openmls::prelude::ExtensionType::Unknown(0xF0A1)],
+            &[
+                openmls::prelude::ExtensionType::Unknown(0xF0A1),
+                openmls::prelude::ExtensionType::Unknown(
+                    gotthard_core::permissions::SPACE_POLICY_EXT,
+                ),
+            ],
             &[],
             &[],
         )),
         Extension::Unknown(0xF0A1, openmls::prelude::UnknownExtension(vec![1])),
+        Extension::Unknown(
+            gotthard_core::permissions::SPACE_POLICY_EXT,
+            openmls::prelude::UnknownExtension(attacker_policy.tls_serialize_detached().unwrap()),
+        ),
     ])
     .unwrap();
     let cfg = MlsGroupCreateConfig::builder()
@@ -813,7 +824,12 @@ fn agy04_rejoin_external_rejects_unauthenticated_leaf_and_existing_group_id() {
             openmls::prelude::Capabilities::builder()
                 .credentials(vec![openmls::prelude::CredentialType::Basic])
                 .ciphersuites(vec![GOTTHARD_SUITE])
-                .extensions(vec![openmls::prelude::ExtensionType::Unknown(0xF0A1)])
+                .extensions(vec![
+                    openmls::prelude::ExtensionType::Unknown(0xF0A1),
+                    openmls::prelude::ExtensionType::Unknown(
+                        gotthard_core::permissions::SPACE_POLICY_EXT,
+                    ),
+                ])
                 .build(),
         )
         .with_group_context_extensions(space_exts)

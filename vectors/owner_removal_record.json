@@ -1,0 +1,32 @@
+{
+  "deterministic": true,
+  "cases": {
+    "inputs": {
+      "device": "477af064464c8f9144df84b85ec80ef0",
+      "public_key": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "removed_by": "978c76e6a30a3497e122ae4c70fb4159374080b7b4cef2ee56df89094ff4ced4",
+      "removed_owner": "f863bac083d7040a9588a690c294ed33159880fcefcffe111ebd6d71c0c20cfd",
+      "space": "9f98b5f2b385f3a1d75d20c71fa27afc091f4b0d3b95432336f997be6f6665e4"
+    },
+    "non_owner_remover": {
+      "error": "PermissionDenied",
+      "expect": "error"
+    },
+    "owner_removal": {
+      "commit_aad": "4040f863bac083d7040a9588a690c294ed33159880fcefcffe111ebd6d71c0c20cfd84e0fa905e3bc7ca49459e8ad7105af436a17da2ede6bf0ddaaec59e452e14f400",
+      "expect": "ok",
+      "object_hash": "84e0fa905e3bc7ca49459e8ad7105af436a17da2ede6bf0ddaaec59e452e14f4",
+      "signature": "ef3b6df004f82098025b6b779058d8dc958fdcbfd17b51494fd537696e0726b5fa1024129246bd315f33e84e24d158f3786aa56e022038e2d88d90d9462c4000",
+      "signed_input": "14676f7474686172642f76312f6974656d2d736967000206978c76e6a30a3497e122ae4c70fb4159374080b7b4cef2ee56df89094ff4ced4477af064464c8f9144df84b85ec80ef00000000000000000406a00029f98b5f2b385f3a1d75d20c71fa27afc091f4b0d3b95432336f997be6f6665e40000000000000004f863bac083d7040a9588a690c294ed33159880fcefcffe111ebd6d71c0c20cfd978c76e6a30a3497e122ae4c70fb4159374080b7b4cef2ee56df89094ff4ced4c2ad1bf55fb62933bf3dcfa2238991612d8ddb8f37cfeb3441a9f7a460c6c71f",
+      "wire": "00029f98b5f2b385f3a1d75d20c71fa27afc091f4b0d3b95432336f997be6f6665e40000000000000004f863bac083d7040a9588a690c294ed33159880fcefcffe111ebd6d71c0c20cfd978c76e6a30a3497e122ae4c70fb4159374080b7b4cef2ee56df89094ff4ced4978c76e6a30a3497e122ae4c70fb4159374080b7b4cef2ee56df89094ff4ced4477af064464c8f9144df84b85ec80ef000000000000000004040ef3b6df004f82098025b6b779058d8dc958fdcbfd17b51494fd537696e0726b5fa1024129246bd315f33e84e24d158f3786aa56e022038e2d88d90d9462c4000"
+    },
+    "tampered_removed_owner": {
+      "error": "AuthorSignatureInvalid",
+      "expect": "error"
+    },
+    "wrong_commitment_hash": {
+      "error": "PermissionDenied",
+      "expect": "error"
+    }
+  }
+}
