@@ -1,0 +1,145 @@
+//! R1 escrow release policy (spec/02 "R1: immediate and history tiers", GOT-42 T9).
+//!
+//! Pure and server-usable: the decision depends only on public signed data and the server's
+//! own clock. It reuses the roster chain and pending-veto verification, so every signature is
+//! checked against the public chain.
+use super::*;
+
+/// The server's wall clock in Unix seconds. It is the server's, not the client's: the client
+/// applies its own two-clock rule separately (the client gate).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ServerTime(pub u64);
+
+/// Outcome of [`escrow_release_allowed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseDecision {
+    /// The recovery has been pending for `RECOVERY_DELAY_SECS` with no cancel and no veto.
+    Release,
+    /// Not yet: the earliest server time at which a release may happen.
+    NotYet { release_at: ServerTime },
+    /// A verified device veto exists for a recovery under the same parent.
+    Vetoed,
+    /// A verified device-signed successor under the same parent cancels the recovery.
+    Cancelled,
+    /// The named roster is missing, is not recovery-signed, or does not verify against the
+    /// public chain.
+    Unverified,
+}
+
+/// Decide whether the server may release the escrow share for the recovery roster named by
+/// `recovery_hash`.
+///
+/// `chain` is every roster the server holds for the account, in any order (forks and sibling
+/// proposals included). `vetoes` are the pending-veto messages on the account's channel.
+/// `pending_since` is when the server first saw the recovery roster, by its own clock.
+///
+/// Release only if:
+/// - the roster belongs to `account`;
+/// - the roster is recovery-signed, is version `n + 1`, and verifies against its parent `n`,
+///   which itself chains to a valid genesis;
+/// - no device-signed roster `n + 1` under the same parent verifies (a cancel);
+/// - no pending veto of **any** recovery-signed proposal under that parent verifies,
+///   including a sibling proposal (the F2 rule);
+/// - `now - pending_since >= RECOVERY_DELAY_SECS`.
+///
+/// Invalid vetoes and unverifiable successors are ignored rather than treated as blocking.
+pub fn escrow_release_allowed(
+    account: AccountId,
+    chain: &[SignedRoster],
+    vetoes: &[PendingVetoMessage],
+    recovery_hash: [u8; 32],
+    pending_since: ServerTime,
+    now: ServerTime,
+    crypto: &impl OpenMlsCrypto,
+) -> ReleaseDecision {
+    match decide(
+        account,
+        chain,
+        vetoes,
+        recovery_hash,
+        pending_since,
+        now,
+        crypto,
+    ) {
+        Ok(decision) => decision,
+        Err(_) => ReleaseDecision::Unverified,
+    }
+}
+
+fn decide(
+    account: AccountId,
+    chain: &[SignedRoster],
+    vetoes: &[PendingVetoMessage],
+    recovery_hash: [u8; 32],
+    pending_since: ServerTime,
+    now: ServerTime,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<ReleaseDecision, CoreError> {
+    limits::history_walk(chain.len())?;
+    limits::history_walk(vetoes.len())?;
+    let mut by_hash: BTreeMap<[u8; 32], &SignedRoster> = BTreeMap::new();
+    for roster in chain {
+        roster.check_sizes()?;
+        by_hash.insert(roster.hash(crypto)?, roster);
+    }
+    let recovery = *by_hash
+        .get(&recovery_hash)
+        .ok_or(CoreError::RosterChainMissing)?;
+    if recovery.signer_kind != SignerKind::Recovery {
+        return Err(CoreError::RosterUnauthorisedSigner);
+    }
+    if recovery.roster.account != account {
+        return Err(CoreError::RecoveryKeyMismatch);
+    }
+    let parent = *by_hash
+        .get(&recovery.roster.prev)
+        .ok_or(CoreError::RosterChainMissing)?;
+    recovery.verify_child(parent, crypto)?;
+
+    // The parent must chain back to a valid genesis through verified links.
+    let mut cur = parent;
+    let mut steps = 0usize;
+    while cur.roster.version > 0 {
+        steps = steps.saturating_add(1);
+        limits::history_walk(steps)?;
+        let up = *by_hash
+            .get(&cur.roster.prev)
+            .ok_or(CoreError::RosterChainMissing)?;
+        cur.verify_child(up, crypto)?;
+        cur = up;
+    }
+    RosterView::genesis(cur.clone(), crypto)?;
+
+    let parent_hash = recovery.roster.prev;
+    let cancelled = chain.iter().any(|c| {
+        c.signer_kind == SignerKind::Device
+            && c.roster.prev == parent_hash
+            && c.roster.version == recovery.roster.version
+            && c.verify_child(parent, crypto).is_ok()
+    });
+    if cancelled {
+        return Ok(ReleaseDecision::Cancelled);
+    }
+    let vetoed = vetoes.iter().any(|m| {
+        m.proposal.signer_kind == SignerKind::Recovery
+            && m.proposal.roster.prev == parent_hash
+            && m.verify(parent, crypto).is_ok()
+    });
+    if vetoed {
+        return Ok(ReleaseDecision::Vetoed);
+    }
+
+    let release_at =
+        pending_since
+            .0
+            .checked_add(RECOVERY_DELAY_SECS)
+            .ok_or(CoreError::LimitExceeded {
+                what: "escrow release time",
+            })?;
+    if now.0 < release_at {
+        return Ok(ReleaseDecision::NotYet {
+            release_at: ServerTime(release_at),
+        });
+    }
+    Ok(ReleaseDecision::Release)
+}

@@ -57,6 +57,17 @@ pub struct AuthorRef {
     pub roster_version: u64,
 }
 
+impl crate::device::Device {
+    /// Identify this signing device at the supplied authenticated roster version.
+    pub(crate) fn author_ref(&self, roster_version: u64) -> AuthorRef {
+        AuthorRef {
+            account: self.account,
+            device: self.id,
+            roster_version,
+        }
+    }
+}
+
 /// Detached authorship signature carried on signed Gotthard objects (`spec/01`).
 ///
 /// Wire encoding: `account[32] || device[16] || uint64 roster_version || opaque sig<V>`.

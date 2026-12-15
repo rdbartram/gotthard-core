@@ -1,4 +1,6 @@
 //! Delivery attacks against real signed rosters, MLS Welcomes and private commits.
+#[path = "support/wraps.rs"]
+mod wrap_fixture;
 use gotthard_core::{
     authorship::{
         ciphertext_hash, sign_object, AuthorRef, SignedKind, SpaceAuthorDirectory,
@@ -22,6 +24,7 @@ use openmls::prelude::{
     tls_codec::{Serialize, TlsSerialize, TlsSize, VLByteSlice},
     GroupId, MlsGroup, MlsMessageBodyIn, MlsMessageIn, OpenMlsCrypto, OpenMlsProvider, WireFormat,
 };
+use wrap_fixture::WrapFixture;
 
 const T: u64 = 100_000;
 
@@ -80,7 +83,9 @@ fn pair() -> (MaliciousServer, TestClient, TestClient, SpaceId) {
 }
 fn update(s: &mut MaliciousServer, a: &mut TestClient, id: SpaceId) -> u64 {
     let space = a.spaces.get_mut(&id).unwrap();
-    let commit = space.stage_update(&a.p, &a.device).unwrap();
+    let commit = space
+        .stage_update(&a.p, &a.device, a.account.author_ref().roster_version)
+        .unwrap();
     space.merge_pending_commit_at(&a.p, sample(T)).unwrap();
     s.post(id.0, commit.commit)
 }
@@ -585,7 +590,7 @@ fn a_swapped_history_wrap_is_rejected() {
     let before = state(&mut b);
     assert_eq!(
         b.read_item_with_membership(&mut s, &item_ref, a.space_membership(to)),
-        Err(CoreError::HistoryWrapInvalid)
+        Err(CoreError::AuthorSignatureInvalid)
     );
     assert!(state(&mut b) == before);
     assert!(b.spaces[&to].history().get(to, 0).is_none());
@@ -946,7 +951,14 @@ fn f_history_wrap_key_never_opens_item() {
     );
 
     // The HistoryKey unwrapped from W(1 -> 2) (i.e. H(id, 1)) must not open an epoch-2 item.
-    let unwrapped = unwrap_chain(h2, &[wrap_12], 1, b.p.crypto()).unwrap();
+    let unwrapped = unwrap_chain(
+        h2,
+        &[wrap_12],
+        1,
+        b.p.crypto(),
+        &mut WrapFixture::new(&a.device, h2.space).verification(),
+    )
+    .unwrap();
     let mut only_h1 = gotthard_core::history::HistoryChain::new();
     only_h1.insert(unwrapped[1].clone());
     assert_eq!(
@@ -970,7 +982,14 @@ fn f_history_wrap_key_never_opens_item() {
     let other_wrap: WrappedHistoryKey =
         decode_exact(&s.get_blob(&other_wrap_keys[0]).unwrap()).unwrap();
     let other_h1 = a.spaces[&other_space].current_history_key().unwrap();
-    let other_unwrapped = unwrap_chain(other_h1, &[other_wrap], 0, a.p.crypto()).unwrap();
+    let other_unwrapped = unwrap_chain(
+        other_h1,
+        &[other_wrap],
+        0,
+        a.p.crypto(),
+        &mut WrapFixture::new(&a.device, other_h1.space).verification(),
+    )
+    .unwrap();
     let mut foreign_chain = gotthard_core::history::HistoryChain::new();
     foreign_chain.extend(other_unwrapped);
     assert_eq!(

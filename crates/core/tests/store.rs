@@ -577,12 +577,12 @@ fn version_and_suite_precede_device_and_unwrap() {
     let mut bytes = seal(&a, &mut store, None);
     bytes[4] ^= 1;
     bytes[3] ^= 1;
-    bytes[1] = 2;
+    bytes[1] = 1;
     assert!(matches!(
         store.open(&bytes, a.p.crypto(), &mut VecSink::default()),
-        Err(CoreError::UnsupportedVersion(2))
+        Err(CoreError::UnsupportedVersion(1))
     ));
-    bytes[1] = 1;
+    bytes[..2].copy_from_slice(&gotthard_core::PROTOCOL_VERSION.to_be_bytes());
     assert!(matches!(
         store.open(&bytes, a.p.crypto(), &mut VecSink::default()),
         Err(CoreError::UnsupportedSuite)
@@ -957,7 +957,7 @@ fn missing_or_out_of_order_expiry_section_is_rejected() {
         let (a, mut k) = fixture();
         let mut snapshot = a.account.snapshot(vec![]).unwrap();
         if missing {
-            assert_eq!(snapshot.sections.pop().unwrap().0, PENDING_VETO_STATE);
+            assert_eq!(snapshot.sections.pop().unwrap().0, ESCROW);
         } else {
             let last = snapshot.sections.len() - 1;
             snapshot.sections.swap(last - 1, last);
@@ -993,4 +993,46 @@ fn excessive_veto_count_is_rejected_before_reading_entries() {
         store.seal(None, &snapshot, &a.p),
         Err(CoreError::LimitExceeded { .. })
     ));
+}
+
+#[test]
+fn authored_index_must_be_empty_and_escrow_section_is_strict() {
+    let mut share_present = vec![1u8];
+    share_present.extend_from_slice(&7u64.to_be_bytes());
+    share_present.extend_from_slice(&[0x11; 32]);
+    share_present.push(1);
+    let truncated_share = {
+        let mut b = share_present.clone();
+        b.extend_from_slice(&[0x22; 31]);
+        b
+    };
+    let trailing = {
+        let mut b = share_present.clone();
+        b.extend_from_slice(&[0x22; 33]);
+        b
+    };
+    let cases: [(u16, Vec<u8>); 6] = [
+        (AUTHORED_INDEX, vec![0, 0, 0, 1]),
+        (AUTHORED_INDEX, vec![]),
+        (ESCROW, vec![]),
+        (ESCROW, vec![2]),
+        (ESCROW, truncated_share),
+        (ESCROW, trailing),
+    ];
+    for (target, body) in cases {
+        let (a, mut k) = fixture();
+        let mut snapshot = a.account.snapshot(vec![]).unwrap();
+        snapshot
+            .sections
+            .iter_mut()
+            .find(|(id, _)| *id == target)
+            .unwrap()
+            .1 = body;
+        let wire = authenticated_fixture(&a, &k, 1, &snapshot);
+        let mut store = StateStore::new(&mut k, a.device.id);
+        assert!(matches!(
+            store.open(&wire, a.p.crypto(), &mut VecSink::default()),
+            Err(CoreError::Codec)
+        ));
+    }
 }

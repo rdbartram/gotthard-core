@@ -35,13 +35,25 @@ pub fn cases(v: &mut Vectors) {
         b.account.process(&b.p, &wire(&msg), sample(at)).unwrap();
     };
     send_frame(&frame, sent_at);
-    let mut stale = frame;
-    stale[11] ^= 1; // Low bit of the inner epoch, with a valid outer MLS epoch.
-                    // Use a fresh timestamp so the epoch check alone disqualifies this frame.
-    stale[12..].copy_from_slice(&(sent_at + 1).to_be_bytes());
-    let stale = v.sealed("wrong_epoch", &stale);
-    v.text("wrong_epoch", "expect", "ignored");
-    send_frame(&stale, sent_at + 1);
+    // A fresh inner timestamp would refresh the receiver if it admitted any of these frames.
+    let mut fresh = frame;
+    fresh[12..].copy_from_slice(&(sent_at + 1).to_be_bytes());
+    let mut stale = fresh.clone();
+    stale[11] ^= 1;
+    let mut bad_tag = fresh.clone();
+    bad_tag[0] ^= 1;
+    let mut long = fresh.clone();
+    long.push(0);
+    for (case, bytes) in [
+        ("wrong_epoch", stale.as_slice()),
+        ("bad_tag", bad_tag.as_slice()),
+        ("short", &fresh[..fresh.len() - 1]),
+        ("long", long.as_slice()),
+    ] {
+        let frozen = v.sealed(case, bytes);
+        v.text(case, "expect", "ignored");
+        send_frame(&frozen, sent_at + 1);
+    }
     let mut sink = VecSink::default();
     b.account
         .check_freshness(sample(sent_at + FRESHNESS_WARN_SECS - 1), &mut sink);

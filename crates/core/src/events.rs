@@ -59,6 +59,12 @@ pub enum SecurityEvent {
     },
     /// A pending recovery-signed roster became effective.
     RecoveryCompleted { account: AccountId },
+    /// The device opened an R1 history tier with a released escrow share, after its own view
+    /// showed the recovery roster as effective on both clocks (spec/02 R1, GOT-42 T9).
+    EscrowReleased {
+        account: AccountId,
+        account_epoch: u64,
+    },
     /// A device is in its new-device cool-off until `until`.
     DeviceInCoolOff {
         account: AccountId,

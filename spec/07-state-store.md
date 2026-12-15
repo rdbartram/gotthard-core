@@ -21,9 +21,9 @@ DeviceSnapshot = Section<V>
 Section = uint16 section_id || body<V>
 ```
 
-Use protocol version 1 and the numeric ID of GOTTHARD_SUITE. Generate a fresh 16-byte DEK and a fresh 12-byte nonce for every seal using the provider RNG. Wrap the DEK through the platform. Encrypt the TLS snapshot with the provider's AES-128-GCM. The AAD is exactly the 28 encoded header bytes. The ciphertext includes the authentication tag. The state label scopes the wrapping operation. It adds no bytes to the AAD.
+Encode `PROTOCOL_VERSION` (2) and `GOTTHARD_SUITE` (0x0010) as big-endian uint16 values. The first four header bytes are `00 02 00 10`. Generate a fresh 16-byte DEK and a fresh 12-byte nonce for every seal using the provider RNG. Wrap the DEK through the platform. Encrypt the TLS snapshot with the provider's AES-128-GCM. The AAD is exactly the 28 encoded header bytes. The ciphertext includes the authentication tag. The state label scopes the wrapping operation. It adds no bytes to the AAD.
 
-All seven sections are mandatory and must appear in this order (sections 6 and 7 are **Draft for Ryan (GOT-42).**, version 2 only: [GOT-42 protocol version](00-overview.md#got-42-protocol-version); a version-1 snapshot is refused). Reject a snapshot with a missing section.
+All seven sections are mandatory and must appear in this order (sections 6 and 7 are version 2 only: [version 2](00-overview.md#version-2); a version-1 snapshot is refused). Reject a snapshot with a missing section.
 
 | ID | Contents |
 |---|---|
@@ -35,7 +35,7 @@ All seven sections are mandatory and must appear in this order (sections 6 and 7
 | 6 | Authored-object index (`AUTHORED_INDEX`), below. |
 | 7 | Escrow state (`ESCROW`), below. |
 
-OpenMLS 0.9.2 with the libcrux provider uses `openmls_memory_storage` 0.6.0. Its binary serialize and deserialize helpers require the test-utils feature. Its optional persistence module uses a separate file representation. Neither supplies a stable production snapshot contract for this build. The caller owns the versioning, consistent export and import of section 1. The core returns the bytes only on successful open.
+OpenMLS 0.10.0-rc.2 with the libcrux provider uses `openmls_memory_storage` 0.7.0-rc.2. Its binary serialize and deserialize helpers require the test-utils feature. Its optional persistence module uses a separate file representation. Neither supplies a stable production snapshot contract for this build. The caller owns the versioning, consistent export and import of section 1. The core returns the bytes only on successful open.
 
 ### Restoring the account
 
@@ -61,7 +61,7 @@ Section 4 starts with a uint32 group count including the account. The first reco
 
 1. The 32-byte MLS group ID and uint64 epoch.
 2. The group’s elapsed clock in the section 2 clock format, starting at elapsed seconds. The clock is mandatory.
-3. The last qualifying inbound progress observation, or the initial observation at creation or join. Encode uint64 wall seconds, uint64 accumulated elapsed credit, uint64 raw monotonic seconds and the 16-byte boot ID for that sample.
+3. The last qualifying inbound progress observation, or the initial observation at creation or join. Encode uint64 wall seconds, uint64 accumulated elapsed credit, uint64 raw monotonic seconds and the 16-byte boot ID for that sample. The raw monotonic reading and boot ID in this progress observation are reserved for a future clock-rollback check.
 4. A uint8 warning latch for that observation. Zero means the warning has yet to fire. One means it already fired during this silence period. Qualifying inbound progress replaces the observation and clears the latch.
 5. A uint16 sender count, then pairs of uint32 MLS leaf index and uint64 last accepted heartbeat `sent_at`, in strictly ascending leaf-index order. Allow at most 32 senders for the account and 4,096 for a space.
 
@@ -79,23 +79,36 @@ Use `Account::snapshot_with_spaces` and `from_restored_with_spaces` for a device
 
 ### Authored-object index (GOT-42)
 
-**Draft for Ryan (GOT-42).** For each device of each member account, the `ObjectHash`es of objects this device has accepted, so that it can build a removal seal ([02](02-device-group.md#removal-seals-got-42-g5)).
+For each device of each member account, the `ObjectHash`es of objects this device has accepted, so that it can build a removal seal ([02](02-device-group.md#removal-seals-got-42-g5)).
 
 - **Encoding in section 6.** A uint32 count of authors. For each author, in ascending order: `(account[32], device[16])`, a `uint64 count`, and the accumulator peaks (at most 64 × 32 bytes; [02](02-device-group.md#removal-seals-got-42-g5)). The section stays small however many objects exist.
 - **The values themselves** are kept in an append-only sealed **side store** that the platform supplies, in acceptance order and deduplicated. It is sealed like the snapshot, but stored outside it and so not subject to `MAX_SNAPSHOT_BYTES`.
   - On open, the core recomputes each author's peaks from the side store and requires them to equal section 6. A mismatch is treated as rollback, like `StateRollbackRefused`.
   - Building a removal seal reads the side store and checks it against the peaks.
-  - **Draft for Ryan (GOT-42, Q2.16 ruling 2026-12-15).** The side store is also escrowed incrementally into the account archive (`AuthoredIndexArchive`, [02](02-device-group.md#account-archive-entries)). Every history-tier recovery seal commits to each device's index root and count (`RecoveryHistoryPayload.index_roots`). After a recovery, a removal seal for a dropped device is built only from escrowed entries that reproduce the root committed in the seal that was opened. Otherwise the build fails with `RemovalSealNotEscrowed`.
+  - **Q2.16 ruling 2026-12-15.** The side store is also escrowed incrementally into the account archive (`AuthoredIndexArchive`, [02](02-device-group.md#account-archive-entries)). Every history-tier recovery seal commits to each device's index root and count (`RecoveryHistoryPayload.index_roots`). After a recovery, a removal seal for a dropped device is built only from escrowed entries that reproduce the root committed in the seal that was opened. Otherwise the build fails with `RemovalSealNotEscrowed`.
 - **No cap** (GOT-42 O3, decided 2026-12-14). Entries are never dropped or truncated, so a removal seal always covers every object this device accepted from that author.
 - The roster view (section 2) also carries each `RemovalSeal` and the tenant `TenantRecoveryPolicy`.
 
 ### Escrow (GOT-42)
 
-**Draft for Ryan (GOT-42).** Section 7 holds `uint8 present`. If present:
+Section 7 holds `uint8 present`. If present:
 - the pending release request `(account_epoch, roster_hash)`;
 - the released 32-byte escrow share. It is zeroized on drop and never logged.
 
-It is cleared once the history tier has been opened and the keys installed. A restored device re-checks local effectiveness before it uses a stored share.
+```
+EscrowSection =
+    uint8 present                    /* 0 or 1; any other value gives Codec */
+    if present == 1:
+        uint64 account_epoch         /* the opened immediate tier's epoch */
+        opaque roster_hash[32]       /* the recovery-signed roster waited on */
+        uint8 share_present          /* 0 or 1 */
+        if share_present == 1:
+            opaque share[32]
+```
+
+The account of the request is the restored roster's account. A body of any other length gives `Codec`. A share is stored only for the request's `account_epoch`; another epoch gives `RecoveryKeyMismatch`. The section is cleared (`present = 0`) once the history tier has been opened and the keys installed. A restored device re-checks local effectiveness before it uses a stored share ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)).
+
+**Section 6 until the authored index is implemented.** The only valid body is the empty index, a uint32 count of 0 (`00 00 00 00`). Any other body gives `Codec`. The encoding above then applies unchanged.
 
 ## Save and open
 

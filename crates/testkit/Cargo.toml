@@ -2,12 +2,12 @@
 name = "gotthard-testkit"
 version = "0.0.0"
 edition = "2021"
-rust-version = "1.91.0"
+rust-version = "1.94.0"
 license = "Apache-2.0"
 description = "Test harness for gotthard-core"
 publish = false
 
 [dependencies]
 gotthard-core = { path = "../core", features = ["testkit"] }
-openmls = { version = "=0.9.2", features = ["draft-ietf-mls-pq-ciphersuites", "libcrux-provider"] }
-openmls_libcrux_crypto = { version = "=0.4.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls = { version = "=0.10.0-rc.2", features = ["draft-ietf-mls-pq-ciphersuites", "libcrux-provider"] }
+openmls_libcrux_crypto = { version = "=0.5.0-rc.2", features = ["draft-ietf-mls-pq-ciphersuites"] }

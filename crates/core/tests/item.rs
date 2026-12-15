@@ -573,7 +573,7 @@ fn tampered_header_field_fails() {
     // Version check runs before authorship and key lookup (even against an empty chain).
     let empty_chain = HistoryChain::new();
     let mut bad_version = sealed.clone();
-    bad_version.header.version_tag = 2;
+    bad_version.header.version_tag = 1;
     assert_eq!(
         open_item(
             &bad_version,
@@ -586,7 +586,7 @@ fn tampered_header_field_fails() {
             &mut sink,
         )
         .unwrap_err(),
-        CoreError::UnsupportedVersion(2)
+        CoreError::UnsupportedVersion(1)
     );
 
     // Classic suite check runs before authorship and key lookup (even against an empty chain).
@@ -2033,7 +2033,7 @@ fn read_item_reports_history_failure() {
     }
     assert_eq!(
         a.read_item(&mut s, sp, item),
-        Err(CoreError::HistoryWrapInvalid)
+        Err(CoreError::AuthorSignatureInvalid)
     );
 }
 

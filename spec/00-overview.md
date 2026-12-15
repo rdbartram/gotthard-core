@@ -1,10 +1,10 @@
 # 00 Overview: threat model, suite, encoding and labels
 
-Status: **draft v0.1, awaiting G0 review.** Nothing in `spec/` is final until it passes G0.
+Status: **protocol v2, proposed for maintainer review.** G0 approved the v1 baseline on 2026-12-12.
 
 This file fixes the rules that every construction in `spec/01`-`06` shares.
 
-> **Any change to this file is a new protocol version.** That covers the threat model, the suite, the version rules, the wire encoding, the constants and the label table. A change bumps `PROTOCOL_VERSION`. (Proposal, not in the sources: every label prefix then moves from `gotthard/v1/` to the new version.) There is no in-place edit after G0. Before G0, edits are drafts and go through the review log in [README.md](README.md).
+> **Any change to this file is a new protocol version.** That covers the threat model, the suite, the version rules, the wire encoding, the constants and the label table. A change bumps `PROTOCOL_VERSION`. Protocol v2 retains the registered `gotthard/v1/` label bytes and changes the encoded version in versioned transcripts. There is no in-place edit after G0. Before G0, edits are drafts and go through the review log in [README.md](README.md).
 
 ## 1. Scope: six constructions
 
@@ -53,7 +53,7 @@ Other actors that the stubs consider:
 - **Metadata is visible.** The server sees sizes, timings, counts, opaque identifiers and who fetches what.
 - **Plain browsers.** In the web client's reduced-verification mode, the server can serve modified client code that reads everything the user sees, including a URL fragment. The constructions protect native clients, and the web client once its code can be verified. The models assume honest client code.
 - **Availability is not protected.** The server can always refuse service or delete ciphertext.
-- **The recovery code reads history after 72 hours, or at once with the operator.** **Draft for Ryan (GOT-42).** Under R1 (GOT-42 G2/G3) the recovery code alone opens only the account's GroupInfo at once. Archived history needs a per-seal escrow share that the server releases only after a recovery-signed roster has been pending for `RECOVERY_DELAY_SECS` with no cancel and no veto ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)). A code thief who is not the operator therefore waits 72 hours, announced and vetoable. **A code thief colluding with the operator reads history at once.** With no device left to veto, the thief gets everything after 72 hours. Business admin recovery has its own release rule ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)).
+- **The recovery code reads history after 72 hours, or at once with the operator.** Under R1 (GOT-42 G2/G3) the recovery code alone opens only the account's GroupInfo at once. Archived history needs a per-seal escrow share that the server releases only after a recovery-signed roster has been pending for `RECOVERY_DELAY_SECS` with no cancel and no veto ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)). A code thief who is not the operator therefore waits 72 hours, announced and vetoable. **A code thief colluding with the operator reads history at once.** With no device left to veto, the thief gets everything after 72 hours. Business admin recovery has its own release rule ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)).
 
 ## 3. Components
 
@@ -75,24 +75,25 @@ The construction briefs list four components: the exporter, HKDF-Expand, AEAD an
 
 ## 4. Suite and version rules
 
-- **One suite:** `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`, served by the OpenMLS **libcrux provider** (D-023). It is hybrid ML-KEM-768 plus X25519 for confidentiality, with Ed25519 signatures. The claim is **post-quantum confidentiality only**, never post-quantum authentication.
+- **One suite:** `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`, draft-08 code point `0x0010`, served by the OpenMLS **libcrux provider** (D-023). The former draft code point was `0x004F`. Existing MLS groups at that code point require recreation for this developer-phase switch. It is hybrid ML-KEM-768 plus X25519 for confidentiality, with Ed25519 signatures. The claim is **post-quantum confidentiality only**, never post-quantum authentication.
 - **Suite parameters used in the stubs:**
   - `Nh = 32` (SHA-256 output, and the exporter length for history keys);
   - `Nk = 16`, `Nn = 12` (AES-128-GCM key and nonce);
   - signatures: Ed25519.
 - **No negotiation, no fallback.** Any other suite is rejected. Agility comes only from a new protocol version plus a migration (MLS ReInit), never from runtime negotiation.
-- **`PROTOCOL_VERSION: u16 = 1`.** It is bound into every signature, every AEAD associated data and every wrap. Any other value is rejected. A client never accepts a version lower than the one it already uses; the server cannot lower it.
+- **`PROTOCOL_VERSION: u16 = 2`.** It is bound into every signature, every AEAD associated data and every wrap. Any other value is rejected. A client never accepts a version lower than the one it already uses; the server cannot lower it.
 
-#### GOT-42 protocol version
+#### Version 2
 
-**Draft for Ryan (GOT-42).** Every GOT-42 wire and snapshot change exists **only at `PROTOCOL_VERSION = 2`**. Version 2 ships with the openmls 0.10 switch (GOT-41 D1 and GOT-49) as one bump. Version 2 is the version-1 format plus exactly these changes:
+Every GOT-42 wire and snapshot change exists **only at `PROTOCOL_VERSION = 2`**. Version 2 is the current version: it came with the openmls 0.10 switch (GOT-41 D1 and GOT-49) as one bump. Version 2 is the version-1 format plus exactly these changes:
 
 1. `AuthorSig` on items, chunked objects, history wraps and archive entries ([01](01-history-keys.md#authorship-signatures-q17-resolved), [06](06-chunked-sealing.md#authorship-commitment-got-42));
 2. `RosterTBS.removals`, `RosterTBS.recovery_mode` (only `escrowed(1)` is valid) and the `RemovalManifest` ([02](02-device-group.md#removal-seals-got-42-g5));
 3. `RecoverySigner.tenant_policy` ([02](02-device-group.md#tenant-signed-rosters-got-42-g4));
 4. `kind` in `RecoverySeal`, `RecoverySealInfo` and `RecoverySealAad`, and the escrowed history tier ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3));
 5. `AdminApproval` under `gotthard/v1/admin-approval` ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4));
-6. mandatory snapshot sections 6 and 7 ([07](07-state-store.md#authored-object-index-got-42)).
+6. mandatory snapshot sections 6 and 7 ([07](07-state-store.md#authored-object-index-got-42));
+7. the openmls 0.10 switch: suite code point `0x0010` (§4) and signing through the provider signer.
 
 **Migration.** Version-1 encodings, signatures and KATs stay frozen, and a version-2 client rejects them (`UnsupportedVersion`); there is no dual-version reader. No persistent version-1 data exists, because the openmls 0.10 code-point change already forces a flag day (design-got41 C1). Groups, rosters and snapshots are therefore created afresh at version 2, and a version-1 snapshot is refused rather than upgraded.
 - **Opaque identifiers (D-021).** Group IDs, and so `space_id`, are 32 random bytes. Handshake messages go out as `PrivateMessage`; only external commits are public. Space ratchet trees and space GroupInfo never reach the server in plaintext.
@@ -101,7 +102,7 @@ The construction briefs list four components: the exporter, HKDF-Expand, AEAD an
 
 | Constant | Value | Meaning |
 |---|---|---|
-| `PROTOCOL_VERSION` | `1` (`u16`) | Bound into every signature, AAD and wrap |
+| `PROTOCOL_VERSION` | `2` (`u16`) | Bound into every signature, AAD and wrap |
 | `RECOVERY_DELAY_SECS` | `259_200` (72 h) | A recovery-signed roster update becomes effective this long after **this device first saw** it (constructions 2 and 3) |
 | `FRESHNESS_WARN_SECS` | `604_800` (7 days) | Elapsed credit without authenticated inbound progress before a [freshness warning](01-history-keys.md#freshness) |
 | `NEW_DEVICE_COOL_OFF_SECS` | `86_400` (24 h) | For this long after a device is added, the person's other devices are notified and bulk export *from* the new device needs a passkey step-up (design §5.3; a client and service limit, not a cryptographic guarantee) |
@@ -121,7 +122,7 @@ Limits are inclusive. Reject excess input with `LimitExceeded` before allocating
 | `MAX_RECOVERY_SIGNERS` | 8 | Encoded signer entries. The stricter signer roles and thresholds in spec/02 still apply. |
 | `MAX_SPACE_ACCOUNTS` | 1,024 | Distinct accounts in a space roster or rule set. |
 | `MAX_GROUP_LEAVES` | 4,096 | MLS leaves in a Welcome, commit or external join, including the joining leaf. |
-| `MAX_HISTORY_WALK` | 4,096 | Edges per history open or roster replay or verification call. A genesis plus 4,096 successors fits one batch. Each roster message is bounded separately. Authenticated lifetime roster history stays append-only without a lifetime cap. |
+| `MAX_HISTORY_WALK` | 4,096 | Edges per history open or roster replay or verification call. A genesis plus 4,096 successors fits one batch. Each roster message is bounded separately. An authenticated snapshot can persist at most 4,096 roster successors after genesis. |
 | `MAX_WRAP_CANDIDATES_PER_EDGE` | 16 | Wrap candidates fetched for one epoch transition. |
 | `MAX_WRAP_SLICE_PER_CALL` | 65,536 | Wraps passed to one `unwrap_chain` call (`MAX_HISTORY_WALK × MAX_WRAP_CANDIDATES_PER_EDGE`). Larger wrap sets page via `HistoryWalker`. |
 | `CHUNK_BYTES` | 65,536 | Fixed chunk size (D-024, A10). |
@@ -187,13 +188,13 @@ Every implemented label is a constant in `crates/core/src/labels.rs`. This regis
 | `gotthard/v1/share-link` | Share-link wrap keys |
 | `gotthard/v1/index-manifest` | Manifest signatures (search index) |
 | `gotthard/v1/item-sig` | Author signatures on items |
-| `gotthard/v1/admin-approval` | **Draft for Ryan (GOT-42).** Business admin approvals of a tenant recovery ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
+| `gotthard/v1/admin-approval` | Business admin approvals of a tenant recovery ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
 
 G0 (2026-12-12, see spec/README.md, G0 decisions 4) adopted two labels, `gotthard/v1/index-manifest` (manifest signatures, 04 Q4.2) and `gotthard/v1/item-sig` (author signatures on items, 01 Q1.7), bringing the G0 registry to 12 labels. The local state store adds `gotthard/v1/state`. D-024 adds the two chunked-sealing labels (`gotthard/v1/item-chunk` for the chunk root and `gotthard/v1/item-chunk-key` for the per-object chunk key) under `PROTOCOL_VERSION = 1` (see [06](06-chunked-sealing.md) Q6.3: stays v1 pre-G0; registry frozen at G0; any later change bumps the version).
 
 A signature label for wraps, if one is needed, is still open and is decided in Task 10. The recovery seal of 02 Q2.1(A) reuses `recovery-bind`.
 
-**Draft for Ryan (GOT-42).** `gotthard/v1/item-sig` signs every authored object: items, chunked-object commitments, history wraps and account archive entries. The kind is a `SignedKind` field inside the signed bytes ([01](01-history-keys.md#authorship-signatures-q17-resolved)), so the registry stays at the G0 set (GOT-42 G1). The R1 escrow key uses `gotthard/v1/recovery-bind` with an `"escrow"` context ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)). Business admin approvals have their own label, `gotthard/v1/admin-approval` (the one new label, at version 2), so they never share the roster signing domain.
+`gotthard/v1/item-sig` signs every authored object: items, chunked-object commitments, history wraps and account archive entries. The kind is a `SignedKind` field inside the signed bytes ([01](01-history-keys.md#authorship-signatures-q17-resolved)), so the registry stays at the G0 set (GOT-42 G1). The R1 escrow key uses `gotthard/v1/recovery-bind` with an `"escrow"` context ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)). Business admin approvals have their own label, `gotthard/v1/admin-approval` (the one new label, at version 2), so they never share the roster signing domain.
 
 ## 7. Common rules for every construction
 
@@ -214,10 +215,11 @@ A signature label for wraps, if one is needed, is still open and is decided in T
 | `ExpiryCancelled { account, device }` | A device-signed `PendingVeto` or ordinary update drops the active pending expiry under this parent. |
 | `RecoveryCancelled { account }` | A device-signed `PendingVeto` or ordinary update drops the active pending recovery proposal. |
 | `DeviceChangeCancelled { account }` | A device-signed `PendingVeto` or ordinary update drops the active pending sensitive device change (Q2.4). |
-| `EscrowReleased { account, account_epoch }` | **Draft for Ryan (GOT-42).** The device opened an R1 history tier with a released escrow share, after its own view showed the recovery roster as effective (spec/02). |
-| `TenantRecoveryApplied { account, admin_approvals }` | **Draft for Ryan (GOT-42).** A tenant-signed roster was applied at once under a `TenantRecoveryPolicy` with immediate account access (spec/03). |
-| `RemovalSealMissing { account, device }` | **Draft for Ryan (GOT-42).** Local and advisory: objects from a removed device are held until its removal seal is published after the history release (spec/02 Q2.16, decided). |
-| `ForkDetected { account, version }` | An **authenticated** conflicting roster is rejected as a fork: a competing version `n` signed by a signer that version `n-1` authorises, or a version `n+1` signed by a signer that version `n` authorises but that does not chain to it. |
+| `EscrowReleased { account, account_epoch }` | The device opened an R1 history tier with a released escrow share, after its own view showed the recovery roster as effective (spec/02). |
+| `TenantRecoveryApplied { account, admin_approvals }` | A tenant-signed roster was applied at once under a `TenantRecoveryPolicy` with immediate account access (spec/03). |
+| `RemovalSealMissing { account, device }` | Local and advisory: objects from a removed device are held until its removal seal is published after the history release (spec/02 Q2.16, decided). |
+| `ForkDetected { account, version }` | An **authenticated** conflicting roster is rejected as a fork: a competing version `n` signed by a signer that version `n-1` authorises, or a version `n+1` signed by a signer that version `n` authorises but that does not chain to it. A verified veto matching an already-installed successor also reports a fork and preserves the installed chain. |
+| `AccountEvent::AppliedDespiteVeto(version)` | The first merged account commit while the version remains current reports that this receiver installed a vetoed proposal classified locally as ordinary. |
 | `DeviceAdded { account, device }` | A device enters the effective roster, including when a pending roster matures. |
 | `DeviceKeyChanged { account, device }` | A known device ID enters the effective roster with a different signature key. It is treated as a new device, with a fresh cool-off. |
 | `RecoveryCompleted { account }` | A pending recovery-signed roster becomes effective. |

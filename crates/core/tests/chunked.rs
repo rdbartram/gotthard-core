@@ -1391,12 +1391,12 @@ fn descriptor_checked_against_trusted_ref_before_key_lookup() {
 
     // Wrong version -> UnsupportedVersion even with empty chain.
     let mut bad_ver = desc;
-    bad_ver.header.version_tag = 2;
+    bad_ver.header.version_tag = 1;
     assert_eq!(
         author
             .open_chunk(&signed, &bad_ver, &trusted, 0, &recs[0], &empty_chain,)
             .unwrap_err(),
-        CoreError::UnsupportedVersion(2)
+        CoreError::UnsupportedVersion(1)
     );
 
     // Wrong suite -> UnsupportedSuite even with empty chain.
@@ -2050,6 +2050,24 @@ fn testkit_read_chunked_item_validates_descriptor_before_fetching_wraps() {
         }
         fn publish_roster(&mut self, account: AccountId, r: Vec<u8>) {
             self.inner.publish_roster(account, r)
+        }
+        fn escrow_upload(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>) {
+            self.inner.escrow_upload(account, account_epoch, share)
+        }
+        fn escrow_release(
+            &mut self,
+            account: AccountId,
+            account_epoch: u64,
+            recovery_hash: [u8; 32],
+        ) -> Option<Vec<u8>> {
+            self.inner
+                .escrow_release(account, account_epoch, recovery_hash)
+        }
+        fn escrow_delete_before(&mut self, account: AccountId, keep_epoch: u64) {
+            self.inner.escrow_delete_before(account, keep_epoch)
+        }
+        fn set_server_time(&mut self, now: gotthard_core::roster::ServerTime) {
+            self.inner.set_server_time(now)
         }
         fn rosters(&mut self, account: AccountId) -> Vec<Vec<u8>> {
             self.inner.rosters(account)

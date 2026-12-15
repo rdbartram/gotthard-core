@@ -50,13 +50,13 @@ A person who has lost their devices and their recovery code can still get back i
 
 ### Business recovery policy (GOT-42, G4)
 
-**Draft for Ryan (GOT-42).** The tenant sets a `TenantRecoveryPolicy` ([02](02-device-group.md#tenant-signed-rosters-got-42-g4)), which each person's devices copy into the `tenant_recovery` signer entry at enrolment. Changing it is a sensitive change.
+The tenant sets a `TenantRecoveryPolicy` ([02](02-device-group.md#tenant-signed-rosters-got-42-g4)), which each person's devices copy into the `tenant_recovery` signer entry at enrolment. Changing it is a sensitive change.
 
 - **Account access.** With `immediate`, the tenant-signed roster `n+1` applies at once, with notice to the person's devices and a Change log entry (step 1). With `delayed`, it waits 72 h as before.
 - **History.** The tenant seal has the R1 tiers ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)). The server releases the tenant history share:
   - immediately, if the policy is `two_admins_immediate` and it holds two `AdminApproval`s from **distinct admin accounts** in the tenant's current admin set;
   - otherwise after `RECOVERY_DELAY_SECS` with no device-signed cancel and no veto.
-- **Approval format** (version 2 only, [GOT-42 protocol version](00-overview.md#got-42-protocol-version)):
+- **Approval format** (version 2 only, [version 2](00-overview.md#version-2)):
   ```
   struct {
       opaque label<V> = "gotthard/v1/admin-approval";
@@ -89,9 +89,9 @@ A person who has lost their devices and their recovery code can still get back i
 
 ## Non-goals
 
-- **A malicious admin.** **Draft for Ryan (GOT-42).** Under `account_access = immediate`, one admin takes over an account **at once**. The controls are the notice, the Change log, and the history wait: one admin gets history only after 72 h, and the person's remaining devices can veto. Two colluding admins under `two_admins_immediate` get history at once. Under `delayed`, the 72-hour cancel applies as before. If the person has no device left, nobody cancels.
+- **A malicious admin.** Under `account_access = immediate`, one admin takes over an account **at once**. The controls are the notice, the Change log, and the history wait: one admin gets history only after 72 h, and the person's remaining devices can veto. Two colluding admins under `two_admins_immediate` get history at once. Under `delayed`, the 72-hour cancel applies as before. If the person has no device left, nobody cancels.
 - **Notice against a withholding server.** As in [02](02-device-group.md) Q2.2, notice to every device needs key transparency (next S0 plan).
-- **Restoring data without the escrow release.** **Draft for Ryan (GOT-42).** The tenant seal (G0 decision 2) restores data only through the R1 history tier, so a server that refuses release denies it. This is an availability limit.
+- **Restoring data without the escrow release.** The tenant seal (G0 decision 2) restores data only through the R1 history tier, so a server that refuses release denies it. This is an availability limit.
 - **The implementation.** S0 specifies and models it; building it is out of scope for S0.
 
 ## Open questions

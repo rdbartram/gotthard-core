@@ -1,4 +1,5 @@
 //! Per-person MLS account group and in-person device approval (spec 02).
+use crate::device::SignatureKeyPair;
 use crate::freshness::Freshness;
 pub use crate::trial::AccountReceiveStorage;
 use crate::trial::ReceiveProvider;
@@ -22,7 +23,6 @@ use crate::{
     maintenance::{changes, check_update, GroupActivity},
 };
 use openmls::prelude::*;
-use openmls_basic_credential::SignatureKeyPair;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
@@ -41,6 +41,8 @@ pub struct Account {
     id: SpaceId,
     roster: RosterView,
     history: HistoryChain,
+    // R1 escrow request and released share (snapshot section 7, GOT-42 T9).
+    pub(crate) escrow: Option<crate::recovery::EscrowState>,
 }
 
 pub struct AccountUpdate {
@@ -247,6 +249,7 @@ impl Account {
             recovery_signers,
             recovery_seal_key,
             tenant_seal_key,
+            recovery_mode: Default::default(),
         }
         .sign(device.signer(), SignerKind::Device)?;
         let mut roster = RosterView::genesis(first.clone(), p.crypto())?;
@@ -280,6 +283,7 @@ impl Account {
                 signer: device.shared_signer(),
                 own_device: device.id,
                 pending_requests: Mutex::default(),
+                escrow: None,
                 history,
             },
             first,
@@ -366,6 +370,7 @@ impl Account {
                 }
                 Ok(())
             },
+            self.escrow.as_ref(),
         )
     }
 
@@ -457,10 +462,21 @@ impl Account {
                 signer: device.shared_signer(),
                 own_device: device.id,
                 pending_requests: Mutex::new(state.pending_requests),
+                escrow: state.escrow.take(),
                 history,
             },
             spaces,
         ))
+    }
+
+    /// Reference the local signer at the installed roster version.
+    pub fn author_ref(&self) -> crate::authorship::AuthorRef {
+        let roster = &self.roster.tip().roster;
+        crate::authorship::AuthorRef {
+            account: roster.account,
+            device: self.own_device,
+            roster_version: roster.version,
+        }
     }
 
     pub fn roster(&mut self) -> &mut RosterView {
@@ -544,7 +560,7 @@ impl Account {
             )?;
             let message = AccountUpdate {
                 commit: encode(bundle.commit())?,
-                history_wrap: wrap(&prev, &next, p)?,
+                history_wrap: wrap(&prev, &next, p, self.signer.as_ref(), self.author_ref())?,
             };
             let (removed, refreshed) = changes(&self.group, staged, true);
             self.group.merge_pending_commit(p).map_err(mls)?;
@@ -586,6 +602,7 @@ impl Account {
             signer: device.shared_signer(),
             own_device: device.id,
             pending_requests: Mutex::default(),
+            escrow: None,
             history,
         }
     }
@@ -607,12 +624,17 @@ impl Account {
             .collect()
     }
 
-    /// Seal the account group's current `H_acct` and `GroupInfo` to the roster's
-    /// Q2.1(A) `recovery_seal_key` so data survives losing every device.
+    /// Seal both R1 tiers (spec/02 "R1: immediate and history tiers") for the account group's
+    /// current epoch to the roster's `recovery_seal_key`: the immediate tier (`GroupInfo` only)
+    /// and the escrowed history tier (`H_acct` plus per-device authored-index roots), with the
+    /// escrow share to upload.
+    ///
+    /// `index_roots` is empty until the authored-object index lands (plan-got42 T6b); an empty
+    /// list means every device has an empty pre-loss index (spec/02 Q2.16).
     pub fn seal_recovery(
         &self,
         p: &impl OpenMlsProvider,
-    ) -> Result<crate::recovery::RecoverySeal, CoreError> {
+    ) -> Result<crate::recovery::RecoverySeals, CoreError> {
         let account_epoch = self.epoch();
         let account_key =
             self.history
@@ -623,11 +645,13 @@ impl Account {
         let tip = &self.roster.tip().roster;
         let group_info = self.export_group_info(p)?;
         crate::recovery::seal_account_for_recovery(
-            p.crypto(),
+            p,
             tip.account,
             &tip.recovery_seal_key,
             account_key,
             &group_info,
+            &[],
+            &[],
         )
     }
 
@@ -833,7 +857,17 @@ impl Account {
             let staged = self.group.pending_commit().ok_or_else(|| mls(()))?;
             let next_epoch = staged.group_context().epoch().as_u64();
             let h_next = HistoryKey::from_staged(staged, self.id, next_epoch, p.crypto())?;
-            let history_wrap = wrap(&h_prev, &h_next, p)?;
+            let history_wrap = wrap(
+                &h_prev,
+                &h_next,
+                p,
+                self.signer.as_ref(),
+                crate::authorship::AuthorRef {
+                    account: roster.roster.account,
+                    device: self.own_device,
+                    roster_version: roster.roster.version,
+                },
+            )?;
             let commit = encode(&commit)?;
             let welcome = encode(&welcome)?;
             let confirmation = offer.confirm(
@@ -958,6 +992,7 @@ impl Account {
             signer: device.shared_signer(),
             own_device: device.id,
             pending_requests: Mutex::default(),
+            escrow: None,
             history,
         })
     }

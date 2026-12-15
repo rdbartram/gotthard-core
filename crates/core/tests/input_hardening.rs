@@ -3,7 +3,7 @@ use gotthard_core::{
     decode_exact,
     device::Device,
     recovery::{
-        complete_recovery, is_single_account_group_info, observe_recovery, open_recovery_seal,
+        complete_recovery, is_single_account_group_info, observe_recovery, open_immediate_seal,
         seal_account_for_recovery, start_recovery,
     },
     roster::{
@@ -811,6 +811,8 @@ fn agy04_rejoin_external_rejects_unauthenticated_leaf_and_existing_group_id() {
         .use_ratchet_tree_extension(true)
         .capabilities(
             openmls::prelude::Capabilities::builder()
+                .credentials(vec![openmls::prelude::CredentialType::Basic])
+                .ciphersuites(vec![GOTTHARD_SUITE])
                 .extensions(vec![openmls::prelude::ExtensionType::Unknown(0xF0A1)])
                 .build(),
         )
@@ -967,6 +969,7 @@ fn agy05_space_join_failed_welcome_does_not_burn_key_package() {
         .add_person(
             &bob.p,
             &bob.device,
+            bob.account.author_ref().roster_version,
             &mut alice_view_for_bob,
             vec![alice_kp.clone()],
             sample(T),
@@ -1020,6 +1023,7 @@ fn agy05_space_join_failed_welcome_does_not_burn_key_package() {
         .add_person(
             &charlie.p,
             &charlie.device,
+            charlie.account.author_ref().roster_version,
             &mut alice_view_for_charlie,
             vec![alice_kp],
             sample(T),
@@ -1099,6 +1103,7 @@ fn agy12_small_order_ed25519_keys_rejected() {
             }],
             recovery_seal_key: seal_pk.clone(),
             tenant_seal_key: None,
+            recovery_mode: Default::default(),
         };
         let forged_genesis = SignedRoster {
             roster: roster_weak_dev,
@@ -1132,6 +1137,7 @@ fn agy12_small_order_ed25519_keys_rejected() {
             }],
             recovery_seal_key: seal_pk.clone(),
             tenant_seal_key: None,
+            recovery_mode: Default::default(),
         };
         let signed_weak_rec = roster_weak_rec
             .sign(real_dev.signer(), SignerKind::Device)
@@ -1230,7 +1236,14 @@ fn m1_group_info_signer_leaf_policy_normal_and_recovery() {
     // Remove d1 from rejoined_s_rec so leaf 0 becomes blank and leaf 1 (d2) is the sole signer.
     let mut d2_view_v1 = d2.account.roster().clone();
     rejoined_s_rec
-        .sync_person(&d2.p, &d2.device, &mut d2_view_v1, vec![], t1_done)
+        .sync_person(
+            &d2.p,
+            &d2.device,
+            d2.account.author_ref().roster_version,
+            &mut d2_view_v1,
+            vec![],
+            t1_done,
+        )
         .unwrap();
     let gi_blank_leaf0_d2_signer = rejoined_s_rec.export_group_info(&d2.p, &d2.device).unwrap();
 
@@ -1437,27 +1450,33 @@ fn m1_recovery_group_info_binding_rejects_substitutions() {
     // 1. open_recovery_seal rejects GroupInfo with wrong group_id or wrong epoch.
     let seal_pk = code.seal_keypair(account, alice.p.crypto()).unwrap().public;
     let seal_wrong_group = seal_account_for_recovery(
-        alice.p.crypto(),
+        &alice.p,
         account,
         &seal_pk,
         &acct_key_ep0,
         &space2_gi_ep0,
+        &[],
+        &[],
     )
-    .unwrap();
+    .unwrap()
+    .immediate;
     assert_eq!(
-        open_recovery_seal(&code, &seal_wrong_group, account, alice.p.crypto()).err(),
+        open_immediate_seal(&code, &seal_wrong_group, account, alice.p.crypto()).err(),
         Some(CoreError::RecoveryKeyMismatch)
     );
     let seal_wrong_epoch = seal_account_for_recovery(
-        alice.p.crypto(),
+        &alice.p,
         account,
         &seal_pk,
         &acct_key_ep0,
         &acct_gi_ep1,
+        &[],
+        &[],
     )
-    .unwrap();
+    .unwrap()
+    .immediate;
     assert_eq!(
-        open_recovery_seal(&code, &seal_wrong_epoch, account, alice.p.crypto()).err(),
+        open_immediate_seal(&code, &seal_wrong_epoch, account, alice.p.crypto()).err(),
         Some(CoreError::RecoveryKeyMismatch)
     );
 
@@ -2326,6 +2345,7 @@ fn m2_key_package_restore_failure_propagates_error() {
         .add_person(
             &charlie.p,
             &charlie.device,
+            charlie.account.author_ref().roster_version,
             &mut alice_view_for_charlie,
             vec![kp2],
             sample(T),

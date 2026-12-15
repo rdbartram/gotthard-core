@@ -1,32 +1,37 @@
 use super::*;
 use gotthard_core::chunked::{open_object, seal_object, ChunkRecord, DESCRIPTOR_WIRE_LEN};
 
-pub fn cases(v: &mut Vectors) {
-    fixture(v, false);
-}
-
-fn signed_cases(v: &mut Vectors) {
-    assert_eq!(
-        PROTOCOL_VERSION, 2,
-        "GOT-49 signs and freezes the version-2 transcript"
-    );
-    fixture(v, true);
-}
-
 #[test]
-#[ignore = "GOT-49: freeze the signed chunked_item.json answers after the v2 suite switch"]
 fn signed_chunked_item_kat() {
-    Vectors::verify("chunked_item", signed_cases);
+    let p = SeededProvider::new("chunked_item");
+    let fields = Vectors::read("chunked_item", true);
+    let answer = |field: &str| unhex(&fields[&("authorship".into(), field.into())]);
+    let author: gotthard_core::authorship::AuthorSig = decode_exact(&answer("author_sig")).unwrap();
+    let input = answer("author_sig_input");
+    p.crypto()
+        .verify_signature(
+            GOTTHARD_SUITE.signature_algorithm(),
+            &input,
+            &unhex(kat_support::identity::DEVICE_PUBLIC),
+            &author.sig,
+        )
+        .unwrap();
+    assert_eq!(
+        p.crypto()
+            .hash(GOTTHARD_SUITE.hash_algorithm(), &input)
+            .unwrap(),
+        answer("object_hash")
+    );
 }
 
 #[cfg(feature = "kat-gen")]
 #[test]
-#[ignore = "GOT-49: generate signed chunked_item.json after the v2 suite switch"]
+#[ignore = "explicitly replaces the reviewed signed chunk vector"]
 fn generate_signed_chunked_item() {
-    Vectors::write("chunked_item", signed_cases);
+    Vectors::write("chunked_item", cases);
 }
 
-fn fixture(v: &mut Vectors, signed: bool) {
+pub fn cases(v: &mut Vectors) {
     let p = SeededProvider::new("chunked_item");
     let space = SpaceId([0x10; 32]);
     let item = ItemId([0xaa; 16]);
@@ -69,7 +74,7 @@ fn fixture(v: &mut Vectors, signed: bool) {
     )
     .unwrap();
     let desc = sealed.commitment.descriptor;
-    if signed {
+    {
         let case = "authorship";
         v.bytes(case, "commitment", &wire(&sealed.commitment));
         v.bytes(case, "leaf_page", sealed.leaves.pages().next().unwrap());

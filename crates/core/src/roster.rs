@@ -1,13 +1,15 @@
 //! Signed roster chain and device-local delay state (spec 02).
 mod decode;
+mod escrow;
 mod state;
 mod veto;
 use crate::clock::{ElapsedClock, Observation};
 pub use crate::clock::{TimeSample, REBOOT_CREDIT_CAP_SECS};
+use crate::device::SignatureKeyPair;
 use crate::events::{NoopSink, SecurityEvent, SecurityEventSink, VecSink};
 use crate::limits;
 use crate::{check_version, labels, AccountId, CoreError, DeviceId, PROTOCOL_VERSION};
-use openmls_basic_credential::SignatureKeyPair;
+pub use escrow::{escrow_release_allowed, ReleaseDecision, ServerTime};
 use openmls_traits::{
     crypto::OpenMlsCrypto,
     signatures::Signer,
@@ -58,6 +60,30 @@ pub struct DeviceRoster {
     pub recovery_signers: Vec<RecoverySigner>,
     pub recovery_seal_key: Vec<u8>,
     pub tenant_seal_key: Option<Vec<u8>>,
+    /// GOT-42 O2 (spec/02 Q2.15): reserved recovery mode; only `Escrowed` (R1) is valid.
+    pub recovery_mode: RecoveryMode,
+}
+
+/// Recovery mode reserved in `RosterTBS` (spec/02 Q2.15). Only `escrowed(1)` is valid;
+/// any other byte fails to decode (`Codec`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RecoveryMode {
+    /// R1: history released through the escrow share (GOT-42 G2/G3).
+    #[default]
+    Escrowed,
+}
+
+impl tls_codec::Size for RecoveryMode {
+    fn tls_serialized_len(&self) -> usize {
+        1
+    }
+}
+impl Serialize for RecoveryMode {
+    fn tls_serialize<W: std::io::Write>(&self, out: &mut W) -> Result<usize, tls_codec::Error> {
+        match self {
+            Self::Escrowed => 1u8.tls_serialize(out),
+        }
+    }
 }
 
 /// Legacy changes omit a reason byte. Expiry inserts tag 3 before the
