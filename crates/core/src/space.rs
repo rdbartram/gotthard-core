@@ -296,7 +296,7 @@ impl Space {
         self.activity.encode(out, &self.group)
     }
 
-    fn check_local_member(
+    pub(crate) fn check_local_member(
         group: &MlsGroup,
         account: AccountId,
         device: DeviceId,
