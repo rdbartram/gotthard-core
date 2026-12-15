@@ -1329,3 +1329,124 @@ fn restored_evidence_cannot_stage_or_confirm_native_reinit() {
     );
     assert!(pair.bob.is_active() && pair.bob.pending_commit().is_some());
 }
+
+#[test]
+fn migrated_members_open_initial_bridge_and_device_repair() {
+    use crate::history::{
+        bridge::signed::{BridgeEpoch, CheckedLineage, Publication},
+        HistoryKey,
+    };
+    let mut pair = Pair::new(true);
+    let old_epoch = BridgeEpoch::capture(&pair.alice).unwrap();
+    let old = HistoryKey::current(&pair.alice, pair.sender_space.id(), pair.a.p.crypto()).unwrap();
+    let target = SpaceId([42; 32]);
+    let (committer, mut member) = pair.suspend(&GroupId::from_slice(&target.0));
+    let (mut alice, welcome) = pair.build(&committer).unwrap();
+    let bob = member
+        .resume(&pair.b.p, &welcome, |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    let first = BridgeEpoch::capture(&alice).unwrap();
+    let new = HistoryKey::current(&bob, target, pair.b.p.crypto()).unwrap();
+    let a = CheckedLineage::from_successor(&old_epoch, &first, &alice).unwrap();
+    let b = CheckedLineage::from_successor(&old_epoch, &first, &bob).unwrap();
+    let mut roster = pair.account.roster().clone();
+    let mut sink = crate::VecSink::default();
+    let initial = a
+        .seal(
+            Publication::Initial,
+            &new,
+            &old,
+            pair.account.author_ref(),
+            pair.a.device.signer(),
+            &mut roster,
+            &ALLOW,
+            NOW,
+            &mut sink,
+            &pair.a.p,
+        )
+        .unwrap();
+    let repair = b
+        .seal(
+            Publication::Repair,
+            &new,
+            &old,
+            pair.receiver_account.author_ref(),
+            pair.b.device.signer(),
+            &mut roster,
+            &ALLOW,
+            NOW,
+            &mut sink,
+            &pair.b.p,
+        )
+        .unwrap();
+    for valid in [initial.as_bytes(), repair.as_bytes()] {
+        let mut invalid = valid.to_vec();
+        *invalid.last_mut().unwrap() ^= 1;
+        for candidates in [[invalid.as_slice(), valid], [valid, invalid.as_slice()]] {
+            assert_eq!(
+                a.open_candidates(
+                    &candidates,
+                    target,
+                    &new,
+                    &mut roster,
+                    &ALLOW,
+                    NOW,
+                    &mut sink,
+                    pair.a.p.crypto()
+                )
+                .unwrap()
+                .as_bytes(),
+                old.as_bytes()
+            );
+        }
+    }
+    // A subsequent joiner receives its own epoch-two Welcome. Its current
+    // authenticated extension and retained edge evidence select the bridge.
+    let late = Actor::new(AccountId([63; 32]));
+    let (code, pk) = crate::generate_recovery_key(&late.p).unwrap();
+    let seal = code
+        .seal_keypair(late.device.account, late.p.crypto())
+        .unwrap()
+        .public;
+    let (mut late_account, _) =
+        Account::create(&late.p, &late.device, pk, seal, None, NOW).unwrap();
+    let (_, welcome, _) = alice
+        .add_members(
+            &pair.a.p,
+            pair.a.device.signer(),
+            &[late.device.key_package(&late.p).unwrap()],
+        )
+        .unwrap();
+    alice.merge_pending_commit(&pair.a.p).unwrap();
+    let mut rosters = std::collections::BTreeMap::from([
+        (pair.a.device.account, roster.clone()),
+        (late.device.account, late_account.roster().clone()),
+    ]);
+    let joined = Space::join(
+        &late.p,
+        &late.device,
+        &encode(&welcome).unwrap(),
+        &mut rosters,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(joined.epoch(), 2);
+    let group = MlsGroup::load(late.p.storage(), alice.group_id())
+        .unwrap()
+        .unwrap();
+    let edge = CheckedLineage::from_successor(&old_epoch, &first, &group).unwrap();
+    let key = edge
+        .open(
+            initial.as_bytes(),
+            target,
+            &new,
+            &mut rosters,
+            &ALLOW,
+            NOW,
+            &mut sink,
+            late.p.crypto(),
+        )
+        .unwrap();
+    assert_eq!(key.as_bytes(), old.as_bytes());
+}

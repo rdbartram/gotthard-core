@@ -1261,7 +1261,11 @@ fn generate_history_bridge() {
     Vectors::write("history_bridge", history_bridge_cases);
 }
 
+#[path = "kat_support/bridge.rs"]
+mod bridge_kat;
+
 fn history_bridge_cases(v: &mut Vectors) {
+    bridge_kat::cases(v);
     use author_table::{
         author_table_digest, author_table_spool_size, encode_author_page, AuthorTableEntry,
     };

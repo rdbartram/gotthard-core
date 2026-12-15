@@ -562,11 +562,30 @@ pub fn verify_object_or_hold(
         crypto,
         sink,
     );
+    verify_resolved_object(author, &input, sig, status, crypto, sink)
+}
+
+/// Verify against the same roster result used for edge-specific authorization.
+pub(crate) fn verify_resolved_object(
+    author: AuthorRef,
+    input: &[u8],
+    sig: &AuthorSig,
+    status: AuthorStatus,
+    crypto: &impl OpenMlsCrypto,
+    sink: &mut dyn SecurityEventSink,
+) -> Result<AuthorVerification, CoreError> {
     let pk = match &status {
         AuthorStatus::Listed(pk) | AuthorStatus::Removed { pk, .. } => pk.as_slice(),
         AuthorStatus::Unknown => return Err(CoreError::AuthorUnknown),
     };
-    let verified = verify_signature_input(author, scheme, pk, &input, &sig.sig, crypto)?;
+    let verified = verify_signature_input(
+        author,
+        suite_signature_scheme(),
+        pk,
+        input,
+        &sig.sig,
+        crypto,
+    )?;
     match status {
         AuthorStatus::Listed(_) => Ok(AuthorVerification::Accepted(verified)),
         AuthorStatus::Removed { seal: None, .. } => {

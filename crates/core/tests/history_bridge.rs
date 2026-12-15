@@ -760,3 +760,45 @@ fn author_pages_missing_reordered_overlapping_or_oversize() {
         );
     }
 }
+
+#[test]
+fn signed_bridge_wire_is_exact_and_bounded() {
+    let lineage = fixture(1, Some(&fixture(2, None)));
+    let mut bytes = [
+        SpaceId([3; 32]).0.as_slice(),
+        &lineage,
+        &[7; 12],
+        &[48],
+        &[8; 48],
+        &[0; 56],
+        &[0x40, 64],
+        &[6; 64],
+    ]
+    .concat();
+    let ct_len = 32 + lineage.len() + 12;
+    let bridge = gotthard_core::decode_exact::<HistoryBridge>(&bytes).unwrap();
+    assert_eq!(bridge.tls_serialize_detached().unwrap(), bytes);
+    for pos in [0, 31, 32, 32 + 212, ct_len, ct_len + 1, bytes.len() - 1] {
+        assert_eq!(
+            gotthard_core::decode_exact::<HistoryBridge>(&bytes[..pos]).err(),
+            Some(CoreError::Codec)
+        );
+    }
+    bytes.push(0);
+    assert_eq!(
+        gotthard_core::decode_exact::<HistoryBridge>(&bytes).err(),
+        Some(CoreError::Codec)
+    );
+    bytes.pop();
+    bytes[ct_len] = 47;
+    assert_eq!(
+        gotthard_core::decode_exact::<HistoryBridge>(&bytes).err(),
+        Some(CoreError::Codec)
+    );
+    bytes[ct_len] = 48;
+    bytes[..32].fill(1);
+    assert_eq!(
+        gotthard_core::decode_exact::<HistoryBridge>(&bytes).err(),
+        Some(CoreError::Codec)
+    );
+}
