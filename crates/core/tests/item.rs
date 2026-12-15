@@ -2179,6 +2179,22 @@ fn read_item_with_ref_and_version_client_paths() {
     );
     assert!(a.spaces[&sp].history().get(sp, single_ref.epoch).is_none());
 
+    let mut invalid = sealed.clone();
+    invalid.author.sig[0] ^= 1;
+    s.put_blob(
+        item_blob_key(sp, item),
+        invalid.tls_serialize_detached().unwrap(),
+    );
+    assert_eq!(
+        a.read_item_with_ref(&mut s, &single_ref),
+        Err(CoreError::AuthorSignatureInvalid)
+    );
+    assert!(a.spaces[&sp].history().get(sp, single_ref.epoch).is_none());
+    s.put_blob(
+        item_blob_key(sp, item),
+        sealed.tls_serialize_detached().unwrap(),
+    );
+
     // Matching single-shot TrustedItemRef unwraps history and opens the item.
     assert_eq!(
         a.read_item_with_ref(&mut s, &single_ref).unwrap(),

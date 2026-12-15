@@ -6,7 +6,7 @@ use crate::DeliveryServer;
 use gotthard_core::{
     account::{seal_key_package, Account, AccountEvent, PairingOffer},
     authorship::{
-        AuthorDirectory, AuthorRef, AuthorSig, AuthorStatus, SpaceAuthorDirectory,
+        AuthorDirectory, AuthorRef, AuthorSig, AuthorStatus, RemovalProofs, SpaceAuthorDirectory,
         SpaceMembershipInterval,
     },
     chunked::{
@@ -43,6 +43,8 @@ pub struct TestClient {
     pub spaces: BTreeMap<SpaceId, Space>,
     /// Membership intervals from locally observed MLS epochs and independently trusted fixtures.
     pub historical_membership: Vec<SpaceMembershipInterval>,
+    /// Untrusted side-object proofs. Core verifies each against the effective roster.
+    pub removal_proofs: RemovalProofs,
     archived_space_keys: BTreeMap<SpaceId, Vec<HistoryKey>>,
     sync_reports: SyncReports,
     /// Completed work from the most recent sync that returned an error. Cleared on success.
@@ -325,6 +327,7 @@ impl TestClient {
             cursor: 0,
             spaces: BTreeMap::new(),
             historical_membership: Vec::new(),
+            removal_proofs: RemovalProofs::new(),
             archived_space_keys: BTreeMap::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),
@@ -442,6 +445,7 @@ impl TestClient {
             cursor,
             spaces: BTreeMap::new(),
             historical_membership: Vec::new(),
+            removal_proofs: RemovalProofs::new(),
             archived_space_keys: BTreeMap::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),
@@ -1262,7 +1266,7 @@ impl TestClient {
             self.p.crypto(),
             &mut WrapVerification {
                 authors: SpaceAuthorDirectory {
-                    rosters: &mut dir,
+                    rosters: &mut dir.with_proofs(&self.removal_proofs),
                     membership: &membership,
                 },
                 now: self.now,
@@ -1336,6 +1340,20 @@ impl TestClient {
         {
             return Err(CoreError::ItemOpenFailed);
         }
+        let mut lookup = Directory::new(s, &self.p, self.device.id, self.now);
+        lookup.own = Some((self.device.account, self.account.roster()));
+        let mut events = VecSink::default();
+        let verified = sealed.verify_author(
+            &mut SpaceAuthorDirectory {
+                rosters: &mut lookup.with_proofs(&self.removal_proofs),
+                membership,
+            },
+            self.now,
+            self.p.crypto(),
+            &mut events,
+        );
+        self.last_security_events.extend(events.0);
+        verified?;
         self.fetch_item_history(s, expected.space, expected.epoch, membership)?;
         let sp = self
             .spaces
@@ -1344,7 +1362,7 @@ impl TestClient {
         let mut dir = Directory::new(s, &self.p, self.device.id, self.now);
         dir.own = Some((self.device.account, self.account.roster()));
         let mut author_dir = SpaceAuthorDirectory {
-            rosters: &mut dir,
+            rosters: &mut dir.with_proofs(&self.removal_proofs),
             membership,
         };
         let mut sink = VecSink::default();
@@ -1434,11 +1452,6 @@ impl TestClient {
             .ok_or(CoreError::ItemOpenFailed)?;
         let desc: ChunkDescriptor = decode_exact(desc_bytes)?;
         validate_descriptor(&desc, expected)?;
-        self.fetch_item_history(s, expected.space, expected.epoch, membership)?;
-        let sp = self
-            .spaces
-            .get(&expected.space)
-            .ok_or(CoreError::ItemOpenFailed)?;
         let side = format!("chunked-auth/{}", hex(&desc.header.object_id.0));
         let sig: AuthorSig = decode_exact(
             &s.get_blob(format!("{side}/author").as_bytes())
@@ -1454,6 +1467,27 @@ impl TestClient {
             .collect::<Result<Vec<_>, _>>()?;
         let leaves =
             ChunkLeaves::from_pages(desc.header.total_chunks, pages.iter().map(Vec::as_slice))?;
+        let mut lookup = Directory::new(s, &self.p, self.device.id, self.now);
+        lookup.own = Some((self.device.account, self.account.roster()));
+        let mut events = VecSink::default();
+        let verified = leaves.verify_author(
+            &desc,
+            &sig,
+            &mut SpaceAuthorDirectory {
+                rosters: &mut lookup.with_proofs(&self.removal_proofs),
+                membership,
+            },
+            self.now,
+            self.p.crypto(),
+            &mut events,
+        );
+        self.last_security_events.extend(events.0);
+        verified?;
+        self.fetch_item_history(s, expected.space, expected.epoch, membership)?;
+        let sp = self
+            .spaces
+            .get(&expected.space)
+            .ok_or(CoreError::ItemOpenFailed)?;
         let mut remote;
         let dir = if sig.account == self.device.account {
             self.account.roster()
@@ -1470,7 +1504,7 @@ impl TestClient {
             &leaves,
             &sig,
             &mut SpaceAuthorDirectory {
-                rosters: dir,
+                rosters: &mut dir.with_proofs(&self.removal_proofs),
                 membership,
             },
             self.now,
@@ -1717,7 +1751,7 @@ impl TestClient {
         let mut archived_by_space: BTreeMap<SpaceId, Vec<HistoryKey>> = BTreeMap::new();
         let mut archived_membership: Vec<(SpaceId, u64, BTreeSet<AccountId>)> = Vec::new();
         for (space_id, key, group_info) in all_archives {
-            let accounts = group_info_accounts(&group_info)?;
+            let accounts = group_info_accounts(&group_info, space_id, key.epoch)?;
             archived_membership.push((space_id, key.epoch, accounts));
             archived_by_space.entry(space_id).or_default().push(key);
         }
@@ -1729,6 +1763,7 @@ impl TestClient {
             cursor,
             spaces: BTreeMap::new(),
             historical_membership: Vec::new(),
+            removal_proofs: RemovalProofs::new(),
             archived_space_keys: BTreeMap::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),
@@ -1846,11 +1881,18 @@ impl TestClient {
     }
 }
 
-fn group_info_accounts(group_info: &[u8]) -> Result<BTreeSet<AccountId>, CoreError> {
+fn group_info_accounts(
+    group_info: &[u8],
+    space: SpaceId,
+    epoch: u64,
+) -> Result<BTreeSet<AccountId>, CoreError> {
     let msg: MlsMessageIn = decode_exact(group_info)?;
     let MlsMessageBodyIn::GroupInfo(gi) = msg.extract() else {
         return Err(CoreError::Codec);
     };
+    if gi.group_id().as_slice() != space.0 || gi.epoch().as_u64() != epoch {
+        return Err(CoreError::Codec);
+    }
     let mut accounts = BTreeSet::new();
     let tree_ext = gi.extensions().ratchet_tree().ok_or(CoreError::Codec)?;
     for leaf in tree_ext.ratchet_tree().leaves() {
@@ -2036,11 +2078,19 @@ mod tests {
             .unwrap()
         };
         assert_eq!(
-            group_info_accounts(&export(true)).unwrap(),
+            group_info_accounts(&export(true), space, 0).unwrap(),
             BTreeSet::from([client.device.account])
         );
+        assert_eq!(
+            group_info_accounts(&export(true), space, 1),
+            Err(CoreError::Codec)
+        );
+        assert_eq!(
+            group_info_accounts(&export(true), SpaceId([9; 32]), 0),
+            Err(CoreError::Codec)
+        );
         let bare = export(false);
-        assert_eq!(group_info_accounts(&bare), Err(CoreError::Codec));
+        assert_eq!(group_info_accounts(&bare, space, 0), Err(CoreError::Codec));
         assert_eq!(
             Space::rejoin_external(
                 &client.p,

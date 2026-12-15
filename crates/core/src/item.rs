@@ -331,19 +331,7 @@ fn open_single_shot(
 
     // Verify space membership at `(header.space, header.epoch)` and author signature
     // BEFORE history key lookup, HKDF, or AEAD (spec/01).
-    let aad = encode(&s.header).map_err(|_| CoreError::ItemOpenFailed)?;
-    let ct_hash = ciphertext_hash(&s.nonce, &s.ct, crypto)?;
-    verify_object(
-        SignedKind::Item,
-        &aad,
-        ct_hash,
-        &s.author,
-        &mut dir.at(s.header.space, s.header.epoch),
-        now,
-        crypto,
-        sink,
-    )?;
-
+    let aad = s.verify_author(dir, now, crypto, sink)?;
     let key = chain
         .get(s.header.space, s.header.epoch)
         .ok_or(CoreError::ItemOpenFailed)?;
@@ -367,6 +355,37 @@ fn open_single_shot(
     );
 
     unpad(padded)
+}
+
+impl SealedItem {
+    /// Authenticate the signed header and ciphertext before requesting historical keys.
+    /// Returns the authenticated TLS header used as AEAD associated data.
+    pub fn verify_author(
+        &self,
+        dir: &mut SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<Vec<u8>, CoreError> {
+        check_version(self.header.version_tag)?;
+        let suite =
+            Ciphersuite::try_from(self.header.suite).map_err(|_| CoreError::UnsupportedSuite)?;
+        check_suite(suite)?;
+        let aad = encode(&self.header).map_err(|_| CoreError::ItemOpenFailed)?;
+        let ct_hash = ciphertext_hash(&self.nonce, &self.ct, crypto)?;
+        verify_object(
+            SignedKind::Item,
+            &aad,
+            ct_hash,
+            &self.author,
+            &mut dir.at(self.header.space, self.header.epoch),
+            now,
+            crypto,
+            sink,
+        )?;
+
+        Ok(aad)
+    }
 }
 
 /// Open a single-shot item with an authenticated revision and publication format.

@@ -141,3 +141,34 @@ fn removal_manifest_page_paging_and_bounds() {
         Err(CoreError::Codec)
     );
 }
+
+#[test]
+fn frontier_root_matches_spec_right_bagging_for_counts_1_through_17() {
+    let p = Provider::default();
+    let c = p.crypto();
+    // A recursive split at the greatest power of two below the length computes the
+    // perfect left subtree and independently bags the remaining peaks on its right.
+    fn reference(values: &[[u8; 32]], c: &impl OpenMlsCrypto) -> Vec<u8> {
+        let bytes = match values {
+            [] => vec![2],
+            [only] => [&[0][..], only].concat(),
+            _ => {
+                let split = 1usize << (values.len() - 1).ilog2();
+                [
+                    &[1][..],
+                    reference(&values[..split], c).as_slice(),
+                    reference(&values[split..], c).as_slice(),
+                ]
+                .concat()
+            }
+        };
+        c.hash(GOTTHARD_SUITE.hash_algorithm(), &bytes).unwrap()
+    }
+    let values: Vec<_> = (0..17).rev().map(|i| [i; 32]).collect();
+    for n in 0..=17 {
+        assert_eq!(
+            build(&values[..n], c).unwrap().root().as_slice(),
+            reference(&values[..n], c)
+        );
+    }
+}

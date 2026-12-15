@@ -656,6 +656,28 @@ fn roster_cases(v: &mut Vectors) {
         p.crypto(),
     )
     .unwrap()];
+    let mut recovery = next.clone();
+    recovery.removals = vec![gotthard_core::roster::RemovalSeal::unsealed(&removed)];
+    let recovery_key = id.code.bind(&unhex(RECOVERY_PUBLIC), p.crypto()).unwrap();
+    let held = recovery
+        .clone()
+        .sign(&recovery_key, SignerKind::Recovery)
+        .unwrap();
+    let held: SignedRoster = decode_exact(&v.sealed("recovery_drop", &wire(&held))).unwrap();
+    let mut peer = RosterView::genesis(parent.clone(), p.crypto()).unwrap();
+    let now = gotthard_testkit::sample(1700000000);
+    assert!(matches!(
+        peer.apply(held, now, p.crypto()).unwrap(),
+        RosterChange::PendingRecovery { .. }
+    ));
+    let invalid = recovery.sign(&id.signer, SignerKind::Device).unwrap();
+    let invalid = decode_exact(&v.sealed("unsealed_device_drop", &wire(&invalid))).unwrap();
+    let mut peer = RosterView::genesis(parent.clone(), p.crypto()).unwrap();
+    v.error(
+        "unsealed_device_drop",
+        peer.apply(invalid, now, p.crypto()),
+        CoreError::Codec,
+    );
     let expiry = next
         .sign_with_reason(&id.signer, SignerKind::Device, ChangeReason::Expiry)
         .unwrap();

@@ -492,12 +492,29 @@ pub fn verify_object(
     crypto: &impl OpenMlsCrypto,
     sink: &mut dyn SecurityEventSink,
 ) -> Result<VerifiedAuthor, CoreError> {
+    verify_object_with_proof(kind, object_aad, ct_hash, sig, dir, None, now, crypto, sink)
+}
+
+/// Verify an optional detached coverage proof against the authenticated effective roster.
+/// With no explicit proof, consult the directory for evidence after verifying the signature.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_object_with_proof(
+    kind: SignedKind,
+    object_aad: &[u8],
+    ct_hash: [u8; 32],
+    sig: &AuthorSig,
+    dir: &mut impl AuthorDirectory,
+    proof: Option<&crate::frontier::AccumulatorProof>,
+    now: TimeSample,
+    crypto: &impl OpenMlsCrypto,
+    sink: &mut dyn SecurityEventSink,
+) -> Result<VerifiedAuthor, CoreError> {
     match verify_object_or_hold(kind, object_aad, ct_hash, sig, dir, now, crypto, sink)? {
         AuthorVerification::Accepted(verified) => Ok(verified),
         AuthorVerification::Held(_) => Err(CoreError::AuthorRemovedUnsealed),
         AuthorVerification::NeedsCoverage { author, seal } => {
-            let proof = dir
-                .removal_proof(&author.object_hash)
+            let proof = proof
+                .or_else(|| dir.removal_proof(&author.object_hash))
                 .ok_or(CoreError::AuthorNotCovered)?;
             crate::frontier::verify(
                 &author.object_hash,

@@ -1155,14 +1155,24 @@ fn late_seal_backfill_after_recovery_is_sensitive_and_accepted() {
     assert_eq!(next.version, 1);
     next.version += 1;
     next.prev = recovery.hash(c).unwrap();
-    seal.authored_root = Some([7; 32]);
+    use gotthard_core::authorship::{sign_object, verify_object_with_proof, AuthorRef, SignedKind};
+    let author = AuthorRef {
+        account: f.a.account,
+        device: f.b.id,
+        roster_version: 0,
+    };
+    let (sig, hash) =
+        sign_object(SignedKind::Item, b"item", [8; 32], f.b.signer(), author, c).unwrap();
+    let manifest = gotthard_core::frontier::build(&[hash], c).unwrap();
+    let proof = gotthard_core::frontier::prove(&manifest, 0, c).unwrap();
+    seal.authored_root = Some(manifest.root());
     seal.authored_count = 1;
     next.removals = vec![seal];
     assert!(matches!(
         view.apply(device(next, &f.a), sample(later), c),
         Ok(RosterChange::PendingRecovery { .. })
     ));
-    let mut status = |t| {
+    let status = |view: &mut RosterView, t| {
         view.status(
             f.a.account,
             f.b.id,
@@ -1173,13 +1183,159 @@ fn late_seal_backfill_after_recovery_is_sensitive_and_accepted() {
         )
     };
     assert!(matches!(
-        status(later),
+        status(&mut view, later),
         AuthorStatus::Removed { seal: None, .. }
     ));
+    let check = |view: &mut RosterView, t| {
+        verify_object_with_proof(
+            SignedKind::Item,
+            b"item",
+            [8; 32],
+            &sig,
+            view,
+            Some(&proof),
+            sample(t),
+            c,
+            &mut gotthard_core::VecSink::default(),
+        )
+    };
+    assert_eq!(
+        check(&mut view, later),
+        Err(CoreError::AuthorRemovedUnsealed)
+    );
+    assert_eq!(
+        check(&mut view, later + RECOVERY_DELAY_SECS)
+            .unwrap()
+            .object_hash,
+        hash
+    );
     assert!(
-        matches!(status(later+RECOVERY_DELAY_SECS),AuthorStatus::Removed{seal:Some(s),..} if s.authored_root==[7;32])
+        matches!(status(&mut view,later+RECOVERY_DELAY_SECS),AuthorStatus::Removed{seal:Some(s),..} if s.authored_root==manifest.root())
     );
 }
 
 #[path = "support/removals.rs"]
 mod removal_fixture;
+
+#[test]
+fn malformed_removal_seals_do_not_change_the_effective_roster() {
+    let f = Setup::new();
+    let c = f.p.crypto();
+    let mut next = f.next();
+    let b = next.devices.pop().unwrap();
+    let sealed = RemovalSeal::from_index(&b, &Default::default(), c).unwrap();
+    let unsealed = RemovalSeal::unsealed(&b);
+    let mut genesis = f.g.roster.clone();
+    genesis.removals.push(sealed.clone());
+    assert_eq!(
+        RosterView::genesis(device(genesis, &f.a), c).err(),
+        Some(CoreError::Codec)
+    );
+
+    let mut wrong_count = sealed.clone();
+    wrong_count.authored_count = 1;
+    let mut wrong_root = sealed.clone();
+    wrong_root.authored_root = Some([3; 32]);
+    let mut wrong_key = sealed.clone();
+    wrong_key.signature_key = f.c.public_key().to_vec();
+    let mut small_order = sealed.clone();
+    small_order.signature_key = vec![0; 32];
+    let mut unknown = sealed.clone();
+    unknown.device = f.c.id;
+    let mut view = f.view();
+    for removals in [
+        vec![unsealed.clone()],
+        vec![wrong_count],
+        vec![wrong_root],
+        vec![wrong_key],
+        vec![small_order],
+        vec![unknown],
+        vec![sealed.clone(), sealed.clone()],
+    ] {
+        next.removals = removals;
+        assert_eq!(
+            view.apply(device(next.clone(), &f.a), sample(T), c),
+            Err(CoreError::Codec)
+        );
+        assert!(view.pending().is_none());
+        assert_eq!(view.effective(sample(T)).version, 0);
+    }
+    let mut nonzero = unsealed;
+    nonzero.authored_count = 1;
+    for invalid in [sealed, nonzero] {
+        next.removals = vec![invalid];
+        let proposal = next
+            .clone()
+            .sign(f.r.signer(), SignerKind::Recovery)
+            .unwrap();
+        assert_eq!(view.apply(proposal, sample(T), c), Err(CoreError::Codec));
+    }
+}
+
+#[test]
+fn readded_device_with_new_key_matches_seal_by_device_and_key_pair() {
+    use gotthard_core::authorship::{AuthorDirectory, AuthorStatus};
+    let f = Setup::new();
+    let c = f.p.crypto();
+    let mut parent = f.g.clone();
+    let mut chain = vec![parent.clone()];
+    let mut next = f.next();
+    let old = next.devices.pop().unwrap();
+    let mut replacement = old.clone();
+    replacement.signature_key = f.c.public_key().to_vec();
+    for version in 1..=3 {
+        next.prev = parent.hash(c).unwrap();
+        next.version = version;
+        next.removals.clear();
+        match version {
+            1 | 3 => {
+                let removed = if version == 1 { &old } else { &replacement };
+                next.devices.retain(|e| e.device != old.device);
+                next.removals.push(RemovalSeal {
+                    authored_count: 1,
+                    authored_root: Some([version as u8; 32]),
+                    ..RemovalSeal::unsealed(removed)
+                });
+            }
+            _ => next.devices.push(replacement.clone()),
+        }
+        parent = device(next.clone(), &f.a);
+        chain.push(parent.clone());
+    }
+    let mut view = RosterView::from_history(&chain, sample(T), c).unwrap();
+    for (version, entry, root) in [(0, old, [1; 32]), (2, replacement, [3; 32])] {
+        assert!(
+            matches!(view.status(f.a.account,entry.device,version,sample(T),c,&mut gotthard_core::VecSink::default()),
+            AuthorStatus::Removed { pk, seal:Some(seal) } if pk == entry.signature_key && seal.authored_root == root)
+        );
+    }
+    let mut edit = successor(&f, &parent);
+    edit.removals = next.removals;
+    edit.removals[0].authored_root = Some([4; 32]);
+    assert_eq!(
+        view.apply(device(edit, &f.a), sample(T), c),
+        Err(CoreError::Codec)
+    );
+}
+
+#[test]
+fn removal_wire_rejects_invalid_key_lengths_optional_tags_and_excess_entries() {
+    let f = Setup::new();
+    let entry = &f.g.roster.devices[0];
+    let wire = RemovalSeal::unsealed(entry)
+        .tls_serialize_detached()
+        .unwrap();
+    let mut bad_tag = wire.clone();
+    bad_tag[16 + 1 + 32] = 2;
+    let mut bad_key = wire.clone();
+    bad_key[16] = 31;
+    let mut trailing = wire.clone();
+    trailing.push(0);
+    for bytes in [bad_tag, bad_key, trailing] {
+        assert!(decode_exact::<RemovalSeal>(&bytes).is_err());
+    }
+    let mut oversized = f.next();
+    oversized.removals =
+        vec![RemovalSeal::unsealed(entry); gotthard_core::MAX_DEVICES_PER_ACCOUNT + 1];
+    assert!(decode_exact::<DeviceRoster>(&oversized.tls_serialize_detached().unwrap()).is_err());
+}
