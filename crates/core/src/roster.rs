@@ -451,11 +451,9 @@ impl SignedRoster {
         for old in &parent.roster.devices {
             if let Some(kept) = next.devices.iter().find(|d| d.device == old.device) {
                 // Only the retiring key may name its successor under the same device ID
-                // (spec/02, removal seals). Otherwise one stolen device could take over another.
-                if self.signer_kind == SignerKind::Device
-                    && kept.signature_key != old.signature_key
-                    && self.signer_key != old.signature_key
-                {
+                // (spec/02, removal seals). Otherwise a stolen device, a recovery code or the
+                // tenant could take over a listed device without removing it.
+                if kept.signature_key != old.signature_key && self.signer_key != old.signature_key {
                     return Err(CoreError::Codec);
                 }
                 continue;
