@@ -1,6 +1,6 @@
 # 04 Search index segment format
 
-Status: **draft v0.1, awaiting G0 review.** Shared rules are in [00-overview.md](00-overview.md).
+Status: **draft v0.1, G0 approved 2026-12-12.** Later changes are in the [review log](README.md#review-log). Shared rules are in [00-overview.md](00-overview.md).
 
 ## Purpose
 

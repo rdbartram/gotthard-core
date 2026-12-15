@@ -9,12 +9,12 @@ Changes to `spec/` need the maintainer's review (`CODEOWNERS`). After G0, any ch
 | Document | Construction | Model | Status |
 |---|---|---|---|
 | [00-overview.md](00-overview.md) | Threat model, suite, encoding, label registry | n/a | Protocol v2 proposed for maintainer review |
-| [01-history-keys.md](01-history-keys.md) | 1. History keys for new members | `history_keys.pv` (Task 3) | Draft v0.1, G0 approved 2026-12-12 |
-| [02-device-group.md](02-device-group.md) | 2. Per-person device group and recovery code | `device_group.pv` (Task 3) | Draft v0.1, G0 approved 2026-12-12 |
-| [03-admin-assisted-recovery.md](03-admin-assisted-recovery.md) | 3. Admin-assisted recovery | `admin_recovery.pv` (Task 3) | Draft v0.1, G0 approved 2026-12-12 |
+| [01-history-keys.md](01-history-keys.md) | 1. History keys for new members | `history_keys.pv` (Task 3), `item_authorship.pv` (GOT-42) | Draft v0.1, G0 approved 2026-12-12 |
+| [02-device-group.md](02-device-group.md) | 2. Per-person device group and recovery code | `device_group.pv` (Task 3), `item_authorship.pv` and `recovery_escrow.pv` (GOT-42) | Draft v0.1, G0 approved 2026-12-12 |
+| [03-admin-assisted-recovery.md](03-admin-assisted-recovery.md) | 3. Admin-assisted recovery | `admin_recovery.pv` (Task 3), `recovery_escrow.pv` (GOT-42) | Draft v0.1, G0 approved 2026-12-12 |
 | [04-index-segment.md](04-index-segment.md) | 4. Search index segment format | `index_segment.pv` (Task 3) | Draft v0.1, G0 approved 2026-12-12 |
 | [05-share-links.md](05-share-links.md) | 5. Share links | `share_link.pv` (Task 3) | Draft v0.1, G0 approved 2026-12-12 |
-| [06-chunked-sealing.md](06-chunked-sealing.md) | 6. Chunked item sealing | `chunked_sealing.pv` | Phase 1 draft, pending review |
+| [06-chunked-sealing.md](06-chunked-sealing.md) | 6. Chunked item sealing | `chunked_sealing.pv` | Phase 2 draft (D-024), approved 2026-12-14 |
 | [07-state-store.md](07-state-store.md) | Local device persistence | n/a | Draft for maintainer review |
 
 Every stub has the same sections: Purpose, Components used, Construction, Security goals (malicious server), Non-goals, Open questions, Model. `scripts/check-spec.sh` checks them and the label registry.
@@ -44,3 +44,15 @@ Every stub has the same sections: Purpose, Components used, Construction, Securi
    - Q1.4, Q3.3 and Q3.5;
    - nonces, encodings and label names;
    - wasm `getrandom` `js`, the NOTICE holder "Ryan Bartram", and `publish = false`.
+
+### Approvals after G0
+
+Ryan's approvals of rules that were marked as drafts. This table lists only rules whose marker has been removed. A paragraph keeps its "Draft for Ryan" marker while it also contains something he hasn't approved, or while an open change touches it.
+
+| Date | Approved | Where |
+|---|---|---|
+| 2026-12-14 | The 18 spec and wire changes made since G0. They include the `Expiry` reason byte, the `pending-veto` label, chunked sealing and the security events. | [00](00-overview.md), [02](02-device-group.md), [06](06-chunked-sealing.md) |
+| 2026-12-15 | The labels `admin-approval` and `history-bridge`, added to the registry frozen at G0 | [00](00-overview.md#6-label-registry) |
+| 2026-12-15 | Local transition evidence in snapshot section 8 (seven items, PR #36) | [07](07-state-store.md#lineage) |
+| 2026-12-15 | Space permissions (PR #35): size limits; `SignedKind` 6 for owner removal; the policy hash in history wraps and its stated limit; no change from family to business space; held privileged operations fail if the author lost the right; no migration while a takeover is pending | [00](00-overview.md), [01](01-history-keys.md) |
+| 2026-12-15 | A device that saw a takeover notice late refuses the activation until its own 72 hours have passed. **Rejected:** accepting it with only a warning, because a dishonest proposer could then skip the wait. | [03](03-admin-assisted-recovery.md#space-admin-appointment-p3-draft-for-ryan) |

@@ -135,7 +135,7 @@ Restore the entire table against the authenticated MLS inventory, including succ
 
 For the local pre-acceptance exception, freeze the accepting device's authenticated index checkpoint at retirement with that transition. Use its sealed side store and the pre-retirement checkpoint to verify acceptance of the exact (space, ObjectHash) by this device. Pin the checkpoint and the distinction between accepted and still held to the device's rollback-protected generation. Retain that provenance across restart. If the checkpoint is missing, cannot be verified, or came from another device, require ordinary retired-read evidence. A later receipt cannot establish earlier acceptance. Do not infer acceptance from cached plaintext, possession of an old key or an imported archive.
 
-**Draft for Ryan’s approval — local transition evidence (C3 T6).** Append the following three TLS byte-length vectors to the section 8 entries vector whenever any of the three contains a record. Omit all three when empty. Each vector orders records by strictly increasing space ID. Integers and IDs use the encodings above.
+**Local transition evidence (C3 T6).** Append the following three TLS byte-length vectors to the section 8 entries vector whenever any of the three contains a record. Omit all three when empty. Each vector orders records by strictly increasing space ID. Integers and IDs use the encodings above.
 
 | Vector | Record fields in wire order |
 |---|---|
