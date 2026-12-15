@@ -12,7 +12,7 @@
    - One step n = 0 -> n + 1 = 1. In each account the honest device D1 signs
      one version 1 that adds a new device, and the recovery-code holder signs one
      version 1 that adds a different new device. The device list of version 1
-     is abstracted to the added device d; dropped devices are not modelled.
+     is abstracted to the added device d; the separate explicit Remove process below models a dropped device.
    - Any number of accepting devices per account (replicated Acceptor); each
      accepts one version 1. Every device of the person legitimately accepts the
      same signed roster, so the spec's injective query is false (kept as a
@@ -27,7 +27,15 @@
    - Cancel: a device-signed version 1 seen while the recovery is pending
      cancels it and is accepted instead. A server that withholds the cancel is
      a non-goal (Q2.2); real time, clock attacks and cancellation races are not
-     modelled (spec). *)
+     modelled (spec).
+   - O1: a separate observer starts with two MLS leaves (keeper, target) in its
+     trusted roster. A delayed signed successor drops the target. A tick at this
+     observer abstracts both local clocks reaching maturity. A public envelope
+     with an ideal authenticator stands for an MLS-authenticated Remove and its
+     resolved target leaf. MLS decryption, ratchets and clock arithmetic are
+     outside this model. MLS receive state records the epoch and the last consumed
+     ciphertext for this bounded schedule. Rejection preserves both fields; the
+     retry authenticates against the state returned by the earlier attempt. *)
 
 free c: channel.
 
@@ -53,6 +61,33 @@ event DelayElapsed(bitstring, pkey).
 event RecoveryCompleted(bitstring, pkey).
 event Cancelled(bitstring, pkey).
 event DeviceAccepted(bitstring, pkey).
+
+const remove_context: bitstring.
+const drop_context: bitstring.
+const before_roster: bitstring.
+type mlsstate.
+fun rx(nat, bitstring): mlsstate [data]. (* epoch, last consumed ciphertext *)
+event RejectedState(bitstring, bitstring, mlsstate, mlsstate).
+event SignedDrop(bitstring, bitstring, pkey).
+event LocallyDropped(bitstring, bitstring, bitstring, pkey).
+event RemoveMerged(bitstring, bitstring, bitstring, pkey, bitstring).
+event StillEffective(bitstring, bitstring).
+event RetryMerged(bitstring, bitstring).
+event NoChangeRejected(bitstring).
+event RetainedRejected(bitstring).
+
+(* Each merged Remove needs a locally effective signed drop of its exact leaf.
+   The observer, account and leaf all participate in the correspondence. *)
+query obs: bitstring, a: bitstring, id: bitstring, k: pkey, ct: bitstring;
+  event(RemoveMerged(obs, a, id, k, ct)) ==> event(LocallyDropped(obs, a, id, k)).
+query obs: bitstring, a: bitstring, id: bitstring, k: pkey;
+  event(LocallyDropped(obs, a, id, k)) ==> event(SignedDrop(a, id, k)).
+query obs: bitstring, ct: bitstring, prior: mlsstate, after: mlsstate;
+  event(RejectedState(obs, ct, prior, after)) ==> prior = after.
+query obs: bitstring, ct: bitstring; event(RetryMerged(obs, ct)) ==> event(StillEffective(obs, ct)).
+query obs: bitstring, ct: bitstring; event(RetryMerged(obs, ct)). (* sanity *)
+query obs: bitstring; event(NoChangeRejected(obs)). (* sanity *)
+query obs: bitstring; event(RetainedRejected(obs)). (* sanity *)
 
 (* The spec's correspondence, with d' as written (any device-signed version for a),
    non-injective: see the injective form below. *)
@@ -116,6 +151,74 @@ let Acceptor(a: bitstring, pkD1: pkey, pkR: pkey, h0: bitstring) =
     )
   ).
 
+(* The two possible MLS targets start in genesis. The signed drop names only
+   one of them. Bind both inputs to the account and its starting roster. *)
+letfun remove_envelope(a: bitstring, h0: bitstring, sk: skey, leaf: bitstring) =
+  let body = (remove_context, a, h0, 0, leaf) in (body, sign(sk, body)).
+
+letfun remove_leaf(ct: bitstring, a: bitstring, h0: bitstring, signer: pkey, state: mlsstate) =
+  let rx(epoch: nat, consumed: bitstring) = state in
+  let (body: bitstring, sig: bitstring) = ct in
+  let (=remove_context, =a, =h0, =epoch, leaf: bitstring) = body in
+  if ct <> consumed && verify(sig, signer, body) then leaf.
+
+letfun absent(leaf: bitstring, keeper: bitstring, target: bitstring, matured: bool) =
+  leaf <> keeper && (leaf <> target || matured).
+
+(* Validation stages consumption of this ciphertext. Publish the trial state
+   only on a successful merge. Both admission and retry use the returned state. *)
+letfun apply_remove(obs: bitstring, a: bitstring, leaf: bitstring, ct: bitstring,
+                    keeper: bitstring, target: bitstring, matured: bool,
+                    previous: bitstring, state: mlsstate) =
+  let (id: bitstring, k: pkey) = leaf in
+  let rx(epoch: nat, consumed: bitstring) = state in
+  let trial = rx(epoch + 1, ct) in
+  let allowed = absent(leaf, keeper, target, matured) in
+  let result = (if allowed then trial else state) in
+  if allowed then (
+    event RemoveMerged(obs, a, id, k, ct);
+    if ct = previous then (event RetryMerged(obs, ct); result) else result
+  ) else (
+    event StillEffective(obs, ct);
+    event RejectedState(obs, ct, state, result);
+    if matured then (event RetainedRejected(obs); result)
+    else (event NoChangeRejected(obs); result)
+  ).
+
+let RemoveObserver(a: bitstring, h0: bitstring, signer: pkey, keeper: bitstring, target: bitstring) =
+  new obs: bitstring;
+  let initial = rx(0, before_roster) in
+  in(c, step: bitstring) [precise];
+  in(c, ct: bitstring) [precise];
+  let leaf = remove_leaf(ct, a, h0, signer, initial) in
+  if step = before_roster then (
+    let result = apply_remove(obs, a, leaf, ct, keeper, target, false, before_roster, initial) in 0
+  ) else (
+    let (body: bitstring, sig: bitstring) = step in
+    let (=drop_context, =a, =h0, =target) = body in
+    if verify(sig, signer, body) then
+    let state = apply_remove(obs, a, leaf, ct, keeper, target, false, before_roster, initial) in
+    in(c, =tick);
+    let (id: bitstring, k: pkey) = target in
+    event LocallyDropped(obs, a, id, k);
+    in(c, again: bitstring) [precise];
+    let leaf2 = remove_leaf(again, a, h0, signer, state) in
+    let result = apply_remove(obs, a, leaf2, again, keeper, target, true, ct, state) in 0
+  ).
+
+let RemoveAccount =
+  new a: bitstring; new sk: skey; new skT: skey;
+  new keeperId: bitstring; new targetId: bitstring;
+  let keeper = (keeperId, pk(sk)) in
+  let target = (targetId, pk(skT)) in
+  let h0 = hash((a, keeper, target)) in
+  let body = (drop_context, a, h0, target) in
+  event SignedDrop(a, targetId, pk(skT));
+  out(c, (body, sign(sk, body)));
+  out(c, remove_envelope(a, h0, sk, keeper));
+  out(c, remove_envelope(a, h0, sk, target));
+  ! RemoveObserver(a, h0, pk(sk), keeper, target).
+
 let Account =
   new a: bitstring;
   new skD1: skey;
@@ -127,4 +230,4 @@ let Account =
   | RecoverySigns(a, skR, h0)
   | ! Acceptor(a, pk(skD1), pk(skR), h0) ).
 
-process ! Account
+process (! Account | ! RemoveAccount)
