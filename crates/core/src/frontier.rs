@@ -70,6 +70,11 @@ impl FrontierAccumulator {
     }
 }
 
+/// Built removal manifest holding the accepted values, retained Merkle levels, and root.
+///
+/// Retaining the `2n - popcount(n) < 2n` internal Merkle nodes alongside `values` (kept for
+/// paging and [`count`](Self::count)) roughly triples in-memory footprint to `~3 * 32 * n` bytes
+/// (vs `~32 * n` for `values` alone), in exchange for `O(log n)` zero-hash proof generation.
 #[derive(Debug)]
 pub struct RemovalManifest {
     values: Vec<Hash>,
@@ -103,8 +108,9 @@ impl RemovalManifest {
 
 /// Build in acceptance order. No sorting, truncation, or global entry cap.
 ///
-/// Retains the `< 2n` internal Merkle nodes computed during construction so each
-/// subsequent [`prove`] call runs in `O(log n)` lookups with zero extra hashing.
+/// Retains the `2n - popcount(n) < 2n` internal Merkle nodes computed during construction
+/// (total manifest memory `~3 * 32 * n` bytes including `values`, vs `~32 * n` for `values`
+/// alone) so each subsequent [`prove`] call runs in `O(log n)` lookups with zero extra hashing.
 pub fn build(values: &[Hash], crypto: &impl OpenMlsCrypto) -> Result<RemovalManifest, CoreError> {
     let mut seen = BTreeSet::new();
     let mut level_0 = Vec::with_capacity(values.len());
@@ -269,6 +275,10 @@ impl Deserialize for AccumulatorProof {
     }
 }
 
+/// Build an inclusion proof for `index` in `O(log n)` lookups from the retained Merkle levels.
+///
+/// `_crypto` is intentionally unused and kept only for API stability; all sibling hashes are
+/// precomputed during [`build`].
 pub fn prove(
     manifest: &RemovalManifest,
     index: u64,

@@ -2553,3 +2553,224 @@ fn chunked_author_requires_space_membership_at_the_object_epoch() {
         assert!(out.is_empty());
     }
 }
+
+/// Exact pre-optimization naive reference for `ChunkLeaves::root` and `ChunkLeaves::proof`.
+fn chunk_leaves_naive_root(values: &[[u8; 32]], crypto: &impl OpenMlsCrypto) -> [u8; 32] {
+    let hash = |input: &[u8]| -> [u8; 32] {
+        crypto
+            .hash(GOTTHARD_SUITE.hash_algorithm(), input)
+            .unwrap()
+            .try_into()
+            .unwrap()
+    };
+    fn fold(values: &[[u8; 32]], hash: &impl Fn(&[u8]) -> [u8; 32]) -> [u8; 32] {
+        match values.len() {
+            1 => hash(&[&[0u8][..], &values[0]].concat()),
+            n => {
+                let split = 1usize << (n - 1).ilog2();
+                let l = fold(&values[..split], hash);
+                let r = fold(&values[split..], hash);
+                hash(&[&[1u8][..], &l, &r].concat())
+            }
+        }
+    }
+    fold(values, &hash)
+}
+
+fn chunk_leaves_naive_proof(
+    values: &[[u8; 32]],
+    index: u32,
+    crypto: &impl OpenMlsCrypto,
+) -> gotthard_core::chunked::MerklePath {
+    let count = values.len() as u32;
+    let mut path = Vec::new();
+    let mut other_peaks = Vec::new();
+    let mut start = 0usize;
+    for level in (0..=16).rev() {
+        let size = 1usize << level;
+        if count as usize & size == 0 {
+            continue;
+        }
+        let end = start + size;
+        let mut subtree = &values[start..end];
+        if (start..end).contains(&(index as usize)) {
+            let mut offset = index as usize - start;
+            while subtree.len() > 1 {
+                let half = subtree.len() / 2;
+                let (left, right) = subtree.split_at(half);
+                let (next, sibling) = if offset < half {
+                    (left, right)
+                } else {
+                    offset -= half;
+                    (right, left)
+                };
+                path.push(chunk_leaves_naive_root(sibling, crypto));
+                subtree = next;
+            }
+            path.reverse();
+        } else {
+            other_peaks.push(chunk_leaves_naive_root(subtree, crypto));
+        }
+        start = end;
+    }
+    gotthard_core::chunked::MerklePath {
+        index: index.into(),
+        count: count.into(),
+        path,
+        peaks: other_peaks,
+    }
+}
+
+#[test]
+fn chunk_leaves_proof_matches_naive_reference_byte_for_byte() {
+    const SEED: u64 = 0x5EED_C804_1EAF_0002;
+    let mut state = SEED;
+    let mut next_u64 = || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+
+    let p = Provider::new().unwrap();
+    let c = p.crypto();
+    let make_values = |n: usize| -> Vec<[u8; 32]> {
+        (0..n)
+            .map(|i| {
+                let mut v = [0u8; 32];
+                v[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                v[8] = 0xC3;
+                v
+            })
+            .collect()
+    };
+
+    // Exhaustive differential check for counts 1..=65 and every index 0..n (plus out-of-range).
+    let small = make_values(65);
+    for n in 1..=65usize {
+        let slice = &small[..n];
+        let leaves = ChunkLeaves::from_pages(n as u32, [slice.as_flattened()]).unwrap();
+        // Exercise proof-first lazy init on odd counts and root-first on even counts.
+        if n % 2 == 0 {
+            assert_eq!(
+                leaves.root(c).unwrap(),
+                chunk_leaves_naive_root(slice, c),
+                "root mismatch at seed={SEED:#x}, n={n}"
+            );
+        }
+        assert_eq!(
+            leaves.proof(n as u32, c).unwrap_err(),
+            CoreError::ItemOpenFailed
+        );
+        for i in 0..n as u32 {
+            let fast = leaves.proof(i, c).unwrap();
+            let naive = chunk_leaves_naive_proof(slice, i, c);
+            assert_eq!(
+                fast, naive,
+                "chunk proof mismatch at seed={SEED:#x}, n={n}, i={i}"
+            );
+            assert_eq!(
+                fast.tls_serialize_detached().unwrap(),
+                naive.tls_serialize_detached().unwrap(),
+                "chunk proof wire mismatch at seed={SEED:#x}, n={n}, i={i}"
+            );
+        }
+        assert_eq!(
+            leaves.root(c).unwrap(),
+            chunk_leaves_naive_root(slice, c),
+            "post-proof root mismatch at seed={SEED:#x}, n={n}"
+        );
+    }
+
+    // Boundary counts + 12 deterministically seeded counts in 66..=512 across every peak boundary.
+    let mut counts = vec![127usize, 128, 129, 255, 256, 257, 511, 512, 513];
+    for _ in 0..12 {
+        counts.push(66 + (next_u64() as usize % (512 - 66 + 1)));
+    }
+    let big = make_values(513);
+    for n in counts {
+        let slice = &big[..n];
+        let leaves = ChunkLeaves::from_pages(n as u32, [slice.as_flattened()]).unwrap();
+        assert_eq!(
+            leaves.root(c).unwrap(),
+            chunk_leaves_naive_root(slice, c),
+            "root mismatch at seed={SEED:#x}, n={n}"
+        );
+        let mut indices = vec![0u32, (n / 2) as u32, (n - 1) as u32];
+        let mut start = 0u32;
+        for level in (0..=16).rev() {
+            let size = 1u32 << level;
+            if n as u32 & size != 0 {
+                indices.push(start);
+                indices.push(start + size / 2);
+                indices.push(start + size - 1);
+                start += size;
+            }
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        for i in indices {
+            let fast = leaves.proof(i, c).unwrap();
+            let naive = chunk_leaves_naive_proof(slice, i, c);
+            assert_eq!(
+                fast, naive,
+                "chunk proof mismatch at seed={SEED:#x}, n={n}, i={i}"
+            );
+            assert_eq!(
+                fast.tls_serialize_detached().unwrap(),
+                naive.tls_serialize_detached().unwrap(),
+                "chunk proof wire mismatch at seed={SEED:#x}, n={n}, i={i}"
+            );
+        }
+    }
+}
+
+#[test]
+fn chunk_leaves_10k_proofs_is_subquadratic() {
+    use std::time::Instant;
+
+    let p = Provider::new().unwrap();
+    let c = p.crypto();
+    let n = 10_000usize;
+    let values: Vec<[u8; 32]> = (0..n)
+        .map(|i| {
+            let mut v = [0u8; 32];
+            v[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            v
+        })
+        .collect();
+    let leaves = ChunkLeaves::from_pages(n as u32, [values.as_flattened()]).unwrap();
+
+    let start = Instant::now();
+    let root = leaves.root(c).unwrap();
+    let root_elapsed = start.elapsed();
+
+    let prove_start = Instant::now();
+    let proofs: Vec<_> = (0..n as u32).map(|i| leaves.proof(i, c).unwrap()).collect();
+    let prove_elapsed = prove_start.elapsed();
+    let elapsed = root_elapsed + prove_elapsed;
+    println!(
+        "chunk_leaves 10k: root={root_elapsed:?}, prove_10k={prove_elapsed:?}, total={elapsed:?}"
+    );
+
+    #[cfg(not(debug_assertions))]
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "10k chunk_leaves root + prove regressed to quadratic: {elapsed:?}"
+    );
+
+    // Spot-check proof shape and exact match against frontier::verify across all 5 peaks of 10_000.
+    for idx in [
+        0usize, 1, 4095, 4096, 8191, 8192, 9215, 9216, 9727, 9728, 9983, 9984, 9999,
+    ] {
+        let proof = &proofs[idx];
+        let acc_proof = gotthard_core::frontier::AccumulatorProof {
+            index: proof.index,
+            count: proof.count,
+            path: proof.path.clone(),
+            peaks: proof.peaks.clone(),
+        };
+        gotthard_core::frontier::verify(&values[idx], root, n as u64, &acc_proof, c).unwrap();
+    }
+}
