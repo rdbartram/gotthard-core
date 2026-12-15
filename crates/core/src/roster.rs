@@ -1017,8 +1017,23 @@ impl RosterView {
             .is_some_and(|(_, start)| !now.matured(*start, NEW_DEVICE_COOL_OFF_SECS))
     }
 
+    /// S2 (Ryan, 2026-12-15): a tenant-immediate roster applies at once only with nothing
+    /// pending or a pending **user** recovery, which it supersedes. With any other proposal
+    /// pending (leaving the tenant, switching to `delayed`, or anything else) it takes the
+    /// delayed path, so it cannot wipe a change the person's devices proposed.
+    fn applies_at_once(&self, next: &SignedRoster) -> bool {
+        next.is_tenant_immediate(&self.current.roster)
+            && self.pending.as_ref().is_none_or(|p| {
+                p.signed.signer_kind == SignerKind::Recovery
+                    && self.current.roster.recovery_signers.iter().any(|r| {
+                        r.kind == RecoverySignerKind::UserRecovery
+                            && r.signature_key == p.signed.signer_key
+                    })
+            })
+    }
+
     fn is_delayed(&self, next: &SignedRoster, now: Observation) -> bool {
-        if next.is_tenant_immediate(&self.current.roster) {
+        if self.applies_at_once(next) {
             return false;
         }
         next.reason == ChangeReason::Expiry
@@ -1374,10 +1389,10 @@ impl RosterView {
         if next.signer_kind == SignerKind::Recovery && self.has_recovery_veto() {
             return Err(CoreError::RecoveryRateLimited);
         }
-        if next.is_tenant_immediate(&self.current.roster) {
-            // GOT-42 G4: a recovery under this parent that applies at once. It supersedes any
-            // pending proposal (reported as cancelled by the event path) and, like a matured
-            // recovery, gives the new devices a full cool-off from now.
+        if self.applies_at_once(&next) {
+            // GOT-42 G4: a recovery under this parent that applies at once. It supersedes only a
+            // pending user recovery (S2; reported as cancelled by the event path) and, like a
+            // matured recovery, gives the new devices a full cool-off from now.
             self.pending = None;
             self.install(next, now, false);
             return Ok(RosterChange::Applied);

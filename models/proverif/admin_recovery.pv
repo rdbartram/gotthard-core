@@ -40,6 +40,12 @@
      Under immediate access a valid tenant-signed proposal is effective at once,
      with the user notified. A fourth scenario flag drops the observer's policy
      check (the T10 mutation); the negative control below must then fail.
+   - S1 and S2 (T10 review m2; S2 ruled by Ryan 2026-12-15): a separate
+     immediate-policy observer, S2Observer, against a rogue admin who holds the
+     tenant key. S1: a tenant-signed roster that changes the recovery signers or
+     seals is never installed at once. S2: it supersedes only a pending user
+     recovery, never a pending device-signed proposal (such as leaving the
+     tenant). Flags drop either rule; the controls must then fail.
    - Not modelled: Q3.4(a), carrying the hash of the admin-signed change-log
      entry inside the tenant-signed RosterTBS (the model publishes a log hash
      separately and does not bind it into the roster); akd (Q3.4(b)); several
@@ -63,10 +69,12 @@ const stay: bitstring.
 const tick: bitstring.
 const pol_immediate: bitstring.
 const pol_delayed: bitstring.
+const label_s2: bitstring.
 
 fun pk(skey): pkey.
 fun sign(skey, bitstring): bitstring.
 reduc forall sk: skey, m: bitstring; verify(sign(sk, m), pk(sk), m) = true.
+reduc forall sk: skey, m: bitstring; getmess_s2(sign(sk, m)) = m.
 fun hash(bitstring): bitstring.
 fun hkdf(bitstring, bitstring): key.
 fun aead(key, bitstring, pkey): bitstring.
@@ -94,6 +102,12 @@ event SignedAdvance(bitstring, bitstring, pkey).
 event EarlyVeto(bitstring).
 event DeviceAcceptedViaTenant(bitstring, pkey).
 event DeviceAccepted(bitstring, pkey).
+event S2Scenario(bitstring, bool, bool). (* observer, drops S1, drops S2 *)
+event DeviceProposed(bitstring, bitstring).
+event DeviceProposalWiped(bitstring).
+event UserRecoverySuperseded(bitstring).
+event ChangedAtOnce(bitstring).
+event TenantAtOnce(bitstring).
 
 (* Goal 2: the correspondence of device_group.pv with the tenant recovery signer,
    non-injective (spec form with d', then the stronger same-d form). *)
@@ -116,6 +130,21 @@ query a: bitstring, d: pkey;
    update always provides some SignedByDevice(a, d2). *)
 query a: bitstring, d: pkey; (* control: T10 *)
   event(Scenario(a, false, false, true)) && event(DeviceAccepted(a, d)) ==> event(SignedByDevice(a, d)) || (event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))) || (event(SignedByRecovery(a, d)) && event(TenantPolicy(a, pol_immediate))).
+(* S2: a tenant-signed roster never wipes a pending device-signed proposal. *)
+query o: bitstring;
+  event(S2Scenario(o, false, false)) && event(DeviceProposalWiped(o)).
+(* S1: a tenant-signed roster that changes signers or seals never applies at once. *)
+query o: bitstring;
+  event(S2Scenario(o, false, false)) && event(ChangedAtOnce(o)).
+query o: bitstring; (* control: S2 *)
+  event(S2Scenario(o, false, true)) && event(DeviceProposalWiped(o)).
+query o: bitstring; (* control: S1 *)
+  event(S2Scenario(o, true, false)) && event(ChangedAtOnce(o)).
+(* A pending user recovery is still superseded, and the immediate path is live. *)
+query o: bitstring; (* sanity *)
+  event(S2Scenario(o, false, false)) && event(UserRecoverySuperseded(o)).
+query o: bitstring; (* sanity *)
+  event(S2Scenario(o, false, false)) && event(TenantAtOnce(o)).
 (* The immediate path is reachable in the baseline. *)
 query a: bitstring, d: pkey; (* sanity *)
   event(Scenario(a, false, false, false)) && event(TenantPolicy(a, pol_immediate)) && event(DeviceAcceptedViaTenant(a, d)).
@@ -364,4 +393,43 @@ let Tenant =
   out(c, pk(skT));
   ( (if leak then out(c, skT)) | ! Account(skT, historical, leak, pol, unchecked) ).
 
-process ! Tenant
+(* S1/S2 observer under an immediate policy. The tenant key is the attacker's
+   (rogue admin). The device and user recovery keys are honest; the pending
+   proposal is classified by the key it verifies under in the trusted parent. *)
+const s2_device: bitstring.
+const s2_user: bitstring.
+const s2_other: bitstring.
+
+let S2Decide(o: bitstring, s1off: bool, s2off: bool, kind: bitstring, kept: bool) =
+  if (s1off || kept) && (s2off || kind = s2_user) then (
+    event TenantAtOnce(o);
+    (if kept then 0 else event ChangedAtOnce(o)) |
+    (if kind = s2_device then event DeviceProposalWiped(o)) |
+    (if kind = s2_user then event UserRecoverySuperseded(o))
+  ).
+
+let S2Observer =
+  in(c, (s1off: bool, s2off: bool)) [precise];
+  new o: bitstring;
+  new skD: skey;
+  new skU: skey;
+  new skT: skey;
+  new signers: bitstring;
+  new seals: bitstring;
+  event S2Scenario(o, s1off, s2off);
+  out(c, (o, pk(skD), pk(skU), skT, signers, seals));
+  ( (new prop: bitstring;
+     event DeviceProposed(o, prop);
+     out(c, sign(skD, (label_s2, o, prop))))
+  | (new rec: bitstring; out(c, sign(skU, (label_s2, o, rec))))
+  | (in(c, (pending: bitstring, tenant: bitstring, s2: bitstring, k2: bitstring)) [precise];
+     let true = verify(tenant, pk(skT), (label_s2, o, s2, k2)) in
+     let kept = (s2 = signers && k2 = seals) in
+     let (=label_s2, =o, body: bitstring) = getmess_s2(pending) in
+     let true = verify(pending, pk(skD), (label_s2, o, body)) in
+       S2Decide(o, s1off, s2off, s2_device, kept)
+     else let true = verify(pending, pk(skU), (label_s2, o, body)) in
+       S2Decide(o, s1off, s2off, s2_user, kept)
+     else S2Decide(o, s1off, s2off, s2_other, kept)) ).
+
+process ! Tenant | ! S2Observer
