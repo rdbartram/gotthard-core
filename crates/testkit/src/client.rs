@@ -5,9 +5,10 @@ use self::reports::{Report, ReportScan, SyncReports};
 use crate::DeliveryServer;
 use gotthard_core::{
     account::{seal_key_package, Account, AccountEvent, PairingOffer},
+    authorship::{AuthorRef, AuthorSig, SpaceAuthorDirectory, SpaceMembershipInterval},
     chunked::{
-        open_object, seal_object, validate_descriptor, ChunkDescriptor, ItemFormat, TrustedItemRef,
-        DESCRIPTOR_WIRE_LEN,
+        open_object, seal_object, validate_descriptor, ChunkDescriptor, ChunkLeaves, ItemFormat,
+        TrustedItemRef, DESCRIPTOR_WIRE_LEN,
     },
     decode_exact,
     device::Device,
@@ -1178,17 +1179,52 @@ impl TestClient {
         let key = sp.current_history_key().ok_or(CoreError::ItemOpenFailed)?;
         let item = ItemId::random(self.p.rand())?;
         let mut wire = Vec::new();
-        let desc = seal_object(key, item, 1, ct, pt.len() as u64, pt, &mut wire, &self.p)?;
+        let mut sink = VecSink::default();
+        let roster_version = self
+            .account
+            .roster()
+            .effective_with_events(self.now, self.p.crypto(), &mut sink)
+            .version;
+        self.last_security_events.extend(sink.0);
+        let author = AuthorRef {
+            account: self.device.account,
+            device: self.device.id,
+            roster_version,
+        };
+        let sealed = seal_object(
+            key,
+            item,
+            1,
+            ct,
+            pt.len() as u64,
+            pt,
+            &mut wire,
+            self.device.signer(),
+            author,
+            &self.p,
+        )?;
+        let desc = sealed.commitment.descriptor;
+        let side = format!("chunked-auth/{}", hex(&desc.header.object_id.0));
+        let signature = sealed
+            .author
+            .tls_serialize_detached()
+            .map_err(|_| CoreError::Codec)?;
+        s.put_blob(format!("{side}/author").into_bytes(), signature);
+        for (index, page) in sealed.leaves.pages().enumerate() {
+            s.put_blob(format!("{side}/leaves/{index}").into_bytes(), page.to_vec());
+        }
         s.put_blob(chunked_blob_key(space, item), wire);
         Ok(desc.trusted_ref(ct))
     }
 
     /// Fetch `chunked/<space>/<item>`, validate the fixed descriptor against `expected`,
-    /// unwrap earlier history keys if needed, and open the chunked object.
+    /// unwrap earlier history keys if needed, and open the chunked object. Supply
+    /// authenticated membership evidence from the object epoch independently of the blob.
     pub fn read_chunked_item(
         &mut self,
         s: &mut dyn DeliveryServer,
         expected: &TrustedItemRef,
+        membership: &[SpaceMembershipInterval],
     ) -> Result<Vec<u8>, CoreError> {
         if !matches!(expected.format, ItemFormat::Chunked { .. }) {
             return Err(CoreError::ItemOpenFailed);
@@ -1222,8 +1258,47 @@ impl TestClient {
             .spaces
             .get(&expected.space)
             .ok_or(CoreError::ItemOpenFailed)?;
+        let side = format!("chunked-auth/{}", hex(&desc.header.object_id.0));
+        let sig: AuthorSig = decode_exact(
+            &s.get_blob(format!("{side}/author").as_bytes())
+                .ok_or(CoreError::ItemOpenFailed)?,
+        )?;
+        let page_count = (desc.header.total_chunks as usize)
+            .div_ceil(gotthard_core::MAX_WIRE_MESSAGE_BYTES / 32);
+        let pages = (0..page_count)
+            .map(|index| {
+                s.get_blob(format!("{side}/leaves/{index}").as_bytes())
+                    .ok_or(CoreError::ItemOpenFailed)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let leaves =
+            ChunkLeaves::from_pages(desc.header.total_chunks, pages.iter().map(Vec::as_slice))?;
+        let mut remote;
+        let dir = if sig.account == self.device.account {
+            self.account.roster()
+        } else {
+            remote = load_roster(s, &self.p, sig.account, self.device.id, self.now)?;
+            &mut remote
+        };
         let mut out = Vec::new();
-        open_object(expected, &raw[..], &mut out, sp.history(), self.p.crypto())?;
+        let mut sink = VecSink::default();
+        let opened = open_object(
+            expected,
+            &raw[..],
+            &mut out,
+            &leaves,
+            &sig,
+            &mut SpaceAuthorDirectory {
+                rosters: dir,
+                membership,
+            },
+            self.now,
+            &mut sink,
+            sp.history(),
+            self.p.crypto(),
+        );
+        self.last_security_events.extend(sink.0);
+        opened?;
         Ok(out)
     }
 
