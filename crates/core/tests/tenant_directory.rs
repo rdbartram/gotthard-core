@@ -168,11 +168,13 @@ fn enrol_refuses_policy_not_signed_by_anchor() {
     let anchor = f.anchor();
     let mut edited = policy.clone();
     edited.policy.account_access = TenantAccountAccess::Delayed;
+    let mut renumbered = policy.clone();
+    renumbered.policy_version = 2;
     let mut short = policy.clone();
     short.signature.pop();
     let mut unversioned = policy.clone();
     unversioned.policy_version = 0;
-    for bad in [edited, short, unversioned] {
+    for bad in [edited, renumbered, short, unversioned] {
         assert_eq!(
             f.enrol(&anchor, &bad, Some(&set), T),
             Err(CoreError::TenantSignatureInvalid)
