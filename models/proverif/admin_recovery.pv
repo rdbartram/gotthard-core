@@ -34,6 +34,18 @@
      receive another proposal or a tick there; only a signed device update reopens
      recovery at its successor. After a rival delivery the observer keeps the
      selected proposal and can receive a tick, a veto, or a device update.
+   - GOT-42 G4 (T10): each tenant's policy grants immediate or delayed account
+     access. It sits in the device-signed rosters (recs = (pk(skT), policy)), so
+     the observer reads it from its trusted checkpoint, never from the proposal.
+     Under immediate access a valid tenant-signed proposal is effective at once,
+     with the user notified. A fourth scenario flag drops the observer's policy
+     check (the T10 mutation); the negative control below must then fail.
+   - S1 and S2 (T10 review m2; S2 ruled by Ryan 2026-12-15): a separate
+     immediate-policy observer, S2Observer, against a rogue admin who holds the
+     tenant key. S1: a tenant-signed roster that changes the recovery signers or
+     seals is never installed at once. S2: it supersedes only a pending user
+     recovery, never a pending device-signed proposal (such as leaving the
+     tenant). Flags drop either rule; the controls must then fail.
    - Not modelled: Q3.4(a), carrying the hash of the admin-signed change-log
      entry inside the tenant-signed RosterTBS (the model publishes a log hash
      separately and does not bind it into the roster); akd (Q3.4(b)); several
@@ -55,10 +67,14 @@ const kind_recovery: bitstring.
 const tag_veto: bitstring.
 const stay: bitstring.
 const tick: bitstring.
+const pol_immediate: bitstring.
+const pol_delayed: bitstring.
+const label_s2: bitstring.
 
 fun pk(skey): pkey.
 fun sign(skey, bitstring): bitstring.
 reduc forall sk: skey, m: bitstring; verify(sign(sk, m), pk(sk), m) = true.
+reduc forall sk: skey, m: bitstring; getmess_s2(sign(sk, m)) = m.
 fun hash(bitstring): bitstring.
 fun hkdf(bitstring, bitstring): key.
 fun aead(key, bitstring, pkey): bitstring.
@@ -66,7 +82,8 @@ reduc forall k: key, ad: bitstring, m: pkey; aead_open(k, ad, aead(k, ad, m)) = 
 
 event SignedByDevice(bitstring, pkey).
 event SignedByRecovery(bitstring, pkey).
-event Scenario(bitstring, bool, bool). (* account, accepts historical keys, leaks recovery key *)
+event Scenario(bitstring, bool, bool, bool). (* account, accepts historical keys, leaks recovery key, skips policy check *)
+event TenantPolicy(bitstring, bitstring). (* the account's device-signed policy, before any acceptor runs *)
 event ParentMember(bitstring, pkey).
 event SignedVeto(bitstring, bitstring, bitstring, pkey).
 event PairingSent(bitstring, pkey).
@@ -85,22 +102,52 @@ event SignedAdvance(bitstring, bitstring, pkey).
 event EarlyVeto(bitstring).
 event DeviceAcceptedViaTenant(bitstring, pkey).
 event DeviceAccepted(bitstring, pkey).
+event S2Scenario(bitstring, bool, bool). (* observer, drops S1, drops S2 *)
+event DeviceProposed(bitstring, bitstring).
+event DeviceProposalWiped(bitstring).
+event UserRecoverySuperseded(bitstring).
+event ChangedAtOnce(bitstring).
+event TenantAtOnce(bitstring).
 
 (* Goal 2: the correspondence of device_group.pv with the tenant recovery signer,
    non-injective (spec form with d', then the stronger same-d form). *)
 query a: bitstring, d: pkey, d2: pkey;
-  event(Scenario(a, false, false)) && event(DeviceAccepted(a, d)) ==> event(SignedByDevice(a, d2)) || (event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))).
+  event(Scenario(a, false, false, false)) && event(DeviceAccepted(a, d)) ==> event(SignedByDevice(a, d2)) || (event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))) || (event(SignedByRecovery(a, d)) && event(TenantPolicy(a, pol_immediate))).
 query a: bitstring, d: pkey;
-  event(Scenario(a, false, false)) && event(DeviceAccepted(a, d)) ==> event(SignedByDevice(a, d)) || (event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))).
+  event(Scenario(a, false, false, false)) && event(DeviceAccepted(a, d)) ==> event(SignedByDevice(a, d)) || (event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))) || (event(SignedByRecovery(a, d)) && event(TenantPolicy(a, pol_immediate))).
 (* Finding: the spec's INJECTIVE form is false, as in device_group.pv: every device of
    the person accepts the same tenant-signed roster. Tagged expect-false: G0-1
    (report, concern 1); it is a spec defect, not a sanity check. *)
 query a: bitstring, d: pkey, d2: pkey; (* expect-false: G0-1 *)
-  event(Scenario(a, false, false)) && inj-event(DeviceAccepted(a, d))
+  event(Scenario(a, false, false, false)) && inj-event(DeviceAccepted(a, d))
   ==> inj-event(SignedByDevice(a, d2)) || (inj-event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))).
 (* Goal 3, weak form of Q3.4, scoped to the tenant path. *)
 query a: bitstring, d: pkey;
-  event(Scenario(a, false, false)) && event(DeviceAcceptedViaTenant(a, d)) ==> event(LoggedToTenant(a, d)) && event(NotifiedUser(a, d)).
+  event(Scenario(a, false, false, false)) && event(DeviceAcceptedViaTenant(a, d)) ==> event(LoggedToTenant(a, d)) && event(NotifiedUser(a, d)).
+(* T10 mutation: an observer that skips the policy check accepts a tenant-signed
+   roster at once under a delayed policy, so goal 2 (same-d form) has a
+   counterexample. The d2 form is not used here: the account's own ordinary
+   update always provides some SignedByDevice(a, d2). *)
+query a: bitstring, d: pkey; (* control: T10 *)
+  event(Scenario(a, false, false, true)) && event(DeviceAccepted(a, d)) ==> event(SignedByDevice(a, d)) || (event(SignedByRecovery(a, d)) && event(DelayElapsed(a, d))) || (event(SignedByRecovery(a, d)) && event(TenantPolicy(a, pol_immediate))).
+(* S2: a tenant-signed roster never wipes a pending device-signed proposal. *)
+query o: bitstring;
+  event(S2Scenario(o, false, false)) && event(DeviceProposalWiped(o)).
+(* S1: a tenant-signed roster that changes signers or seals never applies at once. *)
+query o: bitstring;
+  event(S2Scenario(o, false, false)) && event(ChangedAtOnce(o)).
+query o: bitstring; (* control: S2 *)
+  event(S2Scenario(o, false, true)) && event(DeviceProposalWiped(o)).
+query o: bitstring; (* control: S1 *)
+  event(S2Scenario(o, true, false)) && event(ChangedAtOnce(o)).
+(* A pending user recovery is still superseded, and the immediate path is live. *)
+query o: bitstring; (* sanity *)
+  event(S2Scenario(o, false, false)) && event(UserRecoverySuperseded(o)).
+query o: bitstring; (* sanity *)
+  event(S2Scenario(o, false, false)) && event(TenantAtOnce(o)).
+(* The immediate path is reachable in the baseline. *)
+query a: bitstring, d: pkey; (* sanity *)
+  event(Scenario(a, false, false, false)) && event(TenantPolicy(a, pol_immediate)) && event(DeviceAcceptedViaTenant(a, d)).
 (* Goal 4: the admin device signs only a key that D' sent in the pairing. *)
 query a: bitstring, d: pkey; event(SignedByRecovery(a, d)) ==> event(PairingSent(a, d)).
 (* At one observer, distinct authenticated proposals cannot both occupy the same
@@ -113,41 +160,41 @@ query acc: bitstring, a: bitstring, parent: bitstring, p: bitstring, q: bitstrin
    key and parent to the accepted operation and to its honest signing event.
    These obligations include tenants with a compromised recovery signer. *)
 query acc: bitstring, a: bitstring, parent: bitstring, p: bitstring, k: pkey, leak: bool;
-  event(Scenario(a, false, leak)) && event(Vetoed(acc, a, parent, p, k))
+  event(Scenario(a, false, leak, false)) && event(Vetoed(acc, a, parent, p, k))
   ==> event(ParentMember(parent, k)) && event(SignedVeto(a, parent, p, k)).
 query acc: bitstring, a: bitstring, parent: bitstring, tip: bitstring, k: pkey, leak: bool;
-  event(Scenario(a, false, leak)) && event(Advanced(acc, a, parent, tip, k))
+  event(Scenario(a, false, leak, false)) && event(Advanced(acc, a, parent, tip, k))
   ==> event(ParentMember(parent, k)) && event(SignedAdvance(parent, tip, k)).
 (* Switch just the membership predicate to admit the removed signer. Even with
    the tenant key secret, genuine signatures with the leaked device key suffice. *)
 query acc: bitstring, a: bitstring, parent: bitstring, p: bitstring, k: pkey; (* sanity *)
-  event(Scenario(a, true, false)) && event(Vetoed(acc, a, parent, p, k)) ==> event(ParentMember(parent, k)).
+  event(Scenario(a, true, false, false)) && event(Vetoed(acc, a, parent, p, k)) ==> event(ParentMember(parent, k)).
 query acc: bitstring, a: bitstring, parent: bitstring, tip: bitstring, p: bitstring, vetoer: pkey, k: pkey; (* sanity *)
-  event(Scenario(a, true, false)) && event(Vetoed(acc, a, parent, p, vetoer))
+  event(Scenario(a, true, false, false)) && event(Vetoed(acc, a, parent, p, vetoer))
   && event(Advanced(acc, a, parent, tip, k)) ==> event(ParentMember(parent, k)).
 query acc: bitstring, a: bitstring, old: bitstring, tip: bitstring, p: bitstring, q: bitstring, signer: pkey, advancing: pkey;
   event(Vetoed(acc, a, old, p, signer)) && event(Effective(acc, a, tip, q)) ==> event(Advanced(acc, a, old, tip, advancing)).
 (* With only the recovery key leaked, unpaired attacker-selected devices can
    mature on an open parent. The slot and post-veto queries span all scenarios. *)
 query a: bitstring, d: pkey; (* sanity *)
-  event(Scenario(a, false, true)) && event(DeviceAcceptedViaTenant(a, d)) ==> event(LoggedToTenant(a, d)).
+  event(Scenario(a, false, true, false)) && event(DeviceAcceptedViaTenant(a, d)) ==> event(LoggedToTenant(a, d)).
 query acc: bitstring; event(EarlyVeto(acc)). (* sanity *)
 query acc: bitstring, a: bitstring, parent: bitstring, p: bitstring, q: bitstring, signer: pkey, tv: time, ts: time;
   event(Vetoed(acc, a, parent, p, signer))@tv && event(Pending(acc, parent, q))@ts ==> ts < tv.
 query attacker(new p).
-query a: bitstring, d: pkey; event(Scenario(a, false, false)) && event(DeviceAcceptedViaTenant(a, d)). (* sanity *)
+query a: bitstring, d: pkey; event(Scenario(a, false, false, false)) && event(DeviceAcceptedViaTenant(a, d)). (* sanity *)
 query a: bitstring, d: pkey; event(Cancelled(a, d)). (* sanity *)
 (* In the baseline, B is submitted to an occupied slot, then a veto of that
    same B closes the parent while A is still pending. *)
 query acc: bitstring, a: bitstring, parent: bitstring, rival: bitstring, k: pkey; (* sanity *)
-  event(Scenario(a, false, false)) && event(Occupied(acc, rival)) && event(Vetoed(acc, a, parent, rival, k))
+  event(Scenario(a, false, false, false)) && event(Occupied(acc, rival)) && event(Vetoed(acc, a, parent, rival, k))
   && event(OtherPendingCancelled(acc)) && event(Blocked(acc)).
 query acc: bitstring; event(Blocked(acc)). (* sanity *)
 query acc: bitstring; event(OtherPendingCancelled(acc)) && event(Blocked(acc)). (* sanity *)
 query acc: bitstring, a: bitstring, old: bitstring, tip: bitstring, p: bitstring, q: bitstring, signer: pkey; (* sanity *)
-  event(Scenario(a, false, false)) && event(Vetoed(acc, a, old, p, signer)) && event(Effective(acc, a, tip, q)).
+  event(Scenario(a, false, false, false)) && event(Vetoed(acc, a, old, p, signer)) && event(Effective(acc, a, tip, q)).
 (* Negative control: unscoped, the logged/notified query is false (device-signed branch). *)
-query a: bitstring, d: pkey; event(Scenario(a, false, false)) && event(DeviceAccepted(a, d)) ==> event(LoggedToTenant(a, d)) && event(NotifiedUser(a, d)). (* sanity *)
+query a: bitstring, d: pkey; event(Scenario(a, false, false, false)) && event(DeviceAccepted(a, d)) ==> event(LoggedToTenant(a, d)) && event(NotifiedUser(a, d)). (* sanity *)
 
 letfun roster_sig(sk: skey, tbs: bitstring, kind: bitstring) =
   sign(sk, (label_roster, tbs, kind, pk(sk))).
@@ -179,14 +226,14 @@ let NewDevice(a: bitstring, inperson: channel) =
   out(c, (request_id, aead(k_pair, (PROTOCOL_VERSION, a, request_id), d))).
 
 (* The admin device holding the tenant recovery key. *)
-let Admin(a: bitstring, skT: skey, parent: bitstring, v: nat, inperson: channel) =
+let Admin(a: bitstring, skT: skey, recs: bitstring, parent: bitstring, v: nat, inperson: channel) =
   new request_id: bitstring;
   new p: bitstring;
   out(inperson, (p, request_id));
   in(c, (=request_id, msg: bitstring));
   let k_pair = hkdf(p, (label_pairing_code, PROTOCOL_VERSION, a, request_id)) in
   let d = aead_open(k_pair, (PROTOCOL_VERSION, a, request_id), msg) in
-  let tbs = (PROTOCOL_VERSION, a, v, parent, d, pk(skT)) in
+  let tbs = (PROTOCOL_VERSION, a, v, parent, d, recs) in
   event LoggedToTenant(a, d);
   out(c, hash((tbs, request_id)));            (* the change-log entry, as the server sees it *)
   event SignedByRecovery(a, d);
@@ -221,6 +268,14 @@ letfun admit(existing: slot, candidate: bitstring) =
 
 let Mature(acc: bitstring, a: bitstring, parent: bitstring, ph: bitstring, d: pkey) =
   event DelayElapsed(a, d);
+  event Effective(acc, a, parent, ph);
+  event DeviceAcceptedViaTenant(a, d);
+  event DeviceAccepted(a, d).
+
+(* GOT-42 G4: under immediate access the tenant-signed proposal is effective at
+   once, with the user notified. No delay elapses. *)
+let Immediate(acc: bitstring, a: bitstring, parent: bitstring, ph: bitstring, d: pkey) =
+  event NotifiedUser(a, d);
   event Effective(acc, a, parent, ph);
   event DeviceAcceptedViaTenant(a, d);
   event DeviceAccepted(a, d).
@@ -273,10 +328,13 @@ let FinishPending(acc: bitstring, a: bitstring, pkD: pkey, removed: pkey, histor
     event Cancelled(a, d)
   else HandleVeto(acc, a, pkD, removed, historical, pkT, h1, delivery, selected).
 
-let Acceptor(a: bitstring, pkD: pkey, removed: pkey, historical: bool, pkT: pkey, h1: bitstring) =
+let Acceptor(a: bitstring, pkD: pkey, removed: pkey, historical: bool, pkT: pkey, h1: bitstring,
+             pol: bitstring, unchecked: bool) =
   new acc: bitstring;
   in(c, first: bitstring) [precise];
   let d = added(first, a, h1, 2, kind_recovery, pkT) in (
+    if pol = pol_immediate || unchecked then Immediate(acc, a, h1, proposal_hash(first), d)
+    else
     let slot1 = admit(vacant, first) in
     let holding(staged: bitstring) = slot1 in
     event Pending(acc, h1, proposal_hash(staged));
@@ -292,24 +350,22 @@ let Acceptor(a: bitstring, pkD: pkey, removed: pkey, historical: bool, pkT: pkey
   ) else let tip = advance(acc, a, h1, first, pkD, removed, historical) in 0
   else HandleVeto(acc, a, pkD, removed, historical, pkT, h1, first, stay).
 
-let Account(skT: skey, historical: bool, leak: bool) =
-  new a: bitstring;
-  new skD1: skey;
-  new skOld: skey;
-  event Scenario(a, historical, leak);
-  let genesis = (PROTOCOL_VERSION, a, 0, zero_hash, (pk(skD1), pk(skOld)), pk(skT)) in
+let AccountBody(skT: skey, historical: bool, pol: bitstring, unchecked: bool,
+                a: bitstring, skD1: skey, skOld: skey) =
+  let recs = (pk(skT), pol) in
+  let genesis = (PROTOCOL_VERSION, a, 0, zero_hash, (pk(skD1), pk(skOld)), recs) in
   event ParentMember(hash(genesis), pk(skOld));
   event ParentMember(hash(genesis), pk(skD1));
   out(c, genesis);
   (* The trusted v1 checkpoint drops skOld. Publish its secret only after the drop. *)
-  let tbs1 = (PROTOCOL_VERSION, a, 1, hash(genesis), pk(skD1), pk(skT)) in
+  let tbs1 = (PROTOCOL_VERSION, a, 1, hash(genesis), pk(skD1), recs) in
   let drop = (tbs1, kind_device, pk(skD1), roster_sig(skD1, tbs1, kind_device)) in
   let h1 = proposal_hash(drop) in
   event ParentMember(h1, pk(skD1));
   out(c, drop);
   out(c, skOld);
   new skNew: skey;
-  let tbs2 = (PROTOCOL_VERSION, a, 2, h1, pk(skNew), pk(skT)) in
+  let tbs2 = (PROTOCOL_VERSION, a, 2, h1, pk(skNew), recs) in
   let ordinary = (tbs2, kind_device, pk(skD1), roster_sig(skD1, tbs2, kind_device)) in
   event SignedByDevice(a, pk(skNew));
   event SignedAdvance(h1, proposal_hash(ordinary), pk(skD1));
@@ -318,13 +374,62 @@ let Account(skT: skey, historical: bool, leak: bool) =
   | ! (in(c, epoch: nat);
        let parent = (if epoch = 2 then h1 else proposal_hash(ordinary)) in
        if epoch = 2 || epoch = 3 then
-       new inperson: channel; (NewDevice(a, inperson) | Admin(a, skT, parent, epoch, inperson)))
-  | ! Acceptor(a, pk(skD1), pk(skOld), historical, pk(skT), h1) ).
+       new inperson: channel; (NewDevice(a, inperson) | Admin(a, skT, recs, parent, epoch, inperson)))
+  | ! Acceptor(a, pk(skD1), pk(skOld), historical, pk(skT), h1, pol, unchecked) ).
+
+(* The policy is fixed in the account's device-signed rosters before any acceptor runs. *)
+let Account(skT: skey, historical: bool, leak: bool, pol: bitstring, unchecked: bool) =
+  new a: bitstring;
+  new skD1: skey;
+  new skOld: skey;
+  event Scenario(a, historical, leak, unchecked);
+  event TenantPolicy(a, pol);
+  if pol = pol_immediate || pol = pol_delayed then
+    AccountBody(skT, historical, pol, unchecked, a, skD1, skOld).
 
 let Tenant =
-  in(c, (historical: bool, leak: bool)) [precise];
+  in(c, (historical: bool, leak: bool, pol: bitstring, unchecked: bool)) [precise];
   new skT: skey;
   out(c, pk(skT));
-  ( (if leak then out(c, skT)) | ! Account(skT, historical, leak) ).
+  ( (if leak then out(c, skT)) | ! Account(skT, historical, leak, pol, unchecked) ).
 
-process ! Tenant
+(* S1/S2 observer under an immediate policy. The tenant key is the attacker's
+   (rogue admin). The device and user recovery keys are honest; the pending
+   proposal is classified by the key it verifies under in the trusted parent. *)
+const s2_device: bitstring.
+const s2_user: bitstring.
+const s2_other: bitstring.
+
+let S2Decide(o: bitstring, s1off: bool, s2off: bool, kind: bitstring, kept: bool) =
+  if (s1off || kept) && (s2off || kind = s2_user) then (
+    event TenantAtOnce(o);
+    (if kept then 0 else event ChangedAtOnce(o)) |
+    (if kind = s2_device then event DeviceProposalWiped(o)) |
+    (if kind = s2_user then event UserRecoverySuperseded(o))
+  ).
+
+let S2Observer =
+  in(c, (s1off: bool, s2off: bool)) [precise];
+  new o: bitstring;
+  new skD: skey;
+  new skU: skey;
+  new skT: skey;
+  new signers: bitstring;
+  new seals: bitstring;
+  event S2Scenario(o, s1off, s2off);
+  out(c, (o, pk(skD), pk(skU), skT, signers, seals));
+  ( (new prop: bitstring;
+     event DeviceProposed(o, prop);
+     out(c, sign(skD, (label_s2, o, prop))))
+  | (new rec: bitstring; out(c, sign(skU, (label_s2, o, rec))))
+  | (in(c, (pending: bitstring, tenant: bitstring, s2: bitstring, k2: bitstring)) [precise];
+     let true = verify(tenant, pk(skT), (label_s2, o, s2, k2)) in
+     let kept = (s2 = signers && k2 = seals) in
+     let (=label_s2, =o, body: bitstring) = getmess_s2(pending) in
+     let true = verify(pending, pk(skD), (label_s2, o, body)) in
+       S2Decide(o, s1off, s2off, s2_device, kept)
+     else let true = verify(pending, pk(skU), (label_s2, o, body)) in
+       S2Decide(o, s1off, s2off, s2_user, kept)
+     else S2Decide(o, s1off, s2off, s2_other, kept)) ).
+
+process ! Tenant | ! S2Observer

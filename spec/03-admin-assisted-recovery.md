@@ -21,7 +21,7 @@ A person who has lost their devices and their recovery code can still get back i
 - The **tenant recovery key** is an Ed25519 key pair. Its public key is a second recovery signer, `RecoverySigner { kind = tenant_recovery }`, in each roster of the tenant's people ([02](02-device-group.md) roster format).
 - It enters a person's roster only through a **device-signed** roster update, so the person's own device consents; the server cannot add it.
 - It is held on the tenant admins' devices (how it reaches several admins is Q3.5). Later it can be held on a customer HSM or security key (D-022 item 8), which must support Ed25519.
-- The operator never holds it or any share of it.
+- It is an admin-held key, never a service secret: the operator never holds it or any share of it, and no server or machine secret can sign with it. The immediate path therefore always needs a tenant admin's device.
 
 ### Flow
 
@@ -45,7 +45,7 @@ A person who has lost their devices and their recovery code can still get back i
 
    Use direction `1` from the new device to the approver (the admin here) and `2` from the approver to the new device. The receiver supplies the expected direction when opening the message. The admin accepts `pk_D'` only if `msg` opens with direction `1`. The server, which never sees `p`, cannot substitute its own key.
 4. **The admin signs.** The admin device builds roster `n+1` from the person's latest effective roster: it adds `pk_D'`, removes the lost devices, keeps `recovery_signers`, signs it with the tenant recovery key (`signer_kind = recovery`), and writes the signed roster (or its hash) to the tenant change log.
-5. **Pending for 72 h.** Every device of the person, and every other member deciding whether to add `D'` to a shared space, applies [02](02-device-group.md)'s rules: the update is pending until `RECOVERY_DELAY_SECS` after that device first saw it, the person's devices notify the person at once, and any current device can deny it with a signed `PendingVeto` (leaving the tip unchanged) or supersede it with an ordinary device-signed `n+1`.
+5. **Immediate or pending for 72 h.** Under `account_access = immediate` (see [Business recovery policy](#business-recovery-policy-got-42-g4)), each of the person's devices installs the roster at once, unless one of them already vetoed a recovery under this parent or a device-signed proposal of theirs is pending (for example leaving the tenant or switching to `delayed`; only a pending user recovery is superseded, [02](02-device-group.md#tenant-signed-rosters-got-42-g4)), notifies the person and reports `TenantRecoveryApplied`. `D'` then continues with step 6 at once. Under `delayed`: every device of the person, and every other member deciding whether to add `D'` to a shared space, applies [02](02-device-group.md)'s rules: the update is pending until `RECOVERY_DELAY_SECS` after that device first saw it, the person's devices notify the person at once, and any current device can deny it with a signed `PendingVeto` (leaving the tip unchanged) or supersede it with an ordinary device-signed `n+1`.
 6. **Finish.** Once the roster is effective, `D'` rejoins spaces as in [02](02-device-group.md). The person then prints a new recovery code (a device-signed roster update replacing the `user_recovery` signer).
 
 ### Business recovery policy (GOT-42, G4)
@@ -56,6 +56,27 @@ The tenant sets a `TenantRecoveryPolicy` ([02](02-device-group.md#tenant-signed-
 - **History.** The tenant seal has the R1 tiers ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)). The server releases the tenant history share:
   - immediately, if the policy is `two_admins_immediate` and it holds two `AdminApproval`s from **distinct admin accounts** in the tenant's current admin set;
   - otherwise after `RECOVERY_DELAY_SECS` with no device-signed cancel and no veto.
+- **Release rule** (GOT-42 T11):
+  - The user seal and the tenant seal each have their own escrow share. A roster signed by the parent's `user_recovery` signer can release only the user share; a roster signed by its `tenant_recovery` signer only the tenant share. Any other pairing is refused.
+  - The policy and the tenant key are read from the **parent** roster, never from the proposal.
+  - A verified device-signed cancel, or a verified veto of any recovery-signed proposal under the parent, blocks both paths. It is checked before any approval is counted.
+  - Approvals count only under `two_admins_immediate`. Under `after_delay` they are ignored.
+  - The admin set must verify under the parent's `tenant_recovery` key, and its version and `SHA-256(tls(TenantAdminSetTBS))` must equal the `admin_set_version` and `admin_set_hash` in the parent's `TenantRecoveryPolicy`, before any approval is checked against it. Otherwise no approval counts and only the 72-hour rule applies. A set the tenant key signs alone, such as one listing a sock-puppet second admin, therefore counts nothing until the person's devices name it in a device-signed (sensitive, 72 h, vetoable) roster change (T11b r1, I1).
+  - Count distinct admin **accounts**, not devices or approvals. An approval by a device whose key is the tenant recovery key never counts. A set that is empty, has more than 64 entries, lists a device twice, or lists one signature key twice (under one account or two) counts nothing.
+  - The tenant release request names no epoch. The server releases its latest tenant share, so a first asker cannot bind the release to a wrong epoch.
+  - **History veto after an immediate install.** Under `account_access = immediate` the person's previous devices leave the roster at once, but each can still sign a `PendingVeto` for the installed tenant roster under the parent's key list. The veto does not undo account access. The server then refuses the tenant history share on both paths.
+- **Client gate for the tenant history tier** (GOT-42 T11b). The tenant seal opener (an admin device holding the tenant seal key) opens the history tier with a released tenant share only once its own roster view allows it, so an early or wrong release by the server alone does not open it. In order:
+  - a request whose `account_epoch` differs from the opened tenant immediate tier gives `RecoveryKeyMismatch`;
+  - while the named roster is still pending in the view: `RecoveryNotYetEffective`;
+  - the view must hold it as a recovery roster of this account signed by the **parent's** `tenant_recovery` signer, else `RecoveryKeyMismatch`;
+  - "This view" is the opener's own view of the person's account, on the admin device; its 72 hours run from when **that** view installed the roster, not from the person's devices. Where the opener's view comes from and how it persists is S0b.
+  - installed after the 72-hour delay (`account_access = delayed`): only if this view's own timer promoted it; approvals never shorten it;
+  - installed at once (`immediate`): a recorded history deny from a parent device gives `PendingVetoed`, before any approval counts. Otherwise it opens 72 h after this view's install on **both** clocks ([02](02-device-group.md#two-clocks)), or earlier under the parent's `two_admins_immediate` with approvals from two distinct admin accounts that verify against the admin set the parent's policy names. A view without its install observation (rebuilt from the chain) refuses;
+  - then the history tier is opened; `EscrowReleased` is emitted only after it opens.
+  - The view records the latest tenant-immediate install (version, local observation, deny flag) and keeps it across install and restore ([07](07-state-store.md)). A history deny is accepted only if it names that roster and verifies against its parent.
+  - There is no signed server time in S0. The server applies its own clock in the release rule above before it releases any share; the client checks both of its own device clocks. A malicious server that releases early is therefore stopped by the client's two clocks alone. A signed server-time attestation would be new wire format (S0b) and adds little against a malicious server.
+  - Availability residual (S0b): a stolen parent device can upload a tenant share at a far-future epoch; the server serves it as the latest and the honest opener's epoch check refuses it. S0b bounds accepted epochs to the published roster and MLS epoch, or names the epoch in the tenant request.
+- **Tenant seal upload.** When the roster has `tenant_seal_key`, each sealing device also seals both R1 tiers to it, with a fresh escrow share uploaded to the tenant share slot for `(account_id, account_epoch)`.
 - **Approval format** (version 2 only, [version 2](00-overview.md#version-2)):
   ```
   struct {
@@ -73,13 +94,30 @@ The tenant sets a `TenantRecoveryPolicy` ([02](02-device-group.md#tenant-signed-
   - The key must be the device signature key listed for `admin_account` in the tenant-signed admin set at `admin_set_version`. That set must be the current one, or the release is refused.
   - The tenant recovery key is never an approver.
   - An approval is not a roster signature under any label, and no roster `SignerKind` value is added. An `AdminApproval` can therefore never verify as a roster.
-- **The admin set.** A tenant-signed list of admin accounts and device keys, held in the tenant admins' MLS group (Q3.5). Its transport and its key-transparency entry belong to S0b.
+- **The admin set.** A list of admin accounts and device keys, signed by the tenant recovery key and held in the tenant admins' MLS group (Q3.5). The server keeps the signed set and cannot add an admin to it:
+  ```
+  struct {
+      opaque account_id[32];
+      opaque device_id[16];
+      opaque signature_key<V>;
+  } TenantAdmin;
+  struct {
+      opaque label<V> = "gotthard/v1/admin-approval";
+      uint8 tag = 1;               /* admin set; an AdminApprovalTBS starts with uint16 version, first byte 0 */
+      uint16 version = PROTOCOL_VERSION;
+      uint64 admin_set_version;
+      TenantAdmin admins<V>;       /* 1 to 64 entries */
+  } TenantAdminSetTBS;
+  ```
+  - `signature = Sign(tenant_recovery_sk, tls(TenantAdminSetTBS))`.
+  - The tag keeps the set and approval signatures apart under the one new label.
+  - Its transport, rotation and key-transparency entry belong to S0b. The set that counts is the one the effective device-signed roster names by version and hash ([02](02-device-group.md#tenant-signed-rosters-got-42-g4)), so neither the server nor a holder of the tenant key alone can present another, older or newer. Removing an admin therefore also takes a device-signed roster change. The client checks approvals against it at the tenant gate below, and stores none ([07](07-state-store.md)).
 
 ### Tenant history after account ReInit
 
-Refresh the tenant seals and shares at the successor epoch together with the account's other recovery tiers. Immediate account access does not authorize a history bridge. Require the tenant history grant bound to the successor account group, epoch and effective recovery roster, and apply the Q2.14 history gate. A tenant-installed roster cannot authorize the user's R1 share. Pre-migration immediate seals cannot rejoin the suspended account group. See [02](02-device-group.md#account-group-migration).
+Refresh the tenant seals and shares at the successor epoch together with the account's other recovery tiers. Immediate account access does not authorize a history bridge. Require the tenant history grant bound to the successor account group, epoch and effective recovery roster, and apply the Q2.14 history gate. A tenant-installed roster cannot authorize the user's R1 share. On a device holding the suspended account group, pre-migration immediate seals fail to rejoin with `ExternalJoinNotAllowed`; see [02](02-device-group.md#account-group-migration) for the fresh-device availability residual.
 
-Under delayed release the tenant waits 72 hours without a veto. Early release under `two_admins_immediate` requires two distinct current admin accounts under the policy above. A server check against an unsigned admin list supplies only server-policy enforcement. A client lacking authenticated tenant history authorization must keep the bridge closed. Two approvals checked only by the service cannot establish client-side authorization against a malicious service.
+Under delayed release the tenant waits 72 hours without a veto. Early release under `two_admins_immediate` requires two distinct current admin accounts under the policy above. A server check against a tenant-signed admin list without client-verified freshness supplies only server-policy enforcement. A client lacking authenticated tenant history authorization must keep the bridge closed. Two approvals checked only by the service cannot establish client-side authorization against a malicious service.
 
 ## Security goals (malicious server)
 
@@ -95,7 +133,8 @@ Under delayed release the tenant waits 72 hours without a veto. Early release un
 
 ## Non-goals
 
-- **A malicious admin.** Under `account_access = immediate`, one admin takes over an account **at once**. The controls are the notice, the Change log, and the history wait: one admin gets history only after 72 h, and the person's remaining devices can veto. Two colluding admins under `two_admins_immediate` get history at once. Under `delayed`, the 72-hour cancel applies as before. If the person has no device left, nobody cancels.
+- **A malicious admin.** Under `account_access = immediate`, one admin takes over an account **at once**. The controls are the notice, the Change log, and the history wait: one admin gets history only after 72 h, and the person's remaining devices can veto. Two colluding admins under `two_admins_immediate` get history at once. One admin who holds the whole tenant key cannot stand in for the second: a new admin set it signs counts only once the person's devices name it in a device-signed roster (T11b r1, I1). Under `delayed`, the 72-hour cancel applies as before. If the person has no device left, nobody cancels.
+- **Verifying the tenant's signature on the policy at enrolment.** Devices copy the `TenantRecoveryPolicy` into the roster through a device-signed update, which is sensitive. Delivering the tenant-signed policy and checking its signature belongs to S0b, with the admin set.
 - **Notice against a withholding server.** As in [02](02-device-group.md) Q2.2, notice to every device needs key transparency (next S0 plan).
 - **Restoring data without the escrow release.** The tenant seal (G0 decision 2) restores data only through the R1 history tier, so a server that refuses release denies it. This is an availability limit.
 - **The implementation.** S0 specifies and models it; building it is out of scope for S0.

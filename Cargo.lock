@@ -633,6 +633,7 @@ dependencies = [
  "openmls_memory_storage",
  "openmls_traits",
  "proptest",
+ "rayon",
  "regex-lite",
  "thiserror",
  "tls_codec",

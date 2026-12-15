@@ -84,9 +84,15 @@ impl FrontierAccumulator {
     }
 }
 
+/// Built removal manifest holding the accepted values, retained Merkle levels, and root.
+///
+/// Retaining the `2n - popcount(n) < 2n` internal Merkle nodes alongside `values` (kept for
+/// paging and [`count`](Self::count)) roughly triples in-memory footprint to `~3 * 32 * n` bytes
+/// (vs `~32 * n` for `values` alone), in exchange for `O(log n)` zero-hash proof generation.
 #[derive(Debug)]
 pub struct RemovalManifest {
     values: Vec<Hash>,
+    levels: Vec<Vec<Hash>>,
     accumulator: FrontierAccumulator,
     root: Hash,
 }
@@ -115,18 +121,48 @@ impl RemovalManifest {
 }
 
 /// Build in acceptance order. No sorting, truncation, or global entry cap.
+///
+/// Retains the `2n - popcount(n) < 2n` internal Merkle nodes computed during construction
+/// (total manifest memory `~3 * 32 * n` bytes including `values`, vs `~32 * n` for `values`
+/// alone) so each subsequent [`prove`] call runs in `O(log n)` lookups with zero extra hashing.
 pub fn build(values: &[Hash], crypto: &impl OpenMlsCrypto) -> Result<RemovalManifest, CoreError> {
     let mut seen = BTreeSet::new();
-    let mut accumulator = FrontierAccumulator::default();
+    let mut level_0 = Vec::with_capacity(values.len());
     for value in values {
         if !seen.insert(value) {
             return Err(CoreError::Codec);
         }
-        accumulator.append(*value, crypto)?;
+        level_0.push(leaf(value, crypto)?);
     }
+    let count = values.len() as u64;
+    let mut levels = Vec::new();
+    if !level_0.is_empty() {
+        levels.push(level_0);
+        while let Some(prev) = levels.last() {
+            let pairs = prev.len() / 2;
+            if pairs == 0 {
+                break;
+            }
+            let mut next = Vec::with_capacity(pairs);
+            for j in 0..pairs {
+                next.push(node(&prev[2 * j], &prev[2 * j + 1], crypto)?);
+            }
+            levels.push(next);
+        }
+    }
+    let mut peaks = Vec::with_capacity(count.count_ones() as usize);
+    for level in levels.iter().rev() {
+        if level.len() % 2 == 1 {
+            if let Some(&peak) = level.last() {
+                peaks.push(peak);
+            }
+        }
+    }
+    let accumulator = FrontierAccumulator { count, peaks };
     Ok(RemovalManifest {
         root: accumulator.root(crypto)?,
         accumulator,
+        levels,
         values: values.to_vec(),
     })
 }
@@ -253,19 +289,42 @@ impl Deserialize for AccumulatorProof {
     }
 }
 
+/// Build an inclusion proof for `index` in `O(log n)` lookups from the retained Merkle levels.
+///
+/// `_crypto` is intentionally unused and kept only for API stability; all sibling hashes are
+/// precomputed during [`build`].
 pub fn prove(
     manifest: &RemovalManifest,
     index: u64,
-    crypto: &impl OpenMlsCrypto,
+    _crypto: &impl OpenMlsCrypto,
 ) -> Result<AccumulatorProof, CoreError> {
-    prove_at(
-        &manifest.accumulator,
+    let count = manifest.count();
+    let loc = locate(count, index)?;
+    let height_usize = loc.height as usize;
+    let idx = usize::try_from(index).map_err(|_| CoreError::AuthorNotCovered)?;
+    let mut path = Vec::with_capacity(height_usize);
+    for h in 0..height_usize {
+        let sibling = manifest
+            .levels
+            .get(h)
+            .and_then(|level| level.get((idx >> h) ^ 1))
+            .copied()
+            .ok_or(CoreError::AuthorNotCovered)?;
+        path.push(sibling);
+    }
+    let mut peaks = manifest.accumulator.peaks.clone();
+    peaks.remove(loc.position);
+    Ok(AccumulatorProof {
         index,
-        |i| manifest.values.get(usize::try_from(i).ok()?).copied(),
-        crypto,
-    )
+        count,
+        path,
+        peaks,
+    })
 }
 
+/// Build an inclusion proof against any accumulator whose values are available through
+/// `value_at` (C3 lineage index). Recomputes the sibling subtrees, so it costs `O(n)` hashing;
+/// removal manifests use [`prove`], which keeps the retained levels.
 pub(crate) fn prove_at(
     accumulator: &FrontierAccumulator,
     index: u64,
@@ -294,6 +353,7 @@ pub(crate) fn prove_at(
         peaks,
     })
 }
+
 pub fn verify(
     value: &Hash,
     root: Hash,

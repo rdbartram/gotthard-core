@@ -1,0 +1,850 @@
+//! GOT-42 T11: G4 part 2, history release for the tenant seal with one or two admins
+//! (spec/03 "Business recovery policy", spec/02 "R1").
+use gotthard_core::{
+    decode_exact, device::Device, events::VecSink, roster::*, AccountId, CoreError,
+    PROTOCOL_VERSION,
+};
+use gotthard_testkit::{sample, DeliveryServer, HonestServer};
+use openmls_libcrux_crypto::Provider;
+use openmls_traits::OpenMlsProvider;
+use tls_codec::Serialize as _;
+
+const T: u64 = 100_000;
+const SET_VERSION: u64 = 7;
+
+fn entry(d: &Device) -> RosterEntry {
+    RosterEntry {
+        device: d.id,
+        signature_key: d.public_key().to_vec(),
+        added_at: T,
+    }
+}
+
+fn admin(d: &Device) -> TenantAdmin {
+    TenantAdmin {
+        account: d.account,
+        device: d.id,
+        signature_key: d.public_key().to_vec(),
+    }
+}
+
+struct Setup {
+    p: Provider,
+    account: AccountId,
+    a: Device,
+    fresh: Device,
+    user: Device,
+    tenant: Device,
+    /// Two devices of admin account 1, one of admin account 2, one outsider.
+    adm1: Device,
+    adm1b: Device,
+    adm2: Device,
+    outsider: Device,
+    /// The admin set signed by the tenant recovery key.
+    set: SignedTenantAdminSet,
+    g: SignedRoster,
+}
+
+impl Setup {
+    fn new(access: TenantAccountAccess, history: TenantHistoryRelease) -> Self {
+        let p = Provider::new().unwrap();
+        let account = AccountId::random(p.rand()).unwrap();
+        let make = |acct| Device::generate(&p, acct).unwrap();
+        let (a, b, fresh, user, tenant) = (
+            make(account),
+            make(account),
+            make(account),
+            make(account),
+            make(account),
+        );
+        let admin1 = AccountId::random(p.rand()).unwrap();
+        let admin2 = AccountId::random(p.rand()).unwrap();
+        let other = AccountId::random(p.rand()).unwrap();
+        let (adm1, adm1b, adm2, outsider) = (make(admin1), make(admin1), make(admin2), make(other));
+        let set = SignedTenantAdminSet::sign(
+            TenantAdminSet {
+                version: SET_VERSION,
+                admins: vec![admin(&adm1), admin(&adm1b), admin(&adm2)],
+            },
+            tenant.signer(),
+        )
+        .unwrap();
+        let g = DeviceRoster {
+            version_tag: PROTOCOL_VERSION,
+            account,
+            version: 0,
+            prev: [0; 32],
+            devices: vec![entry(&a), entry(&b)],
+            recovery_signers: vec![
+                RecoverySigner {
+                    kind: RecoverySignerKind::UserRecovery,
+                    signature_key: user.public_key().to_vec(),
+                    threshold: 1,
+                    tenant_policy: None,
+                },
+                RecoverySigner {
+                    kind: RecoverySignerKind::TenantRecovery,
+                    signature_key: tenant.public_key().to_vec(),
+                    threshold: 1,
+                    tenant_policy: Some(TenantRecoveryPolicy {
+                        // The device-signed genesis names the admin set (T11b r1, I1).
+                        admin_set_version: SET_VERSION,
+                        admin_set_hash: set.set.hash(p.crypto()).unwrap(),
+                        account_access: access,
+                        history,
+                    }),
+                },
+            ],
+            recovery_seal_key: vec![1; 1216],
+            tenant_seal_key: Some(vec![2; 1216]),
+            recovery_mode: Default::default(),
+            removals: Vec::new(),
+        }
+        .sign(a.signer(), SignerKind::Device)
+        .unwrap();
+        Self {
+            p,
+            account,
+            a,
+            fresh,
+            user,
+            tenant,
+            adm1,
+            adm1b,
+            adm2,
+            outsider,
+            set,
+            g,
+        }
+    }
+
+    fn replacement(&self) -> DeviceRoster {
+        let mut n = self.g.roster.clone();
+        n.version += 1;
+        n.prev = self.g.hash(self.p.crypto()).unwrap();
+        n.devices = vec![entry(&self.fresh)];
+        // T6: each dropped device carries an unsealed removal seal, sorted by device.
+        let mut seals: Vec<_> = self
+            .g
+            .roster
+            .devices
+            .iter()
+            .map(RemovalSeal::unsealed)
+            .collect();
+        seals.sort_by_key(|s| s.device);
+        n.removals = seals;
+        n
+    }
+
+    fn tenant_signed(&self) -> SignedRoster {
+        self.replacement()
+            .sign(self.tenant.signer(), SignerKind::Recovery)
+            .unwrap()
+    }
+
+    fn code_signed(&self) -> SignedRoster {
+        self.replacement()
+            .sign(self.user.signer(), SignerKind::Recovery)
+            .unwrap()
+    }
+
+    fn hash(&self, r: &SignedRoster) -> [u8; 32] {
+        r.hash(self.p.crypto()).unwrap()
+    }
+
+    fn approve(&self, by: &Device, roster_hash: [u8; 32]) -> AdminApproval {
+        AdminApproval::sign(
+            self.account,
+            roster_hash,
+            SET_VERSION,
+            by.account,
+            by.id,
+            by.signer(),
+        )
+        .unwrap()
+    }
+
+    fn decide(
+        &self,
+        recovery: &SignedRoster,
+        vetoes: &[PendingVetoMessage],
+        approvals: &[AdminApproval],
+        set: &SignedTenantAdminSet,
+        now: u64,
+    ) -> ReleaseDecision {
+        let chain = vec![self.g.clone(), recovery.clone()];
+        tenant_escrow_release_allowed(
+            self.account,
+            &chain,
+            vetoes,
+            self.hash(recovery),
+            ServerTime(T),
+            ServerTime(now),
+            Some(EscrowApprovals {
+                admin_set: set,
+                approvals,
+            }),
+            self.p.crypto(),
+        )
+    }
+}
+
+fn two_admins() -> Setup {
+    Setup::new(
+        TenantAccountAccess::Immediate,
+        TenantHistoryRelease::TwoAdminsImmediate,
+    )
+}
+
+fn waiting() -> ReleaseDecision {
+    ReleaseDecision::NotYet {
+        release_at: ServerTime(T + RECOVERY_DELAY_SECS),
+    }
+}
+
+#[test]
+fn two_distinct_admin_approvals_release_history_immediately() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let h = f.hash(&r);
+    let approvals = [f.approve(&f.adm1, h), f.approve(&f.adm2, h)];
+    assert_eq!(
+        f.decide(&r, &[], &approvals, &f.set, T + 1),
+        ReleaseDecision::Release
+    );
+}
+
+#[test]
+fn same_admin_twice_does_not_count() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let h = f.hash(&r);
+    // Two devices of one admin account, and the same approval twice.
+    let approvals = [f.approve(&f.adm1, h), f.approve(&f.adm1b, h)];
+    assert_eq!(f.decide(&r, &[], &approvals, &f.set, T + 1), waiting());
+    let same = f.approve(&f.adm1, h);
+    assert_eq!(
+        f.decide(&r, &[], &[same.clone(), same], &f.set, T + 1),
+        waiting()
+    );
+}
+
+#[test]
+fn one_admin_waits_72h() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let approvals = [f.approve(&f.adm1, f.hash(&r))];
+    assert_eq!(f.decide(&r, &[], &approvals, &f.set, T + 1), waiting());
+    assert_eq!(
+        f.decide(&r, &[], &approvals, &f.set, T + RECOVERY_DELAY_SECS),
+        ReleaseDecision::Release
+    );
+}
+
+#[test]
+fn approval_for_other_roster_hash_rejected() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let other = [7u8; 32];
+    let approvals = [f.approve(&f.adm1, other), f.approve(&f.adm2, other)];
+    assert_eq!(f.decide(&r, &[], &approvals, &f.set, T + 1), waiting());
+    // Right hash, wrong account.
+    let h = f.hash(&r);
+    let wrong_account = AccountId([9; 32]);
+    let elsewhere = |d: &Device| {
+        AdminApproval::sign(wrong_account, h, SET_VERSION, d.account, d.id, d.signer()).unwrap()
+    };
+    let approvals = [elsewhere(&f.adm1), elsewhere(&f.adm2)];
+    assert_eq!(f.decide(&r, &[], &approvals, &f.set, T + 1), waiting());
+}
+
+#[test]
+fn admin_not_in_set_rejected() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let h = f.hash(&r);
+    // An outsider, one claiming a listed admin account with its own key, and a stale set version.
+    let outsider = f.approve(&f.outsider, h);
+    let claimed = AdminApproval::sign(
+        f.account,
+        h,
+        SET_VERSION,
+        f.adm2.account,
+        f.adm2.id,
+        f.outsider.signer(),
+    )
+    .unwrap();
+    let stale = AdminApproval::sign(
+        f.account,
+        h,
+        SET_VERSION - 1,
+        f.adm2.account,
+        f.adm2.id,
+        f.adm2.signer(),
+    )
+    .unwrap();
+    for second in [outsider, claimed, stale] {
+        let approvals = [f.approve(&f.adm1, h), second];
+        assert_eq!(f.decide(&r, &[], &approvals, &f.set, T + 1), waiting());
+    }
+}
+
+#[test]
+fn after72h_only_policy_ignores_approvals() {
+    // spec/02 names this policy value `after_delay`.
+    let f = Setup::new(
+        TenantAccountAccess::Immediate,
+        TenantHistoryRelease::AfterDelay,
+    );
+    let r = f.tenant_signed();
+    let h = f.hash(&r);
+    let approvals = [f.approve(&f.adm1, h), f.approve(&f.adm2, h)];
+    assert_eq!(f.decide(&r, &[], &approvals, &f.set, T + 1), waiting());
+}
+
+#[test]
+fn user_code_recovery_ignores_approvals() {
+    let f = two_admins();
+    let r = f.code_signed();
+    let h = f.hash(&r);
+    let approvals = [f.approve(&f.adm1, h), f.approve(&f.adm2, h)];
+    // A code-signed roster never unlocks the tenant share.
+    assert_eq!(
+        f.decide(&r, &[], &approvals, &f.set, T + RECOVERY_DELAY_SECS),
+        ReleaseDecision::Unverified
+    );
+    // And a tenant-signed roster never unlocks the user share.
+    let t = f.tenant_signed();
+    assert_eq!(
+        escrow_release_allowed(
+            f.account,
+            &[f.g.clone(), t.clone()],
+            &[],
+            f.hash(&t),
+            ServerTime(T),
+            ServerTime(T + RECOVERY_DELAY_SECS),
+            f.p.crypto(),
+        ),
+        ReleaseDecision::Unverified
+    );
+}
+
+#[test]
+fn tenant_key_never_approves() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let h = f.hash(&r);
+    let mut set = f.set.set.clone();
+    set.admins.push(admin(&f.tenant));
+    let set = SignedTenantAdminSet::sign(set, f.tenant.signer()).unwrap();
+    let by_tenant = f.approve(&f.tenant, h);
+    let approvals = [f.approve(&f.adm1, h), by_tenant];
+    assert_eq!(f.decide(&r, &[], &approvals, &set, T + 1), waiting());
+}
+
+#[test]
+fn malformed_admin_set_counts_no_approvals() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let h = f.hash(&r);
+    let approvals = [f.approve(&f.adm1, h), f.approve(&f.adm2, h)];
+    // adm2's key also listed under adm1's account: the tenant cannot sign it, and the same
+    // list carried with a valid signature of another set counts nothing.
+    let mut set = f.set.set.clone();
+    set.admins.push(TenantAdmin {
+        account: f.adm1.account,
+        device: f.outsider.id,
+        signature_key: f.adm2.public_key().to_vec(),
+    });
+    assert_eq!(set.validate(), Err(CoreError::Codec));
+    assert_eq!(
+        SignedTenantAdminSet::sign(set.clone(), f.tenant.signer()),
+        Err(CoreError::Codec)
+    );
+    let carried = SignedTenantAdminSet {
+        set,
+        signature: f.set.signature.clone(),
+    };
+    assert_eq!(f.decide(&r, &[], &approvals, &carried, T + 1), waiting());
+}
+
+#[test]
+fn server_forged_second_admin_refused() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let h = f.hash(&r);
+    // The tenant signed a set with one admin account.
+    let only_adm1 = SignedTenantAdminSet::sign(
+        TenantAdminSet {
+            version: SET_VERSION,
+            admins: vec![admin(&f.adm1)],
+        },
+        f.tenant.signer(),
+    )
+    .unwrap();
+    let approvals = [f.approve(&f.adm1, h), f.approve(&f.outsider, h)];
+    assert_eq!(f.decide(&r, &[], &approvals, &only_adm1, T + 1), waiting());
+    // The server adds a sock-puppet second admin, keeping the tenant's signature.
+    let mut forged = only_adm1.clone();
+    forged.set.admins.push(admin(&f.outsider));
+    assert_eq!(f.decide(&r, &[], &approvals, &forged, T + 1), waiting());
+    // Or signs the list itself, or with another admin's key.
+    for key in [&f.outsider, &f.adm1] {
+        let self_signed = SignedTenantAdminSet::sign(forged.set.clone(), key.signer()).unwrap();
+        assert_eq!(
+            f.decide(&r, &[], &approvals, &self_signed, T + 1),
+            waiting()
+        );
+    }
+    // I1 (T11b r1): a rogue admin holding the full tenant key signs a new list with the fake
+    // second admin. The tenant signature verifies, but the device-signed parent names another
+    // set, so it still counts nothing.
+    let listed = SignedTenantAdminSet::sign(forged.set.clone(), f.tenant.signer()).unwrap();
+    assert_eq!(
+        listed.verify(f.tenant.public_key(), f.p.crypto()),
+        Ok(&listed.set)
+    );
+    assert_eq!(f.decide(&r, &[], &approvals, &listed, T + 1), waiting());
+    // So does a new list at a higher version.
+    let mut bumped = forged.set.clone();
+    bumped.version += 1;
+    let bumped = SignedTenantAdminSet::sign(bumped, f.tenant.signer()).unwrap();
+    assert_eq!(f.decide(&r, &[], &approvals, &bumped, T + 1), waiting());
+    // A truncated signature is refused, not a panic.
+    let mut short = listed.clone();
+    short.signature.pop();
+    assert_eq!(
+        short.verify(f.tenant.public_key(), f.p.crypto()),
+        Err(CoreError::RosterBadSignature)
+    );
+}
+
+#[test]
+fn deny_tenant_history_refuses_device_not_in_parent() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let mut view = RosterView::genesis(f.g.clone(), f.p.crypto()).unwrap();
+    view.effective(sample(T));
+    let mut sink = VecSink::default();
+    assert_eq!(
+        view.apply_with_events(r.clone(), sample(T + 1), f.p.crypto(), &mut sink),
+        Ok(RosterChange::Applied)
+    );
+    // D' is in the new roster but not in its parent.
+    assert_eq!(
+        view.deny_tenant_history(f.hash(&r), f.fresh.id, f.fresh.signer(), f.p.crypto()),
+        Err(CoreError::RosterUnauthorisedSigner)
+    );
+    // A parent device ID with another device's key is refused too.
+    assert_eq!(
+        view.deny_tenant_history(f.hash(&r), f.a.id, f.fresh.signer(), f.p.crypto()),
+        Err(CoreError::RosterUnauthorisedSigner)
+    );
+}
+
+#[test]
+fn veto_or_cancel_blocks_two_admin_release() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let h = f.hash(&r);
+    let approvals = [f.approve(&f.adm1, h), f.approve(&f.adm2, h)];
+    // The person's old device vetoes after the roster was installed at once.
+    let mut view = RosterView::genesis(f.g.clone(), f.p.crypto()).unwrap();
+    view.effective(sample(T));
+    let mut sink = VecSink::default();
+    assert_eq!(
+        view.apply_with_events(r.clone(), sample(T + 1), f.p.crypto(), &mut sink),
+        Ok(RosterChange::Applied)
+    );
+    let veto = view
+        .deny_tenant_history(h, f.a.id, f.a.signer(), f.p.crypto())
+        .unwrap();
+    assert_eq!(
+        f.decide(&r, &[veto], &approvals, &f.set, T + 1),
+        ReleaseDecision::Vetoed
+    );
+    // A device not in the parent cannot.
+    assert_eq!(
+        view.deny_tenant_history(h, f.fresh.id, f.fresh.signer(), f.p.crypto()),
+        Err(CoreError::RosterUnauthorisedSigner)
+    );
+
+    let mut cancel = f.g.roster.clone();
+    cancel.version += 1;
+    cancel.prev = f.hash(&f.g);
+    let cancel = cancel.sign(f.a.signer(), SignerKind::Device).unwrap();
+    let chain = vec![f.g.clone(), r.clone(), cancel];
+    assert_eq!(
+        tenant_escrow_release_allowed(
+            f.account,
+            &chain,
+            &[],
+            h,
+            ServerTime(T),
+            ServerTime(T + 1),
+            Some(EscrowApprovals {
+                admin_set: &f.set,
+                approvals: &approvals,
+            }),
+            f.p.crypto(),
+        ),
+        ReleaseDecision::Cancelled
+    );
+}
+
+#[test]
+fn deny_tenant_history_needs_an_immediate_install() {
+    let f = Setup::new(
+        TenantAccountAccess::Delayed,
+        TenantHistoryRelease::TwoAdminsImmediate,
+    );
+    let r = f.tenant_signed();
+    let mut view = RosterView::genesis(f.g.clone(), f.p.crypto()).unwrap();
+    view.effective(sample(T));
+    let mut sink = VecSink::default();
+    view.apply_with_events(r.clone(), sample(T + 1), f.p.crypto(), &mut sink)
+        .unwrap();
+    // Still pending: use deny_pending, not this.
+    assert_eq!(
+        view.deny_tenant_history(f.hash(&r), f.a.id, f.a.signer(), f.p.crypto()),
+        Err(CoreError::NoPendingProposal)
+    );
+}
+
+#[test]
+fn admin_approval_wire_is_strict() {
+    let f = two_admins();
+    let h = f.hash(&f.tenant_signed());
+    let approval = f.approve(&f.adm1, h);
+    let wire = approval.tls_serialize_detached().unwrap();
+    // version u16, account 32, hash 32, set version 8, admin account 32, device 16, then the
+    // signature with a two-byte length (64 needs the two-byte varint form).
+    let tbs_len = 2 + 32 + 32 + 8 + 32 + 16;
+    assert_eq!(wire.len(), tbs_len + 2 + 64);
+    assert_eq!(decode_exact::<AdminApproval>(&wire).unwrap(), approval);
+    // A 63-byte signature, a truncated one and trailing bytes are all rejected.
+    let mut short = wire[..tbs_len].to_vec();
+    short.push(63);
+    short.extend_from_slice(&wire[tbs_len + 2..wire.len() - 1]);
+    assert!(decode_exact::<AdminApproval>(&short).is_err());
+    assert!(decode_exact::<AdminApproval>(&wire[..wire.len() - 1]).is_err());
+    let mut long = wire.clone();
+    long.push(0);
+    assert!(decode_exact::<AdminApproval>(&long).is_err());
+    // A flipped signature byte decodes but never verifies.
+    let mut bad = wire.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    let bad: AdminApproval = decode_exact(&bad).unwrap();
+    assert_eq!(
+        bad.verify(f.account, h, &f.set.set, f.p.crypto()),
+        Err(CoreError::RosterBadSignature)
+    );
+    assert_eq!(
+        approval.verify(f.account, h, &f.set.set, f.p.crypto()),
+        Ok(f.adm1.account)
+    );
+}
+
+#[test]
+fn server_releases_tenant_share_only_for_tenant_roster() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let h = f.hash(&r);
+    let mut s = HonestServer::default();
+    s.set_server_time(ServerTime(T));
+    s.publish_roster(f.account, f.g.tls_serialize_detached().unwrap());
+    s.publish_roster(f.account, r.tls_serialize_detached().unwrap());
+    s.escrow_upload(f.account, 4, vec![0xaa; 32]);
+    s.tenant_escrow_upload(f.account, 3, vec![0x11; 32]);
+    s.tenant_escrow_upload(f.account, 4, vec![0xbb; 32]);
+    s.set_tenant_admin_set(f.set.clone());
+    s.set_server_time(ServerTime(T + 1));
+    // One approval: nothing yet.
+    s.put_admin_approval(f.approve(&f.adm1, h));
+    assert_eq!(s.tenant_escrow_release(f.account, h), None);
+    s.put_admin_approval(f.approve(&f.adm2, h));
+    // The server derives the epoch (latest tenant share); the request names none.
+    assert_eq!(
+        s.tenant_escrow_release(f.account, h),
+        Some((4, vec![0xbb; 32]))
+    );
+    // The user share stays put for a tenant roster, even after the delay.
+    s.set_server_time(ServerTime(T + RECOVERY_DELAY_SECS));
+    assert_eq!(s.escrow_release(f.account, 4, h), None);
+}
+
+// --- T11b: the client gate for the tenant history tier (spec/03) ---
+
+const INSTALL: u64 = T + 1;
+
+fn installed_view(f: &Setup, r: &SignedRoster) -> RosterView {
+    let mut view = RosterView::genesis(f.g.clone(), f.p.crypto()).unwrap();
+    view.effective(sample(T));
+    let mut sink = VecSink::default();
+    assert_eq!(
+        view.apply_with_events(r.clone(), sample(INSTALL), f.p.crypto(), &mut sink),
+        Ok(RosterChange::Applied)
+    );
+    view
+}
+
+fn gate(
+    f: &Setup,
+    view: &mut RosterView,
+    r: &SignedRoster,
+    now: gotthard_core::TimeSample,
+    approvals: &[AdminApproval],
+    set: &SignedTenantAdminSet,
+) -> Result<(), CoreError> {
+    let given = EscrowApprovals {
+        admin_set: set,
+        approvals,
+    };
+    view.check_tenant_history(f.account, f.hash(r), now, Some(given), f.p.crypto())
+}
+
+fn not_yet() -> Result<(), CoreError> {
+    Err(CoreError::RecoveryNotYetEffective {
+        at: INSTALL + RECOVERY_DELAY_SECS,
+    })
+}
+
+#[test]
+fn tenant_gate_waits_72h_on_both_clocks() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let mut view = installed_view(&f, &r);
+    let ready = INSTALL + RECOVERY_DELAY_SECS;
+    assert_eq!(
+        gate(&f, &mut view, &r, sample(T + 2), &[], &f.set),
+        not_yet()
+    );
+    assert_eq!(
+        gate(&f, &mut view, &r, sample(ready - 1), &[], &f.set),
+        not_yet()
+    );
+    // A wall-clock jump alone does not open it.
+    let mut jumped = sample(ready - 1);
+    jumped.wall_secs = ready + 1_000;
+    assert_eq!(gate(&f, &mut view, &r, jumped, &[], &f.set), not_yet());
+    let mut fresh = installed_view(&f, &r);
+    assert_eq!(gate(&f, &mut fresh, &r, sample(ready), &[], &f.set), Ok(()));
+}
+
+#[test]
+fn tenant_gate_two_admins_open_early_only_with_signed_set() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let h = f.hash(&r);
+    let mut view = installed_view(&f, &r);
+    let one = [f.approve(&f.adm1, h), f.approve(&f.adm1b, h)];
+    assert_eq!(
+        gate(&f, &mut view, &r, sample(T + 2), &one, &f.set),
+        not_yet()
+    );
+    let two = [f.approve(&f.adm1, h), f.approve(&f.outsider, h)];
+    let mut forged = f.set.clone();
+    forged.set.admins.push(admin(&f.outsider));
+    assert_eq!(
+        gate(&f, &mut view, &r, sample(T + 2), &two, &forged),
+        not_yet()
+    );
+    let self_signed = SignedTenantAdminSet::sign(forged.set.clone(), f.outsider.signer()).unwrap();
+    assert_eq!(
+        gate(&f, &mut view, &r, sample(T + 2), &two, &self_signed),
+        not_yet()
+    );
+    let good = [f.approve(&f.adm1, h), f.approve(&f.adm2, h)];
+    assert_eq!(
+        gate(&f, &mut view, &r, sample(T + 2), &good, &f.set),
+        Ok(())
+    );
+}
+
+#[test]
+fn tenant_gate_after_delay_policy_ignores_approvals() {
+    let f = Setup::new(
+        TenantAccountAccess::Immediate,
+        TenantHistoryRelease::AfterDelay,
+    );
+    let r = f.tenant_signed();
+    let h = f.hash(&r);
+    let mut view = installed_view(&f, &r);
+    let good = [f.approve(&f.adm1, h), f.approve(&f.adm2, h)];
+    assert_eq!(
+        gate(&f, &mut view, &r, sample(T + 2), &good, &f.set),
+        not_yet()
+    );
+}
+
+#[test]
+fn tenant_gate_history_deny_blocks_both_paths_and_persists() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let h = f.hash(&r);
+    let view = installed_view(&f, &r);
+    let deny = view
+        .deny_tenant_history(h, f.a.id, f.a.signer(), f.p.crypto())
+        .unwrap();
+    let mut receiver = installed_view(&f, &r);
+    assert_eq!(
+        receiver.receive_tenant_history_deny(&deny, f.p.crypto()),
+        Ok(())
+    );
+    let good = [f.approve(&f.adm1, h), f.approve(&f.adm2, h)];
+    let ready = INSTALL + RECOVERY_DELAY_SECS;
+    assert_eq!(
+        gate(&f, &mut receiver, &r, sample(T + 2), &good, &f.set),
+        Err(CoreError::PendingVetoed)
+    );
+    // Restored from its snapshot, the view still refuses after 72 h.
+    let bytes = receiver.encode_state().unwrap();
+    let mut restored = RosterView::decode_state(&bytes, f.p.crypto()).unwrap();
+    assert_eq!(
+        gate(&f, &mut restored, &r, sample(ready), &good, &f.set),
+        Err(CoreError::PendingVetoed)
+    );
+    // A deny for a roster this view did not install at once is refused.
+    let mut genesis_only = RosterView::genesis(f.g.clone(), f.p.crypto()).unwrap();
+    assert_eq!(
+        genesis_only.receive_tenant_history_deny(&deny, f.p.crypto()),
+        Err(CoreError::NoPendingProposal)
+    );
+}
+
+#[test]
+fn tenant_gate_history_deny_reaches_the_opener_through_the_server() {
+    // T11b r1 minor: end to end, a parent device posts its deny on the pending-veto channel
+    // and the testkit hands the server's denies to the opener's view, which then refuses.
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let h = f.hash(&r);
+    let mut s = HonestServer::default();
+    let deny = installed_view(&f, &r)
+        .deny_tenant_history(h, f.a.id, f.a.signer(), f.p.crypto())
+        .unwrap();
+    gotthard_testkit::post_tenant_history_deny(&mut s, &deny).unwrap();
+    // A deny signed by a device outside the parent is posted too and skipped.
+    let forged = PendingVetoMessage {
+        proposal: r.clone(),
+        veto: PendingVeto::sign(h, &f.fresh).unwrap(),
+    };
+    gotthard_testkit::post_tenant_history_deny(&mut s, &forged).unwrap();
+    let mut opener = installed_view(&f, &r);
+    let good = [f.approve(&f.adm1, h), f.approve(&f.adm2, h)];
+    assert_eq!(
+        gate(&f, &mut opener.clone(), &r, sample(T + 2), &good, &f.set),
+        Ok(())
+    );
+    let recorded = gotthard_testkit::deliver_tenant_history_denies(
+        &mut s,
+        &mut opener,
+        f.account,
+        f.adm1.id,
+        f.p.crypto(),
+    );
+    assert_eq!(recorded, 1);
+    assert_eq!(
+        gate(&f, &mut opener, &r, sample(T + 2), &good, &f.set),
+        Err(CoreError::PendingVetoed)
+    );
+}
+
+#[test]
+fn tenant_gate_needs_the_install_observation() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let view = installed_view(&f, &r);
+    let ready = INSTALL + RECOVERY_DELAY_SECS;
+    let bytes = view.encode_state().unwrap();
+    // Round trip keeps the observation.
+    let mut restored = RosterView::decode_state(&bytes, f.p.crypto()).unwrap();
+    assert_eq!(
+        gate(&f, &mut restored, &r, sample(ready), &[], &f.set),
+        Ok(())
+    );
+    // Without the trailing tenant install (u16 count 0, u64 version, 16-byte observation,
+    // flag), the view cannot show 72 h passed and refuses.
+    let stripped = &bytes[..bytes.len() - (2 + 8 + 16 + 1)];
+    let mut rebuilt = RosterView::decode_state(stripped, f.p.crypto()).unwrap();
+    assert_eq!(
+        gate(&f, &mut rebuilt, &r, sample(ready), &[], &f.set),
+        Err(CoreError::RecoveryKeyMismatch)
+    );
+    // A bad flag byte, or a zero count with nothing after it, is not a snapshot.
+    let mut bad_flag = bytes.clone();
+    *bad_flag.last_mut().unwrap() = 2;
+    assert!(RosterView::decode_state(&bad_flag, f.p.crypto()).is_err());
+    assert!(RosterView::decode_state(&bytes[..bytes.len() - (8 + 16 + 1)], f.p.crypto()).is_err());
+}
+
+#[test]
+fn tenant_gate_refuses_code_recovery_and_waits_for_delayed_access() {
+    let f = two_admins();
+    let code = f.code_signed();
+    let mut view = RosterView::genesis(f.g.clone(), f.p.crypto()).unwrap();
+    view.effective(sample(T));
+    let mut sink = VecSink::default();
+    view.apply_with_events(code.clone(), sample(INSTALL), f.p.crypto(), &mut sink)
+        .unwrap();
+    assert_eq!(
+        gate(&f, &mut view, &code, sample(T + 2), &[], &f.set),
+        not_yet()
+    );
+    let ready = INSTALL + RECOVERY_DELAY_SECS;
+    assert_eq!(
+        gate(&f, &mut view, &code, sample(ready), &[], &f.set),
+        Err(CoreError::RecoveryKeyMismatch)
+    );
+
+    let d = Setup::new(
+        TenantAccountAccess::Delayed,
+        TenantHistoryRelease::TwoAdminsImmediate,
+    );
+    let r = d.tenant_signed();
+    let h = d.hash(&r);
+    let good = [d.approve(&d.adm1, h), d.approve(&d.adm2, h)];
+    let mut view = RosterView::genesis(d.g.clone(), d.p.crypto()).unwrap();
+    view.effective(sample(T));
+    view.apply_with_events(r.clone(), sample(INSTALL), d.p.crypto(), &mut sink)
+        .unwrap();
+    // Approvals do not shorten a delayed account access.
+    assert_eq!(
+        gate(&d, &mut view, &r, sample(T + 2), &good, &d.set),
+        not_yet()
+    );
+    assert_eq!(gate(&d, &mut view, &r, sample(ready), &[], &d.set), Ok(()));
+    // Rebuilt without its own timer's record (the trailing matured versions: count, one
+    // version), the view cannot show it waited and refuses.
+    let bytes = view.encode_state().unwrap();
+    let mut rebuilt = RosterView::decode_state(&bytes[..bytes.len() - 4], d.p.crypto()).unwrap();
+    assert_eq!(
+        gate(&d, &mut rebuilt, &r, sample(ready + 1), &[], &d.set),
+        Err(CoreError::RecoveryKeyMismatch)
+    );
+}
+
+#[test]
+fn changing_the_named_admin_set_is_a_sensitive_device_change() {
+    // I1 (T11b r1): moving the admin set the roster names is a device-signed change to the
+    // tenant signer entry, so it waits 72 h and can be vetoed.
+    let f = two_admins();
+    let mut n = f.g.roster.clone();
+    n.version += 1;
+    n.prev = f.hash(&f.g);
+    for r in &mut n.recovery_signers {
+        if let Some(policy) = r.tenant_policy.as_mut() {
+            policy.admin_set_version += 1;
+            policy.admin_set_hash = [7; 32];
+        }
+    }
+    let next = n.sign(f.a.signer(), SignerKind::Device).unwrap();
+    let mut view = RosterView::genesis(f.g.clone(), f.p.crypto()).unwrap();
+    view.effective(sample(T));
+    let mut sink = VecSink::default();
+    assert!(matches!(
+        view.apply_with_events(next, sample(T + 1), f.p.crypto(), &mut sink),
+        Ok(RosterChange::PendingRecovery { .. })
+    ));
+}
