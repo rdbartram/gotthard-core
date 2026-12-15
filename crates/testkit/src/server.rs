@@ -2,8 +2,8 @@
 use gotthard_core::{
     decode_exact,
     roster::{
-        escrow_release_allowed, PendingVetoMessage, ReleaseDecision, ServerTime, SignedRoster,
-        SignerKind,
+        escrow_release_allowed, tenant_escrow_release_allowed, AdminApproval, EscrowApprovals,
+        PendingVetoMessage, ReleaseDecision, ServerTime, SignedRoster, SignerKind, TenantAdminSet,
     },
     AccountId, DeviceId,
 };
@@ -69,6 +69,11 @@ pub struct HonestServer {
     pending_since: BTreeMap<[u8; 32], ServerTime>,
     // The one sealed epoch each recovery roster was released for, by roster hash.
     released_epoch: BTreeMap<[u8; 32], u64>,
+    // The tenant seal's escrow shares, separate from the user seal's (spec/03, GOT-42 T11).
+    tenant_escrow: BTreeMap<(AccountId, u64), Vec<u8>>,
+    // The tenant's current admin set. S0 holds it as typed input; its transport is S0b.
+    admin_set: Option<TenantAdminSet>,
+    admin_approvals: Vec<AdminApproval>,
     now: ServerTime,
 }
 
@@ -82,6 +87,86 @@ impl HonestServer {
     /// The release policy for `recovery_hash` against this server's public state and clock.
     pub fn escrow_decision(&self, account: AccountId, recovery_hash: [u8; 32]) -> ReleaseDecision {
         let p = openmls_libcrux_crypto::Provider::default();
+        let (chain, vetoes) = self.public_state(account);
+        let Some(since) = self.pending_since.get(&recovery_hash) else {
+            return ReleaseDecision::Unverified;
+        };
+        escrow_release_allowed(
+            account,
+            &chain,
+            &vetoes,
+            recovery_hash,
+            *since,
+            self.now,
+            p.crypto(),
+        )
+    }
+
+    /// Store the tenant seal's escrow share for `account_epoch`. First write wins, as for the
+    /// user seal.
+    pub fn tenant_escrow_upload(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>) {
+        self.tenant_escrow
+            .entry((account, account_epoch))
+            .or_insert(share);
+    }
+
+    /// Replace the tenant's admin set (S0: typed input; S0b: tenant-signed and logged).
+    pub fn set_tenant_admin_set(&mut self, set: TenantAdminSet) {
+        self.admin_set = Some(set);
+    }
+
+    /// Hold an admin approval. Approvals are checked only when a release is decided.
+    pub fn put_admin_approval(&mut self, approval: AdminApproval) {
+        self.admin_approvals.push(approval);
+    }
+
+    /// The tenant-seal release policy for `recovery_hash` against this server's state.
+    pub fn tenant_escrow_decision(
+        &self,
+        account: AccountId,
+        recovery_hash: [u8; 32],
+    ) -> ReleaseDecision {
+        let p = openmls_libcrux_crypto::Provider::default();
+        let (chain, vetoes) = self.public_state(account);
+        let Some(since) = self.pending_since.get(&recovery_hash) else {
+            return ReleaseDecision::Unverified;
+        };
+        let approvals = self.admin_set.as_ref().map(|admin_set| EscrowApprovals {
+            admin_set,
+            approvals: &self.admin_approvals,
+        });
+        tenant_escrow_release_allowed(
+            account,
+            &chain,
+            &vetoes,
+            recovery_hash,
+            *since,
+            self.now,
+            approvals,
+            p.crypto(),
+        )
+    }
+
+    /// Release the tenant share for the tenant-signed recovery `recovery_hash`.
+    ///
+    /// The request names no epoch: the server picks its latest tenant share, so a first
+    /// asker cannot bind the release to a wrong epoch (the S0b note from T9 r1). Returns the
+    /// epoch with the share.
+    pub fn tenant_escrow_release(
+        &mut self,
+        account: AccountId,
+        recovery_hash: [u8; 32],
+    ) -> Option<(u64, Vec<u8>)> {
+        if self.tenant_escrow_decision(account, recovery_hash) != ReleaseDecision::Release {
+            return None;
+        }
+        self.tenant_escrow
+            .range((account, 0)..=(account, u64::MAX))
+            .next_back()
+            .map(|((_, epoch), share)| (*epoch, share.clone()))
+    }
+
+    fn public_state(&self, account: AccountId) -> (Vec<SignedRoster>, Vec<PendingVetoMessage>) {
         let chain: Vec<SignedRoster> = self
             .rosters
             .get(&account)
@@ -96,18 +181,7 @@ impl HonestServer {
             .filter(|(k, _)| k.starts_with(&prefix))
             .filter_map(|(_, v)| decode_exact(v).ok())
             .collect();
-        let Some(since) = self.pending_since.get(&recovery_hash) else {
-            return ReleaseDecision::Unverified;
-        };
-        escrow_release_allowed(
-            account,
-            &chain,
-            &vetoes,
-            recovery_hash,
-            *since,
-            self.now,
-            p.crypto(),
-        )
+        (chain, vetoes)
     }
 
     /// The stored share, ignoring the release policy (inspection by tests and the malicious server).

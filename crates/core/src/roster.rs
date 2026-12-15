@@ -1,4 +1,5 @@
 //! Signed roster chain and device-local delay state (spec 02).
+mod admin;
 mod decode;
 mod escrow;
 mod state;
@@ -9,7 +10,13 @@ use crate::device::SignatureKeyPair;
 use crate::events::{NoopSink, SecurityEvent, SecurityEventSink, VecSink};
 use crate::limits;
 use crate::{check_version, labels, AccountId, CoreError, DeviceId, PROTOCOL_VERSION};
-pub use escrow::{escrow_release_allowed, ReleaseDecision, ServerTime};
+pub use admin::{
+    AdminApproval, AdminApprovalTbs, EscrowApprovals, TenantAdmin, TenantAdminSet,
+    MAX_TENANT_ADMINS,
+};
+pub use escrow::{
+    escrow_release_allowed, tenant_escrow_release_allowed, ReleaseDecision, ServerTime,
+};
 use openmls_traits::{
     crypto::OpenMlsCrypto,
     signatures::Signer,

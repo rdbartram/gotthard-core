@@ -56,6 +56,14 @@ The tenant sets a `TenantRecoveryPolicy` ([02](02-device-group.md#tenant-signed-
 - **History.** The tenant seal has the R1 tiers ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)). The server releases the tenant history share:
   - immediately, if the policy is `two_admins_immediate` and it holds two `AdminApproval`s from **distinct admin accounts** in the tenant's current admin set;
   - otherwise after `RECOVERY_DELAY_SECS` with no device-signed cancel and no veto.
+- **Release rule** (GOT-42 T11):
+  - The user seal and the tenant seal each have their own escrow share. A roster signed by the parent's `user_recovery` signer can release only the user share; a roster signed by its `tenant_recovery` signer only the tenant share. Any other pairing is refused.
+  - The policy and the tenant key are read from the **parent** roster, never from the proposal.
+  - A verified device-signed cancel, or a verified veto of any recovery-signed proposal under the parent, blocks both paths. It is checked before any approval is counted.
+  - Approvals count only under `two_admins_immediate`. Under `after_delay` they are ignored.
+  - Count distinct admin **accounts**, not devices or approvals. An approval by a device whose key is the tenant recovery key never counts. A set that is empty, has more than 64 entries, lists a device twice, or lists one signature key twice (under one account or two) counts nothing.
+  - The tenant release request names no epoch. The server releases its latest tenant share, so a first asker cannot bind the release to a wrong epoch.
+  - **History veto after an immediate install.** Under `account_access = immediate` the person's previous devices leave the roster at once, but each can still sign a `PendingVeto` for the installed tenant roster under the parent's key list. The veto does not undo account access. The server then refuses the tenant history share on both paths.
 - **Approval format** (version 2 only, [version 2](00-overview.md#version-2)):
   ```
   struct {
@@ -73,7 +81,7 @@ The tenant sets a `TenantRecoveryPolicy` ([02](02-device-group.md#tenant-signed-
   - The key must be the device signature key listed for `admin_account` in the tenant-signed admin set at `admin_set_version`. That set must be the current one, or the release is refused.
   - The tenant recovery key is never an approver.
   - An approval is not a roster signature under any label, and no roster `SignerKind` value is added. An `AdminApproval` can therefore never verify as a roster.
-- **The admin set.** A tenant-signed list of admin accounts and device keys, held in the tenant admins' MLS group (Q3.5). Its transport and its key-transparency entry belong to S0b.
+- **The admin set.** A tenant-signed list of admin accounts and device keys, held in the tenant admins' MLS group (Q3.5). Its transport and its key-transparency entry belong to S0b. Until then the server holds it as configuration, so the two-admin path is a server policy control like the 72-hour release; the client does not check approvals.
 
 ## Security goals (malicious server)
 

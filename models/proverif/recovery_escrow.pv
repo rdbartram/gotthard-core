@@ -1,0 +1,140 @@
+(* R1 escrow release for the tenant seal (GOT-42 G2/G3 and G4, T11).
+   Spec: spec/02 "R1: immediate and history tiers", spec/03 "Business recovery policy".
+   Design: design-got42-q17 section 5.2, plus the two-admin branch.
+
+   Attacker: owns the network and the server's storage, and holds the seal's
+   private key (the recovery code or the tenant recovery key), so it can open
+   the immediate tier and the HPKE layer of the history tier. Each recovery
+   session r has its own history key H and escrow share. The server process is
+   honest except under the mutation flags below; the history tier is sealed as
+   senc(hpke(H, pk(sealSk)), share).
+
+   Release (honest server): the share for r is published only
+   - after a tick (the 72 h delay, on the server's clock), or
+   - on two approvals of r, each verified under the key the admin set lists for
+     its admin account, from two distinct admin accounts.
+   Abstractions:
+   - Not modelled: vetoes and cancels. The server checks them before either path
+     (Rust: tenant_escrow.rs veto_or_cancel_blocks_two_admin_release). A model of
+     "no veto seen" needs absence from a table (get ... else), which ProVerif
+     over-approximates, so the ordering query could not be proved; the veto
+     correspondence for rosters is in device_group.pv and admin_recovery.pv.
+   - The admin set has two admin accounts with one device key each, held in a
+     table the tenant fills before any release. Its signature and transport are S0b.
+   - Admin 1 approves any roster the network sends it (a careless or rogue admin).
+     Admin 2 approves the genuine recovery only in runs where the attacker lets
+     it (the second flag), so a run with one admin's approvals exists.
+   - The user seal and the tenant seal have separate shares; this file models the
+     tenant seal. The roster checks (signer, chain, policy) are in admin_recovery.pv.
+
+   Mutations, chosen per session by the attacker as Scenario flags; each has a
+   negative-control query below, tagged (* control: En *), that must be false:
+   - E1: R0, the history tier is not escrowed (the HPKE layer is published bare).
+   - E2: the server releases without maturity or approvals.
+   - E3: the server counts one admin account twice. *)
+
+free c: channel.
+
+type skey.
+type pkey.
+
+const label_admin_approval: bitstring.
+const tick: bitstring.
+const admin1: bitstring.
+const admin2: bitstring.
+
+fun pk(skey): pkey.
+fun sign(bitstring, skey): bitstring.
+reduc forall m: bitstring, k: skey; getmess(sign(m, k), pk(k)) = m.
+fun hpke(bitstring, pkey): bitstring.
+reduc forall m: bitstring, k: skey; hpke_open(hpke(m, pk(k)), k) = m.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+table admins(bitstring, pkey).
+
+event Scenario(bitstring, bool, bool, bool). (* r, E1, E2, E3 *)
+event HistoryKey(bitstring, bitstring).      (* r, H *)
+event Matured(bitstring).
+event Approved(bitstring, bitstring).        (* r, admin account *)
+event ReleasedByApprovals(bitstring).
+event Released(bitstring).
+
+(* R1 secrecy: the history key reaches the attacker only after a release. *)
+query r: bitstring, h: bitstring;
+  event(Scenario(r, false, false, false)) && event(HistoryKey(r, h)) && attacker(h) ==> event(Released(r)).
+(* Server policy: a release follows maturity or approvals by both admin accounts. *)
+query r: bitstring;
+  event(Scenario(r, false, false, false)) && event(Released(r)) ==> event(Matured(r)) || (event(Approved(r, admin1)) && event(Approved(r, admin2))).
+
+(* Mutation E1 (R0): the history key leaks with no release. *)
+query r: bitstring, h: bitstring; (* control: E1 *)
+  event(Scenario(r, true, false, false)) && event(HistoryKey(r, h)) && attacker(h) ==> event(Released(r)).
+(* Mutation E2: release without maturity or approvals. *)
+query r: bitstring; (* control: E2 *)
+  event(Scenario(r, false, true, false)) && event(Released(r)) ==> event(Matured(r)) || (event(Approved(r, admin1)) && event(Approved(r, admin2))).
+(* Mutation E3: one admin account counted twice. *)
+query r: bitstring; (* control: E3 *)
+  event(Scenario(r, false, false, true)) && event(Released(r)) ==> event(Matured(r)) || (event(Approved(r, admin1)) && event(Approved(r, admin2))).
+(* Both release paths are reachable in the baseline. *)
+query r: bitstring; (* sanity *)
+  event(Scenario(r, false, false, false)) && event(ReleasedByApprovals(r)).
+query r: bitstring; (* sanity *)
+  event(Scenario(r, false, false, false)) && event(Matured(r)) && event(Released(r)).
+
+let Admin1(sk1: skey) =
+  in(c, r: bitstring);
+  event Approved(r, admin1);
+  out(c, sign((label_admin_approval, r, admin1), sk1)).
+
+let Admin2(sk2: skey, r: bitstring) =
+  event Approved(r, admin2);
+  out(c, sign((label_admin_approval, r, admin2), sk2)).
+
+let Release(r: bitstring, share: bitstring) =
+  event Released(r);
+  out(c, share).
+
+let Server(r: bitstring, share: bitstring, e2: bool, e3: bool) =
+    ( in(c, =tick);
+      event Matured(r);
+      Release(r, share) )
+  | ( in(c, (acc1: bitstring, s1: bitstring, acc2: bitstring, s2: bitstring));
+      get admins(=acc1, k1) in
+      get admins(=acc2, k2) in
+      let (=label_admin_approval, =r, =acc1) = getmess(s1, k1) in
+      let (=label_admin_approval, =r, =acc2) = getmess(s2, k2) in
+      if e3 || acc1 <> acc2 then
+      event ReleasedByApprovals(r);
+      Release(r, share) )
+  | ( if e2 then Release(r, share) ).
+
+let Session(r: bitstring, share: bitstring, e2: bool, e3: bool, second: bool, sk2: skey) =
+    Server(r, share, e2, e3)
+  | (if second then Admin2(sk2, r)).
+
+let Recovery(sealSk: skey, sk2: skey) =
+  in(c, (e1: bool, e2: bool, e3: bool, second: bool));
+  new r: bitstring;
+  new h: bitstring;
+  new share: bitstring;
+  event Scenario(r, e1, e2, e3);
+  event HistoryKey(r, h);
+  out(c, r);
+  if e1 then (
+    out(c, hpke(h, pk(sealSk)));
+    Session(r, share, e2, e3, second, sk2)
+  ) else (
+    out(c, senc(hpke(h, pk(sealSk)), share));
+    Session(r, share, e2, e3, second, sk2)
+  ).
+
+process
+  new sealSk: skey;
+  new sk1: skey;
+  new sk2: skey;
+  out(c, sealSk);
+  out(c, (pk(sk1), pk(sk2)));
+  insert admins(admin1, pk(sk1));
+  insert admins(admin2, pk(sk2));
+  ( ! Admin1(sk1) | ! Recovery(sealSk, sk2) )

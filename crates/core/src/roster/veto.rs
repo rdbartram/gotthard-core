@@ -29,7 +29,7 @@ impl PendingVeto {
         Self::with_key(proposal_hash, device.id, device.signer())
     }
 
-    fn with_key(
+    pub(super) fn with_key(
         proposal_hash: [u8; 32],
         signer_device: DeviceId,
         key: &SignatureKeyPair,
