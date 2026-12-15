@@ -1,13 +1,11 @@
 //! Native ReInit. Each admission hook runs inside the MLS storage transaction.
 //! The account and space layers supply their own policy before suspension and adoption.
-#![allow(dead_code)] // Private until T3 and T9a connect the respective admission policies.
 
 use crate::trial::{AccountReceiveStorage, ReceiveProvider};
 use crate::{limits, wire, CoreError, SpaceId};
 use openmls::prelude::*;
 use openmls_traits::{crypto::OpenMlsCrypto, types::HashType, OpenMlsProvider};
 use tls_codec::Serialize;
-use zeroize::Zeroizing;
 
 fn mls<E>(_: E) -> CoreError {
     CoreError::Mls("native ReInit operation failed")
@@ -63,6 +61,20 @@ fn available(p: &impl OpenMlsProvider, target: &GroupId) -> Result<(), CoreError
     Ok(())
 }
 
+fn check_inline_proposal<'a>(
+    mut proposals: impl Iterator<Item = &'a QueuedProposal>,
+    committer: LeafNodeIndex,
+) -> Result<(), CoreError> {
+    let entry = proposals.next().ok_or(CoreError::MigrationRejected)?;
+    if proposals.next().is_some()
+        || entry.proposal_or_ref_type() != ProposalOrRefType::Proposal
+        || entry.sender() != &Sender::Member(committer)
+    {
+        return Err(CoreError::MigrationRejected);
+    }
+    Ok(())
+}
+
 fn check<'a>(
     p: &impl OpenMlsProvider,
     old: &MlsGroup,
@@ -73,13 +85,8 @@ fn check<'a>(
     let proposal = staged
         .reinit_proposal()
         .ok_or(CoreError::MigrationRejected)?;
-    let mut proposals = staged.queued_proposals();
-    let entry = proposals.next().ok_or(CoreError::MigrationRejected)?;
-    if proposals.next().is_some()
-        || entry.proposal_or_ref_type() != ProposalOrRefType::Proposal
-        || entry.sender() != &Sender::Member(sender.index)
-        || proposal.version() != ProtocolVersion::Mls10
-    {
+    check_inline_proposal(staged.queued_proposals(), sender.index)?;
+    if proposal.version() != ProtocolVersion::Mls10 {
         return Err(CoreError::MigrationRejected);
     }
     crate::check_suite(proposal.ciphersuite())?;
@@ -89,6 +96,10 @@ fn check<'a>(
     Ok(proposal)
 }
 
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "private integration point for the history bridge")
+)]
 pub(crate) fn stage<P: OpenMlsProvider>(
     p: &P,
     old: &mut MlsGroup,
@@ -149,15 +160,20 @@ pub(crate) struct Pending {
     proposal: ReInitProposal,
     predecessor: GroupId,
     last_epoch: u64,
-    last_authenticator: Zeroizing<Vec<u8>>,
-    suspended_authenticator: Zeroizing<Vec<u8>>,
+    last_authenticator: Vec<u8>,
+    suspended_authenticator: Vec<u8>,
     committer: Member,
     own: LeafNodeIndex,
+    // T6 persists this digest with the successor binding for replay after restart.
     accepted_welcome: Option<Vec<u8>>,
 }
 
 impl Pending {
     /// Authenticated inputs needed to persist the predecessor edge in section 8.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "private integration point for the history bridge")
+    )]
     pub(crate) fn predecessor_binding(&self) -> (&GroupId, u64, &[u8], &ReInitProposal) {
         (
             &self.predecessor,
@@ -172,8 +188,8 @@ impl Pending {
             proposal,
             predecessor: old.group_id().clone(),
             last_epoch: old.epoch().as_u64(),
-            last_authenticator: Zeroizing::new(old.epoch_authenticator().as_slice().to_vec()),
-            suspended_authenticator: Zeroizing::default(),
+            last_authenticator: old.epoch_authenticator().as_slice().to_vec(),
+            suspended_authenticator: Vec::new(),
             committer,
             own: old.own_leaf_index(),
             accepted_welcome: None,
@@ -187,6 +203,17 @@ impl Pending {
             .extend_from_slice(g.epoch_authenticator().as_slice());
         Ok((self, g))
     }
+    fn check_successor(&self, group: &MlsGroup) -> Result<(), CoreError> {
+        if group.epoch().as_u64() != 1
+            || group.extensions() != self.proposal.extensions()
+            || group.group_id() != self.proposal.group_id()
+            || group.ciphersuite() != self.proposal.ciphersuite()
+        {
+            return Err(CoreError::MigrationRejected);
+        }
+        Ok(())
+    }
+
     fn suspended(&self, p: &impl OpenMlsProvider) -> Result<MlsGroup, CoreError> {
         let g = MlsGroup::load(p.storage(), &self.predecessor)
             .map_err(mls)?
@@ -203,6 +230,10 @@ impl Pending {
     }
 }
 
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "private integration point for the history bridge")
+)]
 pub(crate) fn confirm<P: OpenMlsProvider>(
     p: &P,
     old: &mut MlsGroup,
@@ -231,6 +262,19 @@ where
     Ok(pending)
 }
 
+fn receive_error<E>(error: ProcessMessageError<E>) -> CoreError {
+    match error {
+        ProcessMessageError::InvalidCommit(StageCommitError::ProposalValidationError(
+            ProposalValidationError::ReInitProposalNotAlone,
+        )) => CoreError::MigrationRejected,
+        other => mls(other),
+    }
+}
+
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "private integration point for the history bridge")
+)]
 pub(crate) fn receive<P: OpenMlsProvider>(
     p: &P,
     old: &mut MlsGroup,
@@ -254,7 +298,7 @@ where
         if g.pending_commit().is_some() {
             return Err(CoreError::MigrationRejected);
         }
-        let msg = g.process_message(tx, msg).map_err(mls)?;
+        let msg = g.process_message(tx, msg).map_err(receive_error)?;
         let Sender::Member(index) = *msg.sender() else {
             return Err(CoreError::MigrationRejected);
         };
@@ -272,6 +316,10 @@ where
 }
 
 impl Pending {
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "private integration point for the history bridge")
+    )]
     pub(crate) fn build<P: OpenMlsProvider>(
         &self,
         p: &P,
@@ -317,6 +365,8 @@ impl Pending {
                 .reinit_info(self.proposal.clone())
                 .ok_or(CoreError::MigrationRejected)?;
             let (mut new, bundle) = MlsGroup::builder()
+                // T3 adds Lineage (0xF0A3) to these leaf capabilities and to the
+                // required capabilities checked in the negotiated extensions.
                 .with_capabilities(crate::space::capabilities())
                 .with_wire_format_policy(old.configuration().wire_format_policy())
                 .use_ratchet_tree_extension(true)
@@ -325,14 +375,16 @@ impl Pending {
                 .map_err(mls)?;
             let wire = bundle.into_welcome_msg().as_ref().map(encode).transpose()?;
             new.merge_pending_commit(tx).map_err(mls)?;
-            if new.epoch().as_u64() != 1 || new.extensions() != self.proposal.extensions() {
-                return Err(CoreError::MigrationRejected);
-            }
+            self.check_successor(&new)?;
             admit(&new)?;
             Ok((new, wire))
         })
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "private integration point for the history bridge")
+    )]
     pub(crate) fn resume<P: OpenMlsProvider>(
         &mut self,
         p: &P,
@@ -361,7 +413,10 @@ impl Pending {
                 .reinit_info(self.proposal.clone())
                 .ok_or(CoreError::MigrationRejected)?;
             let builder = StagedWelcome::build_from_reinit(tx, old.configuration(), welcome, info)
-                .map_err(mls)?;
+                .map_err(|error| match error {
+                    WelcomeError::ReInitPredecessorMismatch => CoreError::MigrationRejected,
+                    other => mls(other),
+                })?;
             let tree = builder
                 .processed_welcome()
                 .unverified_group_info()
@@ -386,7 +441,9 @@ impl Pending {
                 return Err(CoreError::MigrationRejected);
             }
             admit(&staged)?;
-            staged.into_group(tx).map_err(mls)
+            let new = staged.into_group(tx).map_err(mls)?;
+            self.check_successor(&new)?;
+            Ok(new)
         })?;
         self.accepted_welcome = Some(digest);
         Ok(Some(group))

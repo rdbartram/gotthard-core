@@ -142,7 +142,18 @@ fn native_reinit_resumes_space_and_account_at_epoch_one() {
         let mut pair = Pair::new(space);
         let target = GroupId::from_slice(&[31; 32]);
         let ext = pair.alice.extensions().clone();
+        let predecessor = pair.alice.group_id().clone();
+        let epoch = pair.alice.epoch().as_u64();
+        let authenticator = pair.alice.epoch_authenticator().as_slice().to_vec();
         let (c, mut m) = pair.suspend(&target);
+        for pending in [&c, &m] {
+            let (id, last_epoch, auth, proposal) = pending.predecessor_binding();
+            assert_eq!(
+                (id, last_epoch, auth),
+                (&predecessor, epoch, authenticator.as_slice())
+            );
+            assert_eq!(proposal.group_id(), &target);
+        }
         let (a, wire) = pair.build(&c).unwrap();
         let b = m.resume(&pair.b.p, &wire, |_| Ok(())).unwrap().unwrap();
         assert!(m
@@ -165,14 +176,17 @@ fn reinit_rejects_substituted_proposal_or_resumption() {
     let target = GroupId::from_slice(&[32; 32]);
     let msg = pair.propose(&target);
     let epoch = pair.bob.epoch();
-    assert!(receive(&pair.b.p, &mut pair.bob, &msg, |_, _, proposal| {
-        if proposal.group_id() == &GroupId::from_slice(&[33; 32]) {
-            Ok(())
-        } else {
-            Err(CoreError::Codec)
-        }
-    })
-    .is_err());
+    assert_eq!(
+        receive(&pair.b.p, &mut pair.bob, &msg, |_, _, proposal| {
+            if proposal.group_id() == &GroupId::from_slice(&[33; 32]) {
+                Ok(())
+            } else {
+                Err(CoreError::Codec)
+            }
+        })
+        .err(),
+        Some(CoreError::Codec)
+    );
     assert!(pair.bob.is_active());
     assert_eq!(pair.bob.epoch(), epoch);
     let mut m = receive(&pair.b.p, &mut pair.bob, &msg, |_, _, _| Ok(())).unwrap();
@@ -188,15 +202,38 @@ fn reinit_rejects_substituted_proposal_or_resumption() {
         .unwrap();
     let (other_c, mut other_m) = pair.suspend(&GroupId::from_slice(&[42; 32]));
     let (_, wrong) = pair.build(&other_c).unwrap();
-    assert!(m.resume(&pair.b.p, &wrong, |_| Ok(())).is_err());
+    assert_eq!(
+        m.resume(&pair.b.p, &wrong, |_| Ok(())).err(),
+        Some(CoreError::MigrationRejected)
+    );
     assert!(MlsGroup::load(pair.b.p.storage(), &target)
         .unwrap()
         .is_none());
+    assert_eq!(
+        m.resume(&pair.b.p, &good, |_| Err(CoreError::Codec)).err(),
+        Some(CoreError::Codec)
+    );
+    let accepted = m.resume(&pair.b.p, &good, |_| Ok(())).unwrap().unwrap();
+    assert_eq!(
+        m.resume(&pair.b.p, &wrong, |_| panic!("fork reached admission"))
+            .err(),
+        Some(CoreError::SuccessorForkDetected)
+    );
     assert!(m
-        .resume(&pair.b.p, &good, |_| Err(CoreError::Codec))
-        .is_err());
-    assert!(m.resume(&pair.b.p, &good, |_| Ok(())).is_ok());
-    assert!(other_m.resume(&pair.b.p, &wrong, |_| Ok(())).is_ok());
+        .resume(&pair.b.p, &good, |_| panic!("duplicate reached admission"))
+        .unwrap()
+        .is_none());
+    let saved = MlsGroup::load(pair.b.p.storage(), &target)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved.epoch_authenticator().as_slice(),
+        accepted.epoch_authenticator().as_slice()
+    );
+    other_m
+        .resume(&pair.b.p, &wrong, |_| Ok(()))
+        .unwrap()
+        .expect("other predecessor resumes");
 }
 
 #[test]
@@ -204,23 +241,44 @@ fn only_committer_builds_and_single_successor_is_pinned() {
     let mut pair = Pair::new(false);
     let target = GroupId::from_slice(&[35; 32]);
     let (c, mut m) = pair.suspend(&target);
-    assert!(m
-        .build(
+    assert_eq!(
+        m.build(
             &pair.b.p,
             &pair.b.device,
             vec![pair.a.device.key_package(&pair.a.p).unwrap()],
             |_| Ok(())
         )
-        .is_err());
-    assert!(c
-        .build(
+        .err(),
+        Some(CoreError::MigrationRejected)
+    );
+    assert_eq!(
+        c.build(
             &pair.a.p,
             &pair.b.device,
             vec![pair.a.device.key_package(&pair.a.p).unwrap()],
             |_| Ok(())
         )
-        .is_err());
+        .err(),
+        Some(CoreError::MigrationRejected)
+    );
+    // Independent storage models a second creator view of the same suspended
+    // epoch. Both Welcomes are genuine and target exactly the same group ID.
+    let twin = crate::trial::Trial::copy(&pair.a.p.storage().values.read().unwrap()).unwrap();
+    let (other, other_wire) = c
+        .build(
+            &twin.0,
+            &pair.a.device,
+            vec![pair.b.device.key_package(&pair.b.p).unwrap()],
+            |_| Ok(()),
+        )
+        .unwrap();
+    let other_wire = other_wire.unwrap();
     let (first, wire) = pair.build(&c).unwrap();
+    assert_eq!(other.group_id(), first.group_id());
+    assert_ne!(
+        other.epoch_authenticator().as_slice(),
+        first.epoch_authenticator().as_slice()
+    );
     // Pin each component of the expected Welcome signer independently.
     let original_key = std::mem::replace(
         &mut m.committer.signature_key,
@@ -241,7 +299,23 @@ fn only_committer_builds_and_single_successor_is_pinned() {
     ));
     m.committer.credential = original_cred;
     m.resume(&pair.b.p, &wire, |_| Ok(())).unwrap().unwrap();
-    assert!(pair.build(&c).is_err());
+    assert_eq!(
+        m.resume(&pair.b.p, &other_wire, |_| panic!("fork reached admission"))
+            .err(),
+        Some(CoreError::SuccessorForkDetected)
+    );
+    assert!(m
+        .resume(&pair.b.p, &wire, |_| panic!("duplicate reached admission"))
+        .unwrap()
+        .is_none());
+    let member = MlsGroup::load(pair.b.p.storage(), &target)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        member.epoch_authenticator().as_slice(),
+        first.epoch_authenticator().as_slice()
+    );
+    assert_eq!(pair.build(&c).err(), Some(CoreError::SuccessorForkDetected));
     let saved = MlsGroup::load(pair.a.p.storage(), &target)
         .unwrap()
         .unwrap();
@@ -348,4 +422,221 @@ fn locally_suspended_account_rejects_its_pre_migration_recovery_seal() {
         .unwrap()
         .unwrap()
         .is_active());
+}
+
+#[test]
+fn offered_packages_must_match_the_predecessor_credentials_and_keys() {
+    let mut pair = Pair::new(false);
+    let target = GroupId::from_slice(&[83; 32]);
+    let (pending, _) = pair.suspend(&target);
+    let bob = pair.b.device.key_package(&pair.b.p).unwrap();
+    let outsider = Actor::new(AccountId([91; 32]));
+    let extra = outsider.device.key_package(&outsider.p).unwrap();
+    let mut cred = outsider.device.credential_with_key();
+    cred.credential = pair.b.device.credential_with_key().credential;
+    let swapped = KeyPackage::builder()
+        .leaf_node_capabilities(crate::space::capabilities())
+        .build(
+            crate::GOTTHARD_SUITE,
+            &outsider.p,
+            outsider.device.signer(),
+            cred,
+        )
+        .unwrap();
+    for packages in [
+        vec![bob.clone(), extra],
+        vec![],
+        vec![swapped.key_package().clone()],
+    ] {
+        assert_eq!(
+            pending
+                .build(&pair.a.p, &pair.a.device, packages, |_| panic!(
+                    "rejected packages reached admission"
+                ))
+                .err(),
+            Some(CoreError::MigrationRejected)
+        );
+        assert!(MlsGroup::load(pair.a.p.storage(), &target)
+            .unwrap()
+            .is_none());
+    }
+    pair.build(&pending).unwrap();
+}
+
+#[test]
+fn stage_refuses_wrong_device_pending_proposal_and_pending_commit() {
+    let mut pair = Pair::new(false);
+    let target = GroupId::from_slice(&[84; 32]);
+    let ext = pair.alice.extensions().clone();
+    let attempt = |old: &mut MlsGroup, device: &Device| {
+        stage(
+            &pair.a.p,
+            old,
+            device,
+            target.clone(),
+            crate::GOTTHARD_SUITE,
+            ext.clone(),
+            |_, _, _| panic!("ineligible migration reached admission"),
+        )
+    };
+    assert_eq!(
+        attempt(&mut pair.alice, &pair.b.device).err(),
+        Some(CoreError::MigrationRejected)
+    );
+    assert!(pair.alice.pending_commit().is_none());
+    let proposal = ReInitProposal::new(
+        target.clone(),
+        ProtocolVersion::Mls10,
+        crate::GOTTHARD_SUITE,
+        ext.clone(),
+    );
+    pair.alice
+        .propose_reinit(&pair.a.p, proposal, pair.a.device.signer())
+        .unwrap();
+    assert_eq!(
+        attempt(&mut pair.alice, &pair.a.device).err(),
+        Some(CoreError::MigrationRejected)
+    );
+    assert_eq!(pair.alice.pending_proposals().count(), 1);
+    pair.alice
+        .clear_pending_proposals(pair.a.p.storage())
+        .unwrap();
+    let epoch = pair.alice.epoch();
+    pair.alice
+        .self_update(
+            &pair.a.p,
+            pair.a.device.signer(),
+            LeafNodeParameters::default(),
+        )
+        .unwrap();
+    let context = pair.alice.pending_commit().unwrap().group_context().clone();
+    assert_eq!(
+        attempt(&mut pair.alice, &pair.a.device).err(),
+        Some(CoreError::MigrationRejected)
+    );
+    assert_eq!(
+        pair.alice.pending_commit().unwrap().group_context(),
+        &context
+    );
+    assert_eq!(pair.alice.epoch(), epoch);
+    assert!(MlsGroup::load(pair.a.p.storage(), &target)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn receive_rejects_ordinary_commit_and_reinit_by_reference() {
+    for by_reference in [false, true] {
+        let mut pair = Pair::new(false);
+        if by_reference {
+            let proposal = ReInitProposal::new(
+                GroupId::from_slice(&[85; 32]),
+                ProtocolVersion::Mls10,
+                crate::GOTTHARD_SUITE,
+                pair.alice.extensions().clone(),
+            );
+            let (msg, _) = pair
+                .alice
+                .propose_reinit(&pair.a.p, proposal, pair.a.device.signer())
+                .unwrap();
+            let protocol = wire::protocol(&encode(&msg).unwrap())
+                .unwrap()
+                .try_into_protocol_message()
+                .unwrap();
+            let queued = pair.bob.process_message(&pair.b.p, protocol).unwrap();
+            let ProcessedMessageContent::ProposalMessage(queued) = queued.into_content() else {
+                panic!("expected standalone proposal")
+            };
+            pair.bob
+                .store_pending_proposal(pair.b.p.storage(), *queued)
+                .unwrap();
+        }
+        let (commit, _, _) = pair
+            .alice
+            .commit_to_pending_proposals(&pair.a.p, pair.a.device.signer())
+            .unwrap();
+        let epoch = pair.bob.epoch();
+        let wire = encode(&commit).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                receive(&pair.b.p, &mut pair.bob, &wire, |_, _, _| panic!(
+                    "wrong shape reached admission"
+                ))
+                .err(),
+                Some(CoreError::MigrationRejected)
+            );
+        }
+        assert!(pair.bob.is_active());
+        assert_eq!(pair.bob.epoch(), epoch);
+        assert_eq!(
+            pair.bob.pending_proposals().count(),
+            usize::from(by_reference)
+        );
+    }
+}
+
+#[test]
+fn mixed_reinit_is_rejected_by_the_native_validator() {
+    let mut pair = Pair::new(false);
+    let outsider = Actor::new(AccountId([86; 32]));
+    let kp = outsider.device.key_package(&outsider.p).unwrap();
+    let reinit = ReInitProposal::new(
+        GroupId::from_slice(&[87; 32]),
+        ProtocolVersion::Mls10,
+        crate::GOTTHARD_SUITE,
+        pair.alice.extensions().clone(),
+    );
+    let epoch = pair.alice.epoch();
+    // The sender and receiver share OpenMLS's validate_reinit_proposals.
+    // Its builder refuses to produce a wire message for this combination.
+    let result = pair
+        .alice
+        .commit_builder()
+        .add_proposal(Proposal::re_init(reinit))
+        .propose_adds([kp.clone()])
+        .load_psks(pair.a.p.storage())
+        .unwrap()
+        .build(
+            pair.a.p.rand(),
+            pair.a.p.crypto(),
+            pair.a.device.signer(),
+            |_| true,
+        );
+    let Err(CreateCommitError::ProposalValidationError(cause)) = result else {
+        panic!("expected native shape rejection")
+    };
+    assert!(matches!(
+        cause,
+        ProposalValidationError::ReInitProposalNotAlone
+    ));
+    let receive_failure: ProcessMessageError<()> =
+        ProcessMessageError::InvalidCommit(StageCommitError::ProposalValidationError(cause));
+    assert_eq!(receive_error(receive_failure), CoreError::MigrationRejected);
+    assert!(pair.alice.is_active());
+    assert_eq!(pair.alice.epoch(), epoch);
+    assert!(pair.alice.pending_commit().is_none());
+
+    // Exercise the receiver's own proposal-count check using real queue entries,
+    // since the native validator never forwards a mixed StagedCommit.
+    pair.propose(&GroupId::from_slice(&[87; 32]));
+    pair.bob
+        .propose_add_member(&pair.b.p, pair.b.device.signer(), &kp)
+        .unwrap();
+    let staged = pair.alice.pending_commit().unwrap();
+    let sender = pair.alice.own_leaf_index();
+    assert_eq!(
+        check_inline_proposal(staged.queued_proposals(), sender),
+        Ok(())
+    );
+    assert_eq!(
+        check_inline_proposal(
+            staged
+                .queued_proposals()
+                .chain(pair.bob.pending_proposals()),
+            sender
+        ),
+        Err(CoreError::MigrationRejected)
+    );
+    assert!(pair.bob.is_active());
+    assert_eq!(pair.bob.epoch(), epoch);
 }
