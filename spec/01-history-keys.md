@@ -15,7 +15,7 @@ A space is an MLS group, and each epoch's exporter gives a fresh secret. Members
 - Provider AEAD (AES-128-GCM).
 - Provider RNG for AEAD nonces (overview O1, O3).
 
-No signatures: authenticity of a wrap comes from the AEAD, because only members of epoch `e+1` can derive its key.
+A device signs each wrap. The signature authenticates its author, and the AEAD binds the wrapped key to the space and epoch edge.
 
 ## Construction
 
@@ -90,10 +90,10 @@ struct {
 } HistoryWrapAAD;
 ```
 
-The stored object is `struct { HistoryWrapAAD aad; opaque nonce[12]; opaque ciphertext<V>; }`.
+The stored object is `struct { HistoryWrapAAD aad; opaque nonce[12]; opaque ciphertext<V>; AuthorSig author; }`.
 
 - **Who uploads.** The committer of the commit that creates epoch `e+1` computes `W(e→e+1)` right after merging its own commit, when it holds both `H(e)` and `H(e+1)`, and uploads it. (See Q1.2 for a missing or bad wrap.)
-- **How it is read.** A device that holds `H(j)` fetches `W(j-1→j)`, checks that the stored `aad` matches the expected `space_id`, `j-1`, `j` and version, opens it and obtains `H(j-1)`. It repeats backward. A wrap that fails to open is rejected; it never yields a key.
+- **How it is read.** A device that holds `H(j)` fetches `W(j-1→j)`, checks that the stored `aad` matches the expected `space_id`, `j-1`, `j` and version, verifies the device signature over this AAD and `Hash(nonce ‖ ciphertext)` using membership at epoch `j`, then opens it and obtains `H(j-1)`. It repeats backward. A wrap that fails to open is rejected; it never yields a key.
 - **Local storage.** Devices keep the history keys they hold in their own encrypted state, not on the server.
 
 ### The history rule: `Allow` or `Deny`
@@ -205,7 +205,7 @@ Against a server that drops, replays, reorders, forges and substitutes everythin
 ## Open questions
 
 - **Q1.1 Nonces.** `K_wrap(e→e+1)` is meant for one plaintext, but more than one member may upload a wrap for the same pair (Q1.2). **Recommendation:** a fresh random 12-byte nonce for every wrap and every item encryption (overview O3).
-- **Q1.2 Missing or bad wraps.** The committer may go offline before uploading, and the server may store garbage. **Recommendation:** any member device that holds both `H(e)` and `H(e+1)` and finds `W(e→e+1)` missing or failing uploads a fresh one. A wrap that fails to open on a visited edge (for example from a losing concurrent commit branch) is skipped when another candidate on that edge opens cleanly, and may be reported in the security overview. Readers still check every candidate on the edge rather than stopping at the first that opens: two wraps for the same `(e, e+1)` that both open but yield different values are a fork, and the reader raises an alarm and uses neither. Only a past member of `e+1` can produce such a pair (goal 4). If only one wrap is stored, a forged one cannot be detected without authorship (Q1.7). Under `Deny`, no device ever uploads a wrap across a join epoch: a wrap-repair step must refuse `Deny` break edges, and receivers must compute and retain break epochs before any repair path is enabled.
+- **Q1.2 Missing or bad wraps.** The committer may go offline before uploading, and the server may store garbage. **Recommendation:** any member device that holds both `H(e)` and `H(e+1)` and finds `W(e→e+1)` missing or failing uploads a fresh one. A wrap that fails to open on a visited edge (for example from a losing concurrent commit branch) is skipped when another candidate on that edge opens cleanly, and may be reported in the security overview. Readers still check every candidate on the edge rather than stopping at the first that opens: two wraps for the same `(e, e+1)` that both open but yield different values are a fork, and the reader raises an alarm and uses neither. Only a past member of `e+1` can produce such a pair (goal 4). The authorship check also applies when only one candidate is available (Q1.7). Under `Deny`, no device ever uploads a wrap across a join epoch: a wrap-repair step must refuse `Deny` break edges, and receivers must compute and retain break epochs before any repair path is enabled.
 - **Q1.3 Where the rule lives.** The rule must be agreed by all members and changed only through the group. **Recommendation:** a GroupContext extension of the space group, so that every change is a commit that all members see and the server cannot alter. Its encoding joins the overview at G0.
 - **Q1.4 Changing the rule.** If a space switches from `Deny` to `Allow`, may members upload wraps across past breaks, giving earlier joiners history from before their join? **Recommendation:** no. A switch applies from the next epoch only; past breaks stay broken.
 - **Q1.5 Item key info.** Decision for review. Use the 16-byte random `ItemId` and a separate `uint32 item_version`. The writer assigns a fresh version for each revision of an item. The entire header enters both the HKDF info and the AEAD associated data, so a key shared for one version cannot decrypt another version in the same epoch. Detecting rollback to an older authentic revision requires a trusted version reference—supplied from an authenticated source such as the [04](04-index-segment.md) manifest or an MLS announcement, never from an untrusted server listing—checked for exact equality via `open_item_with_ref` (preferred, binding the full `TrustedItemRef` including epoch and content type) or `open_item_version` with the authenticated format and revision.

@@ -1,5 +1,9 @@
 //! Epoch history keys, backward wrap chains, and account archive entries (spec 01 and 02).
 
+use crate::authorship::{
+    ciphertext_hash, sign_object, verify_object, AuthorDirectory, AuthorRef, AuthorSig, SignedKind,
+    SpaceAuthorDirectory,
+};
 use crate::{
     check_suite, check_version, decode_exact, labels, AccountId, CoreError, SpaceId,
     GOTTHARD_SUITE, PROTOCOL_VERSION,
@@ -97,7 +101,7 @@ impl HistoryKey {
 }
 
 /// Authenticated wrap of `H(from_epoch)` sealed under a key derived from `H(to_epoch)` (spec 01).
-#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsSize)]
 pub struct WrappedHistoryKey {
     pub version_tag: u16,
     pub space: SpaceId,
@@ -105,6 +109,33 @@ pub struct WrappedHistoryKey {
     pub to_epoch: u64,
     pub nonce: [u8; 12],
     pub ct: Vec<u8>,
+    pub author: AuthorSig,
+}
+
+impl tls_codec::Deserialize for WrappedHistoryKey {
+    fn tls_deserialize<R: std::io::Read>(r: &mut R) -> Result<Self, tls_codec::Error> {
+        let version_tag = u16::tls_deserialize(r)?;
+        let space = SpaceId::tls_deserialize(r)?;
+        let from_epoch = u64::tls_deserialize(r)?;
+        let to_epoch = u64::tls_deserialize(r)?;
+        let nonce = <[u8; 12]>::tls_deserialize(r)?;
+        let expected = HISTORY_KEY_LEN + GOTTHARD_SUITE.aead_algorithm().tag_size();
+        if crate::wire::bounded_length(r, expected)? != expected {
+            return Err(tls_codec::Error::InvalidInput);
+        }
+        let mut ct = vec![0; expected];
+        r.read_exact(&mut ct)?;
+        let author = AuthorSig::tls_deserialize(r)?;
+        Ok(Self {
+            version_tag,
+            space,
+            from_epoch,
+            to_epoch,
+            nonce,
+            ct,
+            author,
+        })
+    }
 }
 
 /// Local in-memory store of recovered and exported history keys, keyed by `(SpaceId, epoch)`.
@@ -126,6 +157,14 @@ impl HistoryChain {
 
     pub fn get(&self, space: SpaceId, epoch: u64) -> Option<&HistoryKey> {
         self.keys.get(&(space, epoch))
+    }
+
+    /// Nearest locally held key from which a missing epoch can be reached by walking backward.
+    pub fn nearest_at_or_after(&self, space: SpaceId, epoch: u64) -> Option<&HistoryKey> {
+        self.keys
+            .range((space, epoch)..=(space, u64::MAX))
+            .next()
+            .map(|(_, key)| key)
     }
 
     pub fn extend(&mut self, keys: impl IntoIterator<Item = HistoryKey>) {
@@ -232,6 +271,8 @@ pub fn wrap(
     older: &HistoryKey,
     newer: &HistoryKey,
     p: &impl OpenMlsProvider,
+    signer: &impl openmls_traits::signatures::Signer,
+    author_ref: AuthorRef,
 ) -> Result<WrappedHistoryKey, CoreError> {
     if older.space != newer.space
         || older.epoch.checked_add(1) != Some(newer.epoch)
@@ -266,6 +307,14 @@ pub fn wrap(
         )
         .map_err(|_| CoreError::Mls("history wrap encryption failed"))?;
 
+    let (author, _) = sign_object(
+        SignedKind::HistoryWrap,
+        &aad,
+        ciphertext_hash(&nonce, &ct, p.crypto())?,
+        signer,
+        author_ref,
+        p.crypto(),
+    )?;
     Ok(WrappedHistoryKey {
         version_tag: PROTOCOL_VERSION,
         space: newer.space,
@@ -273,25 +322,45 @@ pub fn wrap(
         to_epoch: newer.epoch,
         nonce,
         ct,
+        author,
     })
+}
+
+/// Trusted roster and space membership evidence, verification time, and event destination
+/// for a history walk. Membership is checked separately at each edge's destination epoch.
+pub struct WrapVerification<'a, D> {
+    pub authors: SpaceAuthorDirectory<'a, D>,
+    pub now: crate::TimeSample,
+    pub sink: &'a mut dyn crate::SecurityEventSink,
 }
 
 fn unwrap_one(
     newer: &HistoryKey,
     w: &WrappedHistoryKey,
     crypto: &impl OpenMlsCrypto,
+    verification: &mut WrapVerification<'_, impl AuthorDirectory>,
 ) -> Result<HistoryKey, CoreError> {
     check_version(w.version_tag)?;
     if w.space != newer.space
         || w.to_epoch != newer.epoch
         || w.from_epoch.checked_add(1) != Some(w.to_epoch)
         || newer.key.len() != HISTORY_KEY_LEN
-        || w.ct.len() < GOTTHARD_SUITE.aead_algorithm().tag_size()
+        || w.ct.len() != HISTORY_KEY_LEN + GOTTHARD_SUITE.aead_algorithm().tag_size()
     {
         return Err(CoreError::HistoryWrapInvalid);
     }
 
     let (info, aad) = wrap_info_and_aad(w.space, w.from_epoch, w.to_epoch)?;
+    verify_object(
+        SignedKind::HistoryWrap,
+        &aad,
+        ciphertext_hash(&w.nonce, &w.ct, crypto)?,
+        &w.author,
+        &mut verification.authors.at(w.space, w.to_epoch),
+        verification.now,
+        crypto,
+        verification.sink,
+    )?;
     let k_wrap = crypto
         .hkdf_expand(
             GOTTHARD_SUITE.hash_algorithm(),
@@ -349,13 +418,14 @@ fn unwrap_edge(
     candidates: &[&WrappedHistoryKey],
     target_epoch: u64,
     crypto: &impl OpenMlsCrypto,
+    verification: &mut WrapVerification<'_, impl AuthorDirectory>,
 ) -> Result<HistoryKey, CoreError> {
     // Open every candidate on this edge: skip failed candidates (e.g. losing-branch wraps),
     // and reject as a fork if two candidates both open to different keys.
     let mut recovered: Option<HistoryKey> = None;
     let mut last_err: Option<CoreError> = None;
     for w in candidates {
-        match unwrap_one(cur, w, crypto) {
+        match unwrap_one(cur, w, crypto, verification) {
             Ok(candidate) => {
                 if let Some(prev) = &recovered {
                     if prev.as_bytes() != candidate.as_bytes() {
@@ -395,6 +465,7 @@ pub fn unwrap_chain(
     wraps: &[WrappedHistoryKey],
     down_to: u64,
     crypto: &impl OpenMlsCrypto,
+    verification: &mut WrapVerification<'_, impl AuthorDirectory>,
 ) -> Result<Vec<HistoryKey>, CoreError> {
     if newest.key.len() != HISTORY_KEY_LEN || down_to > newest.epoch {
         return Err(CoreError::HistoryWrapInvalid);
@@ -424,7 +495,7 @@ pub fn unwrap_chain(
             epoch: target_epoch,
         })?;
         let cur = out.last().ok_or(CoreError::HistoryWrapInvalid)?;
-        let next_key = unwrap_edge(cur, candidates, target_epoch, crypto)?;
+        let next_key = unwrap_edge(cur, candidates, target_epoch, crypto, verification)?;
         cur_epoch = next_key.epoch;
         out.push(next_key);
     }
@@ -517,6 +588,7 @@ impl<'a> HistoryWalker<'a> {
     pub fn next_page(
         &mut self,
         crypto: &impl OpenMlsCrypto,
+        verification: &mut WrapVerification<'_, impl AuthorDirectory>,
     ) -> Result<Option<Vec<HistoryKey>>, CoreError> {
         if self.is_done() {
             return Ok(None);
@@ -540,7 +612,7 @@ impl<'a> HistoryWalker<'a> {
                 .ok_or(CoreError::HistoryGap {
                     epoch: target_epoch,
                 })?;
-            let next_key = unwrap_edge(&cur, candidates, target_epoch, crypto)?;
+            let next_key = unwrap_edge(&cur, candidates, target_epoch, crypto, verification)?;
             cur = next_key.clone();
             out.push(next_key);
         }
@@ -563,6 +635,7 @@ impl<'a> HistoryWalker<'a> {
         &mut self,
         chain: &mut HistoryChain,
         crypto: &impl OpenMlsCrypto,
+        verification: &mut WrapVerification<'_, impl AuthorDirectory>,
     ) -> Result<WalkStep, CoreError> {
         if chain.get(self.cur.space, self.cur.epoch).is_none() {
             chain.insert(self.cur.clone());
@@ -576,7 +649,8 @@ impl<'a> HistoryWalker<'a> {
             }
             let target_epoch = self.cur.epoch - 1;
             if let Some(candidates) = self.by_to_epoch.get(&self.cur.epoch) {
-                let next_key = unwrap_edge(&self.cur, candidates, target_epoch, crypto)?;
+                let next_key =
+                    unwrap_edge(&self.cur, candidates, target_epoch, crypto, verification)?;
                 chain.insert(next_key.clone());
                 self.cur = next_key;
             } else if let Some(archived) = chain.get(self.cur.space, target_epoch).cloned() {
@@ -748,72 +822,134 @@ pub(crate) fn open_archive_with_key(
 }
 
 #[cfg(test)]
+#[path = "../tests/support/wraps.rs"]
+mod wrap_fixture;
+#[cfg(test)]
 mod tests {
+    use super::wrap_fixture::WrapFixture;
     use super::*;
     use openmls_libcrux_crypto::Provider;
 
     #[test]
-    fn duplicate_consistent_wraps_succeed_and_conflicting_wraps_fail() {
+    fn two_valid_signed_wraps_disagree_is_fork() {
         let p = Provider::new().unwrap();
+        let device = gotthard_core::device::Device::generate(&p, AccountId([7; 32])).unwrap();
         let space = SpaceId::random(p.rand()).unwrap();
         let h0 = HistoryKey::from_bytes(space, 0, [0x11; 32]);
         let h0_fork = HistoryKey::from_bytes(space, 0, [0x22; 32]);
         let h1 = HistoryKey::from_bytes(space, 1, [0x33; 32]);
 
-        let w_a = wrap(&h0, &h1, &p).unwrap();
-        let w_b = wrap(&h0, &h1, &p).unwrap();
+        let w_a = wrap(&h0, &h1, &p, device.signer(), device.author_ref(0)).unwrap();
+        let w_b = wrap(&h0, &h1, &p, device.signer(), device.author_ref(0)).unwrap();
         assert_ne!(w_a.nonce, w_b.nonce);
 
         // Two honest wraps for the same edge (distinct nonces, same plaintext) succeed.
-        let ok = unwrap_chain(&h1, &[w_a.clone(), w_b], 0, p.crypto()).unwrap();
+        let ok = unwrap_chain(
+            &h1,
+            &[w_a.clone(), w_b],
+            0,
+            p.crypto(),
+            &mut WrapFixture::new(&device, h1.space).verification(),
+        )
+        .unwrap();
         assert_eq!(ok.len(), 2);
         assert!(ok[1].as_bytes() == h0.as_bytes());
 
         // Two valid wraps opening to different keys on the same edge are a fork (spec/01 Q1.2).
-        let w_fork = wrap(&h0_fork, &h1, &p).unwrap();
+        let w_fork = wrap(&h0_fork, &h1, &p, device.signer(), device.author_ref(0)).unwrap();
         assert_eq!(
-            unwrap_chain(&h1, &[w_a.clone(), w_fork], 0, p.crypto()).err(),
+            unwrap_chain(
+                &h1,
+                &[w_a.clone(), w_fork],
+                0,
+                p.crypto(),
+                &mut WrapFixture::new(&device, h1.space).verification()
+            )
+            .err(),
             Some(CoreError::HistoryWrapInvalid)
         );
 
         // A tampered or losing-branch wrap alongside a valid wrap on the same edge is skipped.
         let mut w_bad = w_a.clone();
         w_bad.ct[0] ^= 1;
-        let ok_with_bad = unwrap_chain(&h1, &[w_bad.clone(), w_a], 0, p.crypto()).unwrap();
+        let ok_with_bad = unwrap_chain(
+            &h1,
+            &[w_bad.clone(), w_a],
+            0,
+            p.crypto(),
+            &mut WrapFixture::new(&device, h1.space).verification(),
+        )
+        .unwrap();
         assert_eq!(ok_with_bad.len(), 2);
         assert!(ok_with_bad[1].as_bytes() == h0.as_bytes());
 
-        // When no valid wrap exists on the edge, the failed candidate reports HistoryWrapInvalid.
+        // When no valid wrap exists on the edge, the failed candidate reports its signature error.
         assert_eq!(
-            unwrap_chain(&h1, &[w_bad], 0, p.crypto()).err(),
-            Some(CoreError::HistoryWrapInvalid)
+            unwrap_chain(
+                &h1,
+                &[w_bad],
+                0,
+                p.crypto(),
+                &mut WrapFixture::new(&device, h1.space).verification()
+            )
+            .err(),
+            Some(CoreError::AuthorSignatureInvalid)
         );
     }
 
     #[test]
     fn unwrap_chain_bounds_and_huge_epoch_gap_no_oom() {
         let p = Provider::new().unwrap();
+        let device = gotthard_core::device::Device::generate(&p, AccountId([7; 32])).unwrap();
         let space = SpaceId::random(p.rand()).unwrap();
 
         let h0 = HistoryKey::from_bytes(space, 5, [0x55; 32]);
-        let same = unwrap_chain(&h0, &[], 5, p.crypto()).unwrap();
+        let same = unwrap_chain(
+            &h0,
+            &[],
+            5,
+            p.crypto(),
+            &mut WrapFixture::new(&device, h0.space).verification(),
+        )
+        .unwrap();
         assert_eq!(same.len(), 1);
         assert!(same[0].as_bytes() == h0.as_bytes());
 
         assert_eq!(
-            unwrap_chain(&h0, &[], 6, p.crypto()).err(),
+            unwrap_chain(
+                &h0,
+                &[],
+                6,
+                p.crypto(),
+                &mut WrapFixture::new(&device, h0.space).verification()
+            )
+            .err(),
             Some(CoreError::HistoryWrapInvalid)
         );
 
         let huge = HistoryKey::from_bytes(space, u64::MAX, [0x99; 32]);
         assert_eq!(
-            unwrap_chain(&huge, &[], 0, p.crypto()).err(),
+            unwrap_chain(
+                &huge,
+                &[],
+                0,
+                p.crypto(),
+                &mut WrapFixture::new(&device, huge.space).verification()
+            )
+            .err(),
             Some(CoreError::LimitExceeded {
                 what: "history edges"
             })
         );
         assert_eq!(
-            unwrap_chain(&huge, &[], u64::MAX - 10, p.crypto()).err(),
+            unwrap_chain(
+                &huge,
+                &[],
+                u64::MAX - 10,
+                p.crypto(),
+                &mut WrapFixture::new(&device, huge.space).verification()
+            )
+            .err(),
             Some(CoreError::HistoryGap {
                 epoch: u64::MAX - 1
             })
@@ -823,6 +959,7 @@ mod tests {
     #[test]
     fn wrapped_history_key_and_archive_entry_tls_roundtrip_and_tamper() {
         let p = Provider::new().unwrap();
+        let device = gotthard_core::device::Device::generate(&p, AccountId([7; 32])).unwrap();
         let account = AccountId::random(p.rand()).unwrap();
         let space = SpaceId::random(p.rand()).unwrap();
         let acct_key = HistoryKey::from_bytes(SpaceId::random(p.rand()).unwrap(), 3, [0xAA; 32]);
@@ -864,7 +1001,7 @@ mod tests {
         // WrappedHistoryKey TLS roundtrip
         let h0 = HistoryKey::from_bytes(space, 0, [0x01; 32]);
         let h1 = HistoryKey::from_bytes(space, 1, [0x02; 32]);
-        let w = wrap(&h0, &h1, &p).unwrap();
+        let w = wrap(&h0, &h1, &p, device.signer(), device.author_ref(0)).unwrap();
         let w_wire = encode(&w).unwrap();
         let w_dec: WrappedHistoryKey = decode_exact(&w_wire).unwrap();
         assert_eq!(w_dec, w);

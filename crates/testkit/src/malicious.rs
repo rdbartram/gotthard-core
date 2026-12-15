@@ -464,12 +464,18 @@ mod tests {
         let to = SpaceId([2; 32]);
         let wrap = |space: SpaceId, epoch: u64, body: u8| {
             WrappedHistoryKey {
+                author: gotthard_core::authorship::AuthorSig {
+                    account: AccountId([7; 32]),
+                    device: DeviceId([8; 16]),
+                    roster_version: 0,
+                    sig: vec![0; 64],
+                },
                 version_tag: PROTOCOL_VERSION,
                 space,
                 from_epoch: epoch,
                 to_epoch: epoch + 1,
                 nonce: [0; 12],
-                ct: vec![body],
+                ct: vec![body; 48],
             }
             .tls_serialize_detached()
             .unwrap()

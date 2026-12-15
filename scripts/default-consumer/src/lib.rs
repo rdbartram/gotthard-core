@@ -14,11 +14,12 @@ pub fn restore_archived_space_key(
     (account_id, account_epoch): (AccountId, u64),
     space_epoch: u64,
     crypto: &impl OpenMlsCrypto,
+    verification: &mut gotthard_core::history::WrapVerification<'_, impl gotthard_core::authorship::AuthorDirectory>,
 ) -> Result<(), CoreError> {
     let newest = account.current_history_key().ok_or(CoreError::HistoryGap {
         epoch: account.epoch(),
     })?;
-    let recovered = unwrap_chain(newest, wraps, account_epoch, crypto)?;
+    let recovered = unwrap_chain(newest, wraps, account_epoch, crypto, verification)?;
     account.history_mut().extend(recovered);
 
     let (key, _) = account.open_archive(

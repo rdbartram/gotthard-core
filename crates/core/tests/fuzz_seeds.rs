@@ -76,6 +76,30 @@ impl KeyStore for SeedKeyStore {
     }
 }
 
+#[path = "kat_support/mod.rs"]
+#[allow(dead_code)]
+mod kat_support;
+
+#[test]
+#[ignore = "run explicitly to regenerate the signed wrap fuzz seed"]
+fn generate_signed_wrap_seed() {
+    let p = kat_support::provider::SeededProvider::new("history_wrap");
+    let identity = kat_support::identity::Identity::new();
+    let older = HistoryKey::from_bytes(FIXED_SPACE, 0, [0x01; 32]);
+    let newer = HistoryKey::from_bytes(FIXED_SPACE, 1, [0x11; 32]);
+    let author = AuthorRef {
+        account: AccountId([1; 32]),
+        device: DeviceId([2; 16]),
+        roster_version: 0,
+    };
+    let wrapped = wrap(&older, &newer, &p, &identity.signer, author).unwrap();
+    std::fs::write(
+        seeds_dir().join("wrapped_history_key/valid_wrap.bin"),
+        wrapped.tls_serialize_detached().unwrap(),
+    )
+    .unwrap();
+}
+
 #[test]
 #[ignore = "run manually to regenerate fuzz/seeds fixtures"]
 fn generate_fuzz_seeds() {
@@ -108,17 +132,7 @@ fn generate_fuzz_seeds() {
     )
     .unwrap();
 
-    // wrapped_history_key (wrapped under key [0x11; 32], distinct from harness key [0x22; 32])
-    let h_old = HistoryKey::from_bytes(FIXED_SPACE, 0, [0x01; 32]);
-    let h_new = HistoryKey::from_bytes(FIXED_SPACE, 1, [0x11; 32]);
-    let wrapped = wrap(&h_old, &h_new, &p).unwrap();
-    let wrap_dir = base.join("wrapped_history_key");
-    std::fs::create_dir_all(&wrap_dir).unwrap();
-    std::fs::write(
-        wrap_dir.join("valid_wrap.bin"),
-        wrapped.tls_serialize_detached().unwrap(),
-    )
-    .unwrap();
+    generate_signed_wrap_seed();
 
     // archive_entry
     let entry = ArchiveEntry {
@@ -148,6 +162,7 @@ fn generate_fuzz_seeds() {
         .add_person(
             &alice.p,
             &alice.device,
+            alice.account.author_ref().roster_version,
             bob.account.roster(),
             vec![bob_kp],
             sample(1_000),

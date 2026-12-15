@@ -199,6 +199,24 @@ fn recovered_device_is_added_to_shared_space_by_other_member() {
 }
 
 #[test]
+fn indispensable_account_wrap_from_removed_signer_fails_closed() {
+    let mut server = HonestServer::default();
+    let (mut a, code) = TestClient::first_device(&mut server, sample(10));
+    // This archive needs epoch zero, which is no longer the epoch in the recovery seal.
+    a.create_space(&mut server, ALLOW);
+    a.add_own_device(&mut server, sample(20));
+    let start = 50_000;
+    let result = TestClient::recover(
+        &mut server,
+        &code,
+        a.device.account,
+        sample(start),
+        sample(start + RECOVERY_DELAY_SECS),
+    );
+    assert_eq!(result.err(), Some(CoreError::AuthorRemovedUnsealed));
+}
+
+#[test]
 fn recovery_before_delay_is_refused() {
     let mut server = HonestServer::default();
     let (alice, code) = TestClient::first_device(&mut server, sample(10));

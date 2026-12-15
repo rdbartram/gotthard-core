@@ -24,6 +24,7 @@ fn pair() -> (TestClient, Space, TestClient, Space, Directory) {
         .add_person(
             &a.p,
             &a.device,
+            a.account.author_ref().roster_version,
             b.account.roster(),
             vec![b.device.key_package(&b.p).unwrap()],
             sample(T),
@@ -96,7 +97,10 @@ fn wall_rollback_does_not_suppress_warning() {
 fn commit_resets_freshness() {
     let (a, mut x, b, mut y, mut dir) = pair();
     assert!(check(&mut x, T + 50).is_empty());
-    let msg = x.stage_update(&a.p, &a.device).unwrap().commit;
+    let msg = x
+        .stage_update(&a.p, &a.device, a.account.author_ref().roster_version)
+        .unwrap()
+        .commit;
     x.merge_pending_commit_at(&a.p, sample(T + 50)).unwrap();
     let mut received = sample(T + 100);
     received.wall_secs = T - 10;
@@ -130,7 +134,8 @@ fn stored_heartbeats_allow_warning_at_ten_and_a_half_days() {
     // Two distinct messages with increasing sender times from the old epoch.
     let first = x.heartbeat(&a.p, sample(T)).unwrap();
     let last = x.heartbeat(&a.p, sample(T + 1)).unwrap();
-    x.stage_update(&a.p, &a.device).unwrap();
+    x.stage_update(&a.p, &a.device, a.account.author_ref().roster_version)
+        .unwrap();
     x.merge_pending_commit_at(&a.p, sample(T + 1)).unwrap();
     assert_ne!(x.epoch(), y.epoch());
 
@@ -194,7 +199,10 @@ fn surviving_leaf_keeps_its_timestamp_after_a_commit() {
     let sent = sample(T + 10);
     let first = x.heartbeat(&a.p, sent).unwrap();
     y.process(&b.p, &first, &mut dir, sent).unwrap();
-    let commit = x.stage_update(&a.p, &a.device).unwrap().commit;
+    let commit = x
+        .stage_update(&a.p, &a.device, a.account.author_ref().roster_version)
+        .unwrap()
+        .commit;
     x.merge_pending_commit_at(&a.p, sample(T + 20)).unwrap();
     y.process(&b.p, &commit, &mut dir, sample(T + 20)).unwrap();
     let second = x.heartbeat(&a.p, sent).unwrap();
@@ -207,13 +215,20 @@ fn replacement_leaf_can_start_with_an_earlier_timestamp() {
     let (a, mut x, b, mut y, mut dir) = pair();
     let first = y.heartbeat(&b.p, sample(T + 100)).unwrap();
     x.process(&a.p, &first, &mut dir, sample(T + 10)).unwrap();
-    x.remove_person(&a.p, &a.device, b.device.account).unwrap();
+    x.remove_person(
+        &a.p,
+        &a.device,
+        a.account.author_ref().roster_version,
+        b.device.account,
+    )
+    .unwrap();
 
     let mut c = client();
     let welcome = x
         .add_person(
             &a.p,
             &a.device,
+            a.account.author_ref().roster_version,
             c.account.roster(),
             vec![c.device.key_package(&c.p).unwrap()],
             sample(T + 20),
@@ -264,7 +279,10 @@ fn unauthenticated_or_rejected_frame_does_not_reset() {
     *bad.last_mut().unwrap() ^= 1;
     assert!(y.process(&b.p, &bad, &mut dir, sample(T + 1)).is_err());
     dir.remove(&a.device.account);
-    let msg = x.stage_update(&a.p, &a.device).unwrap().commit;
+    let msg = x
+        .stage_update(&a.p, &a.device, a.account.author_ref().roster_version)
+        .unwrap()
+        .commit;
     assert!(y.process(&b.p, &msg, &mut dir, sample(T + 2)).is_err());
     assert_eq!(check(&mut y, T + D), [warning(y.id(), T)]);
 }

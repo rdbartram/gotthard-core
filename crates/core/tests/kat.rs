@@ -112,17 +112,60 @@ fn item_cases(v: &mut Vectors) {
     }
 }
 
-fn history_cases(v: &mut Vectors) {
+// Compare the checked-in v1 AEAD prefix independently while the v2 signed object awaits GOT-49.
+fn checked_wrap(
+    v: &mut Vectors,
+    case: &str,
+    edge: &WrappedHistoryKey,
+    signed: bool,
+) -> WrappedHistoryKey {
+    let mut bytes = wire(edge);
+    if signed {
+        return decode_exact(&v.sealed(case, &bytes)).unwrap();
+    }
+    let signature = bytes.split_off(bytes.len() - wire(&edge.author).len());
+    let mut checked = v.sealed(case, &bytes);
+    assert!(decode_exact::<WrappedHistoryKey>(&checked).is_err());
+    checked.extend(signature);
+    decode_exact(&checked).unwrap()
+}
+
+fn history_cases(v: &mut Vectors, signed: bool) {
+    use gotthard_core::authorship::{AuthorRef, SpaceAuthorDirectory, SpaceMembershipInterval};
     let p = SeededProvider::new("history_wrap");
     let space = SpaceId(p.draw());
     let keys: Vec<_> = (7..=9)
         .map(|e| HistoryKey::from_bytes(space, e, p.draw()))
         .collect();
+    let identity = Identity::new();
+    let author = AuthorRef {
+        account: AccountId([1; 32]),
+        device: DeviceId([2; 16]),
+        roster_version: 0,
+    };
+    let mut roster = RosterView::genesis(
+        identity.roster(&p, author.account, author.device),
+        p.crypto(),
+    )
+    .unwrap();
+    let mut verification = WrapVerification {
+        authors: SpaceAuthorDirectory {
+            rosters: &mut roster,
+            membership: &[SpaceMembershipInterval {
+                space,
+                account: author.account,
+                first_epoch: 7,
+                last_epoch: 9,
+            }],
+        },
+        now: gotthard_testkit::sample(1700000000),
+        sink: &mut gotthard_core::VecSink::default(),
+    };
     let mut edges = Vec::new();
     for pair in keys.windows(2) {
         let (older, newer) = (&pair[0], &pair[1]);
         let case = format!("edge_{}_{}", older.epoch, newer.epoch);
-        let edge = wrap(older, newer, &p).unwrap();
+        let edge = wrap(older, newer, &p, &identity.signer, author).unwrap();
         let aad = [
             &PROTOCOL_VERSION.to_be_bytes()[..],
             &space.0,
@@ -136,20 +179,51 @@ fn history_cases(v: &mut Vectors) {
         v.bytes(&case, "nonce", &edge.nonce);
         v.bytes(&case, "newer_key", newer.as_bytes());
         v.bytes(&case, "plaintext", older.as_bytes());
-        edges.push(decode_exact(&v.sealed(&case, &wire(&edge))).unwrap());
+        if signed {
+            v.bytes(&case, "author_public_key", identity.signer.public());
+            v.bytes(&case, "author_signature", &wire(&edge.author));
+        }
+        edges.push(checked_wrap(v, &case, &edge, signed));
     }
-    let recovered = unwrap_chain(&keys[2], &edges, 7, p.crypto()).unwrap();
+    let recovered = unwrap_chain(&keys[2], &edges, 7, p.crypto(), &mut verification).unwrap();
     assert_eq!(recovered.len(), 3);
     for (opened, expected) in recovered.iter().zip(keys.iter().rev()) {
         assert_eq!((opened.space, opened.epoch), (space, expected.epoch));
         assert!(opened.as_bytes() == expected.as_bytes());
     }
     edges[0].ct[0] ^= 1;
-    edges[0] = decode_exact(&v.sealed("corrupt_older_edge", &wire(&edges[0]))).unwrap();
+    // For the legacy negative AEAD answer, authenticate the corrupted ciphertext in the fixture.
+    // The signed v2 negative answer instead keeps the original signature.
+    if !signed {
+        use gotthard_core::authorship::{ciphertext_hash, sign_object, SignedKind};
+        let edge = &mut edges[0];
+        let aad = [
+            &edge.version_tag.to_be_bytes()[..],
+            &space.0,
+            &edge.from_epoch.to_be_bytes(),
+            &edge.to_epoch.to_be_bytes(),
+        ]
+        .concat();
+        edge.author = sign_object(
+            SignedKind::HistoryWrap,
+            &aad,
+            ciphertext_hash(&edge.nonce, &edge.ct, p.crypto()).unwrap(),
+            &identity.signer,
+            author,
+            p.crypto(),
+        )
+        .unwrap()
+        .0;
+    }
+    edges[0] = checked_wrap(v, "corrupt_older_edge", &edges[0], signed);
     v.error(
         "corrupt_older_edge",
-        unwrap_chain(&keys[2], &edges, 7, p.crypto()),
-        CoreError::HistoryWrapInvalid,
+        unwrap_chain(&keys[2], &edges, 7, p.crypto(), &mut verification),
+        if signed {
+            CoreError::AuthorSignatureInvalid
+        } else {
+            CoreError::HistoryWrapInvalid
+        },
     );
 }
 
@@ -706,8 +780,26 @@ macro_rules! fixtures {
         }
     };
 }
+#[test]
+fn history_wrap() {
+    Vectors::verify("history_wrap", |v| history_cases(v, false));
+}
+
+#[test]
+#[ignore = "GOT-49: freeze signed history wraps on the v2 suite"]
+fn signed_history_wrap() {
+    Vectors::verify("history_wrap", |v| history_cases(v, true));
+}
+
+#[cfg(feature = "kat-gen")]
+#[test]
+#[ignore = "GOT-49: regenerate signed history wraps after the v2 switch"]
+fn generate_history_wrap() {
+    Vectors::write("history_wrap", |v| history_cases(v, true));
+}
+
 fixtures! {
-    item_seal => item_cases, history_wrap => history_cases, archive_entry => archive_cases,
+    item_seal => item_cases, archive_entry => archive_cases,
     roster_sign => roster_cases, pending_veto => pending_veto_cases, labels => label_cases,
     chunked_item => chunked::cases, heartbeat => heartbeat_frame::cases
 }
