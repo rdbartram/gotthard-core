@@ -18,8 +18,8 @@ use gotthard_core::{
     FRESHNESS_WARN_SECS, MAX_HISTORY_WALK, PROTOCOL_VERSION,
 };
 use gotthard_testkit::{
-    escrow_share_blob_key, recovery_history_seal_blob_key, recovery_seal_blob_key, sample,
-    wrap_edge_prefix, DeliveryServer, HonestServer, InMemoryKeyStore, TestClient,
+    recovery_history_seal_blob_key, recovery_seal_blob_key, sample, wrap_edge_prefix,
+    DeliveryServer, HonestServer, InMemoryKeyStore, TestClient,
 };
 use openmls::prelude::{LeafNodeParameters, MlsGroup, MlsMessageBodyIn, MlsMessageIn};
 use openmls_libcrux_crypto::Provider;
@@ -1030,7 +1030,7 @@ fn r1_fixture() -> (
     )
     .unwrap();
     let share: [u8; ESCROW_SHARE_LEN] = server
-        .get_blob(&escrow_share_blob_key(account, history.account_epoch))
+        .stored_escrow_share(account, history.account_epoch)
         .unwrap()
         .as_slice()
         .try_into()
@@ -1284,16 +1284,16 @@ fn recovery_rejects_server_rollback_to_older_history_seal() {
         "account epoch advanced"
     );
     assert!(server
-        .get_blob(&escrow_share_blob_key(account, old.account_epoch))
+        .stored_escrow_share(account, old.account_epoch)
         .is_some());
     drop(alice);
     drop(bob);
 
     // The server serves the old seal and its genuine old share under every key it is asked for.
     let old_share = server
-        .get_blob(&escrow_share_blob_key(account, old.account_epoch))
+        .stored_escrow_share(account, old.account_epoch)
         .unwrap();
-    server.put_blob(escrow_share_blob_key(account, new.account_epoch), old_share);
+    server.escrow_upload(account, new.account_epoch, old_share);
     server.put_blob(recovery_history_seal_blob_key(account), old_history);
     let t0 = 10_000;
     let err = TestClient::recover(

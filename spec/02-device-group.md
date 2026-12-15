@@ -366,8 +366,19 @@ Version 2 only ([version 2](00-overview.md#version-2)). Devices write two seals 
   `escrow_share` is 32 fresh bytes from the provider RNG for each seal, so `K_esc` is used once and a random nonce is safe. The sealing device uploads the share to the server, bound to `(account_id, account_epoch)`. `info` and `aad` of the inner HPKE seal are `tls(RecoverySealInfo)` and `tls(RecoverySealAad)` with `kind = history`.
 - **`index_roots` rules.** At most `MAX_DEVICES_PER_ACCOUNT` (32) entries, strictly ascending by `device` (so unique). A violation gives `Codec`, both when sealing and after opening.
 - **Opening the history tier.** The device passes the immediate tier it actually opened for this recovery. The history seal's `(account_group, account_epoch)` must equal that immediate tier's, else `RecoveryKeyMismatch` before any decryption, so a server cannot roll recovery back to an older history seal and its share (F1, Q2.16). Then: a non-empty outer `kem_output` or a `ciphertext` shorter than nonce plus tag gives `RecoveryKeyMismatch`; the AEAD is opened under `K_esc` before HPKE; an AEAD, `SealedInner` or HPKE failure gives `RecoveryKeyMismatch`; a payload that does not decode exactly gives `Codec`; a payload `account_epoch` different from the seal's gives `RecoveryKeyMismatch`; then the `index_roots` rules apply.
+- **Release request.** The recovering device asks for the share as `(account_id, account_epoch, roster_hash)`. `account_epoch` is that of the immediate tier it opened, so it asks for exactly the share the I1 binding above will accept. `roster_hash` names its recovery-signed roster. It keeps the request in snapshot section 7 ([07](07-state-store.md#escrow-got-42)).
 - **Release (service policy).** The server releases a share only when a recovery-signed `n+1` for the account has been pending for at least `RECOVERY_DELAY_SECS` by the server's clock, with no device-signed cancel and no verified device veto of **any** recovery under that parent, including a sibling proposal, exactly the F2 client rule. It checks every signature against the public roster chain. Business tenants have an extra path ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)).
-- **Client gate.** A device uses a released share only once its own view shows the recovery roster as effective, on both clocks, and then emits `EscrowReleased`. An early release by a server therefore helps only a thief colluding with that server.
+  - The core gives this as a pure function, `escrow_release_allowed(chain, vetoes, roster_hash, pending_since, now)`, for the server to use. `chain` is every roster the server holds for the account, forks and siblings included. `pending_since` is the server's first observation of `roster_hash`.
+  - It returns `release`, `not_yet(release_at)`, `vetoed`, `cancelled` or `unverified`.
+  - It is `unverified` when the named roster is missing, is not recovery-signed, or does not chain through verified links to a valid genesis.
+  - A cancel is a device-signed roster at the same version under the same parent that verifies against the parent. A veto counts only if it verifies against the parent. Unverifiable cancels and vetoes are ignored, not treated as blocking.
+  - Time arithmetic is checked, and `now < pending_since + RECOVERY_DELAY_SECS` is `not_yet`.
+- **Client gate.** A device uses a released share only once its own view shows the recovery roster as effective, on both clocks. An early release by a server therefore helps only a thief colluding with that server. In order:
+  - a request whose `account_epoch` differs from the opened immediate tier gives `RecoveryKeyMismatch`;
+  - while the named roster is still pending in the device's view: `RecoveryNotYetEffective`;
+  - if the view never held it as a recovery-signed roster of this account: `RecoveryKeyMismatch`;
+  - then the history tier is opened as above. `EscrowReleased` is emitted only after it opens.
+  - A restored device runs the gate again before using a stored share.
 - **Tenant seal.** The same two tiers apply under `tenant_seal_key`.
 
 #### Limits of the recovery delay and code rotation

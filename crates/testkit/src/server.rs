@@ -1,5 +1,13 @@
 //! In-memory delivery queues. Message cursors are exclusive and local to a group.
-use gotthard_core::{AccountId, DeviceId};
+use gotthard_core::{
+    decode_exact,
+    roster::{
+        escrow_release_allowed, PendingVetoMessage, ReleaseDecision, ServerTime, SignedRoster,
+        SignerKind,
+    },
+    AccountId, DeviceId,
+};
+use openmls::prelude::OpenMlsProvider;
 use std::collections::{BTreeMap, VecDeque};
 
 pub trait DeliveryServer {
@@ -27,6 +35,24 @@ pub trait DeliveryServer {
     fn publish_key_package(&mut self, device: DeviceId, kp: Vec<u8>);
     fn claim_key_package(&mut self, device: DeviceId) -> Option<Vec<u8>>;
     fn all_stored_bytes(&self) -> Vec<Vec<u8>>;
+
+    /// Testkit-only escrow endpoints (GOT-42 T9; the service API is S0b).
+    ///
+    /// Store the R1 escrow share for the history-tier seal at `account_epoch`.
+    fn escrow_upload(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>);
+    /// Ask for the share at `account_epoch` for the recovery roster `recovery_hash`. An honest
+    /// server answers only when [`escrow_release_allowed`] says [`ReleaseDecision::Release`].
+    fn escrow_release(
+        &mut self,
+        account: AccountId,
+        account_epoch: u64,
+        recovery_hash: [u8; 32],
+    ) -> Option<Vec<u8>>;
+    /// Rotation: delete every share for a seal older than `keep_epoch`.
+    fn escrow_delete_before(&mut self, account: AccountId, keep_epoch: u64);
+    /// The simulation sets the server's own clock. Pending recovery rosters are timestamped
+    /// with it when published, and releases are checked against it.
+    fn set_server_time(&mut self, now: ServerTime);
 }
 
 #[derive(Default)]
@@ -36,6 +62,53 @@ pub struct HonestServer {
     welcomes: BTreeMap<DeviceId, Vec<Vec<u8>>>,
     rosters: BTreeMap<AccountId, Vec<Vec<u8>>>,
     packages: BTreeMap<DeviceId, VecDeque<Vec<u8>>>,
+    escrow: BTreeMap<(AccountId, u64), Vec<u8>>,
+    // First server-clock observation of each recovery-signed roster, by roster hash.
+    pending_since: BTreeMap<[u8; 32], ServerTime>,
+    now: ServerTime,
+}
+
+impl HonestServer {
+    /// The release policy for `recovery_hash` against this server's public state and clock.
+    pub fn escrow_decision(&self, account: AccountId, recovery_hash: [u8; 32]) -> ReleaseDecision {
+        let p = openmls_libcrux_crypto::Provider::default();
+        let chain: Vec<SignedRoster> = self
+            .rosters
+            .get(&account)
+            .into_iter()
+            .flatten()
+            .filter_map(|r| decode_exact(r).ok())
+            .collect();
+        let prefix = format!("pending-veto/{}/", hex(&account.0)).into_bytes();
+        let vetoes: Vec<PendingVetoMessage> = self
+            .blobs
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .filter_map(|(_, v)| decode_exact(v).ok())
+            .collect();
+        let Some(since) = self.pending_since.get(&recovery_hash) else {
+            return ReleaseDecision::Unverified;
+        };
+        escrow_release_allowed(&chain, &vetoes, recovery_hash, *since, self.now, p.crypto())
+    }
+
+    /// The stored share, ignoring the release policy (inspection by tests and the malicious server).
+    pub fn stored_escrow_share(&self, account: AccountId, account_epoch: u64) -> Option<Vec<u8>> {
+        self.escrow.get(&(account, account_epoch)).cloned()
+    }
+
+    /// Epochs for which this server still holds a share of `account`.
+    pub fn escrow_epochs(&self, account: AccountId) -> Vec<u64> {
+        self.escrow
+            .keys()
+            .filter(|(a, _)| *a == account)
+            .map(|(_, e)| *e)
+            .collect()
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl DeliveryServer for HonestServer {
@@ -81,6 +154,14 @@ impl DeliveryServer for HonestServer {
     }
 
     fn publish_roster(&mut self, account: AccountId, r: Vec<u8>) {
+        if let Ok(signed) = decode_exact::<SignedRoster>(&r) {
+            if signed.signer_kind == SignerKind::Recovery {
+                let p = openmls_libcrux_crypto::Provider::default();
+                if let Ok(hash) = signed.hash(p.crypto()) {
+                    self.pending_since.entry(hash).or_insert(self.now);
+                }
+            }
+        }
         self.rosters.entry(account).or_default().push(r);
     }
 
@@ -105,7 +186,33 @@ impl DeliveryServer for HonestServer {
             .chain(self.welcomes.values().flatten())
             .chain(self.rosters.values().flatten())
             .chain(self.packages.values().flatten())
+            .chain(self.escrow.values())
             .cloned()
             .collect()
+    }
+
+    fn escrow_upload(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>) {
+        self.escrow.insert((account, account_epoch), share);
+    }
+
+    fn escrow_release(
+        &mut self,
+        account: AccountId,
+        account_epoch: u64,
+        recovery_hash: [u8; 32],
+    ) -> Option<Vec<u8>> {
+        if self.escrow_decision(account, recovery_hash) != ReleaseDecision::Release {
+            return None;
+        }
+        self.escrow.get(&(account, account_epoch)).cloned()
+    }
+
+    fn escrow_delete_before(&mut self, account: AccountId, keep_epoch: u64) {
+        self.escrow
+            .retain(|(a, epoch), _| *a != account || *epoch >= keep_epoch);
+    }
+
+    fn set_server_time(&mut self, now: ServerTime) {
+        self.now = now;
     }
 }
