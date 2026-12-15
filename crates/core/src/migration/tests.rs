@@ -883,6 +883,18 @@ fn lineage_advisory_roots_do_not_split_members() {
             &pair.a.p,
         )
         .unwrap();
+    // This signed item is already in flight while Alice stages ReInit.
+    let late = crate::item::seal_item(
+        key,
+        crate::ItemId([11; 16]),
+        1,
+        crate::item::ContentType::Mail,
+        b"late receipt",
+        pair.b.device.signer(),
+        pair.receiver_account.author_ref(),
+        &pair.b.p,
+    )
+    .unwrap();
     let ext = lineage_extensions(&pair.alice, &pair.a.p);
     let msg = stage(
         &pair.a.p,
@@ -914,15 +926,30 @@ fn lineage_advisory_roots_do_not_split_members() {
         }]
     );
     // A later accepted receipt cannot enter the frozen proposal at confirmation.
+    let authority = pair
+        .account
+        .content_read_authority([&pair.sender_space])
+        .unwrap();
+    let mut roster = pair.account.roster().clone();
+    let members = pair.sender_space.membership_at_current_epoch().unwrap();
+    let mut directory = crate::authorship::SpaceAuthorDirectory {
+        rosters: &mut roster,
+        membership: &members,
+    }
+    .for_content(authority);
+    let (pt, receipt) = crate::item::open_item_with_receipt(
+        &late,
+        &late.trusted_ref(),
+        pair.sender_space.history(),
+        &mut directory,
+        NOW,
+        pair.a.p.crypto(),
+        &mut pair.account.lineage_sink(&mut events),
+    )
+    .unwrap();
+    assert_eq!(pt.as_slice(), b"late receipt");
     pair.account
-        .seal_item(
-            key,
-            crate::ItemId([11; 16]),
-            1,
-            crate::item::ContentType::Mail,
-            b"late receipt",
-            &pair.a.p,
-        )
+        .record_accepted(receipt, pair.a.p.crypto())
         .unwrap();
     let sender = confirm(
         &pair.a.p,
@@ -2390,4 +2417,51 @@ fn suspended_space_saves_and_resumes_after_restart() {
     assert_eq!(ks.counter().unwrap(), 1);
 }
 
+mod local_retirement;
 mod retired_reads;
+
+#[test]
+fn pending_reinit_stops_old_writes() {
+    use crate::{item::ContentType, ItemId};
+    let mut pair = Pair::new(true);
+    let send = |p: &Pair, key: &crate::history::HistoryKey| {
+        p.account.seal_item(
+            key,
+            ItemId([17; 16]),
+            1,
+            ContentType::File,
+            b"content",
+            &p.a.p,
+        )
+    };
+    let old = pair.sender_space.current_history_key().unwrap().clone();
+    send(&pair, &old).unwrap();
+    pair.propose(&GroupId::from_slice(&[150; 32]));
+    assert_eq!(send(&pair, &old).err(), Some(CoreError::MigrationRejected));
+    let mut wire = Vec::new();
+    assert_eq!(
+        pair.account
+            .seal_chunks(
+                &old,
+                ItemId([18; 16]),
+                1,
+                ContentType::File,
+                1,
+                &b"x"[..],
+                &mut wire,
+                &pair.a.p
+            )
+            .err(),
+        Some(CoreError::MigrationRejected)
+    );
+    assert!(wire.is_empty());
+    pair.alice.clear_pending_commit(pair.a.p.storage()).unwrap();
+    assert_eq!(send(&pair, &old).err(), Some(CoreError::MigrationRejected));
+    let mut dir =
+        std::collections::BTreeMap::from([(pair.a.device.account, pair.account.roster().clone())]);
+    pair.sender_space
+        .self_update(&pair.a.p, &pair.a.device, &mut dir, NOW)
+        .unwrap();
+    send(&pair, pair.sender_space.current_history_key().unwrap()).unwrap();
+    assert_eq!(send(&pair, &old).err(), Some(CoreError::MigrationRejected));
+}

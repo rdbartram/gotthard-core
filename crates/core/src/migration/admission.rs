@@ -27,6 +27,7 @@ pub(super) fn authorize(
 /// Only the exact local staged proposal may consume this frozen inventory.
 #[derive(Clone)]
 pub(crate) struct FrozenLineage {
+    pub(crate) ordinary_won: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) suspension: Option<Suspension>,
     pub(crate) proposal: ReInitProposal,
     pub(crate) old_authenticator: Vec<u8>,
@@ -189,6 +190,7 @@ impl<'a> MigrationHistory<'a> {
     ) {
         if let (Some(s), Some(seals)) = (self.0, seals) {
             let record = FrozenLineage {
+                ordinary_won: Default::default(),
                 suspension,
                 proposal,
                 old_authenticator: s.authenticator,

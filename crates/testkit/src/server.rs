@@ -21,6 +21,8 @@ pub trait DeliveryServer {
         self.get_blob(key)
     }
     fn list_blobs(&mut self, prefix: &[u8]) -> Vec<Vec<u8>>;
+    /// Return at most `limit` matching blob addresses.
+    fn list_blob_page(&mut self, prefix: &[u8], limit: usize) -> Vec<Vec<u8>>;
     /// A recipient-aware listing lets test servers model selective withholding of veto blobs.
     fn list_blobs_for(&mut self, prefix: &[u8], _recipient: DeviceId) -> Vec<Vec<u8>> {
         self.list_blobs(prefix)
@@ -277,6 +279,16 @@ impl DeliveryServer for HonestServer {
             .collect()
     }
 
+    fn list_blob_page(&mut self, prefix: &[u8], limit: usize) -> Vec<Vec<u8>> {
+        self.blobs
+            .range(prefix.to_vec()..)
+            .map(|(key, _)| key)
+            .take_while(|key| key.starts_with(prefix))
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
     fn send_welcome(&mut self, device: DeviceId, bytes: Vec<u8>) {
         self.welcomes.entry(device).or_default().push(bytes);
     }
@@ -424,4 +436,95 @@ pub(crate) fn fetch_removal_proof(
         return None;
     }
     frontier::prove(&manifest, index as u64, crypto).ok()
+}
+
+/// Blob delivery adapter for cross-group history. All reads are untrusted.
+pub struct HistoryDelivery<'a>(pub &'a mut dyn DeliveryServer);
+impl HistoryDelivery<'_> {
+    fn candidates(&mut self, prefix: &[u8]) -> Result<Vec<Vec<u8>>, CoreError> {
+        let keys = self.0.list_blob_page(
+            prefix,
+            gotthard_core::limits::MAX_WRAP_CANDIDATES_PER_EDGE + 1,
+        );
+        if keys.len() > gotthard_core::limits::MAX_WRAP_CANDIDATES_PER_EDGE {
+            return Err(CoreError::LimitExceeded {
+                what: "wrap candidates",
+            });
+        }
+        Ok(keys
+            .into_iter()
+            .filter_map(|k| self.0.get_blob(&k))
+            .collect())
+    }
+    pub fn put_author_page(&mut self, successor: SpaceId, page: u64, bytes: Vec<u8>) {
+        self.0.put_blob(
+            format!("history-authors/{}/{page}", hex(&successor.0)).into_bytes(),
+            bytes,
+        );
+    }
+    pub fn put_ordinary_proof(
+        &mut self,
+        successor: SpaceId,
+        hash: [u8; 32],
+        proof: &gotthard_core::frontier::AccumulatorProof,
+    ) -> Result<(), CoreError> {
+        use openmls::prelude::tls_codec::Serialize;
+        let bytes = proof
+            .tls_serialize_detached()
+            .map_err(|_| CoreError::Codec)?;
+        self.0.put_blob(
+            format!("history-inclusion/{}/{}", hex(&successor.0), hex(&hash)).into_bytes(),
+            bytes,
+        );
+        Ok(())
+    }
+}
+use gotthard_core::{CoreError, SpaceId};
+impl gotthard_core::history::walk::LineageBlobs for HistoryDelivery<'_> {
+    fn wraps(&mut self, space: SpaceId, to_epoch: u64) -> Result<Vec<Vec<u8>>, CoreError> {
+        self.candidates(&crate::wrap_edge_prefix(space, to_epoch))
+    }
+    fn bridges(&mut self, successor: SpaceId) -> Result<Vec<Vec<u8>>, CoreError> {
+        self.candidates(format!("history-bridge/{}/", hex(&successor.0)).as_bytes())
+    }
+}
+impl gotthard_core::history::walk::LineageProofBlobs for HistoryDelivery<'_> {
+    fn author_page(&mut self, successor: SpaceId, page: u64) -> Option<Vec<u8>> {
+        self.0
+            .get_blob(format!("history-authors/{}/{page}", hex(&successor.0)).as_bytes())
+    }
+    fn ordinary_proof(&mut self, successor: SpaceId, hash: [u8; 32]) -> Option<Vec<u8>> {
+        self.0
+            .get_blob(format!("history-inclusion/{}/{}", hex(&successor.0), hex(&hash)).as_bytes())
+    }
+}
+
+impl gotthard_core::history::walk::MigrationHistorySink for HistoryDelivery<'_> {
+    fn put_archive(
+        &mut self,
+        account: AccountId,
+        entry: &gotthard_core::history::ArchiveEntry,
+    ) -> Result<(), CoreError> {
+        use openmls::prelude::tls_codec::Serialize;
+        let bytes = entry
+            .tls_serialize_detached()
+            .map_err(|_| CoreError::Codec)?;
+        self.0.put_blob(
+            crate::archive_blob_key(account, entry.space, entry.space_epoch),
+            bytes,
+        );
+        Ok(())
+    }
+
+    fn put_bridge(
+        &mut self,
+        successor: SpaceId,
+        signer: DeviceId,
+        bridge: &gotthard_core::history::bridge::HistoryBridge,
+    ) -> Result<(), CoreError> {
+        let key = format!("history-bridge/{}/{}", hex(&successor.0), hex(&signer.0));
+        self.0
+            .put_blob(key.into_bytes(), bridge.as_bytes().to_vec());
+        Ok(())
+    }
 }

@@ -172,10 +172,9 @@ pub fn author_table_prefix(entry_count: u64) -> Result<Vec<u8>, CoreError> {
     Ok(prefix)
 }
 
-// The permissions implementation and platform history store join these entry
-// points in T8. Until then the authority seam and bridge operations are private.
-#[cfg_attr(not(test), allow(dead_code, reason = "C3 T8 platform integration"))]
+// Edge checks are shared by the lineage walker and the migration publisher.
 pub(crate) mod signed;
+pub use signed::BridgeEpoch;
 
 /// Canonical transport bytes of a signed history bridge. Decoding validates
 /// framing only. The reader still needs the independent successor Lineage.

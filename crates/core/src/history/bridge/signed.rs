@@ -16,15 +16,24 @@ use zeroize::Zeroizing;
 
 /// Retained public evidence from an authenticated MLS epoch. The history
 /// store supplies snapshots from the reader's accepted branch, never from a blob.
-pub(crate) struct BridgeEpoch {
+#[derive(Clone)]
+pub struct BridgeEpoch {
     space: SpaceId,
     epoch: u64,
     authenticator: [u8; 32],
-    rule: HistoryAccess,
-    lineage: Option<Vec<u8>>,
+    pub(in crate::history) rule: HistoryAccess,
+    pub(in crate::history) lineage: Option<Vec<u8>>,
     members: Vec<Member>,
 }
 impl BridgeEpoch {
+    /// Capture public membership evidence from this device’s authenticated MLS state.
+    pub fn from_space(space: &crate::space::Space) -> Result<Self, CoreError> {
+        Self::capture(space.mls_group())
+    }
+    pub fn position(&self) -> (SpaceId, u64) {
+        (self.space, self.epoch)
+    }
+
     pub(crate) fn capture(group: &MlsGroup) -> Result<Self, CoreError> {
         crate::check_suite(group.ciphersuite())?;
         let space = SpaceId::from_group_id(group.group_id())?;
@@ -97,7 +106,7 @@ impl<'a> CheckedLineage<'a> {
         )
     }
 
-    fn from_epochs(
+    pub(in crate::history) fn from_epochs(
         old: &'a BridgeEpoch,
         start: &'a BridgeEpoch,
         id: SpaceId,
@@ -417,7 +426,10 @@ impl<'a> CheckedLineage<'a> {
 /// OpenMLS compares confirmation tags through its constant-time MAC comparator.
 /// Adapt our two fixed-size commitments locally. The MLS tag encoding never
 /// enters the bridge wire format or any derivation input.
-fn commitments_equal(actual: &[u8; 32], expected: &[u8; 32]) -> Result<bool, CoreError> {
+pub(in crate::history) fn commitments_equal(
+    actual: &[u8; 32],
+    expected: &[u8; 32],
+) -> Result<bool, CoreError> {
     fn tag(bytes: &[u8; 32]) -> Result<openmls::prelude::ConfirmationTag, CoreError> {
         let mut encoded = [32u8; 33];
         encoded[1..].copy_from_slice(bytes);

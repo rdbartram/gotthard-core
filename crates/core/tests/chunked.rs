@@ -2039,6 +2039,12 @@ fn testkit_read_chunked_item_validates_descriptor_before_fetching_wraps() {
             }
             self.inner.get_blob(key)
         }
+        fn list_blob_page(&mut self, prefix: &[u8], limit: usize) -> Vec<Vec<u8>> {
+            if prefix.starts_with(b"wrap/") {
+                self.wrap_list_calls += 1;
+            }
+            self.inner.list_blob_page(prefix, limit)
+        }
         fn list_blobs(&mut self, prefix: &[u8]) -> Vec<Vec<u8>> {
             if prefix.starts_with(b"wrap/") {
                 self.wrap_list_calls += 1;
