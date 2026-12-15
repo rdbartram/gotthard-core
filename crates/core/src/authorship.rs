@@ -299,6 +299,86 @@ impl<D: AuthorDirectory> AuthorDirectory for EpochLookup<'_, D> {
     }
 }
 
+/// Signature verification for a retired group. The caller must independently
+/// check lineage coverage (including held-object release) before opening bytes.
+/// This type deliberately does not implement the live group's AuthorDirectory.
+pub struct RetiredAuthorDirectory<'a> {
+    key: &'a crate::roster::HistoricalAuthorKey,
+    scheme: SignatureScheme,
+}
+
+impl<'a> RetiredAuthorDirectory<'a> {
+    /// Use the immutable Lineage authenticated in the successor GroupContext.
+    pub fn at(
+        lineage: &crate::history::bridge::Lineage<'_>,
+        epoch: u64,
+        membership: &crate::history::author_table::VerifiedAuthorTable<'_>,
+        key: &'a crate::roster::HistoricalAuthorKey,
+    ) -> Result<Self, CoreError> {
+        crate::check_version(lineage.fields.old_protocol_version)?;
+        let suite = openmls::prelude::Ciphersuite::try_from(lineage.fields.old_suite)
+            .map_err(|_| CoreError::UnsupportedSuite)?;
+        crate::check_suite(suite)?;
+        if !membership.matches(lineage) || !membership.contains(key.author.account, epoch) {
+            return Err(CoreError::AuthorUnknown);
+        }
+        Ok(Self {
+            key,
+            scheme: suite.signature_algorithm(),
+        })
+    }
+
+    /// Verify original signed bytes at the caller's authenticated object epoch.
+    /// Returns author metadata, never an acceptance receipt or plaintext.
+    pub fn verify(
+        &self,
+        kind: SignedKind,
+        object_aad: &[u8],
+        ct_hash: [u8; 32],
+        sig: &AuthorSig,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<VerifiedAuthor, CoreError> {
+        if sig.sig.len() != signature_len(self.scheme)? {
+            return Err(CoreError::Codec);
+        }
+        let author = self.key.author;
+        if (sig.account, sig.device, sig.roster_version)
+            != (author.account, author.device, author.roster_version)
+        {
+            return Err(CoreError::AuthorUnknown);
+        }
+        let input = encode_author_sig_input(kind, object_aad, ct_hash, author)?;
+        verify_signature_input(
+            author,
+            self.scheme,
+            &self.key.public_key,
+            &input,
+            &sig.sig,
+            crypto,
+        )
+    }
+}
+
+fn verify_signature_input(
+    author: AuthorRef,
+    scheme: SignatureScheme,
+    pk: &[u8],
+    input: &[u8],
+    signature: &[u8],
+    crypto: &impl OpenMlsCrypto,
+) -> Result<VerifiedAuthor, CoreError> {
+    check_author_key(scheme, pk)?;
+    crypto
+        .verify_signature(scheme, input, pk, signature)
+        .map_err(|_| CoreError::AuthorSignatureInvalid)?;
+    Ok(VerifiedAuthor {
+        account: author.account,
+        device: author.device,
+        roster_version: author.roster_version,
+        object_hash: hash_32(input, crypto)?,
+    })
+}
+
 /// Authenticated author metadata produced after signature verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedAuthor {
@@ -486,17 +566,7 @@ pub fn verify_object_or_hold(
         AuthorStatus::Listed(pk) | AuthorStatus::Removed { pk, .. } => pk.as_slice(),
         AuthorStatus::Unknown => return Err(CoreError::AuthorUnknown),
     };
-    check_author_key(scheme, pk)?;
-    crypto
-        .verify_signature(scheme, &input, pk, &sig.sig)
-        .map_err(|_| CoreError::AuthorSignatureInvalid)?;
-    let obj_hash = hash_32(&input, crypto)?;
-    let verified = VerifiedAuthor {
-        account: sig.account,
-        device: sig.device,
-        roster_version: sig.roster_version,
-        object_hash: obj_hash,
-    };
+    let verified = verify_signature_input(author, scheme, pk, &input, &sig.sig, crypto)?;
     match status {
         AuthorStatus::Listed(_) => Ok(AuthorVerification::Accepted(verified)),
         AuthorStatus::Removed { seal: None, .. } => {
