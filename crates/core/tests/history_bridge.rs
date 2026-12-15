@@ -414,7 +414,8 @@ mod seals {
                 &mut SpaceAuthorDirectory {
                     rosters: &mut v.with_proofs(&proofs),
                     membership: &membership,
-                },
+                }
+                .unmigrated_fixture(),
                 now,
                 bob.p.crypto(),
                 &mut bob.account.lineage_sink(&mut events),
@@ -540,7 +541,8 @@ mod seals {
                 &mut SpaceAuthorDirectory {
                     rosters: &mut removed,
                     membership: &membership,
-                },
+                }
+                .unmigrated_fixture(),
                 sample(20),
                 &mut bob.account.lineage_sink(&mut VecSink::default()),
                 &HistoryChain::new(),
@@ -803,4 +805,31 @@ fn signed_bridge_wire_is_exact_and_bounded() {
         gotthard_core::decode_exact::<HistoryBridge>(&bytes).err(),
         Some(CoreError::Codec)
     );
+}
+
+#[test]
+fn held_manifest_count_requires_a_complete_sorted_stream() {
+    use gotthard_core::{authorship::VerifiedHeldManifest, frontier::build};
+    let p = Provider::new().unwrap();
+    let crypto = p.crypto();
+    let values = [[1; 32], [2; 32], [3; 32]];
+    let bytes = fixture(42, None);
+    let mut lineage = Lineage::decode_exact(&bytes).unwrap();
+    lineage.fields.held_root = build(&values, crypto).unwrap().root();
+    let check = |pages: Vec<(u64, &[[u8; 32]])>| {
+        VerifiedHeldManifest::verify(&lineage, pages, crypto).map(|verified| verified.count())
+    };
+    assert_eq!(check(vec![(0, &values[..1]), (1, &values[1..])]), Ok(3));
+    assert_eq!(
+        check(vec![(0, &values[..2])]),
+        Err(CoreError::AuthorNotCovered)
+    );
+    for pages in [
+        vec![(1, &values[..])],
+        vec![(0, &values[..2]), (2, &values[1..])],
+        vec![(0, &values[2..]), (1, &values[..2])],
+        vec![(0, &values[..0])],
+    ] {
+        assert_eq!(check(pages), Err(CoreError::Codec));
+    }
 }

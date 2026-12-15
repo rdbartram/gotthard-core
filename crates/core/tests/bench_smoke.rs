@@ -65,12 +65,17 @@ fn verify_10k_signed_items_smoke() {
     // 1) Verify + open 10k items for an active Listed author.
     let mut listed_roster = reader.account.roster().clone();
     let mut sink = VecSink::default();
+    let authority = reader
+        .account
+        .content_read_authority(reader.spaces.values())
+        .unwrap();
     let listed_start = Instant::now();
     {
         let mut dir = SpaceAuthorDirectory {
             rosters: &mut listed_roster,
             membership: &membership,
-        };
+        }
+        .for_content(authority.clone());
         for (sealed, expected) in &items {
             let pt = open_item_with_ref(
                 sealed,
@@ -151,7 +156,8 @@ fn verify_10k_signed_items_smoke() {
         let mut dir = SpaceAuthorDirectory {
             rosters: &mut with_proofs,
             membership: &membership,
-        };
+        }
+        .for_content(authority.clone());
         for (sealed, expected) in &items {
             let pt = open_item_with_ref(
                 sealed,

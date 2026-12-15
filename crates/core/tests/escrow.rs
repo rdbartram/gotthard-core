@@ -717,7 +717,8 @@ fn stolen_dropped_device_backdated_item_rejected_after_release() {
             &mut SpaceAuthorDirectory {
                 rosters: &mut acct.roster().with_proofs(&proofs),
                 membership: &membership,
-            },
+            }
+            .unmigrated_fixture(),
             now,
             crypto,
             &mut sink,

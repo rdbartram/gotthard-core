@@ -378,6 +378,40 @@ impl crate::authorship::AuthorDirectory for std::collections::BTreeMap<AccountId
 pub struct HistoricalAuthorKey {
     pub(crate) author: crate::authorship::AuthorRef,
     pub(crate) public_key: Vec<u8>,
+    // Only the authenticated recovery backfill for this signing lifetime.
+    pub(crate) release: Option<crate::authorship::RemovalSealRef>,
+}
+
+/// Called after the historical walk verifies this direct child against the
+/// parent account's roster and checks its parent hash and consecutive version.
+fn release_for_device(
+    parent: &SignedRoster,
+    child: &SignedRoster,
+    device: DeviceId,
+) -> Option<(Vec<u8>, crate::authorship::RemovalSealRef)> {
+    if parent.signer_kind != SignerKind::Recovery
+        || child.signer_kind != SignerKind::Device
+        || child.reason != ChangeReason::Revoke
+    {
+        return None;
+    }
+    let empty = parent
+        .roster
+        .removals
+        .iter()
+        .find(|r| r.device == device && r.authored_root.is_none() && r.authored_count == 0)?;
+    let filled = child
+        .roster
+        .removals
+        .iter()
+        .find(|r| r.device == device && r.signature_key == empty.signature_key)?;
+    Some((
+        empty.signature_key.clone(),
+        crate::authorship::RemovalSealRef {
+            authored_root: filled.authored_root?,
+            authored_count: filled.authored_count,
+        },
+    ))
 }
 
 impl RosterView {
@@ -402,6 +436,8 @@ impl RosterView {
         let mut expected_hash = tip.hash(crypto)?;
         let mut child: Option<SignedRoster> = None;
         let mut key = None;
+        let mut next_release = None;
+        let mut release = None;
         for page in pages {
             let version = expected_version.ok_or(CoreError::RosterChainMissing)?;
             let signed: SignedRoster = crate::decode_exact(page.as_ref())?;
@@ -413,6 +449,28 @@ impl RosterView {
             }
             if let Some(child) = child.take() {
                 child.verify(&signed.roster, crypto)?;
+                if version >= author.roster_version {
+                    // Walking newest first, the last drop seen is the first drop
+                    // after signing. A later re-addition starts a different lifetime.
+                    if let Some(old) = signed
+                        .roster
+                        .devices
+                        .iter()
+                        .find(|d| d.device == author.device)
+                    {
+                        if !child
+                            .roster
+                            .devices
+                            .iter()
+                            .any(|d| d.device == old.device && d.signature_key == old.signature_key)
+                        {
+                            release = next_release
+                                .take()
+                                .and_then(|(key, seal)| (key == old.signature_key).then_some(seal));
+                        }
+                    }
+                    next_release = release_for_device(&signed, &child, author.device);
+                }
             }
             if version == author.roster_version {
                 let entry = signed
@@ -446,6 +504,7 @@ impl RosterView {
         Ok(HistoricalAuthorKey {
             author,
             public_key: key.ok_or(CoreError::AuthorUnknown)?,
+            release,
         })
     }
 }

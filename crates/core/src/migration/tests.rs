@@ -1447,6 +1447,16 @@ fn late_joiner_bridge_roundtrip(nested: bool) {
         NOW,
     )
     .unwrap();
+    late_account.content_read_authority([&joined]).unwrap();
+    assert_eq!(
+        late_account
+            .lineage
+            .lock()
+            .unwrap()
+            .content_context(old.space)
+            .err(),
+        Some(CoreError::MigrationRejected)
+    );
     assert_eq!(joined.epoch(), 2);
     use crate::store::{KeyStore, StateStore};
     let mut ks = keystore::InMemoryKeyStore::new().unwrap();
@@ -1476,6 +1486,15 @@ fn late_joiner_bridge_roundtrip(nested: bool) {
     )
     .unwrap();
     let joined = &spaces[&target];
+    assert_eq!(
+        late_account
+            .lineage
+            .lock()
+            .unwrap()
+            .content_context(old.space)
+            .err(),
+        Some(CoreError::MigrationRejected)
+    );
     let old_id = old.space;
     assert_eq!(
         late_account.historical_context(old_id).err(),
@@ -2359,3 +2378,5 @@ fn suspended_space_saves_and_resumes_after_restart() {
     assert_eq!(successor.group_id().as_slice(), target.0);
     assert_eq!(ks.counter().unwrap(), 1);
 }
+
+mod retired_reads;
