@@ -1,7 +1,7 @@
 //! Roster vectors use TLS byte lengths. Devices have a fixed encoded width in this suite, so
 //! the count is known before allocating; recovery signers have two widths (tenant policy).
 use super::*;
-use crate::wire::bounded_length;
+use crate::wire::{bounded_length, OVER_LIMIT};
 use std::io::Read;
 use tls_codec::{Deserialize, Error};
 
@@ -61,9 +61,10 @@ impl Deserialize for RecoverySigner {
     }
 }
 
-/// Recovery signers have two encoded widths: without a tenant policy and with one.
+/// Recovery signers have two encoded widths: without a tenant policy and with one (access,
+/// history, admin set version and hash).
 const SIGNER_MIN: usize = 1 + 1 + 32 + 1 + 1;
-const SIGNER_MAX: usize = SIGNER_MIN + 2;
+const SIGNER_MAX: usize = SIGNER_MIN + 2 + 8 + 32;
 
 fn signers(input: &mut impl Read) -> Result<Vec<RecoverySigner>, Error> {
     let max = crate::MAX_RECOVERY_SIGNERS;
@@ -72,7 +73,8 @@ fn signers(input: &mut impl Read) -> Result<Vec<RecoverySigner>, Error> {
     let mut values = Vec::with_capacity(bytes / SIGNER_MIN);
     while body.limit() != 0 {
         if values.len() == max {
-            return Err(Error::InvalidInput);
+            // Short signers fit the byte bound more than `max` times: the count is the limit.
+            return Err(Error::DecodingError(OVER_LIMIT.into()));
         }
         values.push(RecoverySigner::tls_deserialize(&mut body)?);
     }

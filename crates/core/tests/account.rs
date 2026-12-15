@@ -400,6 +400,8 @@ fn create_binds_generated_user_and_tenant_material() {
         signature_key: tenant_pk,
         threshold: 1,
         tenant_policy: Some(gotthard_core::roster::TenantRecoveryPolicy {
+            admin_set_version: 0,
+            admin_set_hash: [0; 32],
             account_access: gotthard_core::roster::TenantAccountAccess::Delayed,
             history: gotthard_core::roster::TenantHistoryRelease::AfterDelay,
         }),
@@ -882,6 +884,8 @@ fn tenant_seal_is_sealed_to_the_tenant_key_with_its_own_share() {
         signature_key: tenant_pk,
         threshold: 1,
         tenant_policy: Some(gotthard_core::roster::TenantRecoveryPolicy {
+            admin_set_version: 0,
+            admin_set_hash: [0; 32],
             account_access: gotthard_core::roster::TenantAccountAccess::Immediate,
             history: gotthard_core::roster::TenantHistoryRelease::TwoAdminsImmediate,
         }),

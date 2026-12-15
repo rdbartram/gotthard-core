@@ -65,6 +65,11 @@ pub enum TenantHistoryRelease {
 pub struct TenantRecoveryPolicy {
     pub account_access: TenantAccountAccess,
     pub history: TenantHistoryRelease,
+    /// The tenant admin set this person's devices accept (T11b r1, I1): its version and the
+    /// SHA-256 of its signed input. Only a device-signed (sensitive) roster change moves it, so
+    /// a holder of the tenant key alone cannot add an admin. Version 0 with a zero hash: none.
+    pub admin_set_version: u64,
+    pub admin_set_hash: [u8; 32],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsSize)]
@@ -1518,6 +1523,8 @@ mod tenant_tests {
                     signature_key: tenant.public_key().to_vec(),
                     threshold: 1,
                     tenant_policy: Some(TenantRecoveryPolicy {
+                        admin_set_version: 0,
+                        admin_set_hash: [0; 32],
                         account_access: access,
                         history: TenantHistoryRelease::AfterDelay,
                     }),

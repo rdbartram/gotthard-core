@@ -717,6 +717,8 @@ fn roster_cases(v: &mut Vectors) {
         signature_key: tenant_pk,
         threshold: 1,
         tenant_policy: Some(TenantRecoveryPolicy {
+            admin_set_version: 0,
+            admin_set_hash: [0; 32],
             account_access: TenantAccountAccess::Immediate,
             history: TenantHistoryRelease::TwoAdminsImmediate,
         }),
@@ -1309,6 +1311,8 @@ fn admin_approval_cases(v: &mut Vectors) {
     v.bytes(case, "tenant_public_key", tenant.public());
     v.bytes(case, "signed_input", &set_input);
     v.bytes(case, "signature", &signed_set.signature);
+    // The value a device-signed roster's tenant policy names (T11b r1, I1).
+    v.bytes(case, "set_hash", &set.hash(p.crypto()).unwrap());
     assert_eq!(
         signed_set.verify(&unhex(RECOVERY_PUBLIC), p.crypto()),
         Ok(&set)

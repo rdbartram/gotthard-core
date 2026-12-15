@@ -190,6 +190,43 @@ fn broadcast_veto(
     Ok(())
 }
 
+/// Post a parent device's tenant history deny ([`RosterView::deny_tenant_history`]) on the
+/// pending-veto channel, where the server's release rule and the tenant seal opener read it.
+pub fn post_tenant_history_deny(
+    s: &mut dyn DeliveryServer,
+    message: &PendingVetoMessage,
+) -> Result<(), CoreError> {
+    broadcast_veto(s, message)
+}
+
+/// Hand the opener's view every tenant history deny the server holds for the tenant roster
+/// it installed at once (T11b r1). Each is checked by
+/// [`RosterView::receive_tenant_history_deny`]; one that does not name that roster or does
+/// not verify against its parent is skipped, so a server can only add valid denies. Returns
+/// how many were recorded.
+pub fn deliver_tenant_history_denies(
+    s: &mut dyn DeliveryServer,
+    view: &mut RosterView,
+    account: AccountId,
+    recipient: DeviceId,
+    crypto: &impl OpenMlsCrypto,
+) -> usize {
+    let prefix = format!("pending-veto/{}/", hex(&account.0));
+    let mut recorded = 0;
+    for key in s.list_blobs_for(prefix.as_bytes(), recipient) {
+        let Some(wire) = s.get_blob_for(&key, recipient) else {
+            continue;
+        };
+        let Ok(message) = decode_exact::<PendingVetoMessage>(&wire) else {
+            continue;
+        };
+        if view.receive_tenant_history_deny(&message, crypto).is_ok() {
+            recorded += 1;
+        }
+    }
+    recorded
+}
+
 /// Errors that identify an unauthenticated, malformed, or inapplicable remote veto blob.
 /// Genuine authenticated conflicts (`RosterFork`) and local errors (e.g. `LimitExceeded`,
 /// provider errors) are never classified as invalid input and MUST propagate to the caller.

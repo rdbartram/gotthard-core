@@ -87,6 +87,9 @@ impl Setup {
                     signature_key: tenant.public_key().to_vec(),
                     threshold: 1,
                     tenant_policy: Some(TenantRecoveryPolicy {
+                        // The device-signed genesis names the admin set (T11b r1, I1).
+                        admin_set_version: SET_VERSION,
+                        admin_set_hash: set.set.hash(p.crypto()).unwrap(),
                         account_access: access,
                         history,
                     }),
@@ -393,12 +396,20 @@ fn server_forged_second_admin_refused() {
             waiting()
         );
     }
-    // The same two approvals do release once the tenant lists the second admin.
+    // I1 (T11b r1): a rogue admin holding the full tenant key signs a new list with the fake
+    // second admin. The tenant signature verifies, but the device-signed parent names another
+    // set, so it still counts nothing.
     let listed = SignedTenantAdminSet::sign(forged.set.clone(), f.tenant.signer()).unwrap();
     assert_eq!(
-        f.decide(&r, &[], &approvals, &listed, T + 1),
-        ReleaseDecision::Release
+        listed.verify(f.tenant.public_key(), f.p.crypto()),
+        Ok(&listed.set)
     );
+    assert_eq!(f.decide(&r, &[], &approvals, &listed, T + 1), waiting());
+    // So does a new list at a higher version.
+    let mut bumped = forged.set.clone();
+    bumped.version += 1;
+    let bumped = SignedTenantAdminSet::sign(bumped, f.tenant.signer()).unwrap();
+    assert_eq!(f.decide(&r, &[], &approvals, &bumped, T + 1), waiting());
     // A truncated signature is refused, not a panic.
     let mut short = listed.clone();
     short.signature.pop();
@@ -703,6 +714,44 @@ fn tenant_gate_history_deny_blocks_both_paths_and_persists() {
 }
 
 #[test]
+fn tenant_gate_history_deny_reaches_the_opener_through_the_server() {
+    // T11b r1 minor: end to end, a parent device posts its deny on the pending-veto channel
+    // and the testkit hands the server's denies to the opener's view, which then refuses.
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let h = f.hash(&r);
+    let mut s = HonestServer::default();
+    let deny = installed_view(&f, &r)
+        .deny_tenant_history(h, f.a.id, f.a.signer(), f.p.crypto())
+        .unwrap();
+    gotthard_testkit::post_tenant_history_deny(&mut s, &deny).unwrap();
+    // A deny signed by a device outside the parent is posted too and skipped.
+    let forged = PendingVetoMessage {
+        proposal: r.clone(),
+        veto: PendingVeto::sign(h, &f.fresh).unwrap(),
+    };
+    gotthard_testkit::post_tenant_history_deny(&mut s, &forged).unwrap();
+    let mut opener = installed_view(&f, &r);
+    let good = [f.approve(&f.adm1, h), f.approve(&f.adm2, h)];
+    assert_eq!(
+        gate(&f, &mut opener.clone(), &r, sample(T + 2), &good, &f.set),
+        Ok(())
+    );
+    let recorded = gotthard_testkit::deliver_tenant_history_denies(
+        &mut s,
+        &mut opener,
+        f.account,
+        f.adm1.id,
+        f.p.crypto(),
+    );
+    assert_eq!(recorded, 1);
+    assert_eq!(
+        gate(&f, &mut opener, &r, sample(T + 2), &good, &f.set),
+        Err(CoreError::PendingVetoed)
+    );
+}
+
+#[test]
 fn tenant_gate_needs_the_install_observation() {
     let f = two_admins();
     let r = f.tenant_signed();
@@ -774,4 +823,28 @@ fn tenant_gate_refuses_code_recovery_and_waits_for_delayed_access() {
         gate(&d, &mut rebuilt, &r, sample(ready + 1), &[], &d.set),
         Err(CoreError::RecoveryKeyMismatch)
     );
+}
+
+#[test]
+fn changing_the_named_admin_set_is_a_sensitive_device_change() {
+    // I1 (T11b r1): moving the admin set the roster names is a device-signed change to the
+    // tenant signer entry, so it waits 72 h and can be vetoed.
+    let f = two_admins();
+    let mut n = f.g.roster.clone();
+    n.version += 1;
+    n.prev = f.hash(&f.g);
+    for r in &mut n.recovery_signers {
+        if let Some(policy) = r.tenant_policy.as_mut() {
+            policy.admin_set_version += 1;
+            policy.admin_set_hash = [7; 32];
+        }
+    }
+    let next = n.sign(f.a.signer(), SignerKind::Device).unwrap();
+    let mut view = RosterView::genesis(f.g.clone(), f.p.crypto()).unwrap();
+    view.effective(sample(T));
+    let mut sink = VecSink::default();
+    assert!(matches!(
+        view.apply_with_events(next, sample(T + 1), f.p.crypto(), &mut sink),
+        Ok(RosterChange::PendingRecovery { .. })
+    ));
 }

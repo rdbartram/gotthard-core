@@ -70,6 +70,16 @@ impl TenantAdminSet {
         Ok(bytes)
     }
 
+    /// SHA-256 of the set's signed input (`TenantAdminSetTBS`): the value a device-signed
+    /// roster's tenant policy names in `admin_set_hash`.
+    pub fn hash(&self, crypto: &impl OpenMlsCrypto) -> Result<[u8; 32], CoreError> {
+        crypto
+            .hash(HashType::Sha2_256, &self.signed_bytes()?)
+            .map_err(|_| CoreError::Codec)?
+            .try_into()
+            .map_err(|_| CoreError::Codec)
+    }
+
     fn key_of(&self, account: AccountId, device: DeviceId) -> Option<&[u8]> {
         self.admins
             .iter()
@@ -248,14 +258,23 @@ pub struct EscrowApprovals<'a> {
 pub(crate) fn distinct_admin_approvals(
     account: AccountId,
     roster_hash: [u8; 32],
-    tenant_key: &[u8],
+    signer: &RecoverySigner,
     given: EscrowApprovals<'_>,
     crypto: &impl OpenMlsCrypto,
 ) -> Result<usize, CoreError> {
     limits::history_walk(given.approvals.len())?;
+    let tenant_key = signer.signature_key.as_slice();
     let Ok(set) = given.admin_set.verify(tenant_key, crypto) else {
         return Ok(0);
     };
+    // I1 (T11b r1): only the set the device-signed parent names counts, so the tenant key
+    // alone cannot add an admin.
+    let Some(policy) = signer.tenant_policy else {
+        return Ok(0);
+    };
+    if policy.admin_set_version != set.version || policy.admin_set_hash != set.hash(crypto)? {
+        return Ok(0);
+    }
     let mut approvers = BTreeSet::new();
     for approval in given.approvals {
         let tbs = &approval.tbs;
@@ -422,9 +441,7 @@ impl RosterView {
         let two_admins = signer.tenant_policy.map(|p| p.history)
             == Some(TenantHistoryRelease::TwoAdminsImmediate);
         if let (true, Some(given)) = (two_admins, approvals) {
-            if distinct_admin_approvals(account, roster_hash, &signer.signature_key, given, crypto)?
-                >= 2
-            {
+            if distinct_admin_approvals(account, roster_hash, signer, given, crypto)? >= 2 {
                 return Ok(());
             }
         }

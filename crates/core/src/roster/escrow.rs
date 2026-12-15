@@ -196,13 +196,7 @@ fn decide(
     let two_admins =
         signer.tenant_policy.map(|p| p.history) == Some(TenantHistoryRelease::TwoAdminsImmediate);
     if let (true, Some(given)) = (two_admins, approvals) {
-        let count = admin::distinct_admin_approvals(
-            account,
-            recovery_hash,
-            &signer.signature_key,
-            given,
-            crypto,
-        )?;
+        let count = admin::distinct_admin_approvals(account, recovery_hash, signer, given, crypto)?;
         if count >= 2 {
             return Ok(ReleaseDecision::Release);
         }

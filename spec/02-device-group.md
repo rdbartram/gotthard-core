@@ -156,9 +156,17 @@ Version 2 only ([version 2](00-overview.md#version-2)). The `tenant_recovery` si
 ```
 enum { immediate(1), delayed(2), (255) } TenantAccountAccess;
 enum { after_delay(1), two_admins_immediate(2), (255) } TenantHistoryRelease;
-struct { TenantAccountAccess account_access; TenantHistoryRelease history; } TenantRecoveryPolicy;
+struct {
+    TenantAccountAccess account_access;
+    TenantHistoryRelease history;
+    uint64 admin_set_version;    /* the tenant admin set these devices accept (T11b r1) */
+    opaque admin_set_hash[32];   /* SHA-256(tls(TenantAdminSetTBS)) of that set; zero: none */
+} TenantRecoveryPolicy;
 /* RecoverySigner gains: optional<TenantRecoveryPolicy> tenant_policy; present iff kind = tenant_recovery */
 ```
+
+The admin set is named here, in the device-signed roster, so a holder of the tenant key alone cannot add an admin: moving `admin_set_version` or `admin_set_hash` is a change to the tenant signer entry, which is sensitive (72 h, vetoable). A tenant-signed roster that changes it is never installed at once (S1).
+
 
 A tenant-signed roster with `account_access = immediate` **is a recovery under its effective parent** for every F2 rule above:
 
