@@ -389,13 +389,21 @@ Version 2 only ([version 2](00-overview.md#version-2)). Devices write two seals 
 - **What the 72-hour delay covers under R1.** The code alone opens the immediate tier: the GroupInfo, which gives forward epochs once the roster is effective. Archived history needs the escrow share. A thief who is not the operator waits 72 hours, announced and vetoable. **A thief colluding with the operator reads at once.** With no device left to veto, the thief reads everything after 72 hours. Forgery at archived epochs is closed by author signatures ([01](01-history-keys.md#authorship-signatures-q17-resolved)). Treat the printed code as sensitive as a master password.
 - **Rotating the code revokes older seals only with an honest server.** Rotation replaces the `user_recovery` signing key and `recovery_seal_key` for future seals, and asks the server to delete escrow shares of older history tiers. An honest server makes old seals useless; a server or attacker that kept the shares, plus the old code, still opens history covered by them. The client must say so when the user rotates because of exposure.
 
+### Account-group migration
+
+At both proposal and receipt, check the device’s own authenticated account view. Refuse account ReInit during a pending user or tenant recovery, while a recovery veto is retained under the effective parent, or during post-recovery cool-off. Check before merging the commit. Apply the native staged ReInit and epoch-1 resumption rules in [01](01-history-keys.md#agreed-migration). An authenticated effective account device commits the migration. Its account-group bridge carries the old account history key under the successor's epoch-1 history key using the same signed edge and key commitment.
+
+As part of processing the successor Welcome, before other work, issue fresh immediate and history seals, including configured tenant seals, for the same successor account group and epoch. Upload the corresponding fresh escrow shares. Publish a complete, consistently bound generation before requesting retirement of the old shares. An interrupted operation resumes for the same transition without mixing generations. A pre-migration immediate seal still targets the suspended predecessor. On a device already holding that suspended predecessor group, external join fails with `ExternalJoinNotAllowed`. **Residual:** a fresh replacement device holding only the old seal and its GroupInfo cannot tell that a migration occurred and may external-join the dead, suspended predecessor; honest peers will never process that commit, so this affects recovery availability only (not confidentiality) and is closed by the post-migration re-seal plus authenticated freshness in S0b/GOT-50. Its old history tier can still reveal old archive material to someone who already has the code and a released share. If all devices are lost between ReInit and the first complete re-seal, the old seals cannot recover the account into its successor.
+
+The immediate tier alone cannot open the account-group bridge. After a recovery, gate bridge publication, opening and access to the requisite historical keys as history wraps under Q2.14. Require the user's bound history release through R1, including local maturity, or the separately authorized tenant history release. Joining the current MLS epoch or obtaining a space archive entry cannot bypass those gates. After release, walk backward from the successor account history to the old account archive.
+
 ### Account archive entries
 
 Each device of the person seals, into the account group's storage:
 
 - for each space the person is in: the space's latest `H(e)` and the space's GroupInfo with its ratchet tree (needed for an external commit, and never stored in plaintext, D-021);
 - for each `Deny` break ([01](01-history-keys.md)): the space's `H(e)` from just before the break;
-- after a ReInit ([01](01-history-keys.md) Q1.6): the old group's last `H(e)`.
+- after a ReInit ([01](01-history-keys.md) Q1.6): the old group's last content-bearing `H_old(e_r)`. The archive entry format stays the same. A key obtained from an archive still requires [retired-space coverage](01-history-keys.md#coverage-after-retirement) for each old-space object opened with it. Apply Q2.16 to a retired held object using the fixed held root and the author account’s post-release seal.
 
 ```
 K_arch = HKDF-Expand(H_acct(a), "gotthard/v1/account-archive" ‖ account_id ‖ a ‖ space_id ‖ space_epoch, Nk)

@@ -102,6 +102,10 @@ ChunkObjectCommitment = tls(ChunkDescriptor) ‖ merkle_root(leaf_0 … leaf_{to
 - The root binds order and count to the author. The descriptor already authenticates `total_chunks`.
 - `DESCRIPTOR_WIRE_LEN` is unchanged, because the signature travels with the commitment, not the descriptor.
 
+### Retired-space reads
+
+For both a streaming read and a random-access chunk read, use the authenticated historical space, suite and version. Verify the author's device signature and epoch membership on the exact chunk commitment, then apply [retired-space coverage](01-history-keys.md#coverage-after-retirement) to its ObjectHash. Complete these checks before deriving a chunk key, decrypting a chunk or writing any plaintext. A held object requires release under the same rule for either API. The ordinary or held proof covers the complete signed descriptor and ciphertext root. Each requested record must still authenticate to that root under the chunk rules above.
+
 ## Security goals (malicious server)
 
 - The server learns no chunk plaintext or item or chunk key from stored records.

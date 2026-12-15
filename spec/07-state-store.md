@@ -23,7 +23,7 @@ Section = uint16 section_id || body<V>
 
 Encode `PROTOCOL_VERSION` (2) and `GOTTHARD_SUITE` (0x0010) as big-endian uint16 values. The first four header bytes are `00 02 00 10`. Generate a fresh 16-byte DEK and a fresh 12-byte nonce for every seal using the provider RNG. Wrap the DEK through the platform. Encrypt the TLS snapshot with the provider's AES-128-GCM. The AAD is exactly the 28 encoded header bytes. The ciphertext includes the authentication tag. The state label scopes the wrapping operation. It adds no bytes to the AAD.
 
-All seven sections are mandatory and must appear in this order (sections 6 and 7 are version 2 only: [version 2](00-overview.md#version-2); a version-1 snapshot is refused). Reject a snapshot with a missing section.
+A C3 version-2 snapshot has mandatory sections 1 through 8, in ascending order, including empty sections in their canonical encoding. Reject a missing, duplicate, unknown or out-of-order section. Version 1 remains unsupported. The registry below also reserves the next ID.
 
 | ID | Contents |
 |---|---|
@@ -34,6 +34,8 @@ All seven sections are mandatory and must appear in this order (sections 6 and 7
 | 5 | Pending vetoes and local observations for the current parent, followed by group maintenance timers (`PENDING_VETO_STATE`). |
 | 6 | Authored-object index (`AUTHORED_INDEX`), below. |
 | 7 | Escrow state (`ESCROW`), below. |
+| 8 | C3 lineage table. A zero-length entries vector is mandatory when there are no migration bindings. |
+| 9 | Reserved for permissions. Omit until the permissions format is enabled. |
 
 OpenMLS 0.10.0-rc.2 with the libcrux provider uses `openmls_memory_storage` 0.7.0-rc.2. Its binary serialize and deserialize helpers require the test-utils feature. Its optional persistence module uses a separate file representation. Neither supplies a stable production snapshot contract for this build. The caller owns the versioning, consistent export and import of section 1. The core returns the bytes only on successful open.
 
@@ -109,6 +111,27 @@ EscrowSection =
 The account of the request is the restored roster's account. A body of any other length gives `Codec`. A share is stored only for the request's `account_epoch`; another epoch gives `RecoveryKeyMismatch`. The section is cleared (`present = 0`) once the history tier has been opened and the keys installed. A restored device re-checks local effectiveness before it uses a stored share ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)).
 
 **Section 6 until the authored index is implemented.** The only valid body is the empty index, a uint32 count of 0 (`00 00 00 00`). Any other body gives `Codec`. The encoding above then applies unchanged.
+
+### Lineage
+
+```
+struct {
+    opaque space[32];
+    uint16 suite;
+    uint16 protocol_version;
+    optional<opaque successor[32]>;
+    optional<Lineage> lineage;
+} LineageEntry;
+struct { LineageEntry entries<V>; } LineageSection;
+```
+
+Use the [Lineage codec](01-history-keys.md#encoding-and-opening). A present successor is a fixed 32-byte group ID. A present Lineage is the group's own extension body in place. The vector length counts encoded bytes. The empty section body is one zero byte. Order entries by strictly ascending space ID. A forward pointer marks a retired group. For every edge the successor's Lineage describes that predecessor, names its exact suite and protocol version and embeds the predecessor group’s exact extension body, if present. Reject missing reciprocal links, self-links, conflicting successors, cycles, inconsistent nested bytes and unknown suite/version pairs. Count edges against the authenticated live (non-retired) group inventory times `MAX_BRIDGE_DEPTH` with checked arithmetic (retired groups do not add to the multiplier, since each live group has at most `MAX_BRIDGE_DEPTH` retired ancestors on its linear chain), and bound each path independently. An unmigrated live group needs no edge.
+
+Restore the entire table against the authenticated MLS inventory, including successor extensions and the live suite/version floors, before installing or returning state. Commit adoption, bindings and retirement with the same rollback-protected snapshot generation as the MLS state. Persist the table even when empty. Recovery from an interrupted save preserves either the old complete generation or the new complete generation under the save/open rules below. Replaying a transition cannot overwrite a conflicting binding.
+
+For the local pre-acceptance exception, freeze the accepting device's authenticated index checkpoint at retirement with that transition. Use its sealed side store and the pre-retirement checkpoint to verify acceptance of the exact (space, ObjectHash) by this device. Pin the checkpoint and the distinction between accepted and still held to the device's rollback-protected generation. Retain that provenance across restart. If the checkpoint is missing, cannot be verified, or came from another device, require ordinary retired-read evidence. A later receipt cannot establish earlier acceptance. Do not infer acceptance from cached plaintext, possession of an old key or an imported archive.
+
+**Pre-C3 version-2 snapshots.** Restore always requires all eight mandatory sections (1–8); seven-section v2 snapshots have no upgrade path and are refused, requiring a fresh authenticated bootstrap.
 
 ## Save and open
 
