@@ -17,6 +17,7 @@ pub mod item;
 pub mod labels;
 pub mod limits;
 mod maintenance;
+mod migration;
 pub mod policy;
 pub mod recovery;
 pub mod recovery_code;
