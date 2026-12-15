@@ -468,7 +468,13 @@ pub fn verify_object_or_hold(
     };
     match status {
         AuthorStatus::Listed(_) => Ok(AuthorVerification::Accepted(verified)),
-        AuthorStatus::Removed { seal: None, .. } => Ok(AuthorVerification::Held(verified)),
+        AuthorStatus::Removed { seal: None, .. } => {
+            sink.emit(crate::SecurityEvent::RemovalSealMissing {
+                account: verified.account,
+                device: verified.device,
+            });
+            Ok(AuthorVerification::Held(verified))
+        }
         AuthorStatus::Removed {
             seal: Some(seal), ..
         } => Ok(AuthorVerification::NeedsCoverage {

@@ -637,6 +637,7 @@ fn archive_entry_removed_device_fails_closed_including_recovery() {
 
     // Advance the account group to a fresh epoch (3) on alice2 so alice2's refreshed
     // recovery seals target an unused escrow-share epoch slot (T9 honest-server invariant).
+    let prior_account_epoch = alice2.account.epoch();
     let acct_upd = alice2
         .account
         .self_update(&alice2.p, sample(1_300))
@@ -687,6 +688,7 @@ fn archive_entry_removed_device_fails_closed_including_recovery() {
     );
     server.publish_roster(account, v3.tls_serialize_detached().unwrap());
     let fresh_seals = alice2.account.seal_recovery(&alice2.p).unwrap();
+    assert_eq!(fresh_seals.escrow.account_epoch, prior_account_epoch + 1);
     server.put_blob(
         gotthard_testkit::recovery_seal_blob_key(account),
         fresh_seals.immediate.tls_serialize_detached().unwrap(),
@@ -865,6 +867,7 @@ fn archive_entry_removed_device_fails_closed_including_recovery() {
     let extra = Device::generate(&recovered.p, account).unwrap();
     let tip_v4 = recovered.account.roster().history().last().unwrap().clone();
     let mut next_v5 = tip_v4.roster.clone();
+    // This hand-built device addition drops nobody. Removal records describe only this edge.
     next_v5.removals.clear();
     next_v5.prev = tip_v4.hash(recovered.p.crypto()).unwrap();
     next_v5.version += 1;

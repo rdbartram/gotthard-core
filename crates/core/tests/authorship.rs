@@ -512,6 +512,13 @@ fn removed_author_fails_closed_and_hold_requires_opt_in() {
         })
     );
 
+    let advisory = SecurityEvent::RemovalSealMissing {
+        account: alice.device.account,
+        device: alice.device.id,
+    };
+    assert_eq!(sink.0.last(), Some(&advisory));
+    let events_before_invalid = sink.0.len();
+
     // An invalid signature claiming a removed unsealed device still fails signature verification
     // rather than returning Held or AuthorRemovedUnsealed.
     let mut forged_old = sig_old_v0.clone();
@@ -542,6 +549,8 @@ fn removed_author_fails_closed_and_hold_requires_opt_in() {
         ),
         Err(CoreError::AuthorSignatureInvalid)
     );
+
+    assert_eq!(sink.0.len(), events_before_invalid);
 
     // The newly matured v1 device is now Listed and accepted by verify_object.
     let verified_new = verify_object(
@@ -731,9 +740,15 @@ fn matured_roster_promotion_during_verify_emits_roster_events() {
         ),
         Err(CoreError::AuthorRemovedUnsealed)
     );
+    let missing = SecurityEvent::RemovalSealMissing {
+        account: alice.device.account,
+        device: alice.device.id,
+    };
+    direct_sink.0.push(missing.clone());
     assert_eq!(verify_sink.0, direct_sink.0);
+    verify_sink.0.clear();
 
-    // Subsequent verification against the already-promoted view emits no duplicate events.
+    // A retry emits the hold advisory again, without duplicating promotion events.
     let _ = verify_object_or_hold(
         SignedKind::Item,
         aad,
@@ -745,7 +760,7 @@ fn matured_roster_promotion_during_verify_emits_roster_events() {
         &mut verify_sink,
     )
     .unwrap();
-    assert_eq!(verify_sink.0, direct_sink.0);
+    assert_eq!(verify_sink.0, vec![missing]);
 
     // Advancing via a BTreeMap<AccountId, RosterView> directory also emits the exact same events.
     let mut map_dir: BTreeMap<AccountId, RosterView> =
