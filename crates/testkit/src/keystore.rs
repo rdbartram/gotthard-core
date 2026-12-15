@@ -8,7 +8,10 @@ use openmls::prelude::{OpenMlsCrypto, OpenMlsProvider, OpenMlsRand};
 use openmls_libcrux_crypto::Provider;
 use std::cell::Cell;
 
+type SidePages = std::collections::BTreeMap<(gotthard_core::store::PageCheckpoint, u64), Vec<u8>>;
+
 pub struct InMemoryKeyStore {
+    pages: std::cell::RefCell<SidePages>,
     p: Provider,
     counter: Cell<u64>,
     fail: Cell<bool>,
@@ -22,6 +25,7 @@ impl InMemoryKeyStore {
     pub fn new() -> Result<Self, CoreError> {
         Ok(Self {
             p: Provider::new().map_err(failed)?,
+            pages: Default::default(),
             counter: Cell::new(0),
             fail: Cell::new(false),
         })
@@ -35,6 +39,9 @@ impl InMemoryKeyStore {
 const TEST_KEY: [u8; 16] = [0x42; 16];
 
 impl KeyStore for InMemoryKeyStore {
+    fn authored_pages(&self) -> Option<&dyn gotthard_core::store::AuthoredPageStore> {
+        Some(self)
+    }
     fn wrap(&self, dek: &[u8]) -> Result<Vec<u8>, CoreError> {
         let mut nonce = self.p.rand().random_vec(12).map_err(failed)?;
         let ct = self
@@ -77,5 +84,58 @@ impl KeyStore for InMemoryKeyStore {
         }
         self.counter.set(to);
         Ok(())
+    }
+}
+
+// Test-only platform backend. Fresh nonces cover each encrypted page and the core
+// verifies its position and contents against the authenticated snapshot peaks.
+impl gotthard_core::store::AuthoredPageStore for InMemoryKeyStore {
+    fn write_page(
+        &self,
+        key: &gotthard_core::store::PageCheckpoint,
+        first: u64,
+        values: &[[u8; 32]],
+    ) -> Result<(), CoreError> {
+        let slot = (*key, first);
+        if self.pages.borrow().contains_key(&slot) {
+            return Ok(());
+        }
+        let encrypted = self.wrap(values.as_flattened())?;
+        self.pages.borrow_mut().insert(slot, encrypted);
+        Ok(())
+    }
+    fn read_page(
+        &self,
+        key: &gotthard_core::store::PageCheckpoint,
+        first: u64,
+        count: usize,
+    ) -> Result<Vec<[u8; 32]>, CoreError> {
+        let pages = self.pages.borrow();
+        let encrypted = pages
+            .get(&(*key, first))
+            .ok_or(CoreError::AuthoredIndexMismatch)?;
+        let (nonce, ct) = encrypted
+            .split_at_checked(12)
+            .ok_or(CoreError::AuthoredIndexMismatch)?;
+        if ct.len() != count * 32 + GOTTHARD_SUITE.aead_algorithm().tag_size() {
+            return Err(CoreError::AuthoredIndexMismatch);
+        }
+        let bytes = Zeroizing::new(
+            self.p
+                .crypto()
+                .aead_decrypt(
+                    GOTTHARD_SUITE.aead_algorithm(),
+                    &TEST_KEY,
+                    ct,
+                    nonce,
+                    labels::STATE.as_bytes(),
+                )
+                .map_err(|_| CoreError::AuthoredIndexMismatch)?,
+        );
+        let (hashes, remainder) = bytes.as_chunks::<32>();
+        if !remainder.is_empty() {
+            return Err(CoreError::AuthoredIndexMismatch);
+        }
+        Ok(hashes.to_vec())
     }
 }

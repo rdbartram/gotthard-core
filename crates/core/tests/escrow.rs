@@ -534,3 +534,258 @@ fn escrow_state_survives_restart() {
         vec![0]
     );
 }
+
+use gotthard_core::authorship::{
+    ciphertext_hash, object_hash, AuthorDirectory, AuthorRef, SignedKind, SpaceAuthorDirectory,
+};
+use gotthard_core::history::ArchiveEntry;
+use gotthard_core::item::SealedItem;
+use gotthard_core::space::{HistoryAccess, SpaceRule};
+
+struct IndexRelease {
+    acct: Account,
+    released: gotthard_core::account::ReleasedIndex,
+    p: Provider,
+    old: TestClient,
+    entries: Vec<ArchiveEntry>,
+    early: SealedItem,
+    late: SealedItem,
+    early_hash: [u8; 32],
+    late_hash: [u8; 32],
+    done: gotthard_core::TimeSample,
+    space: gotthard_core::SpaceId,
+}
+
+fn index_release() -> IndexRelease {
+    let mut s = HonestServer::default();
+    let (mut old, code) = TestClient::first_device(&mut s, sample(10));
+    let account = old.device.account;
+    let space = old.create_space(
+        &mut s,
+        SpaceRule {
+            history_for_new_people: HistoryAccess::Allow,
+        },
+    );
+    let early = old.post_item(&mut s, space, b"before checkpoint");
+    old.checkpoint_history(&mut s, sample(20)).unwrap();
+    let initial = chain(&mut s, account);
+    let recovery = begin_recovery(&mut s, &code, account);
+    let (_, history) = seals(&mut s, account);
+    let late = old.post_item(&mut s, space, b"after checkpoint at same space epoch");
+    let entries: Vec<ArchiveEntry> = s
+        .list_blobs(b"authored-index/")
+        .iter()
+        .map(|key| decode_exact(&s.get_blob(key).unwrap()).unwrap())
+        .collect();
+    let read = |s: &mut HonestServer, id| -> SealedItem {
+        decode_exact(
+            &s.get_blob(&gotthard_testkit::item_blob_key(space, id))
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let early = read(&mut s, early);
+    let late = read(&mut s, late);
+    assert_eq!(early.header.epoch, late.header.epoch);
+    let hash = |item: &SealedItem| {
+        object_hash(
+            SignedKind::Item,
+            &item.header.tls_serialize_detached().unwrap(),
+            ciphertext_hash(&item.nonce, &item.ct, old.p.crypto()).unwrap(),
+            AuthorRef {
+                account,
+                device: old.device.id,
+                roster_version: item.author.roster_version,
+            },
+            old.p.crypto(),
+        )
+        .unwrap()
+    };
+    let mut sink = VecSink::default();
+    let done = sample(T0 + RECOVERY_DELAY_SECS);
+    let crypto = recovery.p.crypto();
+    let mut view =
+        observe_recovery(&initial, recovery.proposal, sample(T0), crypto, &mut sink).unwrap();
+    let (mut acct, _) = complete_recovery(
+        &recovery.p,
+        &recovery.device,
+        &mut view,
+        &[],
+        &recovery.immediate.group_info,
+        recovery.immediate.account_group,
+        recovery.immediate.account_epoch,
+        done,
+    )
+    .unwrap();
+    acct.begin_escrow(recovery.request).unwrap();
+    s.set_server_time(ServerTime(done.wall_secs));
+    let share = s
+        .escrow_release(
+            account,
+            recovery.request.account_epoch,
+            recovery.request.roster_hash,
+        )
+        .unwrap();
+    acct.store_released_share(
+        recovery.request.account_epoch,
+        share.as_slice().try_into().unwrap(),
+    )
+    .unwrap();
+    let released = acct
+        .open_escrowed_index(
+            &code,
+            &history,
+            &recovery.immediate,
+            done,
+            crypto,
+            &mut sink,
+        )
+        .unwrap();
+    let early_hash = hash(&early);
+    let late_hash = hash(&late);
+    IndexRelease {
+        acct,
+        released,
+        p: recovery.p,
+        old,
+        entries,
+        early,
+        late,
+        early_hash,
+        late_hash,
+        done,
+        space,
+    }
+}
+
+#[test]
+fn stolen_dropped_device_backdated_item_rejected_after_release() {
+    let IndexRelease {
+        mut acct,
+        released,
+        p,
+        old,
+        entries,
+        early,
+        late,
+        early_hash,
+        late_hash,
+        done,
+        space,
+    } = index_release();
+    let crypto = p.crypto();
+    let mut sink = VecSink::default();
+    let device = old.device.id;
+    let account = old.device.account;
+    let update = acct
+        .propose_released_removals(
+            &released,
+            &entries,
+            &[(device, early_hash)],
+            done,
+            crypto,
+            &mut sink,
+        )
+        .unwrap();
+    let manifest = &update.manifests[0].1;
+    let values: Vec<_> = manifest
+        .pages(account, device)
+        .flat_map(|p| p.hashes)
+        .collect();
+    let proof = gotthard_core::frontier::prove(
+        manifest,
+        values.iter().position(|h| h == &early_hash).unwrap() as u64,
+        crypto,
+    )
+    .unwrap();
+    assert!(!values.contains(&late_hash));
+    let proofs = [(early_hash, proof)].into_iter().collect();
+    let membership = old.space_membership(space);
+    let mut read_at = |item: &SealedItem, now| {
+        gotthard_core::item::open_item_with_receipt(
+            item,
+            &item.trusted_ref(),
+            old.spaces[&space].history(),
+            &mut SpaceAuthorDirectory {
+                rosters: &mut acct.roster().with_proofs(&proofs),
+                membership: &membership,
+            },
+            now,
+            crypto,
+            &mut sink,
+        )
+        .map(|(pt, _)| pt.to_vec())
+    };
+    assert_eq!(read_at(&early, done), Err(CoreError::AuthorRemovedUnsealed));
+    let mature = sample(done.wall_secs + RECOVERY_DELAY_SECS);
+    assert_eq!(read_at(&early, mature).unwrap(), b"before checkpoint");
+    assert_eq!(read_at(&late, mature), Err(CoreError::AuthorNotCovered));
+}
+
+#[test]
+fn index_entries_not_reproducing_committed_root_give_empty_pre_loss_index() {
+    let mut f = index_release();
+    let entries = f.entries.iter().filter(|e| e.space_epoch == 1);
+    let version = f.acct.author_ref().roster_version;
+    assert!(matches!(
+        f.acct.propose_released_removals(
+            &f.released,
+            entries,
+            &[],
+            f.done,
+            f.p.crypto(),
+            &mut VecSink::default()
+        ),
+        Err(CoreError::RemovalSealNotEscrowed)
+    ));
+    assert_eq!(f.acct.author_ref().roster_version, version);
+    assert!(f.acct.roster().pending().is_none());
+}
+
+#[test]
+fn post_loss_index_entry_with_old_epoch_label_rejected() {
+    let mut f = index_release();
+    let after = f.entries.iter().max_by_key(|e| e.space_epoch).unwrap();
+    assert_eq!(after.account_epoch, f.released.history_key().epoch);
+    assert!(matches!(
+        f.acct.propose_released_removals(
+            &f.released,
+            &f.entries,
+            &[(f.old.device.id, f.late_hash)],
+            f.done,
+            f.p.crypto(),
+            &mut VecSink::default()
+        ),
+        Err(CoreError::RemovalSealNotEscrowed)
+    ));
+    assert!(f.acct.roster().pending().is_none());
+}
+
+#[test]
+fn post_release_seal_ignores_index_entries_after_a_loss() {
+    let mut f = index_release();
+    f.old.account.self_update(&f.old.p, f.done).unwrap();
+    let (newer, _) = f
+        .old
+        .account
+        .next_index_archive(&f.old.p, &Default::default())
+        .unwrap()
+        .unwrap();
+    assert!(newer.account_epoch > f.released.history_key().epoch);
+    f.entries.insert(0, newer);
+    let update = f
+        .acct
+        .propose_released_removals(
+            &f.released,
+            &f.entries,
+            &[(f.old.device.id, f.early_hash)],
+            f.done,
+            f.p.crypto(),
+            &mut VecSink::default(),
+        )
+        .unwrap();
+    assert!(update.manifests[0]
+        .1
+        .pages(f.old.device.account, f.old.device.id)
+        .all(|p| !p.hashes.contains(&f.late_hash)));
+}

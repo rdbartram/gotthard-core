@@ -255,6 +255,20 @@ impl Account {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<(HistoryKey, Vec<IndexCommitment>), CoreError> {
+        let released = self.open_escrowed_index(code, seal, immediate, now, crypto, sink)?;
+        Ok((released.key, released.roots))
+    }
+
+    /// Mint recovery-index authority only after the local escrow gate and both seal bindings.
+    pub fn open_escrowed_index(
+        &mut self,
+        code: &RecoveryCode,
+        seal: &RecoverySeal,
+        immediate: &ImmediateOpened,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<crate::account::ReleasedIndex, CoreError> {
         let state = self.escrow.as_ref().ok_or(CoreError::RecoveryKeyMismatch)?;
         let share = state.share.as_ref().ok_or(CoreError::RecoveryKeyMismatch)?;
         let request = state.request;
@@ -271,6 +285,10 @@ impl Account {
             sink,
         )?;
         self.escrow = None;
-        Ok(opened)
+        Ok(crate::account::ReleasedIndex {
+            key: opened.0,
+            roots: opened.1,
+            recovery: request.roster_hash,
+        })
     }
 }

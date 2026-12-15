@@ -348,6 +348,7 @@ fn sync_replaces_a_dropped_device_in_one_commit() {
     let mut next = tip.roster.clone();
     next.version += 1;
     next.prev = tip.hash(b.p.crypto()).unwrap();
+    next.removals = removal_fixture::empty_index_drops(&next, |_| true, b.p.crypto());
     next.devices = vec![RosterEntry {
         device: replacement.id,
         signature_key: replacement.public_key().to_vec(),
@@ -644,6 +645,8 @@ fn removal_of_revoked_peer_is_admitted_and_reported() {
     let mut next = prior.roster.clone();
     next.prev = prior.hash(b.p.crypto()).unwrap();
     next.version += 1;
+    next.removals =
+        removal_fixture::empty_index_drops(&next, |e| e.device == c.device.id, b.p.crypto());
     next.devices.retain(|d| d.device != c.device.id);
     view.apply(
         next.sign(b.device.signer(), SignerKind::Device).unwrap(),
@@ -724,6 +727,8 @@ fn external_join_rejects_a_stale_retained_leaf_even_at_equal_count() {
     let mut next = tip.roster.clone();
     next.prev = tip.hash(a.p.crypto()).unwrap();
     next.version += 1;
+    next.removals =
+        removal_fixture::empty_index_drops(&next, |e| e.device == a.device.id, c.p.crypto());
     next.devices.retain(|d| d.device != a.device.id);
     view.apply(
         next.sign(c.device.signer(), SignerKind::Device).unwrap(),
@@ -779,20 +784,14 @@ fn shared_space_target_commit_cancels_its_pending_roster_expiry() {
     let stale = x.stale_devices(now);
     assert_eq!(stale.len(), 1);
     let mut events = VecSink::default();
-    x.propose_expiry(
-        &a.p,
-        &a.device,
-        stale[0],
-        dir.get_mut(&a.device.account).unwrap(),
-        now,
-        &mut events,
-    )
-    .unwrap();
+    x.propose_expiry(&a.p, &a.device, stale[0], &mut a.account, now, &mut events)
+        .unwrap();
     assert!(events.0.contains(&SecurityEvent::DeviceExpiryProposed {
         group: x.id(),
         device: b.device.id,
         last_seen: T
     }));
+    dir.insert(a.device.account, a.account.roster().clone());
     let update = y.self_update(&b.p, &b.device, &mut dir, now).unwrap();
     let delivered = x
         .process_with_events(&a.p, &update.commit, &mut dir, now, &mut events)
@@ -805,3 +804,6 @@ fn shared_space_target_commit_cancels_its_pending_roster_expiry() {
     assert!(dir.get(&a.device.account).unwrap().pending().is_none());
     assert!(x.stale_devices(now).is_empty());
 }
+
+#[path = "support/removals.rs"]
+mod removal_fixture;

@@ -83,7 +83,7 @@ Use `Account::snapshot_with_spaces` and `from_restored_with_spaces` for a device
 
 For each device of each member account, the `ObjectHash`es of objects this device has accepted, so that it can build a removal seal ([02](02-device-group.md#removal-seals-got-42-g5)).
 
-- **Encoding in section 6.** A uint32 count of authors. For each author, in ascending order: `(account[32], device[16])`, a `uint64 count`, and the accumulator peaks (at most 64 × 32 bytes; [02](02-device-group.md#removal-seals-got-42-g5)). The section stays small however many objects exist.
+- **Encoding in section 6.** A uint32 count of authors. For each author, in ascending order: `(account[32], device[16])`, the `IndexState` with its `uint64 count` and TLS `opaque peaks<V>` (exactly one 32-byte peak per set bit of the count, at most 64 × 32 bytes; [02](02-device-group.md#removal-seals-got-42-g5)). When a peer commitment has been accepted, append a uint8 peer count (at most 32), then for each peer in ascending device ID order its 32-byte signing key, its uint64 lifetime (zero for the first key), and its `IndexCommitment` (device, root, count). When a local account device ID changes signing key or is re-added, keep the original index and store a separate index for the new lifetime. After the peer records encode a nonzero uint32 count of additional lifetimes, each `(account, device, first roster version: uint64, IndexState)` sorted by that triple. An object is indexed in the lifetime of its signing roster version, including a late read. Omit the lifetime table when empty. A zero peer count is valid only when followed by this table. Omit the entire suffix when both tables are empty. Restore these authenticated observations with the index and use them only for the matching roster device and key. The section stays small however many objects exist.
 - **The values themselves** are kept in an append-only sealed **side store** that the platform supplies, in acceptance order and deduplicated. It is sealed like the snapshot, but stored outside it and so not subject to `MAX_SNAPSHOT_BYTES`.
   - On open, the core recomputes each author's peaks from the side store and requires them to equal section 6. A mismatch is treated as rollback, like `StateRollbackRefused`.
   - Building a removal seal reads the side store and checks it against the peaks.
@@ -110,7 +110,7 @@ EscrowSection =
 
 The account of the request is the restored roster's account. A body of any other length gives `Codec`. A share is stored only for the request's `account_epoch`; another epoch gives `RecoveryKeyMismatch`. The section is cleared (`present = 0`) once the history tier has been opened and the keys installed. A restored device re-checks local effectiveness before it uses a stored share ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)).
 
-**Section 6 until the authored index is implemented.** The only valid body is the empty index, a uint32 count of 0 (`00 00 00 00`). Any other body gives `Codec`. The encoding above then applies unchanged.
+An empty section 6 encodes as the four-byte author count `00 00 00 00`. Before releasing a nonempty restored index or advancing a pending snapshot counter, validate its side-store values against every recorded frontier.
 
 ### Lineage
 

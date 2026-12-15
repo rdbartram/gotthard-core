@@ -18,8 +18,8 @@ use gotthard_core::{
     FRESHNESS_WARN_SECS, MAX_HISTORY_WALK, PROTOCOL_VERSION,
 };
 use gotthard_testkit::{
-    archive_blob_key, recovery_history_seal_blob_key, recovery_seal_blob_key, sample,
-    wrap_edge_prefix, DeliveryServer, HonestServer, InMemoryKeyStore, TestClient,
+    archive_blob_key, item_blob_key, recovery_history_seal_blob_key, recovery_seal_blob_key,
+    sample, wrap_edge_prefix, DeliveryServer, HonestServer, InMemoryKeyStore, TestClient,
 };
 use openmls::prelude::{LeafNodeParameters, MlsGroup, MlsMessageBodyIn, MlsMessageIn};
 use openmls_libcrux_crypto::Provider;
@@ -62,8 +62,8 @@ fn recovery_with_code_alone_reads_first_epoch_item_in_personal_space() {
     let space = alice.create_space(&mut server, ALLOW);
     alice.update_space(&mut server, space).unwrap();
     assert_eq!(alice.spaces[&space].epoch(), 1);
-    let _pt = b"epoch-1 personal item recovered from printed code alone";
-    let _item_id = alice.post_item(&mut server, space, _pt);
+    let pt = b"epoch-1 personal item recovered from printed code alone";
+    let item_id = alice.post_item(&mut server, space, pt);
     for _ in 0..3 {
         alice.update_space(&mut server, space).unwrap();
     }
@@ -73,6 +73,7 @@ fn recovery_with_code_alone_reads_first_epoch_item_in_personal_space() {
         .unwrap();
     let pre_loss_archive: ArchiveEntry = decode_exact(&archive_raw).unwrap();
 
+    let checkpoint = alice.checkpoint_history(&mut server, sample(100)).unwrap();
     // Drop every client device Alice had. Only the printed recovery code remains.
     drop(alice);
 
@@ -81,13 +82,12 @@ fn recovery_with_code_alone_reads_first_epoch_item_in_personal_space() {
     let (mut recovered, _new_code) =
         TestClient::recover(&mut server, &code, account, sample(t0), t_done).unwrap();
 
-    // Account history H_acct(0) was recovered, but the pre-loss archive entry signed by the
-    // dropped device fails closed with AuthorRemovedUnsealed until T6b installs escrowed-index
-    // removal seals (so personal space rejoin from the unsealed archive is held).
+    // The tier yielded its account-epoch key. Until the sensitive backfill matures,
+    // the archive still emits a hold and cannot supply space history.
     assert!(recovered
         .account
         .history()
-        .get(recovered.account.id(), 0)
+        .get(recovered.account.id(), checkpoint)
         .is_some());
     assert!(!recovered.spaces.contains_key(&space));
     let mut sink = VecSink::default();
@@ -97,6 +97,14 @@ fn recovery_with_code_alone_reads_first_epoch_item_in_personal_space() {
             .archives_to_rejoin(&[pre_loss_archive], t_done, recovered.p.crypto(), &mut sink)
             .err(),
         Some(CoreError::AuthorRemovedUnsealed)
+    );
+    recovered.sync(&mut server, t_done).unwrap();
+    assert!(!recovered.spaces.contains_key(&space));
+    let mature = sample(t_done.wall_secs + RECOVERY_DELAY_SECS);
+    recovered.sync(&mut server, mature).unwrap();
+    assert_eq!(
+        recovered.read_item(&mut server, space, item_id).unwrap(),
+        pt
     );
 }
 
@@ -185,6 +193,7 @@ fn recovered_device_is_added_to_shared_space_by_other_member() {
     .unwrap();
 
     // Alice loses her device and recovers after the full two-clock delay.
+    let observed = alice.space_membership(space);
     drop(alice);
     let t0 = 10_000;
     let (mut recovered, _new_code) = TestClient::recover(
@@ -200,7 +209,11 @@ fn recovered_device_is_added_to_shared_space_by_other_member() {
     assert!(!recovered.spaces.contains_key(&space));
 
     // Bob observes Alice's recovery roster at t0, then waits the full two-clock delay.
-    let latest_roster = fetch_rosters(&mut server, alice_account).pop().unwrap();
+    let latest_roster = fetch_rosters(&mut server, alice_account)
+        .into_iter()
+        .rev()
+        .find(|r| r.signer_kind == SignerKind::Recovery)
+        .unwrap();
     assert!(matches!(
         bob_view_of_alice
             .apply(latest_roster, sample(t0), bob.p.crypto())
@@ -219,10 +232,19 @@ fn recovered_device_is_added_to_shared_space_by_other_member() {
     .unwrap();
     recovered.sync(&mut server, t_done).unwrap();
 
+    let raw = server.get_blob(&item_blob_key(space, item_id)).unwrap();
+    let item: gotthard_core::item::SealedItem = decode_exact(&raw).unwrap();
     assert_eq!(
-        recovered.read_item(&mut server, space, item_id).unwrap(),
-        pt
+        recovered.read_item(&mut server, space, item_id),
+        Err(CoreError::AuthorUnknown)
     );
+    assert_eq!(
+        recovered.read_item_with_membership(&mut server, &item.trusted_ref(), &observed),
+        Err(CoreError::AuthorRemovedUnsealed)
+    );
+    assert!(recovered.spaces[&space]
+        .member_devices()
+        .contains(&recovered.device.id));
 }
 
 #[test]
@@ -233,14 +255,32 @@ fn indispensable_account_wrap_from_removed_signer_fails_closed() {
     a.create_space(&mut server, ALLOW);
     a.add_own_device(&mut server, sample(20));
     let start = 50_000;
-    let result = TestClient::recover(
+    let (mut recovered, _) = TestClient::recover(
         &mut server,
         &code,
         a.device.account,
         sample(start),
         sample(start + RECOVERY_DELAY_SECS),
-    );
-    assert_eq!(result.err(), Some(CoreError::AuthorRemovedUnsealed));
+    )
+    .unwrap();
+    assert!(recovered
+        .account
+        .history()
+        .get(recovered.account.id(), 0)
+        .is_none());
+    assert!(recovered.spaces.is_empty());
+    assert!(recovered
+        .last_security_events
+        .iter()
+        .any(|e| matches!(e, SecurityEvent::RemovalSealMissing { .. })));
+    recovered
+        .sync(&mut server, sample(start + RECOVERY_DELAY_SECS))
+        .unwrap();
+    assert!(recovered
+        .account
+        .history()
+        .get(recovered.account.id(), 0)
+        .is_none());
 }
 
 #[test]
@@ -364,7 +404,11 @@ fn recovery_rotates_code_and_old_code_no_longer_binds() {
         sample(t0 + RECOVERY_DELAY_SECS + 10),
     )
     .unwrap();
-    assert_eq!(next_roster.roster.version, 2);
+    assert_eq!(chain.last().unwrap().signer_kind, SignerKind::Device);
+    assert_eq!(
+        next_roster.roster.version,
+        chain.last().unwrap().roster.version + 1
+    );
 }
 
 #[test]
@@ -445,7 +489,7 @@ fn lost_devices_removed_from_account_and_spaces_after_recovery() {
         .member_devices()
         .contains(&alice2.device.id));
 
-    // Unsealed pre-loss archive for `personal` is held (not rejoined automatically until T6b);
+    // Unsealed pre-loss archive for `personal` is held (no verified archive for a live rejoin);
     // rejoin via explicit GroupInfo to keep exercising lost-device removal on personal spaces.
     assert!(!recovered.spaces.contains_key(&personal));
     let mut dir = BTreeMap::from([(alice_account, recovered.account.roster().clone())]);
@@ -493,17 +537,21 @@ fn lost_devices_removed_from_account_and_spaces_after_recovery() {
         alice1
             .read_item(&mut server, personal, personal_post)
             .unwrap_err(),
-        CoreError::ItemOpenFailed
+        CoreError::AuthorUnknown
     );
     assert_eq!(
         alice2
             .read_item(&mut server, personal, personal_post)
             .unwrap_err(),
-        CoreError::ItemOpenFailed
+        CoreError::AuthorUnknown
     );
 
     // Bob observes Alice's recovery, syncs shared space -> adds recovered, removes lost devices.
-    let recovery_roster = fetch_rosters(&mut server, alice_account).pop().unwrap();
+    let recovery_roster = fetch_rosters(&mut server, alice_account)
+        .into_iter()
+        .rev()
+        .find(|r| r.signer_kind == SignerKind::Recovery)
+        .unwrap();
     bob_view_of_alice
         .apply(recovery_roster, sample(t0), bob.p.crypto())
         .unwrap();
@@ -534,14 +582,27 @@ fn lost_devices_removed_from_account_and_spaces_after_recovery() {
         alice1
             .read_item(&mut server, shared, shared_post)
             .unwrap_err(),
-        CoreError::ItemOpenFailed
+        CoreError::AuthorUnknown
     );
     assert_eq!(
         alice2
             .read_item(&mut server, shared, shared_post)
             .unwrap_err(),
-        CoreError::ItemOpenFailed
+        CoreError::AuthorUnknown
     );
+
+    // A lost device still lacks the new key when given authentic Bob membership.
+    let raw = server
+        .get_blob(&item_blob_key(shared, shared_post))
+        .unwrap();
+    let item: gotthard_core::item::SealedItem = decode_exact(&raw).unwrap();
+    let members = bob.space_membership(shared);
+    for lost in [&mut alice1, &mut alice2] {
+        assert_eq!(
+            lost.read_item_with_membership(&mut server, &item.trusted_ref(), &members),
+            Err(CoreError::ItemOpenFailed)
+        );
+    }
 }
 
 #[test]
@@ -769,6 +830,7 @@ fn recovery_walks_history_across_deny_break_using_archive() {
     )
     .unwrap();
 
+    alice.checkpoint_history(&mut server, sample(100)).unwrap();
     drop(alice);
     let t0 = 80_000;
     let t_done = sample(t0 + RECOVERY_DELAY_SECS);
@@ -776,7 +838,7 @@ fn recovery_walks_history_across_deny_break_using_archive() {
         TestClient::recover(&mut server, &code, alice_account, sample(t0), t_done).unwrap();
 
     // Pre-loss archive entry from the dropped device fails closed with AuthorRemovedUnsealed
-    // until T6b installs post-release escrowed-index removal seals.
+    // until the post-release escrow-derived removal seal matures locally.
     let mut arch_sink = VecSink::default();
     assert_eq!(
         recovered
@@ -792,7 +854,11 @@ fn recovery_walks_history_across_deny_break_using_archive() {
     );
 
     // Bob adds recovered Alice back to the shared Deny space.
-    let rec_roster = fetch_rosters(&mut server, alice_account).pop().unwrap();
+    let rec_roster = fetch_rosters(&mut server, alice_account)
+        .into_iter()
+        .rev()
+        .find(|r| r.signer_kind == SignerKind::Recovery)
+        .unwrap();
     bob_view_of_alice
         .apply(rec_roster, sample(t0), bob.p.crypto())
         .unwrap();
@@ -809,30 +875,46 @@ fn recovery_walks_history_across_deny_break_using_archive() {
     // Recovery MUST NOT have fabricated a wrap across the Deny break at edge 1 -> 2.
     assert!(server.list_blobs(&wrap_edge_prefix(space, 2)).is_empty());
 
-    // Recovered Alice's pre-loss archive entries are held (AuthorRemovedUnsealed until T6b),
-    // and edge 2 -> 3 was wrapped by the dropped Alice device before recovery joined at epoch 4,
-    // so both epoch-2 and pre-break epoch-1 items fail closed on recovered Alice until T6/T6b;
-    // Bob (who observed epoch 2) still reads post_break_item and cannot read pre_break_item.
+    // Bob knows the epoch from his Welcome and has observed Alice's recovery
+    // for the full local delay. He still holds the lost device's signed item.
+    let item: gotthard_core::item::SealedItem = decode_exact(
+        &server
+            .get_blob(&item_blob_key(space, post_break_item))
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(
-        bob.read_item(&mut server, space, post_break_item).unwrap(),
+        item.verify_author(
+            &mut gotthard_core::authorship::SpaceAuthorDirectory {
+                rosters: &mut bob_view_of_alice,
+                membership: &bob.space_membership(space),
+            },
+            t_done,
+            bob.p.crypto(),
+            &mut VecSink::default()
+        )
+        .unwrap_err(),
+        CoreError::AuthorRemovedUnsealed
+    );
+    let mature = sample(t_done.wall_secs + RECOVERY_DELAY_SECS);
+    recovered.sync(&mut server, mature).unwrap();
+    assert_eq!(
+        recovered
+            .read_item(&mut server, space, post_break_item)
+            .unwrap(),
         post_break_pt
     );
     assert_eq!(
         recovered
-            .read_item(&mut server, space, post_break_item)
-            .unwrap_err(),
-        CoreError::AuthorUnknown
-    );
-    assert_eq!(
-        recovered
             .read_item(&mut server, space, pre_break_item)
-            .unwrap_err(),
-        CoreError::AuthorUnknown
+            .unwrap(),
+        pre_break_pt
     );
+    assert!(server.list_blobs(&wrap_edge_prefix(space, 2)).is_empty());
+    assert!(bob.spaces[&space].history().get(space, 1).is_none());
     assert_eq!(
-        bob.read_item(&mut server, space, pre_break_item)
-            .unwrap_err(),
-        CoreError::ItemOpenFailed
+        bob.read_item(&mut server, space, pre_break_item),
+        Err(CoreError::AuthorUnknown)
     );
 }
 
@@ -1236,7 +1318,8 @@ fn history_tier_opens_with_code_and_share() {
         (key.space, key.epoch),
         (history.account_group, history.account_epoch)
     );
-    assert!(roots.is_empty()); // filled once the authored index lands (T6b)
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].count, 0);
 }
 
 #[test]
@@ -1343,8 +1426,8 @@ fn roster_recovery_mode_other_than_escrowed_is_codec() {
     let raw = server.rosters(alice.device.account)[0].clone();
     let signed: SignedRoster = decode_exact(&raw).unwrap();
     let tbs = signed.roster.tls_serialize_detached().unwrap();
-    // recovery_mode is the last byte of RosterTBS.
-    let pos = tbs.len() - 1;
+    // The genesis TBS ends with recovery_mode and a zero-length removals vector.
+    let pos = tbs.len() - 2;
     assert_eq!(raw[pos], 1);
     for bad in [0u8, 2, 0xff] {
         let mut tampered = raw.clone();
@@ -1541,4 +1624,158 @@ fn index_roots_over_cap_unsorted_or_duplicate_rejected_on_open() {
             "bad set {i}"
         );
     }
+}
+
+#[test]
+fn history_seal_commits_one_root_per_roster_device() {
+    let mut server = HonestServer::default();
+    let (mut first, code) = TestClient::first_device(&mut server, sample(10));
+    let second = first.add_own_device(&mut server, sample(11));
+    let seals = first.account.seal_recovery(&first.p).unwrap();
+    let immediate = open_immediate_seal(
+        &code,
+        &seals.immediate,
+        first.device.account,
+        first.p.crypto(),
+    )
+    .unwrap();
+    let (_, roots) = open_history_seal(
+        &code,
+        &seals.escrow.share,
+        &seals.history,
+        &immediate,
+        first.device.account,
+        first.p.crypto(),
+    )
+    .unwrap();
+    let mut devices = [first.device.id, second.device.id];
+    devices.sort();
+    assert_eq!(
+        roots.iter().map(|root| root.device).collect::<Vec<_>>(),
+        devices
+    );
+    let empty = gotthard_core::frontier::FrontierAccumulator::default()
+        .root(first.p.crypto())
+        .unwrap();
+    assert!(roots
+        .iter()
+        .filter(|entry| entry.count == 0)
+        .all(|entry| entry.root == empty));
+}
+
+#[test]
+fn authored_index_is_escrowed_with_archive_writes() {
+    let mut server = HonestServer::default();
+    let (mut first, code) = TestClient::first_device(&mut server, sample(10));
+    let mut peer = first.add_own_device(&mut server, sample(20));
+    let space = first.create_space(&mut server, ALLOW);
+    let item = first.post_item(&mut server, space, b"indexed and signed");
+    assert!(server.get_blob(&item_blob_key(space, item)).is_some());
+    let mut entries: Vec<ArchiveEntry> = server
+        .list_blobs(b"authored-index/")
+        .into_iter()
+        .map(|key| decode_exact(&server.get_blob(&key).unwrap()).unwrap())
+        .collect();
+    entries.sort_by_key(|entry| entry.space_epoch);
+    let manifest = first
+        .account
+        .removal_manifest(first.device.account, first.device.id, first.p.crypto())
+        .unwrap();
+    assert_eq!(entries.last().unwrap().space, SpaceId([0; 32]));
+    assert_eq!(entries.last().unwrap().space_epoch, manifest.count());
+    let mut events = VecSink::default();
+    for entry in &entries {
+        peer.account
+            .observe_peer_index(entry, sample(20), peer.p.crypto(), &mut events)
+            .unwrap();
+    }
+    let mut relabelled = entries.last().unwrap().clone();
+    relabelled.space_epoch += 1;
+    assert_eq!(
+        peer.account
+            .observe_peer_index(&relabelled, sample(20), peer.p.crypto(), &mut events),
+        Err(CoreError::AuthorSignatureInvalid)
+    );
+    let mut ks = InMemoryKeyStore::new().unwrap();
+    let mut store = StateStore::new(&mut ks, peer.device.id);
+    let snapshot = peer.account.snapshot(vec![]).unwrap();
+    let sealed_state = store.seal(None, &snapshot, &peer.p).unwrap();
+    store.commit(1).unwrap();
+    let restored = store
+        .open(&sealed_state, peer.p.crypto(), &mut events)
+        .unwrap();
+    peer.account = gotthard_core::account::Account::from_restored(
+        &peer.p,
+        &peer.device,
+        peer.account.id(),
+        restored,
+    )
+    .unwrap();
+    let seals = peer.account.seal_recovery(&peer.p).unwrap();
+    let immediate = open_immediate_seal(
+        &code,
+        &seals.immediate,
+        peer.device.account,
+        peer.p.crypto(),
+    )
+    .unwrap();
+    let (_, roots) = open_history_seal(
+        &code,
+        &seals.escrow.share,
+        &seals.history,
+        &immediate,
+        peer.device.account,
+        peer.p.crypto(),
+    )
+    .unwrap();
+    let observed = roots
+        .iter()
+        .find(|root| root.device == first.device.id)
+        .unwrap();
+    assert_eq!(
+        (observed.root, observed.count),
+        (manifest.root(), manifest.count())
+    );
+}
+
+#[test]
+fn recovered_device_holds_removed_authors_until_late_seal() {
+    let mut server = HonestServer::default();
+    let (mut alice, code) = TestClient::first_device(&mut server, sample(10));
+    let account = alice.device.account;
+    let space = alice.create_space(&mut server, ALLOW);
+    let item = alice.post_item(&mut server, space, b"held until coverage");
+    alice.checkpoint_history(&mut server, sample(20)).unwrap();
+    let hidden: Vec<_> = server
+        .list_blobs(b"authored-index/")
+        .into_iter()
+        .map(|k| {
+            let wire = server.get_blob(&k).unwrap();
+            server.put_blob(k.clone(), vec![]);
+            (k, wire)
+        })
+        .collect();
+    drop(alice);
+    let t0 = 50_000;
+    let done = sample(t0 + RECOVERY_DELAY_SECS);
+    let (mut recovered, _) =
+        TestClient::recover(&mut server, &code, account, sample(t0), done).unwrap();
+    assert!(recovered.account.roster().pending().is_none());
+    assert!(recovered
+        .last_security_events
+        .iter()
+        .any(|e| matches!(e, SecurityEvent::RemovalSealMissing { .. })));
+    for (key, wire) in hidden {
+        server.put_blob(key, wire);
+    }
+    let delivered = sample(done.wall_secs + RECOVERY_DELAY_SECS);
+    recovered.sync(&mut server, delivered).unwrap();
+    assert!(recovered.account.roster().pending().is_some());
+    assert!(recovered.read_item(&mut server, space, item).is_err());
+    let mature = sample(delivered.wall_secs + RECOVERY_DELAY_SECS);
+    recovered.sync(&mut server, mature).unwrap();
+    assert_eq!(
+        recovered.read_item(&mut server, space, item).unwrap(),
+        b"held until coverage"
+    );
 }

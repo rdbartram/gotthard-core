@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod account;
+mod authored_index;
 pub mod authorship;
 pub mod chunked;
 mod clock;
@@ -11,6 +12,7 @@ pub mod device;
 pub mod error;
 pub mod events;
 mod freshness;
+pub mod frontier;
 pub mod history;
 pub mod ids;
 pub mod item;

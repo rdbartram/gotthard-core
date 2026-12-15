@@ -630,10 +630,14 @@ fn archive_entry_removed_device_fails_closed_including_recovery() {
     let gi_s = alice2.spaces[&space]
         .export_group_info(&alice2.p, &alice2.device)
         .unwrap();
-    let entry_by_alice1 = alice1.account.seal_archive(&alice1.p, &k_s, &gi_s).unwrap();
+    let (entry_by_alice1, object_hash) = alice1
+        .account
+        .seal_archive_with_hash(&alice1.p, &k_s, &gi_s)
+        .unwrap();
 
     // Advance the account group to a fresh epoch (3) on alice2 so alice2's refreshed
     // recovery seals target an unused escrow-share epoch slot (T9 honest-server invariant).
+    let prior_account_epoch = alice2.account.epoch();
     let acct_upd = alice2
         .account
         .self_update(&alice2.p, sample(1_300))
@@ -658,6 +662,18 @@ fn archive_entry_removed_device_fails_closed_including_recovery() {
     let mut next = tip.roster.clone();
     next.prev = tip.hash(alice2.p.crypto()).unwrap();
     next.version += 1;
+    let mut index = gotthard_core::frontier::FrontierAccumulator::default();
+    index.append(object_hash, alice2.p.crypto()).unwrap();
+    let removed = next
+        .devices
+        .iter()
+        .find(|d| d.device == alice1.device.id)
+        .unwrap();
+    next.removals =
+        vec![
+            gotthard_core::roster::RemovalSeal::from_index(removed, &index, alice2.p.crypto())
+                .unwrap(),
+        ];
     next.devices.retain(|d| d.device != alice1.device.id);
     let v3 = next
         .sign(alice2.device.signer(), SignerKind::Device)
@@ -672,6 +688,7 @@ fn archive_entry_removed_device_fails_closed_including_recovery() {
     );
     server.publish_roster(account, v3.tls_serialize_detached().unwrap());
     let fresh_seals = alice2.account.seal_recovery(&alice2.p).unwrap();
+    assert_eq!(fresh_seals.escrow.account_epoch, prior_account_epoch + 1);
     server.put_blob(
         gotthard_testkit::recovery_seal_blob_key(account),
         fresh_seals.immediate.tls_serialize_detached().unwrap(),
@@ -715,7 +732,7 @@ fn archive_entry_removed_device_fails_closed_including_recovery() {
                 &mut sink,
             )
             .err(),
-        Some(CoreError::AuthorRemovedUnsealed)
+        Some(CoreError::AuthorNotCovered)
     );
     assert_eq!(
         alice2
@@ -727,8 +744,25 @@ fn archive_entry_removed_device_fails_closed_including_recovery() {
                 &mut sink,
             )
             .err(),
-        Some(CoreError::AuthorRemovedUnsealed)
+        Some(CoreError::AuthorNotCovered)
     );
+
+    let manifest = gotthard_core::frontier::build(&[object_hash], alice2.p.crypto()).unwrap();
+    let proofs = gotthard_core::authorship::RemovalProofs::from([(
+        object_hash,
+        gotthard_core::frontier::prove(&manifest, 0, alice2.p.crypto()).unwrap(),
+    )]);
+    let opened = alice2
+        .account
+        .open_all_archives_with_proofs(
+            std::slice::from_ref(&entry_by_alice1),
+            &proofs,
+            t_revoke,
+            alice2.p.crypto(),
+            &mut sink,
+        )
+        .unwrap();
+    assert_eq!(opened[0].1.as_bytes(), k_s.as_bytes());
 
     // Total loss: drop alice1/alice2/alice3, recover onto `recovered` (v4, SignerKind::Recovery).
     drop(alice1);
@@ -739,10 +773,11 @@ fn archive_entry_removed_device_fails_closed_including_recovery() {
     let (mut recovered, _) =
         TestClient::recover(&mut server, &code, account, t_rec_start, t_rec_done).unwrap();
 
-    // 1. All three archive open paths fail closed with AuthorRemovedUnsealed on BOTH
-    //    entry_by_alice2 (immediate recovery predecessor v3) AND entry_by_alice1 (removed earlier
-    //    at v3) until T6b installs post-release escrowed-index removal seals.
-    for unsealed in [&entry_by_alice2, &entry_by_alice1] {
+    // Recovery holds the newly dropped author and preserves earlier authenticated seals.
+    for (unsealed, expected) in [
+        (&entry_by_alice2, CoreError::AuthorRemovedUnsealed),
+        (&entry_by_alice1, CoreError::AuthorNotCovered),
+    ] {
         assert_eq!(
             recovered
                 .account
@@ -757,7 +792,7 @@ fn archive_entry_removed_device_fails_closed_including_recovery() {
                     &mut sink,
                 )
                 .err(),
-            Some(CoreError::AuthorRemovedUnsealed)
+            Some(expected.clone())
         );
         assert_eq!(
             recovered
@@ -769,7 +804,7 @@ fn archive_entry_removed_device_fails_closed_including_recovery() {
                     &mut sink,
                 )
                 .err(),
-            Some(CoreError::AuthorRemovedUnsealed)
+            Some(expected.clone())
         );
         assert_eq!(
             recovered
@@ -781,7 +816,7 @@ fn archive_entry_removed_device_fails_closed_including_recovery() {
                     &mut sink,
                 )
                 .err(),
-            Some(CoreError::AuthorRemovedUnsealed)
+            Some(expected.clone())
         );
     }
 
@@ -832,6 +867,8 @@ fn archive_entry_removed_device_fails_closed_including_recovery() {
     let extra = Device::generate(&recovered.p, account).unwrap();
     let tip_v4 = recovered.account.roster().history().last().unwrap().clone();
     let mut next_v5 = tip_v4.roster.clone();
+    // This hand-built device addition drops nobody. Removal records describe only this edge.
+    next_v5.removals.clear();
     next_v5.prev = tip_v4.hash(recovered.p.crypto()).unwrap();
     next_v5.version += 1;
     next_v5.devices.push(gotthard_core::roster::RosterEntry {
@@ -1078,4 +1115,56 @@ fn archive_entry_decode_bounds_and_tamper_before_aead() {
         assert_eq!(counting.hkdf_expands(), 0);
         assert_eq!(counting.aead_decrypts(), 0);
     }
+}
+
+#[test]
+fn revoke_builds_manifest_from_accepted_objects() {
+    let mut server = HonestServer::default();
+    let (mut alice, _) = TestClient::first_device(&mut server, sample(10));
+    let peer = alice.add_own_device(&mut server, sample(11));
+    let space = alice.create_space(&mut server, Default::default());
+    let group = &alice.spaces[&space];
+    let key = group.current_history_key().unwrap();
+    let info = group.export_group_info(&alice.p, &alice.device).unwrap();
+    let (entry, hash) = peer
+        .account
+        .seal_archive_with_hash(&peer.p, key, &info)
+        .unwrap();
+    let account = alice.device.account;
+    let now = sample(200_000);
+    for _ in 0..2 {
+        alice
+            .account
+            .open_archive(
+                &entry,
+                account,
+                entry.account_epoch,
+                space,
+                key.epoch,
+                now,
+                alice.p.crypto(),
+                &mut VecSink::default(),
+            )
+            .unwrap();
+    }
+    let (roster, manifest) = alice
+        .account
+        .propose_revoke(
+            peer.device.id,
+            now,
+            alice.p.crypto(),
+            &mut VecSink::default(),
+        )
+        .unwrap();
+    assert_eq!(manifest.count(), 1);
+    let seal = &roster.roster.removals[0];
+    let proof = gotthard_core::frontier::prove(&manifest, 0, alice.p.crypto()).unwrap();
+    gotthard_core::frontier::verify(
+        &hash,
+        seal.authored_root.unwrap(),
+        seal.authored_count,
+        &proof,
+        alice.p.crypto(),
+    )
+    .unwrap();
 }

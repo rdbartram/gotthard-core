@@ -1,4 +1,5 @@
 //! Per-person MLS account group and in-person device approval (spec 02).
+use crate::authorship::{AuthorDirectory, RemovalProofs};
 use crate::device::SignatureKeyPair;
 use crate::freshness::Freshness;
 pub use crate::trial::AccountReceiveStorage;
@@ -28,11 +29,15 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
+mod index;
+pub use index::{IndexArchiveCursor, RecoveryManifests, ReleasedIndex};
 mod pairing;
 pub use pairing::{seal_key_package, PairingOffer};
 use pairing::{welcome_hash, Confirmation};
 
 pub struct Account {
+    index: Mutex<Arc<crate::authored_index::AuthoredIndex>>,
+    peer_index_roots: crate::authored_index::PeerRoots,
     freshness: Freshness,
     activity: GroupActivity,
     group: MlsGroup,
@@ -251,6 +256,7 @@ impl Account {
             recovery_seal_key,
             tenant_seal_key,
             recovery_mode: Default::default(),
+            removals: Vec::new(),
         }
         .sign(device.signer(), SignerKind::Device)?;
         let mut roster = RosterView::genesis(first.clone(), p.crypto())?;
@@ -284,6 +290,8 @@ impl Account {
                 signer: device.shared_signer(),
                 own_device: device.id,
                 pending_requests: Mutex::default(),
+                index: Mutex::default(),
+                peer_index_roots: BTreeMap::new(),
                 escrow: None,
                 history,
             },
@@ -348,7 +356,7 @@ impl Account {
             )?;
         }
         let requests = self.pending_requests.lock().map_err(mls)?;
-        crate::store::DeviceSnapshot::with_activity(
+        let mut snapshot = crate::store::DeviceSnapshot::with_activity(
             std::mem::take(&mut *storage),
             &self.roster,
             &requests,
@@ -372,7 +380,13 @@ impl Account {
                 Ok(())
             },
             self.escrow.as_ref(),
-        )
+        )?;
+        snapshot.index = self.index.lock().map_err(mls)?.clone();
+        snapshot.sections[5].1 = crate::authored_index::encode_checkpoints(
+            &snapshot.index.checkpoints(),
+            &self.peer_index_roots,
+        )?;
+        Ok(snapshot)
     }
 
     /// Reopen after importing this snapshot's MLS bytes into the provider.
@@ -463,11 +477,162 @@ impl Account {
                 signer: device.shared_signer(),
                 own_device: device.id,
                 pending_requests: Mutex::new(state.pending_requests),
+                index: Mutex::new(Arc::new(state.index)),
+                peer_index_roots: state.peers,
                 escrow: state.escrow.take(),
                 history,
             },
             spaces,
         ))
+    }
+
+    // The first key for an ID uses the original section-6 record. Once the
+    // account rotates or re-adds that ID, separate the new lifetime by its
+    // first effective roster version. A late read still uses its signing version.
+    fn index_author(
+        &self,
+        account: AccountId,
+        device: DeviceId,
+        version: u64,
+    ) -> crate::authored_index::Author {
+        let mut generation = 0;
+        if account == self.roster.tip().roster.account {
+            let mut seen = false;
+            let mut previous = None;
+            for roster in self
+                .roster
+                .history()
+                .take_while(|r| r.roster.version <= version)
+            {
+                let member = roster.roster.devices.iter().find(|d| d.device == device);
+                let key = member.map(|d| d.signature_key.as_slice());
+                if seen && key.is_some() && key != previous {
+                    generation = roster.roster.version;
+                }
+                seen |= key.is_some();
+                previous = key;
+            }
+        }
+        (account, device, generation)
+    }
+
+    /// Record an object only after a successful authenticated read; a retry is idempotent.
+    pub fn record_accepted(
+        &self,
+        receipt: crate::authorship::AcceptedObject,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<(), CoreError> {
+        let verified = receipt.0;
+        let mut index = self.index.lock().map_err(mls)?;
+        Arc::make_mut(&mut *index).record(
+            self.index_author(verified.account, verified.device, verified.roster_version),
+            verified.object_hash,
+            crypto,
+        )
+    }
+
+    fn checked_author_ref(&self) -> Result<AuthorRef, CoreError> {
+        let author = self.author_ref();
+        if !self
+            .roster
+            .tip()
+            .roster
+            .devices
+            .iter()
+            .any(|d| d.device == author.device && d.signature_key == self.signer.public())
+        {
+            return Err(CoreError::NotInRoster);
+        }
+        Ok(author)
+    }
+
+    fn record_own(&self, hash: [u8; 32], crypto: &impl OpenMlsCrypto) -> Result<(), CoreError> {
+        let mut index = self.index.lock().map_err(mls)?;
+        Arc::make_mut(&mut *index).record(
+            self.index_author(
+                self.roster.tip().roster.account,
+                self.own_device,
+                self.roster.tip().roster.version,
+            ),
+            hash,
+            crypto,
+        )
+    }
+
+    pub fn seal_item(
+        &self,
+        key: &HistoryKey,
+        item: crate::ItemId,
+        version: u32,
+        content_type: crate::item::ContentType,
+        plaintext: &[u8],
+        provider: &impl OpenMlsProvider,
+    ) -> Result<crate::item::SealedItem, CoreError> {
+        let (sealed, hash) = crate::item::seal_item_with_hash(
+            key,
+            item,
+            version,
+            content_type,
+            plaintext,
+            self.signer.as_ref(),
+            self.checked_author_ref()?,
+            provider,
+        )?;
+        self.record_own(hash, provider.crypto())?;
+        Ok(sealed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_chunks(
+        &self,
+        key: &HistoryKey,
+        item: crate::ItemId,
+        version: u32,
+        content_type: crate::item::ContentType,
+        length: u64,
+        input: impl std::io::Read,
+        output: impl std::io::Write,
+        provider: &impl OpenMlsProvider,
+    ) -> Result<crate::chunked::SealedChunks, CoreError> {
+        let sealed = crate::chunked::seal_object(
+            key,
+            item,
+            version,
+            content_type,
+            length,
+            input,
+            output,
+            self.signer.as_ref(),
+            self.checked_author_ref()?,
+            provider,
+        )?;
+        self.record_own(sealed.object_hash, provider.crypto())?;
+        Ok(sealed)
+    }
+
+    pub(crate) fn authored_frontier(
+        &self,
+        author: AccountId,
+        device: DeviceId,
+    ) -> Result<crate::frontier::FrontierAccumulator, CoreError> {
+        Ok(self.index.lock().map_err(mls)?.frontier(self.index_author(
+            author,
+            device,
+            self.roster.tip().roster.version,
+        )))
+    }
+
+    /// Rebuild the append-ordered manifest over locally accepted objects of this author.
+    pub fn removal_manifest(
+        &self,
+        account: AccountId,
+        device: DeviceId,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<crate::frontier::RemovalManifest, CoreError> {
+        self.index.lock().map_err(mls)?.manifest(
+            self.index_author(account, device, self.roster.tip().roster.version),
+            crypto,
+        )
     }
 
     /// Reference the local signer at the installed roster version.
@@ -504,6 +669,79 @@ impl Account {
             .collect()
     }
 
+    /// Sign an ordinary device removal with the manifest of objects accepted by this device.
+    /// The caller publishes the signed successor and its manifest together.
+    pub fn propose_revoke(
+        &mut self,
+        target: DeviceId,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<(SignedRoster, crate::frontier::RemovalManifest), CoreError> {
+        self.roster.effective_with_events(now, crypto, sink);
+        let parent = self.roster.tip();
+        let mut next = parent.roster.clone();
+        let position = next
+            .devices
+            .iter()
+            .position(|member| member.device == target)
+            .ok_or(CoreError::NotInRoster)?;
+        let removed = next.devices.remove(position);
+        self.sign_retirement(next, removed, now, crypto, sink)
+    }
+
+    /// Prepare the same-ID successor while the retiring signing key is still
+    /// available. Its manifest and roster are published together, as for revoke.
+    pub fn propose_key_rotation(
+        &mut self,
+        replacement_key: &[u8],
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<(SignedRoster, crate::frontier::RemovalManifest), CoreError> {
+        check_ed25519_key(replacement_key)?;
+        self.roster.effective_with_events(now, crypto, sink);
+        let mut next = self.roster.tip().roster.clone();
+        let member = next
+            .devices
+            .iter_mut()
+            .find(|d| d.device == self.own_device && d.signature_key == self.signer.public())
+            .ok_or(CoreError::NotInRoster)?;
+        if member.signature_key == replacement_key {
+            return Err(CoreError::Codec);
+        }
+        let retired = member.clone();
+        member.signature_key = replacement_key.to_vec();
+        self.sign_retirement(next, retired, now, crypto, sink)
+    }
+
+    fn sign_retirement(
+        &mut self,
+        mut next: DeviceRoster,
+        removed: RosterEntry,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<(SignedRoster, crate::frontier::RemovalManifest), CoreError> {
+        let manifest = self.removal_manifest(next.account, removed.device, crypto)?;
+        next.removals = vec![crate::roster::RemovalSeal {
+            device: removed.device,
+            signature_key: removed.signature_key,
+            authored_count: manifest.count(),
+            authored_root: Some(manifest.root()),
+        }];
+        next.version = next
+            .version
+            .checked_add(1)
+            .ok_or(CoreError::RosterChainMissing)?;
+        next.prev = self.roster.tip().hash(crypto)?;
+        let proposal = next.sign(&self.signer, SignerKind::Device)?;
+        self.roster
+            .apply_with_events(proposal.clone(), now, crypto, sink)?;
+        Ok((proposal, manifest))
+    }
+
+    /// Bind the expiry to all objects accepted locally for this device.
     pub fn propose_expiry(
         &mut self,
         p: &impl OpenMlsProvider,
@@ -522,8 +760,17 @@ impl Account {
             .activity
             .stale_since(member.index, now)
             .ok_or(CoreError::NotInRoster)?;
-        self.roster
-            .propose_expiry(device, &self.signer, (self.id, seen), now, p.crypto(), sink)
+        let account = roster.account;
+        let index = self.authored_frontier(account, device)?;
+        self.roster.propose_expiry(
+            device,
+            &self.signer,
+            (self.id, seen),
+            &index,
+            now,
+            p.crypto(),
+            sink,
+        )
     }
 
     /// An optional MLS Update for a peer to commit. Sending does not reset the timer.
@@ -568,6 +815,7 @@ impl Account {
             self.history.insert(next);
             self.activity.observe(now);
             self.activity.reconcile(&self.group, &removed, refreshed);
+            self.record_published_wrap(&message.history_wrap, p.crypto())?;
             Ok(message)
         })();
         if result.is_err() {
@@ -603,6 +851,8 @@ impl Account {
             signer: device.shared_signer(),
             own_device: device.id,
             pending_requests: Mutex::default(),
+            index: Mutex::default(),
+            peer_index_roots: BTreeMap::new(),
             escrow: None,
             history,
         }
@@ -630,8 +880,7 @@ impl Account {
     /// and the escrowed history tier (`H_acct` plus per-device authored-index roots), with the
     /// escrow share to upload.
     ///
-    /// `index_roots` is empty until the authored-object index lands (plan-got42 T6b); an empty
-    /// list means every device has an empty pre-loss index (spec/02 Q2.16).
+    /// Includes the local frontier and each listed peer’s last accepted index commitment.
     pub fn seal_recovery(
         &self,
         p: &impl OpenMlsProvider,
@@ -644,6 +893,29 @@ impl Account {
                     epoch: account_epoch,
                 })?;
         let tip = &self.roster.tip().roster;
+        let index = self.index.lock().map_err(mls)?;
+        let own = index.frontier(self.index_author(tip.account, self.own_device, tip.version));
+        let empty = crate::frontier::FrontierAccumulator::default().root(p.crypto())?;
+        let mut roots = Vec::with_capacity(tip.devices.len());
+        for member in &tip.devices {
+            let (root, count) = if member.device == self.own_device {
+                (own.root(p.crypto())?, own.count())
+            } else if let Some(peer) = self.peer_index_roots.get(&member.device).filter(|peer| {
+                member.signature_key == peer.key.as_slice()
+                    && peer.generation
+                        == self.index_author(tip.account, member.device, tip.version).2
+            }) {
+                (peer.commitment.root, peer.commitment.count)
+            } else {
+                (empty, 0)
+            };
+            roots.push(crate::recovery::IndexCommitment {
+                device: member.device,
+                root,
+                count,
+            });
+        }
+        roots.sort_by_key(|entry| entry.device);
         let group_info = self.export_group_info(p)?;
         crate::recovery::seal_account_for_recovery(
             p,
@@ -652,7 +924,7 @@ impl Account {
             account_key,
             &group_info,
             &[],
-            &[],
+            &roots,
         )
     }
 
@@ -661,7 +933,7 @@ impl Account {
     /// Bounds `entries.len()` by `MAX_HISTORY_WALK` before allocating. Verifies same-account
     /// authorship before `H_acct` lookup, HKDF, or AEAD decryption, failing closed with
     /// [`CoreError::AuthorRemovedUnsealed`] for any entry signed by a removed device without a
-    /// removal seal (including a device dropped by recovery, until T6b escrowed-index coverage
+    /// removal seal (including a device dropped by recovery, until escrow-derived coverage
     /// exists).
     ///
     /// Archive entries intentionally do **not** use [`crate::authorship::SpaceAuthorDirectory`]:
@@ -676,20 +948,33 @@ impl Account {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<Vec<(SpaceId, HistoryKey, Vec<u8>)>, CoreError> {
+        self.open_all_archives_with_proofs(entries, &RemovalProofs::new(), now, crypto, sink)
+    }
+
+    /// Supply untrusted coverage proofs for entries signed by removed devices.
+    pub fn open_all_archives_with_proofs(
+        &mut self,
+        entries: &[ArchiveEntry],
+        proofs: &RemovalProofs,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<Vec<(SpaceId, HistoryKey, Vec<u8>)>, CoreError> {
         limits::history_walk(entries.len())?;
         let account_id = self.roster.tip().roster.account;
         let mut out = Vec::with_capacity(entries.len());
         for entry in entries {
-            let (key, group_info) = open_archive_from_chain(
+            let (key, group_info, receipt) = open_archive_from_chain(
                 crypto,
                 account_id,
                 self.id,
                 &self.history,
                 entry,
-                &mut self.roster,
+                &mut self.roster.with_proofs(proofs),
                 now,
                 sink,
             )?;
+            self.record_accepted(receipt, crypto)?;
             out.push((entry.space, key, group_info));
         }
         Ok(out)
@@ -699,7 +984,7 @@ impl Account {
     ///
     /// Delegates authorship verification to [`Self::open_all_archives`] (failing closed with
     /// [`CoreError::AuthorRemovedUnsealed`] for unsealed entries from removed/dropped devices
-    /// until T6b coverage exists) and rejects conflicting entries for the same `(space, epoch)`
+    /// until escrow-derived coverage exists) and rejects conflicting entries for the same `(space, epoch)`
     /// with [`CoreError::HistoryWrapInvalid`].
     pub fn archives_to_rejoin(
         &mut self,
@@ -708,7 +993,19 @@ impl Account {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<Vec<(SpaceId, HistoryKey, Vec<u8>)>, CoreError> {
-        let opened = self.open_all_archives(entries, now, crypto, sink)?;
+        self.archives_to_rejoin_with_proofs(entries, &RemovalProofs::new(), now, crypto, sink)
+    }
+
+    /// Supply untrusted coverage proofs for entries signed by removed devices.
+    pub fn archives_to_rejoin_with_proofs(
+        &mut self,
+        entries: &[ArchiveEntry],
+        proofs: &RemovalProofs,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<Vec<(SpaceId, HistoryKey, Vec<u8>)>, CoreError> {
+        let opened = self.open_all_archives_with_proofs(entries, proofs, now, crypto, sink)?;
         let mut latest: std::collections::BTreeMap<SpaceId, (HistoryKey, Vec<u8>)> =
             std::collections::BTreeMap::new();
         for (space, key, group_info) in opened {
@@ -766,7 +1063,7 @@ impl Account {
             device: self.own_device,
             roster_version: tip.version,
         };
-        seal_archive_with_key(
+        let sealed = seal_archive_with_key(
             p,
             tip.account,
             account_key,
@@ -774,7 +1071,9 @@ impl Account {
             group_info,
             self.signer.as_ref(),
             author,
-        )
+        )?;
+        self.record_own(sealed.1, p.crypto())?;
+        Ok(sealed)
     }
 
     /// Seal a space `HistoryKey` and its `GroupInfo` into a signed account archive entry
@@ -810,6 +1109,33 @@ impl Account {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<(HistoryKey, Vec<u8>), CoreError> {
+        self.open_archive_with_proofs(
+            e,
+            expected_account,
+            expected_account_epoch,
+            expected_space,
+            expected_space_epoch,
+            &RemovalProofs::new(),
+            now,
+            crypto,
+            sink,
+        )
+    }
+
+    /// Supply untrusted coverage proofs for entries signed by removed devices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_archive_with_proofs(
+        &mut self,
+        e: &ArchiveEntry,
+        expected_account: AccountId,
+        expected_account_epoch: u64,
+        expected_space: SpaceId,
+        expected_space_epoch: u64,
+        proofs: &RemovalProofs,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<(HistoryKey, Vec<u8>), CoreError> {
         let account_id = self.roster.tip().roster.account;
         if expected_account != account_id
             || e.account_epoch != expected_account_epoch
@@ -818,16 +1144,18 @@ impl Account {
         {
             return Err(CoreError::HistoryWrapInvalid);
         }
-        open_archive_from_chain(
+        let (key, group_info, receipt) = open_archive_from_chain(
             crypto,
             account_id,
             self.id,
             &self.history,
             e,
-            &mut self.roster,
+            &mut self.roster.with_proofs(proofs),
             now,
             sink,
-        )
+        )?;
+        self.record_accepted(receipt, crypto)?;
+        Ok((key, group_info))
     }
 
     /// Retain this locally and show its bytes to the new device in person.
@@ -882,6 +1210,7 @@ impl Account {
         })?;
         let mut candidate = self.roster.clone();
         let mut next = candidate.effective(now).clone();
+        next.removals.clear();
         let own = self.group.own_leaf().ok_or(CoreError::NotInRoster)?;
         if own.signature_key().as_slice() != self.signer.public()
             || identity_of(own.credential())? != (next.account, self.own_device)
@@ -964,6 +1293,7 @@ impl Account {
                 requests.remove(&offer.request_id);
                 self.roster = candidate;
                 self.history.insert(h_next);
+                self.record_published_wrap(&approval.history_wrap, p.crypto())?;
                 Ok(approval)
             }
             Err(error) => {
@@ -1058,6 +1388,8 @@ impl Account {
             signer: device.shared_signer(),
             own_device: device.id,
             pending_requests: Mutex::default(),
+            index: Mutex::default(),
+            peer_index_roots: BTreeMap::new(),
             escrow: None,
             history,
         })

@@ -716,6 +716,8 @@ fn non_delayed_proposal_veto_rejected() {
     let mut revoke_b = parent.roster.clone();
     revoke_b.version += 1;
     revoke_b.prev = parent.hash(a.p.crypto()).unwrap();
+    revoke_b.removals =
+        removal_fixture::empty_index_drops(&revoke_b, |e| e.device == b.device.id, a.p.crypto());
     revoke_b.devices.retain(|d| d.device != b.device.id);
     let signed_revoke = revoke_b
         .sign(a.device.signer(), SignerKind::Device)
@@ -892,6 +894,8 @@ fn sensitive_peer_removal_denied_after_cool_off_survives_restore() {
     let mut remove_b = parent.roster.clone();
     remove_b.version += 1;
     remove_b.prev = parent.hash(a.p.crypto()).unwrap();
+    remove_b.removals =
+        removal_fixture::empty_index_drops(&remove_b, |e| e.device == b.device.id, a.p.crypto());
     remove_b.devices.retain(|d| d.device != b.device.id);
     let proposal = remove_b
         .sign(a.device.signer(), SignerKind::Device)
@@ -967,6 +971,8 @@ fn veto_first_across_cool_off_emits_fork_detected_never_silent() {
     let mut remove_b = parent.roster.clone();
     remove_b.version += 1;
     remove_b.prev = parent.hash(a.p.crypto()).unwrap();
+    remove_b.removals =
+        removal_fixture::empty_index_drops(&remove_b, |e| e.device == b.device.id, a.p.crypto());
     remove_b.devices.retain(|d| d.device != b.device.id);
     let proposal = remove_b
         .sign(a.device.signer(), SignerKind::Device)
@@ -1393,6 +1399,11 @@ fn publish_ordinary_removal(
     let mut next = tip.roster.clone();
     next.version += 1;
     next.prev = tip.hash(remover.p.crypto()).unwrap();
+    next.removals = removal_fixture::empty_index_drops(
+        &next,
+        |e| e.device == target.device.id,
+        remover.p.crypto(),
+    );
     next.devices.retain(|d| d.device != target.device.id);
     let signed = next
         .sign(remover.device.signer(), SignerKind::Device)
@@ -1436,6 +1447,8 @@ fn r1_outcomes_through_plain_apply_and_testkit_sync() {
         let mut next = tip.roster.clone();
         next.version += 1;
         next.prev = tip.hash(a.p.crypto()).unwrap();
+        next.removals =
+            removal_fixture::empty_index_drops(&next, |e| e.device == b.device.id, a.p.crypto());
         next.devices.retain(|d| d.device != b.device.id);
         let signed_remove = next.sign(a.device.signer(), SignerKind::Device).unwrap();
         let b_veto = PendingVetoMessage {
@@ -2509,6 +2522,8 @@ fn sync_heartbeat_before_remove_preserves_conflict() {
         let mut child = parent.roster.clone();
         child.version += 1;
         child.prev = parent.hash(a.p.crypto()).unwrap();
+        child.removals =
+            removal_fixture::empty_index_drops(&child, |e| e.device == b.device.id, a.p.crypto());
         child.devices.retain(|d| d.device != b.device.id);
         let removal = child.sign(a.device.signer(), SignerKind::Device).unwrap();
         publish_test_veto(&mut server, &removal, &b);
@@ -2625,3 +2640,6 @@ fn sync_delivers_outstanding_forks_beyond_replay_cache_capacity() {
         .unwrap()
         .is_empty());
 }
+
+#[path = "support/removals.rs"]
+mod removal_fixture;

@@ -613,6 +613,26 @@ pub fn seal_object(
 #[allow(clippy::too_many_arguments)]
 pub fn open_object(
     expected: &TrustedItemRef,
+    input: impl Read,
+    output: impl Write,
+    leaves: &ChunkLeaves,
+    author: &AuthorSig,
+    dir: &mut crate::authorship::SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+    now: TimeSample,
+    sink: &mut dyn SecurityEventSink,
+    chain: &HistoryChain,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<ChunkDescriptor, CoreError> {
+    open_object_with_receipt(
+        expected, input, output, leaves, author, dir, now, sink, chain, crypto,
+    )
+    .map(|(desc, _)| desc)
+}
+
+/// Issue a receipt after validating the complete signed stream through EOF.
+#[allow(clippy::too_many_arguments)]
+pub fn open_object_with_receipt(
+    expected: &TrustedItemRef,
     mut input: impl Read,
     mut output: impl Write,
     leaves: &ChunkLeaves,
@@ -622,7 +642,7 @@ pub fn open_object(
     sink: &mut dyn SecurityEventSink,
     chain: &HistoryChain,
     crypto: &impl OpenMlsCrypto,
-) -> Result<ChunkDescriptor, CoreError> {
+) -> Result<(ChunkDescriptor, crate::authorship::AcceptedObject), CoreError> {
     if !matches!(expected.format, ItemFormat::Chunked { .. }) {
         return Err(CoreError::ItemOpenFailed);
     }
@@ -631,24 +651,7 @@ pub fn open_object(
     let desc: ChunkDescriptor = decode_exact(&desc_bytes)?;
     validate_descriptor(&desc, expected)?;
 
-    if leaves.0.len() != desc.header.total_chunks as usize {
-        return Err(CoreError::ItemOpenFailed);
-    }
-    let root = leaves.root(crypto)?;
-    let commitment = ChunkObjectCommitment {
-        descriptor: desc,
-        root,
-    };
-    verify_object(
-        SignedKind::ChunkedObject,
-        &encode(&commitment)?,
-        root,
-        author,
-        &mut dir.at(desc.header.space, desc.header.epoch),
-        now,
-        crypto,
-        sink,
-    )?;
+    let (root, verified) = leaves.verify_author_and_hash(&desc, author, dir, now, crypto, sink)?;
     let (chunk_key, aad) = prepare_read_key(&desc, expected, chain, crypto)?;
     let mut i = 0;
     let actual_root = commitment::fold_tree(
@@ -675,7 +678,54 @@ pub fn open_object(
         return Err(CoreError::ItemOpenFailed);
     }
 
-    Ok(desc)
+    Ok((desc, crate::authorship::AcceptedObject(verified)))
+}
+
+impl ChunkLeaves {
+    /// Authenticate the ordered leaf hashes and descriptor before requesting historical keys.
+    /// Returns the authenticated chunk root.
+    pub fn verify_author(
+        &self,
+        desc: &ChunkDescriptor,
+        author: &AuthorSig,
+        dir: &mut crate::authorship::SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<[u8; 32], CoreError> {
+        self.verify_author_and_hash(desc, author, dir, now, crypto, sink)
+            .map(|(root, _)| root)
+    }
+
+    fn verify_author_and_hash(
+        &self,
+        desc: &ChunkDescriptor,
+        author: &AuthorSig,
+        dir: &mut crate::authorship::SpaceAuthorDirectory<'_, impl AuthorDirectory>,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<([u8; 32], crate::authorship::VerifiedAuthor), CoreError> {
+        if self.0.len() != desc.header.total_chunks as usize {
+            return Err(CoreError::ItemOpenFailed);
+        }
+        let root = self.root(crypto)?;
+        let commitment = ChunkObjectCommitment {
+            descriptor: *desc,
+            root,
+        };
+        let verified = verify_object(
+            SignedKind::ChunkedObject,
+            &encode(&commitment)?,
+            root,
+            author,
+            &mut dir.at(desc.header.space, desc.header.epoch),
+            now,
+            crypto,
+            sink,
+        )?;
+        Ok((root, verified))
+    }
 }
 
 /// Open a single chunk record at `chunk_index` given its `descriptor` and serialized `ChunkRecord` bytes.

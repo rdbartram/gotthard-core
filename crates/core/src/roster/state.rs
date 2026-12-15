@@ -66,7 +66,7 @@ impl RosterView {
         let mut view = Self::genesis(read::<SignedRoster>(&mut bytes)?, crypto)?;
         for _ in 0..edges {
             let next = read::<SignedRoster>(&mut bytes)?;
-            next.verify_child(&view.current, crypto)?;
+            next.verify_child(&view.current, view.history.iter(), crypto)?;
             view.history
                 .push(std::mem::replace(&mut view.current, next));
         }
@@ -106,7 +106,7 @@ impl RosterView {
         if count(&mut bytes, 1)? == 1 {
             let clock = view.clock.as_ref().ok_or(CoreError::Codec)?;
             let proposed = read::<SignedRoster>(&mut bytes)?;
-            proposed.verify_child(&view.current, crypto)?;
+            proposed.verify_child(&view.current, view.history.iter(), crypto)?;
             let first_seen: Observation = read(&mut bytes)?;
             if !clock.has_observed(first_seen)
                 || (proposed.signer_kind == SignerKind::Device
@@ -182,7 +182,7 @@ impl RosterView {
         )?;
         for _ in 0..n {
             let message: PendingVetoMessage = read(input)?;
-            message.verify(&self.current, crypto)?;
+            message.verify(&self.current, self.history.iter(), crypto)?;
             if self
                 .pending
                 .as_ref()
@@ -279,19 +279,47 @@ impl crate::authorship::AuthorDirectory for RosterView {
         if is_recovery_or_tenant {
             return AuthorStatus::Unknown;
         }
-        let still_effective = self
-            .current
-            .roster
-            .devices
-            .iter()
-            .any(|cur| cur.device == device && cur.signature_key == entry.signature_key);
-        if still_effective {
-            AuthorStatus::Listed(entry.signature_key.clone())
-        } else {
-            AuthorStatus::Removed {
+        // Use the first drop after the signing version, even if the same ID
+        // (or key) was later re-added. Only a backfill for this drop can cover it.
+        let mut later = self.history().filter(|s| s.roster.version > roster_version);
+        let matches = |seal: &&RemovalSeal| {
+            seal.device == device && seal.signature_key == entry.signature_key
+        };
+        let Some(transition) = later.find(|s| {
+            !s.roster
+                .devices
+                .iter()
+                .any(|d| d.device == device && d.signature_key == entry.signature_key)
+        }) else {
+            return AuthorStatus::Listed(entry.signature_key.clone());
+        };
+        // Older same-ID rotations may lack a seal from the retired key.
+        let Some(drop) = transition.roster.removals.iter().find(matches) else {
+            return AuthorStatus::Removed {
                 pk: entry.signature_key.clone(),
                 seal: None,
-            }
+            };
+        };
+        let seal = if drop.authored_root.is_some() {
+            Some(drop)
+        } else {
+            later
+                .take_while(|s| {
+                    !s.roster
+                        .devices
+                        .iter()
+                        .any(|d| d.device == device && d.signature_key == entry.signature_key)
+                })
+                .find_map(|s| s.roster.removals.iter().find(matches))
+        };
+        AuthorStatus::Removed {
+            pk: entry.signature_key.clone(),
+            seal: seal.and_then(|s| {
+                Some(crate::authorship::RemovalSealRef {
+                    authored_root: s.authored_root?,
+                    authored_count: s.authored_count,
+                })
+            }),
         }
     }
 }

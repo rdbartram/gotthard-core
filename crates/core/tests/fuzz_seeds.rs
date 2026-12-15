@@ -126,7 +126,22 @@ fn generate_fuzz_seeds() {
 
     // sealed_item (sealed with key [0x11; 32], distinct from harness key [0x22; 32])
     let h0 = HistoryKey::from_bytes(FIXED_SPACE, 0, [0x11; 32]);
-    let sealed = seal_item(&h0, FIXED_ITEM, 1, ContentType::Mail, b"gotthard-seed", &p).unwrap();
+    let seed_dev = Device::generate(&p, AccountId([0x44; 32])).unwrap();
+    let sealed = seal_item(
+        &h0,
+        FIXED_ITEM,
+        1,
+        ContentType::Mail,
+        b"gotthard-seed",
+        seed_dev.signer(),
+        AuthorRef {
+            account: seed_dev.account,
+            device: seed_dev.id,
+            roster_version: 0,
+        },
+        &p,
+    )
+    .unwrap();
     let sealed_dir = base.join("sealed_item");
     std::fs::create_dir_all(&sealed_dir).unwrap();
     std::fs::write(
@@ -270,6 +285,20 @@ fn committed_fuzz_seeds_are_valid() {
     let p = Provider::new().unwrap();
     let crypto = p.crypto();
 
+    let frontier_bytes = |file| std::fs::read(base.join("removal_manifest").join(file)).unwrap();
+    let page: gotthard_core::frontier::RemovalManifestPage =
+        gotthard_core::decode_exact(&frontier_bytes("valid_page.bin")).unwrap();
+    let proof = gotthard_core::decode_exact(&frontier_bytes("valid_proof.bin")).unwrap();
+    let manifest = gotthard_core::frontier::build(&page.hashes, crypto).unwrap();
+    gotthard_core::frontier::verify(
+        &page.hashes[2],
+        manifest.root(),
+        manifest.count(),
+        &proof,
+        crypto,
+    )
+    .unwrap();
+
     // signed_roster
     let roster_bytes = std::fs::read(base.join("signed_roster/valid_genesis.bin")).unwrap();
     let signed: SignedRoster = gotthard_core::decode_exact(&roster_bytes).unwrap();
@@ -351,9 +380,8 @@ fn committed_fuzz_seeds_are_valid() {
 
     // snapshot_sections
     let sections_wire = std::fs::read(base.join("snapshot_sections/valid_snapshot.bin")).unwrap();
-    let snapshot = DeviceSnapshot {
-        sections: gotthard_core::decode_exact(&sections_wire).unwrap(),
-    };
+    let snapshot =
+        DeviceSnapshot::from_sections(gotthard_core::decode_exact(&sections_wire).unwrap());
     let envelope = store.seal(None, &snapshot, &p).unwrap();
     let restored = store
         .open(&envelope, crypto, &mut VecSink::default())
