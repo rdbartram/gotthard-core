@@ -152,11 +152,7 @@ impl<P: OpenMlsProvider> Drop for KeyPackageGuard<'_, P> {
 // RFC 9420 Welcome: version, format, suite, then a vector of triples
 // (KeyPackageRef, KEM output, ciphertext). Walk borrowed slices so the TLS
 // decoder never constructs a recipient list beyond the admission budget.
-pub(crate) fn stage_welcome<'a, P: OpenMlsProvider>(
-    p: &'a P,
-    bytes: &[u8],
-    max: usize,
-) -> Result<(StagedWelcome, KeyPackageGuard<'a, P>), CoreError> {
+pub(crate) fn decode_welcome(bytes: &[u8], max: usize) -> Result<Welcome, CoreError> {
     limits::wire(bytes.len())?;
     let [0, 1, 0, 3, _, _, body @ ..] = bytes else {
         return Err(CoreError::Codec);
@@ -179,6 +175,15 @@ pub(crate) fn stage_welcome<'a, P: OpenMlsProvider>(
         return Err(CoreError::Codec);
     };
     check_suite(w.ciphersuite())?;
+    Ok(w)
+}
+
+pub(crate) fn stage_welcome<'a, P: OpenMlsProvider>(
+    p: &'a P,
+    bytes: &[u8],
+    max: usize,
+) -> Result<(StagedWelcome, KeyPackageGuard<'a, P>), CoreError> {
+    let w = decode_welcome(bytes, max)?;
     fn failed<E>(_: E) -> CoreError {
         CoreError::Mls("Welcome processing failed")
     }
