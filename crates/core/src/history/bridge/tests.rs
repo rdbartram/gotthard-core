@@ -9,9 +9,7 @@ use crate::{AccountId, DeviceId, TimeSample, VecSink};
 use openmls::prelude::{BasicCredential, LeafNodeIndex, Member};
 use openmls_traits::OpenMlsProvider;
 
-#[path = "../../../tests/support/counting_crypto.rs"]
-mod counting_crypto;
-use counting_crypto::CountingCrypto;
+use crate::counting_crypto::CountingCrypto;
 
 const OLD: SpaceId = SpaceId([1; 32]);
 const NEW: SpaceId = SpaceId([2; 32]);
@@ -33,7 +31,9 @@ impl MigrateAuthority for Grant {
         {
             Ok(())
         } else {
-            Err(CoreError::MigrationNotPermitted)
+            Err(CoreError::PermissionDenied(
+                crate::error::PermissionReason::MissingCapability,
+            ))
         }
     }
 }
@@ -208,11 +208,15 @@ fn repair_requires_old_permission_and_both_epochs() {
     let deny = Grant(AccountId([88; 32]));
     assert_eq!(
         f.seal(Publication::Repair, &deny).err(),
-        Some(CoreError::MigrationNotPermitted)
+        Some(CoreError::PermissionDenied(
+            crate::error::PermissionReason::MissingCapability
+        ))
     );
     assert_eq!(
         f.open(&original, &f.new, &deny, f.p.crypto()).err(),
-        Some(CoreError::MigrationNotPermitted)
+        Some(CoreError::PermissionDenied(
+            crate::error::PermissionReason::MissingCapability
+        ))
     );
     let member = f.predecessor.members.pop().unwrap();
     assert_eq!(

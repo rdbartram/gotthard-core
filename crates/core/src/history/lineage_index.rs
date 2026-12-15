@@ -258,6 +258,13 @@ impl LineageManifest {
     pub fn count(&self) -> u64 {
         self.data.accumulator.count()
     }
+    pub(crate) fn contains(&self, hash: &Hash) -> bool {
+        let pages = &self.data.pages;
+        let first = pages.partition_point(|page| page.last().is_some_and(|last| last < hash));
+        pages
+            .get(first)
+            .is_some_and(|page| page.binary_search(hash).is_ok())
+    }
     /// Contiguous pages in canonical unsigned-byte order.
     pub fn pages(&self) -> impl Iterator<Item = (u64, &[Hash])> {
         self.data.pages.iter().scan(0u64, |first, page| {

@@ -718,3 +718,9 @@ pub(crate) fn verify_scoped_object(
     }
     resolve_coverage(result, &mut lookup, None, crypto)
 }
+
+mod coverage;
+pub use coverage::{
+    ContentAuthorDirectory, ContentReadAuthority, LocalAcceptance, ObjectCoverage,
+    RetiredReadEvidence, VerifiedHeldManifest,
+};

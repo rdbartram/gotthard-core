@@ -19,7 +19,9 @@ impl MigrateAuthority for TestAuthority {
         if self.0 {
             Ok(())
         } else {
-            Err(CoreError::MigrationNotPermitted)
+            Err(CoreError::PermissionDenied(
+                crate::error::PermissionReason::MissingCapability,
+            ))
         }
     }
 }
@@ -1214,7 +1216,9 @@ fn denied_authority_leaves_each_predecessor_active_and_retryable() {
             |_, _, _| panic!("denied before staging")
         )
         .err(),
-        Some(CoreError::MigrationNotPermitted)
+        Some(CoreError::PermissionDenied(
+            crate::error::PermissionReason::MissingCapability
+        ))
     );
     assert!(pair.alice.is_active() && pair.alice.pending_commit().is_none());
     assert_eq!(pair.alice.epoch(), epoch);
@@ -1228,7 +1232,9 @@ fn denied_authority_leaves_each_predecessor_active_and_retryable() {
             |_, _, _| panic!("denied before confirmation")
         )
         .err(),
-        Some(CoreError::MigrationNotPermitted)
+        Some(CoreError::PermissionDenied(
+            crate::error::PermissionReason::MissingCapability
+        ))
     );
     assert!(pair.alice.is_active() && pair.alice.pending_commit().is_some());
     assert_eq!(pair.alice.epoch(), epoch);
@@ -1242,7 +1248,9 @@ fn denied_authority_leaves_each_predecessor_active_and_retryable() {
             |_, _, _, _| panic!("denied before merge")
         )
         .err(),
-        Some(CoreError::MigrationNotPermitted)
+        Some(CoreError::PermissionDenied(
+            crate::error::PermissionReason::MissingCapability
+        ))
     );
     assert!(pair.bob.is_active() && pair.bob.pending_commit().is_none());
     assert_eq!(pair.bob.epoch(), epoch);
@@ -1447,6 +1455,16 @@ fn late_joiner_bridge_roundtrip(nested: bool) {
         NOW,
     )
     .unwrap();
+    late_account.content_read_authority([&joined]).unwrap();
+    assert_eq!(
+        late_account
+            .lineage
+            .lock()
+            .unwrap()
+            .content_context(old.space)
+            .err(),
+        Some(CoreError::MigrationRejected)
+    );
     assert_eq!(joined.epoch(), 2);
     use crate::store::{KeyStore, StateStore};
     let mut ks = keystore::InMemoryKeyStore::new().unwrap();
@@ -1476,6 +1494,15 @@ fn late_joiner_bridge_roundtrip(nested: bool) {
     )
     .unwrap();
     let joined = &spaces[&target];
+    assert_eq!(
+        late_account
+            .lineage
+            .lock()
+            .unwrap()
+            .content_context(old.space)
+            .err(),
+        Some(CoreError::MigrationRejected)
+    );
     let old_id = old.space;
     assert_eq!(
         late_account.historical_context(old_id).err(),
@@ -2160,14 +2187,18 @@ fn competing_reinit_reuses_the_losing_committers_frozen_partitions() {
                     if allow {
                         Ok(())
                     } else {
-                        Err(CoreError::MigrationNotPermitted)
+                        Err(CoreError::PermissionDenied(
+                            crate::error::PermissionReason::MissingCapability,
+                        ))
                     }
                 },
             )
         };
         assert_eq!(
             take(&mut pair, false).err(),
-            Some(CoreError::MigrationNotPermitted)
+            Some(CoreError::PermissionDenied(
+                crate::error::PermissionReason::MissingCapability
+            ))
         );
         assert_eq!(pair.alice.pending_commit().is_some(), staged);
         let winner = take(&mut pair, true).unwrap();
@@ -2359,3 +2390,5 @@ fn suspended_space_saves_and_resumes_after_restart() {
     assert_eq!(successor.group_id().as_slice(), target.0);
     assert_eq!(ks.counter().unwrap(), 1);
 }
+
+mod retired_reads;

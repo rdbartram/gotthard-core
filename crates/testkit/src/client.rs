@@ -1711,6 +1711,7 @@ impl TestClient {
             return Err(CoreError::ItemOpenFailed);
         }
         let mut events = VecSink::default();
+        let content_authority = self.account.content_read_authority(self.spaces.values())?;
         let mut tracked = self.account.lineage_sink(&mut events);
         let mut lookup = Directory::new(s, &self.p, self.device.id, self.now);
         lookup.own = Some((self.device.account, self.account.roster()));
@@ -1718,7 +1719,8 @@ impl TestClient {
             &mut SpaceAuthorDirectory {
                 rosters: &mut lookup.with_proofs(&self.removal_proofs),
                 membership,
-            },
+            }
+            .for_content(content_authority),
             self.now,
             self.p.crypto(),
             &mut tracked,
@@ -1749,13 +1751,16 @@ impl TestClient {
             .get(&expected.space)
             .map_or(&archived, Space::history);
         let mut sink = VecSink::default();
+        let content_authority = self.account.content_read_authority(self.spaces.values())?;
         let mut tracked = self.account.lineage_sink(&mut sink);
         let mut dir = Directory::new(s, &self.p, self.device.id, self.now);
         dir.own = Some((self.device.account, self.account.roster()));
+        let mut proofs = dir.with_proofs(&self.removal_proofs);
         let mut author_dir = SpaceAuthorDirectory {
-            rosters: &mut dir.with_proofs(&self.removal_proofs),
+            rosters: &mut proofs,
             membership,
-        };
+        }
+        .for_content(content_authority);
         let opened = open_item_with_receipt(
             sealed,
             expected,
@@ -1844,6 +1849,7 @@ impl TestClient {
         let leaves =
             ChunkLeaves::from_pages(desc.header.total_chunks, pages.iter().map(Vec::as_slice))?;
         let mut events = VecSink::default();
+        let content_authority = self.account.content_read_authority(self.spaces.values())?;
         let mut tracked = self.account.lineage_sink(&mut events);
         let mut lookup = Directory::new(s, &self.p, self.device.id, self.now);
         lookup.own = Some((self.device.account, self.account.roster()));
@@ -1853,7 +1859,8 @@ impl TestClient {
             &mut SpaceAuthorDirectory {
                 rosters: &mut lookup.with_proofs(&self.removal_proofs),
                 membership,
-            },
+            }
+            .for_content(content_authority),
             self.now,
             self.p.crypto(),
             &mut tracked,
@@ -1869,6 +1876,7 @@ impl TestClient {
             .get(&expected.space)
             .ok_or(CoreError::ItemOpenFailed)?;
         let mut sink = VecSink::default();
+        let content_authority = self.account.content_read_authority(self.spaces.values())?;
         let mut tracked = self.account.lineage_sink(&mut sink);
         let mut dir = Directory::new(s, &self.p, self.device.id, self.now);
         dir.own = Some((self.device.account, self.account.roster()));
@@ -1882,7 +1890,8 @@ impl TestClient {
             &mut SpaceAuthorDirectory {
                 rosters: &mut dir.with_proofs(&self.removal_proofs),
                 membership,
-            },
+            }
+            .for_content(content_authority),
             self.now,
             &mut tracked,
             sp.history(),
