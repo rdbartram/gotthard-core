@@ -185,6 +185,24 @@ fn generate_snapshot_sections_seed() {
         snap2.sections.tls_serialize_detached().unwrap(),
     )
     .unwrap();
+    // T11b r1 (review m3): the same snapshot with a roster view that holds a tenant-immediate
+    // install, so section 2 carries its trailing optional field (and a zero matured count).
+    let mut snap3 = DeviceSnapshot::from_sections(snap2.sections.clone());
+    let view_state = tenant_installed_view(&multi.p).encode_state().unwrap();
+    for (tag, bytes) in &mut snap3.sections {
+        if *tag == gotthard_core::store::ROSTER_VIEW {
+            *bytes = view_state.clone();
+        }
+        // The donor account's saved vetoes and activity belong to its own roster: none here.
+        if *tag == gotthard_core::store::PENDING_VETO_STATE {
+            *bytes = vec![0, 0, 0, 0, 0]; // no vetoes, no seen ids, no activity groups
+        }
+    }
+    std::fs::write(
+        sections_dir.join("tenant_install.bin"),
+        snap3.sections.tls_serialize_detached().unwrap(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -263,6 +281,17 @@ fn generate_fuzz_seeds() {
     let mut server = HonestServer::default();
     let (alice, _) = TestClient::first_device(&mut server, sample(1_000));
     let (mut bob, _) = TestClient::first_device(&mut server, sample(1_000));
+
+    // signed_roster: a genesis in the current wire format.
+    let (mut g, _) = TestClient::first_device(&mut server, sample(1_000));
+    let genesis = g.account.roster().history().next().unwrap().clone();
+    let roster_dir = base.join("signed_roster");
+    std::fs::create_dir_all(&roster_dir).unwrap();
+    std::fs::write(
+        roster_dir.join("valid_genesis.bin"),
+        genesis.tls_serialize_detached().unwrap(),
+    )
+    .unwrap();
     let mut space =
         Space::create(&alice.p, &alice.device, SpaceRule::default(), sample(1_000)).unwrap();
     let bob_kp = bob.device.key_package(&bob.p).unwrap();
@@ -424,6 +453,21 @@ fn committed_fuzz_seeds_are_valid() {
         [[0x11; 32], [0x22; 32]]
     );
 
+    // snapshot_sections with a tenant install (T11b r1, review m3)
+    let tenant_wire = std::fs::read(base.join("snapshot_sections/tenant_install.bin")).unwrap();
+    let tenant_snapshot =
+        DeviceSnapshot::from_sections(gotthard_core::decode_exact(&tenant_wire).unwrap());
+    assert_eq!(
+        tenant_snapshot.sections.tls_serialize_detached().unwrap(),
+        tenant_wire
+    );
+    let mut tenant_ks = InMemoryKeyStore::new().unwrap();
+    let mut tenant_store = StateStore::new(&mut tenant_ks, FIXED_DEVICE);
+    let envelope = tenant_store.seal(None, &tenant_snapshot, &p).unwrap();
+    tenant_store
+        .open(&envelope, crypto, &mut VecSink::default())
+        .unwrap();
+
     // author_sig
     let author_sig_wire = std::fs::read(base.join("author_sig/valid_author_sig.bin")).unwrap();
     let decoded_author_sig: AuthorSig = gotthard_core::decode_exact(&author_sig_wire).unwrap();
@@ -432,4 +476,70 @@ fn committed_fuzz_seeds_are_valid() {
         author_sig_wire
     );
     assert_eq!(decoded_author_sig.sig.len(), 64);
+}
+
+/// A roster view that installed a tenant-signed roster at once (GOT-42 G4, T11b).
+fn tenant_installed_view(p: &Provider) -> RosterView {
+    use gotthard_core::roster::*;
+    let account = AccountId::random(p.rand()).unwrap();
+    let make = || Device::generate(p, account).unwrap();
+    let (a, b, fresh, user, tenant) = (make(), make(), make(), make(), make());
+    let entry = |d: &Device| RosterEntry {
+        device: d.id,
+        signature_key: d.public_key().to_vec(),
+        added_at: 1_000,
+    };
+    let genesis = DeviceRoster {
+        version_tag: gotthard_core::PROTOCOL_VERSION,
+        account,
+        version: 0,
+        prev: [0; 32],
+        devices: vec![entry(&a), entry(&b)],
+        recovery_signers: vec![
+            RecoverySigner {
+                kind: RecoverySignerKind::UserRecovery,
+                signature_key: user.public_key().to_vec(),
+                threshold: 1,
+                tenant_policy: None,
+            },
+            RecoverySigner {
+                kind: RecoverySignerKind::TenantRecovery,
+                signature_key: tenant.public_key().to_vec(),
+                threshold: 1,
+                tenant_policy: Some(TenantRecoveryPolicy {
+                    account_access: TenantAccountAccess::Immediate,
+                    history: TenantHistoryRelease::TwoAdminsImmediate,
+                    admin_set_version: 1,
+                    admin_set_hash: [0x5a; 32],
+                }),
+            },
+        ],
+        recovery_seal_key: vec![1; 1216],
+        tenant_seal_key: Some(vec![2; 1216]),
+        recovery_mode: Default::default(),
+        removals: Vec::new(),
+    }
+    .sign(a.signer(), SignerKind::Device)
+    .unwrap();
+    let mut next = genesis.roster.clone();
+    next.version = 1;
+    next.prev = genesis.hash(p.crypto()).unwrap();
+    next.devices = vec![entry(&fresh)];
+    let mut removals: Vec<RemovalSeal> = genesis
+        .roster
+        .devices
+        .iter()
+        .map(RemovalSeal::unsealed)
+        .collect();
+    removals.sort_by_key(|r| r.device);
+    next.removals = removals;
+    let installed = next.sign(tenant.signer(), SignerKind::Recovery).unwrap();
+    let mut view = RosterView::genesis(genesis, p.crypto()).unwrap();
+    view.effective(sample(1_000));
+    let mut sink = VecSink::default();
+    assert_eq!(
+        view.apply_with_events(installed, sample(1_001), p.crypto(), &mut sink),
+        Ok(RosterChange::Applied)
+    );
+    view
 }

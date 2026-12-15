@@ -129,11 +129,12 @@ Check against the resulting effective version `n` in this order.
 3. For `n+1`, a different account or a previous hash other than `RosterHash(n)` gives `RosterFork`. Reject unsupported protocol versions with `UnsupportedVersion` and invalid roster shapes with `Codec`.
 4. A device signature requires a device key from version `n`. A recovery signature requires either listed recovery key from version `n`. A key outside its claimed role gives `RosterUnauthorisedSigner`. A failed signature check gives `RosterBadSignature`.
 
-A device update is **sensitive** if it changes recovery signers, changes either seal key, or removes a peer and leaves no established peer. Compare recovery signers as a set of (role, signature key, threshold) entries. Reordering that set alone leaves the sensitivity classification unchanged. A peer is a device of `n` other than the signer. Count a retained peer only if the same device ID and signature key remain and its local 86 400 second cool-off has ended by `now` under [Two clocks](#two-clocks). Adding a fresh key and immediately removing the last established peer therefore incurs the delay. Adding a device without removing a peer does not by itself incur a delay.
+A device update is **sensitive** if it changes recovery signers, changes either seal key, or removes a peer and leaves no established peer. Compare recovery signers as a set of (role, signature key, threshold, tenant policy) entries, so a change to `tenant_policy` alone is sensitive. Reordering that set alone leaves the sensitivity classification unchanged. A peer is a device of `n` other than the signer. Count a retained peer only if the same device ID and signature key remain and its local 86 400 second cool-off has ended by `now` under [Two clocks](#two-clocks). Adding a fresh key and immediately removing the last established peer therefore incurs the delay. Adding a device without removing a peer does not by itself incur a delay.
 
 | Pending before delivery | Valid signer and proposal for n+1 | Result |
 |---|---|---|
 | None | Current device, ordinary update | Append immediately and return `Applied`. |
+| None or any | Tenant-signed `n+1` under an effective parent whose `tenant_recovery` policy is `immediate`, keeping `recovery_signers` (with the policy) and both seal keys | Subject to the recovery veto rule below, discard any pending proposal (reported as cancelled), install at once with a fresh cool-off for its devices, emit `TenantRecoveryApplied` and return `Applied` ([Tenant-signed rosters](#tenant-signed-rosters-got-42-g4)). |
 | None | Listed recovery signer or current device making a sensitive change | Subject to the recovery veto rule below, record the proposal and its local deadline, notify the user and return `PendingRecovery`. Reject deadline overflow with `Mls` and leave state unchanged. |
 | Either kind | Byte-identical replay of the pending signed proposal | Return `PendingRecovery` with the original `effective_at`. Leave `first_seen` unchanged. |
 | Either kind | A different recovery-signed proposal or sensitive device change | Return `RosterFork`. Keep the first proposal and its original deadline. |
@@ -155,9 +156,17 @@ Version 2 only ([version 2](00-overview.md#version-2)). The `tenant_recovery` si
 ```
 enum { immediate(1), delayed(2), (255) } TenantAccountAccess;
 enum { after_delay(1), two_admins_immediate(2), (255) } TenantHistoryRelease;
-struct { TenantAccountAccess account_access; TenantHistoryRelease history; } TenantRecoveryPolicy;
+struct {
+    TenantAccountAccess account_access;
+    TenantHistoryRelease history;
+    uint64 admin_set_version;    /* the tenant admin set these devices accept (T11b r1) */
+    opaque admin_set_hash[32];   /* SHA-256(tls(TenantAdminSetTBS)) of that set; zero: none */
+} TenantRecoveryPolicy;
 /* RecoverySigner gains: optional<TenantRecoveryPolicy> tenant_policy; present iff kind = tenant_recovery */
 ```
+
+The admin set is named here, in the device-signed roster, so a holder of the tenant key alone cannot add an admin: moving `admin_set_version` or `admin_set_hash` is a change to the tenant signer entry, which is sensitive (72 h, vetoable). A tenant-signed roster that changes it is never installed at once (S1).
+
 
 A tenant-signed roster with `account_access = immediate` **is a recovery under its effective parent** for every F2 rule above:
 
@@ -165,10 +174,15 @@ A tenant-signed roster with `account_access = immediate` **is a recovery under i
 |---|---|---|
 | No recovery pending, no recovery veto | Valid | Install at once, emit `TenantRecoveryApplied` and notify the user. It counts as the parent's one recovery: any later different recovery under this parent gives `RecoveryRateLimited`. |
 | A user recovery pending | Valid | It supersedes the pending recovery, which is discarded and reported as cancelled. Install it at once. |
+| Any other proposal pending (a device-signed change that leaves the tenant, switches the policy to `delayed`, or anything else, including an expiry) | Valid | **Not installed at once** (S2, Ryan 2026-12-15). It takes the delayed recovery path, which a pending proposal refuses (`RosterFork`), so the person's own proposal stands. The tenant can sign a new roster under whatever parent results. |
 | A verified device veto of any recovery under this parent | Valid | **Blocked:** `RecoveryRateLimited`, as for any other recovery. This is the protection against a rogue admin, and a device must advance the parent first. |
 | Any | `account_access = delayed` | As a recovery signer today: `PendingRecovery`. |
 
-- After installation, a device-signed ordinary update can still replace it.
+- The policy is read from the effective parent's `tenant_recovery` entry, never from the proposal. A tenant-signed roster that changes `recovery_signers`, the policy or either seal key is a delayed recovery whatever the policy, so the immediate path cannot also carry a sensitive change. This check compares `recovery_signers` as an **ordered** list, unlike the set comparison of the sensitivity rule: a tenant-signed roster that only reorders them also falls back to the delayed path.
+- It supersedes only a pending **user** recovery (signed by the parent's `user_recovery` key), reported as cancelled. It never wipes a pending device-signed proposal: with one pending it is refused as above (S2).
+- After installation, a device-signed ordinary update can still replace it. A device-signed sibling `n+1` is a fork and cannot undo it.
+- Retained MLS leaves of the devices it removed are tolerated as after a matured recovery.
+- The R1 client gate refuses a tenant-installed roster as evidence for the user history share: it was not delayed on this device. Its history release is the tenant rule ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)).
 - History release still needs two admins or 72 h ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)).
 - **F1 applies unchanged.** The recovery-rejoin v−1 signer allowance and the GroupInfo `(group_id, epoch)` binding apply to tenant-installed rosters exactly as they do to recovery-installed ones. Residual: one admin together with a stolen v−1 device can steer the recovered device into a group that device built, until GOT-50 (KT anchor) lands. This is the same residual as a code holder with a stolen v−1 device, now reachable without the 72-hour wait.
 
@@ -393,7 +407,7 @@ Version 2 only ([version 2](00-overview.md#version-2)). Devices write two seals 
 
 At both proposal and receipt, check the device’s own authenticated account view. Refuse account ReInit during a pending user or tenant recovery, while a recovery veto is retained under the effective parent, or during post-recovery cool-off. Check before merging the commit. Apply the native staged ReInit and epoch-1 resumption rules in [01](01-history-keys.md#agreed-migration). An authenticated effective account device commits the migration. Its account-group bridge carries the old account history key under the successor's epoch-1 history key using the same signed edge and key commitment.
 
-As part of processing the successor Welcome, before other work, issue fresh immediate and history seals, including configured tenant seals, for the same successor account group and epoch. Upload the corresponding fresh escrow shares. Publish a complete, consistently bound generation before requesting retirement of the old shares. An interrupted operation resumes for the same transition without mixing generations. A pre-migration immediate seal still targets the suspended predecessor. External join there fails with `ExternalJoinNotAllowed`. Its old history tier can still reveal old archive material to someone who already has the code and a released share. If all devices are lost between ReInit and the first complete re-seal, the old seals cannot recover the account into its successor.
+As part of processing the successor Welcome, before other work, issue fresh immediate and history seals, including configured tenant seals, for the same successor account group and epoch. Upload the corresponding fresh escrow shares. Publish a complete, consistently bound generation before requesting retirement of the old shares. An interrupted operation resumes for the same transition without mixing generations. A pre-migration immediate seal still targets the suspended predecessor. On a device already holding that suspended predecessor group, external join fails with `ExternalJoinNotAllowed`. **Residual:** a fresh replacement device holding only the old seal and its GroupInfo cannot tell that a migration occurred and may external-join the dead, suspended predecessor; honest peers will never process that commit, so this affects recovery availability only (not confidentiality) and is closed by the post-migration re-seal plus authenticated freshness in S0b/GOT-50. Its old history tier can still reveal old archive material to someone who already has the code and a released share. If all devices are lost between ReInit and the first complete re-seal, the old seals cannot recover the account into its successor.
 
 The immediate tier alone cannot open the account-group bridge. After a recovery, gate bridge publication, opening and access to the requisite historical keys as history wraps under Q2.14. Require the user's bound history release through R1, including local maturity, or the separately authorized tenant history release. Joining the current MLS epoch or obtaining a space archive entry cannot bypass those gates. After release, walk backward from the successor account history to the old account archive.
 
