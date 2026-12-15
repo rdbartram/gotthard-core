@@ -99,3 +99,10 @@ path = "fuzz_targets/removal_manifest.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "space_policy"
+path = "fuzz_targets/space_policy.rs"
+test = false
+doc = false
+bench = false

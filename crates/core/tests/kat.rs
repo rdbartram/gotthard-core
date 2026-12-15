@@ -1438,6 +1438,164 @@ fn admin_approval_cases(v: &mut Vectors) {
     );
 }
 
+/// Space permissions T1: canonical `0xF0A2 SpacePolicy` TLS encoding, hash,
+/// unknown-bit preservation, and negative malformed/over-limit cases (`spec/01`).
+fn space_policy_cases(v: &mut Vectors) {
+    use gotthard_core::{
+        permissions::{
+            content_kind, Assignment, ContentOp, ContentOps, ContentRule, GroupCaps, RoleDef,
+            SpacePolicy, Subject, TenantAnchor, ROLE_ADMIN,
+        },
+        MAX_ROLES,
+    };
+
+    let p = SeededProvider::new("space_policy");
+    let id = Identity::new();
+    let owner = AccountId(p.draw());
+    let admin = AccountId(p.draw());
+    let agent = DeviceId(p.draw());
+    let tenant_id: [u8; 32] = p.draw();
+    let tenant_pub = id.signer.public().to_vec();
+
+    v.bytes("inputs", "owner", &owner.0);
+    v.bytes("inputs", "admin", &admin.0);
+    v.bytes("inputs", "agent", &agent.0);
+    v.bytes("inputs", "tenant_id", &tenant_id);
+    v.bytes("inputs", "tenant_public_key", &tenant_pub);
+
+    // 1. Genesis family space (members_manage = true, tenant = None).
+    let family = SpacePolicy::genesis(owner, true, None).unwrap();
+    let family_wire = wire(&family);
+    let family_hash = family.hash(p.crypto()).unwrap();
+    v.text("genesis_family", "expect", "ok");
+    v.bytes("genesis_family", "policy_hash", &family_hash);
+    let frozen_family: SpacePolicy =
+        decode_exact(&v.sealed("genesis_family", &family_wire)).unwrap();
+    frozen_family.validate().unwrap();
+    assert_eq!(frozen_family, family);
+    assert_eq!(frozen_family.hash(p.crypto()).unwrap(), family_hash);
+
+    // 2. Genesis business space (members_manage = false, tenant = Some(anchor)).
+    let business = SpacePolicy::genesis(
+        owner,
+        false,
+        Some(TenantAnchor {
+            tenant_id,
+            signature_key: tenant_pub,
+        }),
+    )
+    .unwrap();
+    let biz_wire = wire(&business);
+    let biz_hash = business.hash(p.crypto()).unwrap();
+    v.text("genesis_business", "expect", "ok");
+    v.bytes("genesis_business", "policy_hash", &biz_hash);
+    let frozen_biz: SpacePolicy = decode_exact(&v.sealed("genesis_business", &biz_wire)).unwrap();
+    frozen_biz.validate().unwrap();
+    assert_eq!(frozen_biz, business);
+    assert_eq!(frozen_biz.hash(p.crypto()).unwrap(), biz_hash);
+
+    // 3. Custom role + agent assignment + unknown GroupCaps/ContentOps bits and unknown kind.
+    let mut custom = business.clone();
+    custom.policy_seq = 1;
+    custom.roles.push(RoleDef {
+        role_id: 10,
+        name: b"future-bot".to_vec(),
+        group_caps: GroupCaps::SHARE_OUTSIDE | GroupCaps::from_bits(1 << 40),
+        content: vec![
+            ContentRule {
+                kind: content_kind(ContentType::Mail).to_vec(),
+                ops: ContentOps::ANNOTATE | ContentOps::from_bits(1 << 7),
+            },
+            ContentRule {
+                kind: b"x-future-kind".to_vec(),
+                ops: ContentOps::CREATE,
+            },
+        ],
+    });
+    custom.assignments.push(Assignment {
+        subject: Subject::Account(admin),
+        role_id: ROLE_ADMIN,
+        expires_at: None,
+        since_policy_seq: Some(1),
+    });
+    custom.assignments.push(Assignment {
+        subject: Subject::AgentDevice(agent),
+        role_id: 10,
+        expires_at: Some(1_800_000_000),
+        since_policy_seq: None,
+    });
+    custom.validate().unwrap();
+    let custom_wire = wire(&custom);
+    let custom_hash = custom.hash(p.crypto()).unwrap();
+    v.text("custom_role_unknown_bits", "expect", "ok");
+    v.bytes("custom_role_unknown_bits", "policy_hash", &custom_hash);
+    let frozen_custom: SpacePolicy =
+        decode_exact(&v.sealed("custom_role_unknown_bits", &custom_wire)).unwrap();
+    frozen_custom.validate().unwrap();
+    assert_eq!(frozen_custom, custom);
+    assert_eq!(wire(&frozen_custom), custom_wire);
+    assert!(!frozen_custom
+        .effective_caps(&Subject::AgentDevice(agent))
+        .has(GroupCaps::from_bits(1 << 40)));
+    assert!(frozen_custom.allows_content(
+        &Subject::AgentDevice(agent),
+        &content_kind(ContentType::Mail),
+        ContentOp::Annotate,
+        false
+    ));
+    assert!(!frozen_custom.allows_content(
+        &Subject::AgentDevice(agent),
+        b"x-future-kind",
+        ContentOp::Create,
+        true
+    ));
+
+    // 4. Negative: trailing byte rejected as Codec.
+    let mut trailing = family_wire.clone();
+    trailing.push(0x00);
+    let trailing_wire = v.sealed("trailing_byte", &trailing);
+    v.error(
+        "trailing_byte",
+        decode_exact::<SpacePolicy>(&trailing_wire),
+        CoreError::Codec,
+    );
+
+    // 5. Negative: invalid boolean byte (members_manage = 2) rejected as Codec.
+    let mut bad_bool = family_wire.clone();
+    let len = bad_bool.len();
+    bad_bool[len - 4] = 2;
+    let bad_bool_wire = v.sealed("invalid_bool", &bad_bool);
+    v.error(
+        "invalid_bool",
+        decode_exact::<SpacePolicy>(&bad_bool_wire),
+        CoreError::Codec,
+    );
+
+    // 6. Negative: MAX_ROLES + 1 roles rejected on decode as LimitExceeded.
+    let mut over_roles = family.clone();
+    for id in 5..=((MAX_ROLES as u16) + 1) {
+        over_roles.roles.push(RoleDef {
+            role_id: id,
+            name: format!("r{id}").into_bytes(),
+            group_caps: GroupCaps::EMPTY,
+            content: Vec::new(),
+        });
+    }
+    let over_roles_wire = v.sealed("too_many_roles", &wire(&over_roles));
+    v.error(
+        "too_many_roles",
+        decode_exact::<SpacePolicy>(&over_roles_wire),
+        CoreError::LimitExceeded { what: "TLS vector" },
+    );
+}
+
+#[cfg(feature = "kat-gen")]
+#[test]
+#[ignore = "explicitly replaces the reviewed space_policy vectors"]
+fn generate_space_policy() {
+    Vectors::write("space_policy", space_policy_cases);
+}
+
 #[cfg(feature = "kat-gen")]
 #[test]
 #[ignore = "explicitly replaces the reviewed history wrap vectors"]
@@ -1449,7 +1607,8 @@ fixtures! {
     item_seal => item_cases, history_wrap => history_cases,
     removal_manifest => removal_manifest_cases, roster_sign => roster_cases, pending_veto => pending_veto_cases, labels => label_cases,
     chunked_item => chunked::cases, heartbeat => heartbeat_frame::cases,
-    author_sig => author_cases, admin_approval => admin_approval_cases
+    author_sig => author_cases, admin_approval => admin_approval_cases,
+    space_policy => space_policy_cases
 }
 
 #[test]

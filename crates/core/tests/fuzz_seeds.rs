@@ -4,6 +4,10 @@ use gotthard_core::{
     device::Device,
     history::{wrap, ArchiveEntry, HistoryKey, WrappedHistoryKey},
     item::{seal_item, ContentType, SealedItem},
+    permissions::{
+        content_kind, Assignment, ContentOps, ContentRule, GroupCaps, PendingTakeover, RoleDef,
+        SpacePolicy, Subject, TakeoverKind, TenantAnchor, ROLE_ADMIN,
+    },
     roster::{RosterView, SignedRoster},
     space::{Space, SpaceRule},
     store::{DeviceSnapshot, KeyStore, SealedState, StateStore},
@@ -93,6 +97,70 @@ fn signed_wrap_seed() -> WrappedHistoryKey {
     wrap(&older, &newer, &p, &identity.signer, author).unwrap()
 }
 
+fn space_policy_seed() -> SpacePolicy {
+    let owner = AccountId([0x11; 32]);
+    let admin = AccountId([0x22; 32]);
+    let agent = FIXED_DEVICE;
+    // RFC 8032 test vector 1 public key (valid canonical point).
+    let tenant_key = [
+        0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07,
+        0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07,
+        0x51, 0x1a,
+    ];
+    let mut policy = SpacePolicy::genesis(
+        owner,
+        false,
+        Some(TenantAnchor {
+            tenant_id: [0x77; 32],
+            signature_key: tenant_key.to_vec(),
+        }),
+    )
+    .unwrap();
+    policy.policy_seq = 1;
+    policy.roles.push(RoleDef {
+        role_id: 10,
+        name: b"bot".to_vec(),
+        group_caps: GroupCaps::from_bits(1 << 40),
+        content: vec![ContentRule {
+            kind: content_kind(ContentType::Mail).to_vec(),
+            ops: ContentOps::ANNOTATE,
+        }],
+    });
+    policy.assignments.push(Assignment {
+        subject: Subject::Account(admin),
+        role_id: ROLE_ADMIN,
+        expires_at: None,
+        since_policy_seq: Some(1),
+    });
+    policy.assignments.push(Assignment {
+        subject: Subject::AgentDevice(agent),
+        role_id: 10,
+        expires_at: Some(1_800_000_000),
+        since_policy_seq: None,
+    });
+    policy.pending = Some(PendingTakeover {
+        kind: TakeoverKind::TenantAppointment,
+        target: AccountId([0x33; 32]),
+        role_id: ROLE_ADMIN,
+        policy_seq: 1,
+        log_hash: Some([0x99; 32]),
+    });
+    policy.validate().unwrap();
+    policy
+}
+
+#[test]
+#[ignore = "run explicitly to regenerate the space_policy fuzz seed"]
+fn generate_space_policy_seed() {
+    let dir = seeds_dir().join("space_policy");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("valid_policy.bin"),
+        space_policy_seed().tls_serialize_detached().unwrap(),
+    )
+    .unwrap();
+}
+
 #[test]
 #[ignore = "run explicitly to regenerate the signed wrap fuzz seed"]
 fn generate_signed_wrap_seed() {
@@ -151,6 +219,7 @@ fn generate_fuzz_seeds() {
     .unwrap();
 
     generate_signed_wrap_seed();
+    generate_space_policy_seed();
 
     // archive_entry
     let entry = ArchiveEntry {
@@ -422,4 +491,14 @@ fn committed_fuzz_seeds_are_valid() {
         author_sig_wire
     );
     assert_eq!(decoded_author_sig.sig.len(), 64);
+
+    // space_policy
+    let policy_wire = std::fs::read(base.join("space_policy/valid_policy.bin")).unwrap();
+    let decoded_policy: SpacePolicy = gotthard_core::decode_exact(&policy_wire).unwrap();
+    assert_eq!(
+        decoded_policy.tls_serialize_detached().unwrap(),
+        policy_wire
+    );
+    decoded_policy.validate().unwrap();
+    assert_eq!(decoded_policy, space_policy_seed());
 }

@@ -2376,5 +2376,206 @@ fn m2_key_package_restore_failure_propagates_error() {
     );
 }
 
+#[test]
+fn space_policy_input_hardening() {
+    use gotthard_core::permissions::{
+        Assignment, ContentOp, PendingTakeover, SpacePolicy, Subject, TakeoverKind, TenantAnchor,
+        ROLE_ADMIN, ROLE_OWNER,
+    };
+
+    let owner = AccountId([0x11; 32]);
+    let valid = SpacePolicy::genesis(owner, true, None).unwrap();
+    let wire = valid.tls_serialize_detached().unwrap();
+    assert_eq!(decode_exact::<SpacePolicy>(&wire).unwrap(), valid);
+
+    // 1. Truncated at every prefix byte returns Codec (never panics).
+    for cut in 0..wire.len() {
+        assert_eq!(
+            decode_exact::<SpacePolicy>(&wire[..cut]),
+            Err(CoreError::Codec),
+            "truncated SpacePolicy at byte {cut} must return Codec"
+        );
+    }
+
+    // 2. Trailing byte returns Codec.
+    let mut trailing = wire.clone();
+    trailing.push(0xFF);
+    assert_eq!(
+        decode_exact::<SpacePolicy>(&trailing),
+        Err(CoreError::Codec)
+    );
+
+    // 3. Forged huge TLS varints in roles<V>, RoleDef.name<V>, ContentRule.kind<V>,
+    //    assignments<V>, Subject.subject<V>, and TenantAnchor.signature_key<V>
+    //    return LimitExceeded BEFORE allocation.
+    for huge_varint in [
+        &[0xbf, 0xff, 0xff, 0xff][..],
+        &[0xc0, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff],
+    ] {
+        // policy_version(2) || policy_seq(8) || forged roles<V> length
+        let mut forged_roles = Vec::new();
+        forged_roles.extend_from_slice(&1u16.to_be_bytes());
+        forged_roles.extend_from_slice(&0u64.to_be_bytes());
+        forged_roles.extend_from_slice(huge_varint);
+        assert_eq!(
+            decode_exact::<SpacePolicy>(&forged_roles),
+            Err(CoreError::LimitExceeded { what: "TLS vector" })
+        );
+
+        // Forged RoleDef.name<V> length inside valid roles<V> envelope.
+        let mut role_body = Vec::new();
+        role_body.extend_from_slice(&ROLE_OWNER.to_be_bytes());
+        role_body.extend_from_slice(huge_varint);
+        let mut forged_name = Vec::new();
+        forged_name.extend_from_slice(&1u16.to_be_bytes());
+        forged_name.extend_from_slice(&0u64.to_be_bytes());
+        forged_name.push(role_body.len() as u8);
+        forged_name.extend_from_slice(&role_body);
+        assert_eq!(
+            decode_exact::<SpacePolicy>(&forged_name),
+            Err(CoreError::LimitExceeded { what: "TLS vector" })
+        );
+
+        // Forged Subject bytes length (must be bounded before alloc).
+        let mut forged_subj = vec![1u8]; // Account
+        forged_subj.extend_from_slice(huge_varint);
+        assert_eq!(
+            decode_exact::<Subject>(&forged_subj),
+            Err(CoreError::LimitExceeded { what: "TLS vector" })
+        );
+
+        // Forged TenantAnchor.signature_key<V> length.
+        let mut forged_anchor = vec![0x77; 32];
+        forged_anchor.extend_from_slice(huge_varint);
+        assert_eq!(
+            decode_exact::<TenantAnchor>(&forged_anchor),
+            Err(CoreError::LimitExceeded { what: "TLS vector" })
+        );
+    }
+
+    // 4. Non-minimal TLS varint length (RFC 9420 §2.1.2) rejected as Codec.
+    // Encode roles length = 0 using a 2-byte varint [0x40, 0x00].
+    let mut non_minimal = Vec::new();
+    non_minimal.extend_from_slice(&1u16.to_be_bytes());
+    non_minimal.extend_from_slice(&0u64.to_be_bytes());
+    non_minimal.extend_from_slice(&[0x40, 0x00]);
+    assert_eq!(
+        decode_exact::<SpacePolicy>(&non_minimal),
+        Err(CoreError::Codec)
+    );
+
+    // 5. Invalid boolean tags (> 1) for members_manage / auto_promote rejected as Codec.
+    let mut bad_mm = wire.clone();
+    // Tail of valid (tenant=None, pending=None): [..., members_manage, auto_promote, 0, 0]
+    let n = bad_mm.len();
+    bad_mm[n - 4] = 2;
+    assert_eq!(decode_exact::<SpacePolicy>(&bad_mm), Err(CoreError::Codec));
+
+    let mut bad_ap = wire.clone();
+    bad_ap[n - 3] = 0xFF;
+    assert_eq!(decode_exact::<SpacePolicy>(&bad_ap), Err(CoreError::Codec));
+
+    // 6. Invalid option tags (> 1) for tenant / pending / Assignment optionals rejected as Codec.
+    let mut bad_tenant_opt = wire.clone();
+    bad_tenant_opt[n - 2] = 2;
+    assert_eq!(
+        decode_exact::<SpacePolicy>(&bad_tenant_opt),
+        Err(CoreError::Codec)
+    );
+
+    let mut bad_pending_opt = wire.clone();
+    bad_pending_opt[n - 1] = 2;
+    assert_eq!(
+        decode_exact::<SpacePolicy>(&bad_pending_opt),
+        Err(CoreError::Codec)
+    );
+
+    // 7. Invalid enum tags (Subject kind, TakeoverKind, ContentOp) and wrong Subject lengths.
+    assert_eq!(decode_exact::<Subject>(&[0, 0]), Err(CoreError::Codec));
+    assert_eq!(decode_exact::<Subject>(&[3, 0]), Err(CoreError::Codec));
+    let mut wrong_acct_len = vec![1u8, 16u8];
+    wrong_acct_len.extend_from_slice(&[0xAA; 16]);
+    assert_eq!(
+        decode_exact::<Subject>(&wrong_acct_len),
+        Err(CoreError::Codec)
+    );
+    let mut wrong_dev_len = vec![2u8, 32u8];
+    wrong_dev_len.extend_from_slice(&[0xBB; 32]);
+    assert_eq!(
+        decode_exact::<Subject>(&wrong_dev_len),
+        Err(CoreError::LimitExceeded { what: "TLS vector" })
+    );
+    let mut short_dev_len = vec![2u8, 15u8];
+    short_dev_len.extend_from_slice(&[0xBB; 15]);
+    assert_eq!(
+        decode_exact::<Subject>(&short_dev_len),
+        Err(CoreError::Codec)
+    );
+
+    assert_eq!(decode_exact::<TakeoverKind>(&[0]), Err(CoreError::Codec));
+    assert_eq!(decode_exact::<TakeoverKind>(&[3]), Err(CoreError::Codec));
+    assert_eq!(decode_exact::<ContentOp>(&[0]), Err(CoreError::Codec));
+    assert_eq!(decode_exact::<ContentOp>(&[5]), Err(CoreError::Codec));
+
+    // 8. Invalid UTF-8 in RoleDef.name rejected by validate().
+    let mut bad_utf8 = valid.clone();
+    bad_utf8.roles[1].name = vec![0xFF, 0xFE];
+    assert_eq!(bad_utf8.validate(), Err(CoreError::Codec));
+
+    // 9. Every weak/non-canonical Ed25519 key rejected in TenantAnchor.
+    for (i, weak_key) in WEAK_ED25519_KEYS.iter().enumerate() {
+        let anchor = TenantAnchor {
+            tenant_id: [0x22; 32],
+            signature_key: weak_key.to_vec(),
+        };
+        assert_eq!(
+            SpacePolicy::genesis(owner, false, Some(anchor)),
+            Err(CoreError::Codec),
+            "weak Ed25519 key #{i} must be rejected in TenantAnchor"
+        );
+    }
+
+    // 10. PendingTakeover in a family space or appointing ROLE_OWNER rejected as TakeoverNotEligible.
+    let mut fam_pending = valid.clone();
+    fam_pending.pending = Some(PendingTakeover {
+        kind: TakeoverKind::TenantAppointment,
+        target: AccountId([0x33; 32]),
+        role_id: ROLE_ADMIN,
+        policy_seq: 0,
+        log_hash: Some([0x99; 32]),
+    });
+    assert_eq!(
+        fam_pending.validate(),
+        Err(CoreError::PermissionDenied(
+            gotthard_core::PermissionReason::TakeoverNotEligible
+        ))
+    );
+
+    // 11. Assignments exceeding MAX_GROUP_LEAVES (4096) rejected before pushing item 4097.
+    let mut too_many_assignments = valid.clone();
+    too_many_assignments.assignments.clear();
+    for i in 0..=(gotthard_core::MAX_GROUP_LEAVES as u32) {
+        let mut id = [0u8; 32];
+        id[..4].copy_from_slice(&i.to_be_bytes());
+        too_many_assignments.assignments.push(Assignment {
+            subject: Subject::Account(AccountId(id)),
+            role_id: if i == 0 { ROLE_OWNER } else { ROLE_ADMIN },
+            expires_at: None,
+            since_policy_seq: None,
+        });
+    }
+    assert_eq!(
+        too_many_assignments.validate(),
+        Err(CoreError::LimitExceeded {
+            what: "group leaves"
+        })
+    );
+    let over_wire = too_many_assignments.tls_serialize_detached().unwrap();
+    assert_eq!(
+        decode_exact::<SpacePolicy>(&over_wire),
+        Err(CoreError::LimitExceeded { what: "TLS vector" })
+    );
+}
+
 #[path = "support/removals.rs"]
 mod removal_fixture;
