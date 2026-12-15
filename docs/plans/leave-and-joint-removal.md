@@ -8,8 +8,8 @@
 
 **Draft for Ryan.**
 
-1. You decided the two values; everything below is a proposal.
-2. A request to leave can be cancelled by the person's own device, or by an admin together with the person's recovery code, but not by an admin alone when the person decides.
+1. You decided the two values. The controller proposes that a request to leave can be cancelled by the person's own device, or by an admin together with the person's recovery code, but not by an admin alone when the person decides.
+2. That gets a thief out only if the company's recovery is set to *immediate*; with *delayed*, the admin must cancel every new attempt, because the thief's device can stop each recovery.
 3. If a thief has the only device and the person has also lost the code, nobody can stop the leaving, and after 72 hours the company can no longer recover that account; only *company approves* prevents this.
 4. With *company approves*, an admin who never answers, or a company that has lost its recovery key, means the person can't leave with that account and would have to start a new one.
 5. I suggest that admin plus code can cancel **any** sensitive change a thief has started, not only leaving, because other changes block the admin in the same way: is that all right?
@@ -26,7 +26,7 @@
 
 ## Format and label changes
 
-**Draft for Ryan.** All of them belong to protocol version 2.
+**Draft for Ryan.** The policy byte and the section 5 byte change version-2 bytes that are already on main. Ryan decides whether they still belong to version 2.
 
 | Change | Where | Effect on existing bytes |
 |---|---|---|
@@ -73,7 +73,8 @@
 - `replacing_tenant_key_needs_approval`, `replacing_tenant_seal_key_needs_approval`, also when signed with the recovery code
 - `approval_under_person_decides_refused`
 - `tightening_needs_device_signature`, `loosening_needs_tenant_signature`
-- `thief_with_only_device_leave_cancelled_by_admin_and_code`, followed by the admin's immediate recovery in the same delivery
+- `thief_with_only_device_leave_cancelled_by_admin_and_code`, with the admin's immediate recovery applied in the same step
+- `thief_restarts_leave_under_delayed_recovery_is_a_stated_residual`
 - `admin_alone_cannot_cancel_under_person_decides`, `code_alone_cannot_cancel`, `admin_alone_cancels_company_approves_leave`
 - `joint_cancel_blocks_next_delayed_change_until_roster_advances`
 - `joint_cancel_covers_policy_switch_and_new_code`

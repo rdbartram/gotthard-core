@@ -244,7 +244,7 @@ Persist the successor versions promoted by the local delay timer with the authen
 
 ### Removing a stolen device with two factors (draft for Ryan)
 
-**Draft for Ryan. Why.** With two devices and one stolen, the honest device can't win today. Removing the last other device waits 72 hours, and the stolen device can veto it every time. Ryan approved the direction on 2026-12-15: the remaining device together with the recovery key, or together with an admin, removes the stolen device at once. The details below are proposals.
+**Draft for Ryan. Why.** With two devices and one stolen, the honest device can't win today. Removing the last other device waits 72 hours, and the stolen device can veto it every time. Ryan approved the direction on 2026-12-15: the remaining device together with the recovery key, or together with an admin, removes the stolen device at once. Everything below that goes beyond this direction is this draft's proposal.
 
 **Draft for Ryan. Format.** A joint removal is a device-signed `SignedRoster` with `ChangeReason::JointRemoval` (TLS uint8 value 4 before `signer_kind`, encoded like `Expiry`). One co-signature follows the roster signature. Both the device signature and `RosterHash` cover the reason, and `RosterHash` also covers the co-signature. A server that strips the co-signature therefore leaves an invalid object (`Codec`), not an ordinary removal. All other rosters keep their encoding.
 

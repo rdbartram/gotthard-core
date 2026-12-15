@@ -99,6 +99,13 @@ Every GOT-42 wire and snapshot change exists **only at `PROTOCOL_VERSION = 2`**.
 8. the C3 ReInit Lineage extension, history bridge, kind 5, bridge label and mandatory snapshot section 8 ([01](01-history-keys.md#reinit-and-cross-group-history-q16), [07](07-state-store.md#lineage));
 9. **draft for Ryan (space permissions):** capability-based `0xF0A2 SpacePolicy`, durable P2 `OwnerRemovalRecord`, P3 tenant appointment and P4 auto-promotion (`PendingTakeover`), P5 `DemotionFrontier`, epoch policy binding (Q-P3) and snapshot section 9 ([01](01-history-keys.md#space-permissions-roles-and-group-change-authority-0xf0a2-draft-for-ryan), [03](03-admin-assisted-recovery.md#space-admin-appointment-p3-draft-for-ryan), [05](05-share-links.md), [07](07-state-store.md#space-permissions-state-draft-for-ryan)).
 
+**Draft for Ryan.** If Ryan approves them, version 2 also gains the changes below. They alter version-2 bytes that are already on main, so he must decide whether they still belong to version 2 or need a new version.
+
+- the `leave` byte in `TenantRecoveryPolicy`, which changes every roster with a tenant signer ([03](03-admin-assisted-recovery.md#leaving-a-tenant-draft-for-ryan));
+- `ChangeReason` values 4 (`JointRemoval`) and 5 (`TenantExit`), with their evidence after the roster signature ([02](02-device-group.md#removing-a-stolen-device-with-two-factors-draft-for-ryan), [03](03-admin-assisted-recovery.md#leaving-a-tenant-draft-for-ryan));
+- `JointCancel`, and its optional record in snapshot section 5 ([07](07-state-store.md#pending-vetoes-and-group-maintenance));
+- the labels `joint-removal`, `leave-approval` and `joint-cancel`.
+
 **Migration.** Version-1 encodings, signatures and KATs stay frozen, and a version-2 client rejects them (`UnsupportedVersion`); there is no dual-version reader. No persistent version-1 data exists, because the openmls 0.10 code-point change already forces a flag day (design-got41 C1). Groups, rosters and snapshots are therefore created afresh at version 2, and a version-1 snapshot is refused rather than upgraded.
 
 Historical dispatch requires an explicitly supported predecessor (space ID, suite, protocol version) in authenticated Lineage. Only retired objects for that exact context use their historical algorithms and headers. Object or server input cannot select an algorithm, enable a legacy reader, or change live admission, session or snapshot floors. The present registry adds no older suite.
