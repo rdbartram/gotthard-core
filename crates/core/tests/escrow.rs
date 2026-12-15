@@ -8,7 +8,8 @@ use gotthard_core::{
         start_recovery, EscrowRequest, ImmediateOpened, RecoverySeal, ESCROW_SHARE_LEN,
     },
     roster::{
-        ReleaseDecision, RosterEntry, ServerTime, SignedRoster, SignerKind, RECOVERY_DELAY_SECS,
+        escrow_release_allowed, ReleaseDecision, RosterEntry, ServerTime, SignedRoster, SignerKind,
+        RECOVERY_DELAY_SECS,
     },
     store::{StateStore, ESCROW},
     AccountId, CoreError, RecoveryCode, SecurityEvent, VecSink,
@@ -143,6 +144,79 @@ fn r1_server_refuses_release_before_delay() {
     assert!(server
         .escrow_release(account, r.request.account_epoch, r.request.roster_hash)
         .is_some());
+}
+
+#[test]
+fn r1_policy_checks_the_account() {
+    let mut server = HonestServer::default();
+    let (alice, code) = TestClient::first_device(&mut server, sample(10));
+    let account = alice.device.account;
+    drop(alice);
+    let r = begin_recovery(&mut server, &code, account);
+    let rosters = chain(&mut server, account);
+    let now = ServerTime(T0 + RECOVERY_DELAY_SECS);
+    assert_eq!(
+        escrow_release_allowed(
+            account,
+            &rosters,
+            &[],
+            r.request.roster_hash,
+            ServerTime(T0),
+            now,
+            r.p.crypto(),
+        ),
+        ReleaseDecision::Release
+    );
+    // The same chain named under another account is never released.
+    let mut other = account.0;
+    other[0] ^= 1;
+    assert_eq!(
+        escrow_release_allowed(
+            AccountId(other),
+            &rosters,
+            &[],
+            r.request.roster_hash,
+            ServerTime(T0),
+            now,
+            r.p.crypto(),
+        ),
+        ReleaseDecision::Unverified
+    );
+}
+
+#[test]
+fn r1_release_is_bound_to_one_epoch_and_shares_are_write_once() {
+    let mut server = HonestServer::default();
+    let (alice, code) = TestClient::first_device(&mut server, sample(10));
+    let account = alice.device.account;
+    drop(alice);
+    let r = begin_recovery(&mut server, &code, account);
+    let epoch = r.request.account_epoch;
+    let genuine = server.stored_escrow_share(account, epoch).unwrap();
+
+    // A stolen device cannot replace the share for a sealed epoch.
+    server.escrow_upload(account, epoch, vec![0u8; ESCROW_SHARE_LEN]);
+    assert_eq!(
+        server.stored_escrow_share(account, epoch),
+        Some(genuine.clone())
+    );
+    // A share for another epoch is stored, but this recovery never releases it.
+    server.escrow_upload(account, epoch + 1, vec![7u8; ESCROW_SHARE_LEN]);
+
+    server.set_server_time(ServerTime(T0 + RECOVERY_DELAY_SECS));
+    assert_eq!(
+        server.escrow_release(account, epoch, r.request.roster_hash),
+        Some(genuine.clone())
+    );
+    assert_eq!(
+        server.escrow_release(account, epoch + 1, r.request.roster_hash),
+        None
+    );
+    // Asking again for the bound epoch still works.
+    assert_eq!(
+        server.escrow_release(account, epoch, r.request.roster_hash),
+        Some(genuine)
+    );
 }
 
 #[test]

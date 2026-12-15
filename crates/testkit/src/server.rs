@@ -38,10 +38,12 @@ pub trait DeliveryServer {
 
     /// Testkit-only escrow endpoints (GOT-42 T9; the service API is S0b).
     ///
-    /// Store the R1 escrow share for the history-tier seal at `account_epoch`.
+    /// Store the R1 escrow share for the history-tier seal at `account_epoch`. An honest
+    /// server keeps the first share for an epoch and ignores later writes (S0b: reject them).
     fn escrow_upload(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>);
     /// Ask for the share at `account_epoch` for the recovery roster `recovery_hash`. An honest
-    /// server answers only when [`escrow_release_allowed`] says [`ReleaseDecision::Release`].
+    /// server answers only when [`escrow_release_allowed`] says [`ReleaseDecision::Release`],
+    /// and only for the one epoch the recovery roster was first released for.
     fn escrow_release(
         &mut self,
         account: AccountId,
@@ -65,10 +67,18 @@ pub struct HonestServer {
     escrow: BTreeMap<(AccountId, u64), Vec<u8>>,
     // First server-clock observation of each recovery-signed roster, by roster hash.
     pending_since: BTreeMap<[u8; 32], ServerTime>,
+    // The one sealed epoch each recovery roster was released for, by roster hash.
+    released_epoch: BTreeMap<[u8; 32], u64>,
     now: ServerTime,
 }
 
 impl HonestServer {
+    /// Simulates a compromised escrow store: replaces a share outright, bypassing the honest
+    /// first-write-wins rule. Tests only.
+    pub fn tamper_escrow_share(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>) {
+        self.escrow.insert((account, account_epoch), share);
+    }
+
     /// The release policy for `recovery_hash` against this server's public state and clock.
     pub fn escrow_decision(&self, account: AccountId, recovery_hash: [u8; 32]) -> ReleaseDecision {
         let p = openmls_libcrux_crypto::Provider::default();
@@ -89,7 +99,15 @@ impl HonestServer {
         let Some(since) = self.pending_since.get(&recovery_hash) else {
             return ReleaseDecision::Unverified;
         };
-        escrow_release_allowed(&chain, &vetoes, recovery_hash, *since, self.now, p.crypto())
+        escrow_release_allowed(
+            account,
+            &chain,
+            &vetoes,
+            recovery_hash,
+            *since,
+            self.now,
+            p.crypto(),
+        )
     }
 
     /// The stored share, ignoring the release policy (inspection by tests and the malicious server).
@@ -192,7 +210,9 @@ impl DeliveryServer for HonestServer {
     }
 
     fn escrow_upload(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>) {
-        self.escrow.insert((account, account_epoch), share);
+        // First write wins: a stolen device must not be able to replace the share for a seal
+        // and so block a later recovery.
+        self.escrow.entry((account, account_epoch)).or_insert(share);
     }
 
     fn escrow_release(
@@ -204,7 +224,16 @@ impl DeliveryServer for HonestServer {
         if self.escrow_decision(account, recovery_hash) != ReleaseDecision::Release {
             return None;
         }
-        self.escrow.get(&(account, account_epoch)).cloned()
+        // Release only the epoch the request named, and only one epoch per recovery roster:
+        // the first epoch asked for (the opened immediate tier's) binds the recovery.
+        if let Some(bound) = self.released_epoch.get(&recovery_hash) {
+            if *bound != account_epoch {
+                return None;
+            }
+        }
+        let share = self.escrow.get(&(account, account_epoch)).cloned()?;
+        self.released_epoch.insert(recovery_hash, account_epoch);
+        Some(share)
     }
 
     fn escrow_delete_before(&mut self, account: AccountId, keep_epoch: u64) {

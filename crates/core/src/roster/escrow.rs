@@ -34,6 +34,7 @@ pub enum ReleaseDecision {
 /// `pending_since` is when the server first saw the recovery roster, by its own clock.
 ///
 /// Release only if:
+/// - the roster belongs to `account`;
 /// - the roster is recovery-signed, is version `n + 1`, and verifies against its parent `n`,
 ///   which itself chains to a valid genesis;
 /// - no device-signed roster `n + 1` under the same parent verifies (a cancel);
@@ -43,6 +44,7 @@ pub enum ReleaseDecision {
 ///
 /// Invalid vetoes and unverifiable successors are ignored rather than treated as blocking.
 pub fn escrow_release_allowed(
+    account: AccountId,
     chain: &[SignedRoster],
     vetoes: &[PendingVetoMessage],
     recovery_hash: [u8; 32],
@@ -50,13 +52,22 @@ pub fn escrow_release_allowed(
     now: ServerTime,
     crypto: &impl OpenMlsCrypto,
 ) -> ReleaseDecision {
-    match decide(chain, vetoes, recovery_hash, pending_since, now, crypto) {
+    match decide(
+        account,
+        chain,
+        vetoes,
+        recovery_hash,
+        pending_since,
+        now,
+        crypto,
+    ) {
         Ok(decision) => decision,
         Err(_) => ReleaseDecision::Unverified,
     }
 }
 
 fn decide(
+    account: AccountId,
     chain: &[SignedRoster],
     vetoes: &[PendingVetoMessage],
     recovery_hash: [u8; 32],
@@ -76,6 +87,9 @@ fn decide(
         .ok_or(CoreError::RosterChainMissing)?;
     if recovery.signer_kind != SignerKind::Recovery {
         return Err(CoreError::RosterUnauthorisedSigner);
+    }
+    if recovery.roster.account != account {
+        return Err(CoreError::RecoveryKeyMismatch);
     }
     let parent = *by_hash
         .get(&recovery.roster.prev)

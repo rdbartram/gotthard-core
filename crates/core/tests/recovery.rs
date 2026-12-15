@@ -1293,7 +1293,7 @@ fn recovery_rejects_server_rollback_to_older_history_seal() {
     let old_share = server
         .stored_escrow_share(account, old.account_epoch)
         .unwrap();
-    server.escrow_upload(account, new.account_epoch, old_share);
+    server.tamper_escrow_share(account, new.account_epoch, old_share);
     server.put_blob(recovery_history_seal_blob_key(account), old_history);
     let t0 = 10_000;
     let err = TestClient::recover(
