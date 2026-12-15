@@ -779,32 +779,6 @@ impl SpacePolicy {
         Ok(policy)
     }
 
-    /// One-time policy copy for a new sub-space (P7, T2a r1 C1): clones roles,
-    /// `default_role`, settings (`members_manage`, `auto_promote`), and `tenant` anchor,
-    /// resets `policy_seq = 0`, clears `pending = None`, and installs ONLY `creator` as
-    /// `ROLE_OWNER` (with `since_policy_seq = Some(since_policy_seq)` if `auto_promote`
-    /// is enabled). Other parent members receive assignments only when added to the
-    /// sub-space.
-    pub fn copy_for_subspace(
-        &self,
-        creator: AccountId,
-        since_policy_seq: u64,
-    ) -> Result<Self, CoreError> {
-        self.validate()?;
-        let mut cloned = self.clone();
-        cloned.policy_seq = 0;
-        cloned.pending = None;
-        let fresh_since = cloned.auto_promote.then_some(since_policy_seq);
-        cloned.assignments = vec![Assignment {
-            subject: Subject::Account(creator),
-            role_id: ROLE_OWNER,
-            expires_at: None,
-            since_policy_seq: fresh_since,
-        }];
-        cloned.validate()?;
-        Ok(cloned)
-    }
-
     /// Decode a canonical TLS-encoded [`SpacePolicy`] with exact byte consumption and
     /// run full structural and invariant validation ([`Self::validate`]).
     ///

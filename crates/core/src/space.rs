@@ -301,19 +301,6 @@ impl Space {
         })
     }
 
-    /// Create a sub-space by copying `parent`'s [`SpacePolicy`] once at creation (P7:
-    /// `policy_seq = 0`, `pending = None`, no live inheritance).
-    pub fn create_subspace(
-        parent: &Space,
-        p: &impl OpenMlsProvider,
-        device: &Device,
-        rule: SpaceRule,
-        now: TimeSample,
-    ) -> Result<Self, CoreError> {
-        let policy = parent.policy().copy_for_subspace(device.account, 0)?;
-        Self::create_with_policy(p, device, rule, policy, now)
-    }
-
     pub(crate) fn watch_transition(&self, frozen: &crate::migration::FrozenLineage) {
         *self.watched.lock().unwrap_or_else(|p| p.into_inner()) = Some(WatchedParent {
             epoch: frozen.seals.cutoff(),

@@ -1,6 +1,6 @@
 //! Space permissions T2a integration tests (`plan-permissions.md` §T2a):
 //! `0xF0A2` GroupContext wiring, capability/ceiling/hygiene admission, P2 durable
-//! `OwnerRemovalRecord`, dormant assignments, and P7 sub-space one-time copy.
+//! `OwnerRemovalRecord`, and dormant assignments.
 
 use gotthard_core::{
     authorship::{SpaceAuthorDirectory, SpaceMembershipInterval},
@@ -1322,125 +1322,6 @@ fn dormant_assignment_preserved_across_total_loss_recovery_and_restored_on_rejoi
 }
 
 #[test]
-fn subspace_copies_policy_once_parent_edits_do_not_propagate() {
-    let mut owner = new_client();
-    let mut admin = new_client();
-    let mut guest = new_client();
-    let mut parent = Space::create(&owner.p, &owner.device, ALLOW, sample(T)).unwrap();
-
-    // M4: populate parent with other members (admin + guest) and a custom role before creating
-    // the sub-space so C1's assignment stripping is exercised alongside P7 role/setting cloning.
-    parent
-        .add_person_with_role(
-            &owner.p,
-            &owner.device,
-            owner.account.author_ref().roster_version,
-            admin.account.roster(),
-            vec![admin.device.key_package(&admin.p).unwrap()],
-            ROLE_ADMIN,
-            sample(T),
-        )
-        .unwrap();
-    parent
-        .add_person_with_role(
-            &owner.p,
-            &owner.device,
-            owner.account.author_ref().roster_version,
-            guest.account.roster(),
-            vec![guest.device.key_package(&guest.p).unwrap()],
-            ROLE_GUEST,
-            sample(T),
-        )
-        .unwrap();
-    let mut dir = dir_of(&mut [&mut owner, &mut admin, &mut guest]);
-
-    // Add a custom role in parent before creating sub-space.
-    let custom = RoleDef {
-        role_id: 12,
-        name: b"reviewer".to_vec(),
-        group_caps: GroupCaps::SHARE_OUTSIDE,
-        content: vec![ContentRule {
-            kind: Vec::new(),
-            ops: ContentOps::ANNOTATE,
-        }],
-    };
-    parent
-        .define_role(
-            &owner.p,
-            &owner.device,
-            owner.account.author_ref().roster_version,
-            custom.clone(),
-            &mut dir,
-            sample(T),
-        )
-        .unwrap();
-    assert_eq!(parent.policy().policy_seq, 3);
-
-    // P7 + C1: sub-space copies parent's roles and settings once with policy_seq = 0,
-    // pending = None, and ONLY the creator's owner assignment (no other parent members).
-    let mut sub =
-        Space::create_subspace(&parent, &owner.p, &owner.device, DENY, sample(T)).unwrap();
-    assert_ne!(sub.id(), parent.id());
-    assert_eq!(sub.policy().policy_seq, 0);
-    assert_eq!(sub.policy().pending, None);
-    assert_eq!(sub.policy().role(12), Some(&custom));
-    assert_eq!(sub.policy().assignments.len(), 1);
-    assert_eq!(
-        sub.policy()
-            .assignment(&Subject::Account(owner.device.account))
-            .map(|a| a.role_id),
-        Some(ROLE_OWNER)
-    );
-    assert!(sub
-        .policy()
-        .assignment(&Subject::Account(admin.device.account))
-        .is_none());
-    assert!(sub
-        .policy()
-        .assignment(&Subject::Account(guest.device.account))
-        .is_none());
-
-    // Later edit to parent does NOT propagate to sub-space.
-    let parent_only_role = RoleDef {
-        role_id: 13,
-        name: b"parent-only".to_vec(),
-        group_caps: GroupCaps::EMPTY,
-        content: Vec::new(),
-    };
-    parent
-        .define_role(
-            &owner.p,
-            &owner.device,
-            owner.account.author_ref().roster_version,
-            parent_only_role,
-            &mut dir,
-            sample(T),
-        )
-        .unwrap();
-    assert!(parent.policy().role(13).is_some());
-    assert!(sub.policy().role(13).is_none());
-
-    // Sub-space evolves its own policy independently.
-    let sub_only_role = RoleDef {
-        role_id: 14,
-        name: b"sub-only".to_vec(),
-        group_caps: GroupCaps::EMPTY,
-        content: Vec::new(),
-    };
-    sub.define_role(
-        &owner.p,
-        &owner.device,
-        owner.account.author_ref().roster_version,
-        sub_only_role,
-        &mut dir,
-        sample(T),
-    )
-    .unwrap();
-    assert!(sub.policy().role(14).is_some());
-    assert!(parent.policy().role(14).is_none());
-}
-
-#[test]
 fn owner_demotion_via_assign_role_emits_role_changed_and_passes_receiver() {
     let mut owner1 = new_client();
     let mut owner2 = new_client();
@@ -1764,15 +1645,18 @@ fn r1_auto_promote_rejoin_without_stamping_policy_diff_rejected() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn c1_subspace_guest_cannot_add_parent_outsider_via_sync_person() {
-    // C1 reproduced scenario 1: parent has guests G and H; owner creates sub-space and adds
-    // only G; G calls sync_person(H) -> rejected (both sender and forged raw receiver commit).
+fn c1_guest_cannot_add_outsider_via_sync_person() {
+    // C1 scenario 1: on an ordinary space created with Space::create_with_policy, an
+    // account with no MLS leaf is not a member; guest G cannot add outsider H via
+    // sync_person (UnknownAccount) or a forged raw MLS Add (MissingCapability).
     let mut owner = new_client();
     let mut guest_g = new_client();
-    let mut guest_h = new_client();
+    let mut outsider_h = new_client();
 
-    let mut parent = Space::create(&owner.p, &owner.device, ALLOW, sample(T)).unwrap();
-    parent
+    let policy = SpacePolicy::genesis(owner.device.account, true, None).unwrap();
+    let mut s_owner =
+        Space::create_with_policy(&owner.p, &owner.device, ALLOW, policy, sample(T)).unwrap();
+    let add_g = s_owner
         .add_person_with_role(
             &owner.p,
             &owner.device,
@@ -1783,33 +1667,8 @@ fn c1_subspace_guest_cannot_add_parent_outsider_via_sync_person() {
             sample(T),
         )
         .unwrap();
-    parent
-        .add_person_with_role(
-            &owner.p,
-            &owner.device,
-            owner.account.author_ref().roster_version,
-            guest_h.account.roster(),
-            vec![guest_h.device.key_package(&guest_h.p).unwrap()],
-            ROLE_GUEST,
-            sample(T),
-        )
-        .unwrap();
-
-    let mut sub_owner =
-        Space::create_subspace(&parent, &owner.p, &owner.device, ALLOW, sample(T)).unwrap();
-    let add_g = sub_owner
-        .add_person_with_role(
-            &owner.p,
-            &owner.device,
-            owner.account.author_ref().roster_version,
-            guest_g.account.roster(),
-            vec![guest_g.device.key_package(&guest_g.p).unwrap()],
-            ROLE_GUEST,
-            sample(T),
-        )
-        .unwrap();
-    let mut dir = dir_of(&mut [&mut owner, &mut guest_g, &mut guest_h]);
-    let mut sub_g = Space::join(
+    let mut dir = dir_of(&mut [&mut owner, &mut guest_g, &mut outsider_h]);
+    let mut s_g = Space::join(
         &guest_g.p,
         &guest_g.device,
         add_g.welcome.as_ref().unwrap(),
@@ -1818,31 +1677,30 @@ fn c1_subspace_guest_cannot_add_parent_outsider_via_sync_person() {
     )
     .unwrap();
 
-    // Sender-side: sync_person(H) rejected as UnknownAccount (H is not in sub-space or its policy).
+    // Sender-side: sync_person(H) rejected as UnknownAccount (H holds no leaf or assignment).
     assert_eq!(
-        sub_g
-            .sync_person(
-                &guest_g.p,
-                &guest_g.device,
-                guest_g.account.author_ref().roster_version,
-                guest_h.account.roster(),
-                vec![guest_h.device.key_package(&guest_h.p).unwrap()],
-                sample(T),
-            )
-            .err(),
+        s_g.sync_person(
+            &guest_g.p,
+            &guest_g.device,
+            guest_g.account.author_ref().roster_version,
+            outsider_h.account.roster(),
+            vec![outsider_h.device.key_package(&outsider_h.p).unwrap()],
+            sample(T),
+        )
+        .err(),
         Some(CoreError::AdmissionDenied(
             gotthard_core::AdmissionReason::UnknownAccount
         ))
     );
 
     // Receiver-side: forged raw MLS Add of H by guest G rejected with MissingCapability.
-    let epoch_before = sub_owner.epoch();
-    let mut raw_g = MlsGroup::load(guest_g.p.storage(), &GroupId::from_slice(&sub_owner.id().0))
+    let epoch_before = s_owner.epoch();
+    let mut raw_g = MlsGroup::load(guest_g.p.storage(), &GroupId::from_slice(&s_owner.id().0))
         .unwrap()
         .unwrap();
     let forged = raw_g
         .commit_builder()
-        .propose_adds(vec![guest_h.device.key_package(&guest_h.p).unwrap()])
+        .propose_adds(vec![outsider_h.device.key_package(&outsider_h.p).unwrap()])
         .force_self_update(true)
         .load_psks(guest_g.p.storage())
         .unwrap()
@@ -1860,43 +1718,30 @@ fn c1_subspace_guest_cannot_add_parent_outsider_via_sync_person() {
         .unwrap();
     raw_g.clear_pending_commit(guest_g.p.storage()).unwrap();
     assert_eq!(
-        sub_owner.process(&owner.p, &forged, &mut dir, sample(T)),
+        s_owner.process(&owner.p, &forged, &mut dir, sample(T)),
         Err(CoreError::PermissionDenied(
             PermissionReason::MissingCapability
         ))
     );
-    assert_eq!(sub_owner.epoch(), epoch_before);
+    assert_eq!(s_owner.epoch(), epoch_before);
 }
 
 #[test]
-fn c1_subspace_parent_outsider_cannot_rejoin_external() {
-    // C1 reproduced scenario 2: H is in parent, never added to sub-space; even with the
-    // sub-space's GroupInfo, H cannot self-admit via rejoin_external (ExternalJoinNotAllowed).
+fn c1_outsider_cannot_rejoin_external() {
+    // C1 scenario 2: on an ordinary space created with Space::create_with_policy, an
+    // account with no MLS leaf cannot self-admit via rejoin_external even if it obtains
+    // the space's GroupInfo (ExternalJoinNotAllowed).
     let mut owner = new_client();
-    let mut guest_h = new_client();
+    let mut outsider_h = new_client();
 
-    let mut parent = Space::create(&owner.p, &owner.device, ALLOW, sample(T)).unwrap();
-    parent
-        .add_person_with_role(
-            &owner.p,
-            &owner.device,
-            owner.account.author_ref().roster_version,
-            guest_h.account.roster(),
-            vec![guest_h.device.key_package(&guest_h.p).unwrap()],
-            ROLE_GUEST,
-            sample(T),
-        )
-        .unwrap();
-
-    let sub_owner =
-        Space::create_subspace(&parent, &owner.p, &owner.device, ALLOW, sample(T)).unwrap();
-    let gi = sub_owner
-        .export_group_info(&owner.p, &owner.device)
-        .unwrap();
-    let mut dir = dir_of(&mut [&mut owner, &mut guest_h]);
+    let policy = SpacePolicy::genesis(owner.device.account, true, None).unwrap();
+    let s_owner =
+        Space::create_with_policy(&owner.p, &owner.device, ALLOW, policy, sample(T)).unwrap();
+    let gi = s_owner.export_group_info(&owner.p, &owner.device).unwrap();
+    let mut dir = dir_of(&mut [&mut owner, &mut outsider_h]);
 
     assert_eq!(
-        Space::rejoin_external(&guest_h.p, &guest_h.device, &gi, &mut dir, sample(T)).err(),
+        Space::rejoin_external(&outsider_h.p, &outsider_h.device, &gi, &mut dir, sample(T)).err(),
         Some(CoreError::AdmissionDenied(
             gotthard_core::AdmissionReason::ExternalJoinNotAllowed
         ))
