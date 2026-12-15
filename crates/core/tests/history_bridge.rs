@@ -588,7 +588,9 @@ mod seals {
         let id = alice.create_space(&mut server, DENY);
         post(&mut alice, &mut server, id);
         let live = &alice.spaces[&id];
-        let snapshot = alice.account.snapshot_with_spaces(vec![], &[live]).unwrap();
+        let mut snapshot = alice.account.snapshot_with_spaces(vec![], &[live]).unwrap();
+        // Section six alone cannot authorize a local retirement seal.
+        snapshot.sections[7].1 = vec![0];
         let mut ks = InMemoryKeyStore::new().unwrap();
         let mut store = StateStore::new(&mut ks, alice.device.id);
         let sealed = store.seal(None, &snapshot, &alice.p).unwrap();

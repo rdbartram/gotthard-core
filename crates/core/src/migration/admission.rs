@@ -24,16 +24,37 @@ pub(super) fn authorize(
 }
 
 /// Only the exact local staged proposal may consume this frozen inventory.
+#[derive(Clone)]
 pub(crate) struct FrozenLineage {
-    proposal: ReInitProposal,
-    old_authenticator: Vec<u8>,
-    seals: Arc<LineageSeals>,
+    pub(crate) suspension: Option<Suspension>,
+    pub(crate) proposal: ReInitProposal,
+    pub(crate) old_authenticator: Vec<u8>,
+    pub(crate) seals: Arc<LineageSeals>,
+}
+
+/// Identity of the commit that actually suspended this parent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Suspension {
+    pub(crate) committer: LeafNodeIndex,
+    pub(crate) authenticator: [u8; 32],
+}
+
+impl FrozenLineage {
+    pub(crate) fn matches_suspension(&self, group: &MlsGroup) -> bool {
+        !group.is_active()
+            && self.seals.space().0.as_slice() == group.group_id().as_slice()
+            && self.seals.cutoff().checked_add(1) == Some(group.epoch().as_u64())
+            && self
+                .suspension
+                .is_some_and(|s| group.epoch_authenticator().as_slice() == s.authenticator)
+    }
 }
 
 pub(crate) struct MigrationHistory<'a>(Option<SpaceSource<'a>>);
 
 struct SpaceSource<'a> {
     account: &'a mut Account,
+    source: &'a Space,
     space: SpaceId,
     epoch: u64,
     authenticator: Vec<u8>,
@@ -54,15 +75,27 @@ impl<'a> MigrationHistory<'a> {
         not(test),
         allow(dead_code, reason = "space migration admission integration")
     )]
-    pub(crate) fn space(account: &'a mut Account, space: &Space) -> Result<Self, CoreError> {
+    pub(crate) fn space(account: &'a mut Account, space: &'a Space) -> Result<Self, CoreError> {
         let floor = account.lineage_floor(space)?;
+        if account
+            .frozen_lineages
+            .get(&space.id())
+            .is_some_and(|record| space.ordinary_won(record))
+        {
+            account.frozen_lineages.remove(&space.id());
+        }
         Ok(Self(Some(SpaceSource {
+            source: space,
             account,
             space: space.id(),
             epoch: space.epoch(),
             authenticator: space.epoch_authenticator().to_vec(),
             floor,
         })))
+    }
+
+    pub(super) fn table(&self) -> Option<super::SharedTable> {
+        self.0.as_ref().map(|s| s.account.lineage.clone())
     }
 
     fn source(&self, old: &MlsGroup) -> Result<Option<&SpaceSource<'_>>, CoreError> {
@@ -105,6 +138,26 @@ impl<'a> MigrationHistory<'a> {
             .transpose()
     }
 
+    /// An authenticated competing ReInit uses the original local partitions.
+    /// The winner is installed only after its MLS transaction commits.
+    pub(super) fn receiver_seals(
+        &self,
+        old: &MlsGroup,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<Option<Arc<LineageSeals>>, CoreError> {
+        if let Some(source) = self.source(old)? {
+            if let Some(record) = source.account.frozen_lineages.get(&source.space) {
+                if record.old_authenticator != source.authenticator
+                    || record.seals.cutoff() != source.epoch
+                {
+                    return Err(CoreError::SuccessorForkDetected);
+                }
+                return Ok(Some(record.seals.clone()));
+            }
+        }
+        self.freeze(old, crypto)
+    }
+
     pub(super) fn confirmed(
         &self,
         old: &MlsGroup,
@@ -127,16 +180,21 @@ impl<'a> MigrationHistory<'a> {
 
     // Called only after MLS storage has committed. Exclusive account access spans
     // the transaction, so failed admissions can retry and concurrent builds cannot race.
-    pub(super) fn install(self, proposal: ReInitProposal, seals: Option<Arc<LineageSeals>>) {
+    pub(super) fn install(
+        self,
+        proposal: ReInitProposal,
+        seals: Option<Arc<LineageSeals>>,
+        suspension: Option<Suspension>,
+    ) {
         if let (Some(s), Some(seals)) = (self.0, seals) {
-            s.account.frozen_lineages.insert(
-                s.space,
-                FrozenLineage {
-                    proposal,
-                    old_authenticator: s.authenticator,
-                    seals,
-                },
-            );
+            let record = FrozenLineage {
+                suspension,
+                proposal,
+                old_authenticator: s.authenticator,
+                seals,
+            };
+            s.source.watch_transition(&record);
+            s.account.frozen_lineages.insert(s.space, record);
         }
     }
 }

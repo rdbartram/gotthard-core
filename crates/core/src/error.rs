@@ -32,6 +32,8 @@ pub enum CoreError {
     RemovalSealNotEscrowed,
     #[error("persisted state awaits counter commit: reopen it before sealing")]
     StatePendingCommit,
+    #[error("lineage restore requires an authenticated MLS inventory")]
+    StateInventoryRequired,
     #[error("migration permission denied")]
     PermissionDenied,
     #[error("migration admission failed")]

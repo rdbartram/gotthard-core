@@ -36,8 +36,7 @@ pub use pairing::{seal_key_package, PairingOffer};
 use pairing::{welcome_hash, Confirmation};
 
 pub struct Account {
-    // T6 must persist the checkpoint or a frozen marker atomically with lineage
-    // evidence so restoring that evidence cannot enable a second freeze.
+    pub(crate) lineage: Arc<Mutex<crate::store::lineage::LineageTable>>,
     pub(crate) frozen_lineages: BTreeMap<SpaceId, crate::migration::FrozenLineage>,
     index: Arc<Mutex<Arc<crate::authored_index::AuthoredIndex>>>,
     peer_index_roots: crate::authored_index::PeerRoots,
@@ -295,6 +294,7 @@ impl Account {
                 signer: device.shared_signer(),
                 own_device: device.id,
                 pending_requests: Mutex::default(),
+                lineage: Default::default(),
                 frozen_lineages: BTreeMap::new(),
                 index: Arc::default(),
                 peer_index_roots: BTreeMap::new(),
@@ -328,6 +328,49 @@ impl Account {
         self.id
     }
 
+    /// Recognize a receiver's previously adopted Welcome across restarts.
+    /// A different ciphertext for a pinned predecessor is a fork.
+    pub fn accepted_migration_welcome(
+        &self,
+        predecessor: SpaceId,
+        bytes: &[u8],
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<bool, CoreError> {
+        crate::limits::wire(bytes.len())?;
+        let table = self.lineage.lock().map_err(mls)?;
+        let Some(accepted) = table.accepted_welcomes.get(&predecessor) else {
+            return Ok(false);
+        };
+        let digest = crypto
+            .hash(crate::GOTTHARD_SUITE.hash_algorithm(), bytes)
+            .map_err(mls)?;
+        if digest.as_slice() != accepted {
+            return Err(CoreError::SuccessorForkDetected);
+        }
+        Ok(true)
+    }
+
+    /// Pinned local observations for this retired predecessor, if the device
+    /// witnessed retirement and successfully verified its protected pages.
+    pub fn retirement_seals(
+        &self,
+        space: SpaceId,
+    ) -> Result<Option<&crate::history::lineage_index::LineageSeals>, CoreError> {
+        self.historical_context(space)?;
+        Ok(self
+            .frozen_lineages
+            .get(&space)
+            .map(|record| record.seals.as_ref()))
+    }
+
+    /// Select historical verification parameters only for a bound predecessor.
+    pub fn historical_context(
+        &self,
+        space: SpaceId,
+    ) -> Result<crate::store::HistoricalContext, CoreError> {
+        self.lineage.lock().map_err(mls)?.historical_context(space)
+    }
+
     pub fn epoch(&self) -> u64 {
         self.group.epoch().as_u64()
     }
@@ -357,6 +400,9 @@ impl Account {
         for space in &spaces {
             space.encode_freshness(
                 &mut freshness,
+                space
+                    .snapshot_epoch(self.frozen_lineages.get(&space.id()))?
+                    .0,
                 self.roster.tip().roster.account,
                 self.own_device,
             )?;
@@ -371,7 +417,7 @@ impl Account {
             |out| {
                 self.activity.encode(out, &self.group)?;
                 let mut previous = None;
-                for space in spaces {
+                for space in &spaces {
                     if space.id() == self.id || previous == Some(space.id()) {
                         return Err(CoreError::Codec);
                     }
@@ -381,17 +427,40 @@ impl Account {
                         self.roster.tip().roster.account,
                         self.own_device,
                         self.signer.public(),
+                        space.snapshot_epoch(self.frozen_lineages.get(&space.id()))?,
                     )?;
                 }
                 Ok(())
             },
             self.escrow.as_ref(),
         )?;
-        snapshot.index = self.index.lock().map_err(mls)?.clone();
+        snapshot.index = self.lineage_checkpoint()?;
         snapshot.sections[5].1 = crate::authored_index::encode_checkpoints(
             &snapshot.index.checkpoints(),
             &self.peer_index_roots,
         )?;
+        let table = self.lineage.lock().map_err(mls)?;
+        table.check_group(&self.group)?;
+        for space in &spaces {
+            table.check_group(space.mls_group())?;
+        }
+        snapshot.sections[7].1 = table.encode()?;
+        snapshot.frozen = self.frozen_lineages.clone();
+        for space in &spaces {
+            if snapshot
+                .frozen
+                .get(&space.id())
+                .is_some_and(|f| space.ordinary_won(f))
+            {
+                snapshot.frozen.remove(&space.id());
+            }
+        }
+        let evidence = crate::store::evidence::Evidence::capture(
+            spaces.into_iter(),
+            &snapshot.index.scoped,
+            &snapshot.frozen,
+        )?;
+        evidence.append(&table, &snapshot.index.scoped, &mut snapshot.sections[7].1)?;
         Ok(snapshot)
     }
 
@@ -468,11 +537,26 @@ impl Account {
         for space_id in space_ids {
             let record = saved.spaces.remove(space_id).ok_or(CoreError::Codec)?;
             let timers = state.activity.remove(space_id).ok_or(CoreError::Codec)?;
-            spaces.insert(
-                *space_id,
-                crate::space::Space::from_saved_group(p, device, record, timers)?,
-            );
+            let mut space = crate::space::Space::from_saved_group(
+                p,
+                device,
+                record,
+                timers,
+                state.frozen.get(space_id),
+            )?;
+            state.lineage.check_group(space.mls_group())?;
+            if let Some((floor, auth)) = state.floors.remove(space_id) {
+                if space.epoch_authenticator() != auth {
+                    return Err(CoreError::AuthoredIndexMismatch);
+                }
+                space.lineage_floor = Some(floor);
+            }
+            if let Some(record) = state.frozen.get(space_id) {
+                space.watch_transition(record);
+            }
+            spaces.insert(*space_id, space);
         }
+        state.lineage.check_group(&group)?;
         Ok((
             Self {
                 freshness,
@@ -483,7 +567,8 @@ impl Account {
                 signer: device.shared_signer(),
                 own_device: device.id,
                 pending_requests: Mutex::new(state.pending_requests),
-                frozen_lineages: BTreeMap::new(),
+                lineage: Arc::new(Mutex::new(state.lineage)),
+                frozen_lineages: state.frozen,
                 index: Arc::new(Mutex::new(Arc::new(state.index))),
                 peer_index_roots: state.peers,
                 escrow: state.escrow.take(),
@@ -591,6 +676,17 @@ impl Account {
         )
     }
 
+    fn lineage_checkpoint(&self) -> Result<Arc<crate::authored_index::AuthoredIndex>, CoreError> {
+        let table = self.lineage.lock().map_err(mls)?;
+        let mut index = self.index.lock().map_err(mls)?;
+        for &space in &table.fresh_scopes {
+            if !index.scoped.has_checkpoint(space) {
+                Arc::make_mut(&mut *index).scoped.start_scope(space);
+            }
+        }
+        Ok(index.clone())
+    }
+
     pub(crate) fn build_lineage_at(
         &self,
         space: SpaceId,
@@ -601,7 +697,7 @@ impl Account {
         if self.frozen_lineages.contains_key(&space) {
             return Err(CoreError::MigrationRejected);
         }
-        let checkpoint = self.index.lock().map_err(mls)?.clone();
+        let checkpoint = self.lineage_checkpoint()?;
         checkpoint
             .scoped
             .freeze(space, floor, self.own_device, epoch, crypto)
@@ -931,6 +1027,7 @@ impl Account {
             signer: device.shared_signer(),
             own_device: device.id,
             pending_requests: Mutex::default(),
+            lineage: Default::default(),
             frozen_lineages: BTreeMap::new(),
             index: Arc::default(),
             peer_index_roots: BTreeMap::new(),
@@ -1490,6 +1587,7 @@ impl Account {
             signer: device.shared_signer(),
             own_device: device.id,
             pending_requests: Mutex::default(),
+            lineage: Default::default(),
             frozen_lineages: BTreeMap::new(),
             index: Arc::default(),
             peer_index_roots: BTreeMap::new(),
@@ -1722,7 +1820,7 @@ enum ReceiveEffect {
     None,
 }
 
-fn retained_id(member: &Member, view: &RosterView) -> Result<DeviceId, CoreError> {
+pub(crate) fn retained_id(member: &Member, view: &RosterView) -> Result<DeviceId, CoreError> {
     let roster = &view.tip().roster;
     match entry_for(&member.credential, &member.signature_key, roster) {
         Err(CoreError::AdmissionDenied(AdmissionReason::KeyNotInRoster)) => {

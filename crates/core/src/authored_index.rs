@@ -77,6 +77,23 @@ impl AuthoredIndex {
 /// The checkpoint identifies an immutable version so preparing a successor cannot
 /// overwrite pages referenced by a previously committed snapshot.
 pub trait AuthoredPageStore {
+    /// Store immutable retirement pages in a separate platform namespace.
+    fn write_lineage_page(
+        &self,
+        _: &LineagePageCheckpoint,
+        _: u64,
+        _: &[ObjectHash],
+    ) -> Result<(), CoreError> {
+        Err(CoreError::AuthoredIndexMismatch)
+    }
+    fn read_lineage_page(
+        &self,
+        _: &LineagePageCheckpoint,
+        _: u64,
+        _: usize,
+    ) -> Result<Vec<ObjectHash>, CoreError> {
+        Err(CoreError::AuthoredIndexMismatch)
+    }
     fn write_page(
         &self,
         checkpoint: &PageCheckpoint,
@@ -89,6 +106,16 @@ pub trait AuthoredPageStore {
         first: u64,
         count: usize,
     ) -> Result<Vec<ObjectHash>, CoreError>;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LineagePageCheckpoint {
+    pub device: DeviceId,
+    pub space: crate::SpaceId,
+    pub cutoff: u64,
+    pub held: bool,
+    pub count: u64,
+    pub root: ObjectHash,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

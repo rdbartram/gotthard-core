@@ -136,28 +136,37 @@ pub fn envelope(v: &mut Vectors, device: DeviceId, snapshot: &DeviceSnapshot) ->
     );
 
     // Authenticate an actual reordered snapshot, so the parser reaches the section check.
-    let mut reordered = snapshot.sections.clone();
-    reordered.swap(3, 4);
-    let bad_nonce: [u8; 12] = p.draw();
-    let bad_ct = p
-        .crypto()
-        .aead_encrypt(
-            GOTTHARD_SUITE.aead_algorithm(),
-            &dek,
-            &reordered.tls_serialize_detached().unwrap(),
-            &bad_nonce,
-            header,
-        )
-        .unwrap();
-    let mut bad = header.to_vec();
-    wrapped.tls_serialize(&mut bad).unwrap();
-    bad.extend(bad_nonce);
-    bad_ct.tls_serialize(&mut bad).unwrap();
-    let bad = v.sealed("reordered_sections", &bad);
-    v.error(
-        "reordered_sections",
-        StateStore::new(&mut ks, device).open(&bad, p.crypto(), &mut VecSink::default()),
-        CoreError::Codec,
-    );
+    for case in ["reordered_sections", "missing_lineage_section"] {
+        let mut reordered = snapshot.sections.clone();
+        if case == "reordered_sections" {
+            reordered.swap(3, 4);
+        } else {
+            assert_eq!(
+                reordered.pop().unwrap(),
+                (gotthard_core::store::LINEAGE_TABLE, vec![0])
+            );
+        }
+        let bad_nonce: [u8; 12] = p.draw();
+        let bad_ct = p
+            .crypto()
+            .aead_encrypt(
+                GOTTHARD_SUITE.aead_algorithm(),
+                &dek,
+                &reordered.tls_serialize_detached().unwrap(),
+                &bad_nonce,
+                header,
+            )
+            .unwrap();
+        let mut bad = header.to_vec();
+        wrapped.tls_serialize(&mut bad).unwrap();
+        bad.extend(bad_nonce);
+        bad_ct.tls_serialize(&mut bad).unwrap();
+        let bad = v.sealed(case, &bad);
+        v.error(
+            case,
+            StateStore::new(&mut ks, device).open(&bad, p.crypto(), &mut VecSink::default()),
+            CoreError::Codec,
+        );
+    }
     state
 }
