@@ -5,7 +5,10 @@ use self::reports::{Report, ReportScan, SyncReports};
 use crate::DeliveryServer;
 use gotthard_core::{
     account::{seal_key_package, Account, AccountEvent, PairingOffer},
-    authorship::{AuthorRef, AuthorSig, SpaceAuthorDirectory, SpaceMembershipInterval},
+    authorship::{
+        AuthorDirectory, AuthorRef, AuthorSig, AuthorStatus, SpaceAuthorDirectory,
+        SpaceMembershipInterval,
+    },
     chunked::{
         open_object, seal_object, validate_descriptor, ChunkDescriptor, ChunkLeaves, ItemFormat,
         TrustedItemRef, DESCRIPTOR_WIRE_LEN,
@@ -13,7 +16,10 @@ use gotthard_core::{
     decode_exact,
     device::Device,
     generate_recovery_key,
-    history::{wrap, ArchiveEntry, HistoryKey, HistoryWalker, WalkStep, WrappedHistoryKey},
+    history::{
+        wrap, ArchiveEntry, HistoryKey, HistoryWalker, WalkStep, WrapVerification,
+        WrappedHistoryKey,
+    },
     item::{open_item_with_ref, seal_item, ContentType, SealedItem},
     policy::RosterDirectory,
     recovery::{
@@ -24,10 +30,6 @@ use gotthard_core::{
     space::{Space, SpaceEvent, SpaceRule},
     AccountId, AdmissionReason, CoreError, DeviceId, ItemId, RecoveryCode, SpaceId, TimeSample,
     VecSink, GOTTHARD_SUITE,
-};
-use gotthard_core::{
-    authorship::{AuthorDirectory, AuthorStatus, SpaceAuthorDirectory, SpaceMembershipInterval},
-    history::WrapVerification,
 };
 use openmls::prelude::{
     tls_codec::Serialize, KeyPackageIn, OpenMlsCrypto, OpenMlsProvider, ProtocolVersion,
@@ -1207,6 +1209,7 @@ impl TestClient {
         s: &mut dyn DeliveryServer,
         space: SpaceId,
         epoch: u64,
+        supplied_membership: &[SpaceMembershipInterval],
     ) -> Result<(), CoreError> {
         let sp = self
             .spaces
@@ -1222,6 +1225,7 @@ impl TestClient {
         let wraps = load_wraps(s, space)?;
         let mut membership = sp.membership_at_current_epoch()?;
         membership.extend_from_slice(&self.historical_membership);
+        membership.extend_from_slice(supplied_membership);
         let mut dir = Directory::new(s, &self.p, self.device.id, self.now);
         dir.own = Some((self.device.account, self.account.roster()));
         let mut events = VecSink::default();
@@ -1265,7 +1269,7 @@ impl TestClient {
         {
             return Err(CoreError::ItemOpenFailed);
         }
-        self.fetch_item_history(s, expected.space, expected.epoch)?;
+        self.fetch_item_history(s, expected.space, expected.epoch, &[])?;
         let sp = self
             .spaces
             .get(&expected.space)
@@ -1343,7 +1347,7 @@ impl TestClient {
             .ok_or(CoreError::ItemOpenFailed)?;
         let desc: ChunkDescriptor = decode_exact(desc_bytes)?;
         validate_descriptor(&desc, expected)?;
-        self.fetch_item_history(s, expected.space, expected.epoch)?;
+        self.fetch_item_history(s, expected.space, expected.epoch, membership)?;
         let sp = self
             .spaces
             .get(&expected.space)
