@@ -46,6 +46,7 @@ impl Setup {
                 kind: RecoverySignerKind::UserRecovery,
                 signature_key: r.public_key().to_vec(),
                 threshold: 1,
+                tenant_policy: None,
             }],
             recovery_seal_key: vec![1; 1216],
             tenant_seal_key: None,

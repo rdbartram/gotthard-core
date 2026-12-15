@@ -45,13 +45,20 @@ impl RosterView {
         for hash in &self.quiet_forks {
             put(&mut out, hash)?;
         }
-        if !self.matured_versions.is_empty() {
+        // Trailing, both optional: matured versions, then the tenant install (T11b). With a
+        // tenant install and no matured versions the count is 0.
+        if !self.matured_versions.is_empty() || self.tenant_install.is_some() {
             let count = u16::try_from(self.matured_versions.len()).map_err(|_| CoreError::Codec)?;
             put(&mut out, &count)?;
             for &version in &self.matured_versions {
                 let version = u16::try_from(version).map_err(|_| CoreError::Codec)?;
                 put(&mut out, &version)?;
             }
+        }
+        if let Some(t) = &self.tenant_install {
+            put(&mut out, &t.version)?;
+            put(&mut out, &t.installed)?;
+            put(&mut out, &u8::from(t.denied))?;
         }
         Ok(out)
     }
@@ -132,7 +139,8 @@ impl RosterView {
         }
         if !bytes.is_empty() {
             let n = usize::from(read::<u16>(&mut bytes)?);
-            if n == 0 || n > edges {
+            // A zero count is canonical only when a tenant install follows.
+            if (n == 0 && bytes.is_empty()) || n > edges {
                 return Err(CoreError::Codec);
             }
             for _ in 0..n {
@@ -145,6 +153,30 @@ impl RosterView {
                 }
                 view.matured_versions.insert(version);
             }
+        }
+        if !bytes.is_empty() {
+            let version: u64 = read(&mut bytes)?;
+            let installed: Observation = read(&mut bytes)?;
+            let denied = match read::<u8>(&mut bytes)? {
+                0 => false,
+                1 => true,
+                _ => return Err(CoreError::Codec),
+            };
+            let observed = view
+                .clock
+                .as_ref()
+                .is_some_and(|clock| clock.has_observed(installed));
+            let immediate = view
+                .effective_version(version)
+                .is_some_and(|r| view.installed_immediately(r));
+            if !observed || !immediate {
+                return Err(CoreError::Codec);
+            }
+            view.tenant_install = Some(TenantInstall {
+                version,
+                installed,
+                denied,
+            });
         }
         if !bytes.is_empty() {
             return Err(CoreError::Codec);
