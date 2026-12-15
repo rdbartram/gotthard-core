@@ -346,6 +346,9 @@ impl crate::authorship::AuthorDirectory for std::collections::BTreeMap<AccountId
 pub struct HistoricalAuthorKey {
     pub(crate) author: crate::authorship::AuthorRef,
     pub(crate) public_key: Vec<u8>,
+    // First removal of this exact signing lifetime, including ordinary removals.
+    pub(crate) removed: bool,
+    pub(crate) removal: Option<crate::authorship::RemovalSealRef>,
     // Only the authenticated recovery backfill for this signing lifetime.
     pub(crate) release: Option<crate::authorship::RemovalSealRef>,
 }
@@ -383,6 +386,31 @@ fn release_for_device(
 }
 
 impl RosterView {
+    /// Only the first drop of the signing key and its immediate recovery backfill
+    /// attest an escrowed index. A generic removal root cannot establish provenance.
+    pub(crate) fn archive_release(
+        &self,
+        author: &crate::authorship::VerifiedAuthor,
+    ) -> Option<crate::authorship::RemovalSealRef> {
+        let mut chain = self
+            .history()
+            .skip_while(|row| row.roster.version != author.roster_version);
+        let signing = chain.next()?;
+        let signer = signing
+            .roster
+            .devices
+            .iter()
+            .find(|d| d.device == author.device)?;
+        let parent = chain.find(|row| {
+            !row.roster
+                .devices
+                .iter()
+                .any(|d| d.device == signer.device && d.signature_key == signer.signature_key)
+        })?;
+        let (key, seal) = release_for_device(parent, chain.next()?, signer.device)?;
+        (key == signer.signature_key).then_some(seal)
+    }
+
     /// Read one exactly encoded signed roster per page, newest first, through
     /// genesis. The independently authenticated effective tip pins *all* bytes
     /// of the settled chain, including its signatures and removal decisions.
@@ -391,6 +419,18 @@ impl RosterView {
         &mut self,
         author: crate::authorship::AuthorRef,
         pages: impl IntoIterator<Item = P>,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<HistoricalAuthorKey, CoreError> {
+        self.historical_author_key_for_recovery(author, pages, None, now, crypto, sink)
+    }
+
+    pub(crate) fn historical_author_key_for_recovery<P: AsRef<[u8]>>(
+        &mut self,
+        author: crate::authorship::AuthorRef,
+        pages: impl IntoIterator<Item = P>,
+        recovery: Option<[u8; 32]>,
         now: TimeSample,
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
@@ -404,6 +444,9 @@ impl RosterView {
         let mut expected_hash = tip.hash(crypto)?;
         let mut child: Option<SignedRoster> = None;
         let mut key = None;
+        let mut removed = false;
+        let mut removal = None;
+        let mut anchored_recovery = recovery.is_none();
         let mut next_release = None;
         let mut release = None;
         for page in pages {
@@ -414,6 +457,9 @@ impl RosterView {
                 || signed.hash(crypto)? != expected_hash
             {
                 return Err(CoreError::RosterFork);
+            }
+            if signed.signer_kind == SignerKind::Recovery && recovery == Some(expected_hash) {
+                anchored_recovery = true;
             }
             if let Some(child) = child.take() {
                 child.verify(&signed.roster, crypto)?;
@@ -432,6 +478,20 @@ impl RosterView {
                             .iter()
                             .any(|d| d.device == old.device && d.signature_key == old.signature_key)
                         {
+                            removed = true;
+                            removal = child
+                                .roster
+                                .removals
+                                .iter()
+                                .find(|s| {
+                                    s.device == old.device && s.signature_key == old.signature_key
+                                })
+                                .and_then(|s| {
+                                    Some(crate::authorship::RemovalSealRef {
+                                        authored_root: s.authored_root?,
+                                        authored_count: s.authored_count,
+                                    })
+                                });
                             release = next_release
                                 .take()
                                 .and_then(|(key, seal)| (key == old.signature_key).then_some(seal));
@@ -469,7 +529,12 @@ impl RosterView {
         if expected_version.is_some() {
             return Err(CoreError::RosterChainMissing);
         }
+        if !anchored_recovery {
+            return Err(CoreError::RemovalSealNotEscrowed);
+        }
         Ok(HistoricalAuthorKey {
+            removed,
+            removal,
             author,
             public_key: key.ok_or(CoreError::AuthorUnknown)?,
             release,

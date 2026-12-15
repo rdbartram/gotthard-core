@@ -335,6 +335,14 @@ impl<'a> RetiredAuthorDirectory<'a> {
         Ok(Self { key, scheme })
     }
 
+    /// Account archive ownership is established by the authenticated account roster itself.
+    pub(crate) fn for_account_archive(
+        key: &'a crate::roster::HistoricalAuthorKey,
+        scheme: SignatureScheme,
+    ) -> Self {
+        Self { key, scheme }
+    }
+
     /// Verify original signed bytes at the caller's authenticated object epoch.
     /// Returns author metadata, never an acceptance receipt or plaintext.
     pub fn verify(

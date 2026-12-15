@@ -215,7 +215,9 @@ fn check_open(
         )
         .map(|keys| assert_eq!(keys.last().unwrap().epoch, newer.epoch - 1)),
     );
-    check(
+    // An ordinary removal manifest alone cannot authorize account-key distribution.
+    // The live and retired positive controls use the escrowed pre-loss index.
+    assert_eq!(
         reader
             .account
             .open_all_archives_with_proofs(
@@ -223,10 +225,12 @@ fn check_open(
                 proofs,
                 now,
                 &c,
-                &mut sink,
+                &mut sink
             )
-            .map(|entries| assert_eq!(entries[0].1.as_bytes(), newer.as_bytes())),
+            .err(),
+        Some(CoreError::AuthorNotCovered)
     );
+    assert_eq!((c.hkdf_expands(), c.aead_decrypts()), (0, 0));
 }
 
 #[test]

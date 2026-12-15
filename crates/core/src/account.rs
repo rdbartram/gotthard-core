@@ -29,6 +29,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
+mod archive;
+pub use archive::ArchiveIndexProof;
+pub(crate) use archive::LiveArchiveGroup;
 mod index;
 pub use index::{IndexArchiveCursor, RecoveryManifests, ReleasedIndex};
 mod pairing;
@@ -1129,7 +1132,9 @@ impl Account {
         self.open_all_archives_with_proofs(entries, &RemovalProofs::new(), now, crypto, sink)
     }
 
-    /// Supply untrusted coverage proofs for entries signed by removed devices.
+    /// For a live signing group, accept a removed device's inclusion proof only under
+    /// its authenticated escrow backfill. Use [`Self::open_archive_with_released_index`]
+    /// to present the opened escrow commitment directly or read from a retired group.
     pub fn open_all_archives_with_proofs(
         &mut self,
         entries: &[ArchiveEntry],
@@ -1145,10 +1150,12 @@ impl Account {
             let (key, group_info, receipt) = open_archive_from_chain(
                 crypto,
                 account_id,
-                self.id,
+                self.live_archive_group(entry)?,
                 &self.history,
                 entry,
-                &mut self.roster.with_proofs(proofs),
+                &mut archive::ArchiveDirectory::new(&mut self.roster, |author, _| {
+                    proofs.get(&author.object_hash).cloned()
+                }),
                 now,
                 sink,
             )?;
@@ -1174,7 +1181,9 @@ impl Account {
         self.archives_to_rejoin_with_proofs(entries, &RemovalProofs::new(), now, crypto, sink)
     }
 
-    /// Supply untrusted coverage proofs for entries signed by removed devices.
+    /// For a live signing group, accept a removed device's inclusion proof only under
+    /// its authenticated escrow backfill. Use [`Self::open_archive_with_released_index`]
+    /// to present the opened escrow commitment directly or read from a retired group.
     pub fn archives_to_rejoin_with_proofs(
         &mut self,
         entries: &[ArchiveEntry],
@@ -1300,7 +1309,9 @@ impl Account {
         )
     }
 
-    /// Supply untrusted coverage proofs for entries signed by removed devices.
+    /// For a live signing group, accept a removed device's inclusion proof only under
+    /// its authenticated escrow backfill. Use [`Self::open_archive_with_released_index`]
+    /// to present the opened escrow commitment directly or read from a retired group.
     #[allow(clippy::too_many_arguments)]
     pub fn open_archive_with_proofs(
         &mut self,
@@ -1325,10 +1336,12 @@ impl Account {
         let (key, group_info, receipt) = open_archive_from_chain(
             crypto,
             account_id,
-            self.id,
+            self.live_archive_group(e)?,
             &self.history,
             e,
-            &mut self.roster.with_proofs(proofs),
+            &mut archive::ArchiveDirectory::new(&mut self.roster, |author, _| {
+                proofs.get(&author.object_hash).cloned()
+            }),
             now,
             sink,
         )?;

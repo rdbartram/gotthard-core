@@ -997,7 +997,7 @@ pub(crate) fn decrypt_archive_payload(
     ))
 }
 
-fn decrypt_archive_with_key(
+pub(crate) fn decrypt_archive_with_key(
     crypto: &impl OpenMlsCrypto,
     info: &[u8],
     aad: &[u8],
@@ -1038,7 +1038,7 @@ fn decrypt_archive_with_key(
 pub(crate) fn open_archive_from_chain(
     crypto: &impl OpenMlsCrypto,
     account_id: AccountId,
-    account_group_id: SpaceId,
+    signing_group: crate::account::LiveArchiveGroup,
     history: &HistoryChain,
     entry: &ArchiveEntry,
     roster: &mut impl AuthorDirectory,
@@ -1057,7 +1057,7 @@ pub(crate) fn open_archive_from_chain(
     let verified = verify_archive_author(crypto, account_id, entry, &aad, roster, now, sink)?;
     let account_key =
         history
-            .get(account_group_id, entry.account_epoch)
+            .get(signing_group.id(), entry.account_epoch)
             .ok_or(CoreError::HistoryGap {
                 epoch: entry.account_epoch,
             })?;

@@ -394,36 +394,6 @@ impl Account {
     }
 }
 
-/// All author status decisions come from the account's locally observed roster.
-/// The delivery service supplies only untrusted Merkle inclusion proofs.
-struct LocalArchiveDirectory<'a, D> {
-    roster: &'a mut RosterView,
-    source: &'a mut D,
-}
-
-impl<D: AuthorDirectory> AuthorDirectory for LocalArchiveDirectory<'_, D> {
-    fn status(
-        &mut self,
-        account: AccountId,
-        device: DeviceId,
-        version: u64,
-        now: TimeSample,
-        crypto: &impl OpenMlsCrypto,
-        sink: &mut dyn SecurityEventSink,
-    ) -> crate::authorship::AuthorStatus {
-        self.roster
-            .status(account, device, version, now, crypto, sink)
-    }
-
-    fn fetch_removal_proof(
-        &mut self,
-        author: &crate::authorship::VerifiedAuthor,
-        seal: &crate::authorship::RemovalSealRef,
-    ) -> Option<crate::frontier::AccumulatorProof> {
-        self.source.fetch_removal_proof(author, seal)
-    }
-}
-
 impl Account {
     pub fn open_archived_space_with_proof_source(
         &mut self,
@@ -437,13 +407,12 @@ impl Account {
         let (key, info, receipt) = open_archive_from_chain(
             crypto,
             account,
-            self.id,
+            self.live_archive_group(entry)?,
             &self.history,
             entry,
-            &mut LocalArchiveDirectory {
-                roster: &mut self.roster,
-                source,
-            },
+            &mut archive::ArchiveDirectory::new(&mut self.roster, |author, seal| {
+                source.fetch_removal_proof(author, seal)
+            }),
             now,
             sink,
         )?;

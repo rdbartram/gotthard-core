@@ -1,0 +1,361 @@
+use super::*;
+use crate::history::HistoryChain;
+
+/// Install the authenticated successor edge that the account migration hands to section 8.
+fn retire_account_group(pair: &mut Pair) -> MlsGroup {
+    let target = GroupId::from_slice(&[98; 32]);
+    let ext = lineage_extensions(&pair.alice, &pair.a.p);
+    let msg = stage(
+        &pair.a.p,
+        &ALLOW,
+        MigrationHistory::account(),
+        &mut pair.alice,
+        &pair.a.device,
+        target,
+        crate::GOTTHARD_SUITE,
+        ext,
+        |_, _, _| Ok(()),
+    )
+    .unwrap();
+    let mut member = receive(
+        &pair.b.p,
+        &ALLOW,
+        MigrationHistory::account(),
+        &mut pair.bob,
+        &msg,
+        |_, _, _, _| Ok(()),
+    )
+    .unwrap();
+    let committer = confirm(
+        &pair.a.p,
+        &ALLOW,
+        MigrationHistory::account(),
+        &mut pair.alice,
+        |_, _, _| Ok(()),
+    )
+    .unwrap();
+    let (successor, welcome) = pair.build(&committer).unwrap();
+    member
+        .resume(&pair.b.p, &welcome, |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    pair.account
+        .lineage
+        .lock()
+        .unwrap()
+        .record_successor(&successor)
+        .unwrap();
+    successor
+}
+
+#[test]
+fn retired_signing_account_denies_archive_before_key_work() {
+    let mut pair = Pair::new(false);
+    let archived = pair.receiver_space.current_history_key().unwrap();
+    let entry = pair
+        .receiver_account
+        .seal_archive(&pair.b.p, archived, b"info")
+        .unwrap();
+    retire_account_group(&mut pair);
+    let crypto = CountingCrypto::new(pair.a.p.crypto());
+    assert_eq!(
+        pair.account
+            .open_archive(
+                &entry,
+                pair.a.device.account,
+                entry.account_epoch,
+                entry.space,
+                entry.space_epoch,
+                NOW,
+                &crypto,
+                &mut VecSink::default()
+            )
+            .err(),
+        Some(CoreError::AuthorNotCovered)
+    );
+    assert_eq!((crypto.hkdf_expands(), crypto.aead_decrypts()), (0, 0));
+}
+
+#[test]
+fn escrowed_archive_entry_opens_in_live_and_retired_signing_group() {
+    use crate::{account::ArchiveIndexProof, frontier, recovery::*};
+    let mut pair = Pair::new(false);
+    let key = pair.receiver_space.current_history_key().unwrap().clone();
+    let author = pair.receiver_account.author_ref();
+    let (covered, hash) = pair
+        .receiver_account
+        .seal_archive_with_hash(&pair.b.p, &key, b"covered")
+        .unwrap();
+    let seals = pair.receiver_account.seal_recovery(&pair.b.p).unwrap();
+    let mut entries = Vec::new();
+    let mut cursor = Default::default();
+    while let Some((entry, next)) = pair
+        .receiver_account
+        .next_index_archive(&pair.b.p, &cursor)
+        .unwrap()
+    {
+        entries.push(entry);
+        cursor = next;
+    }
+    // The same signing key and both epoch labels remain valid on this later entry.
+    let late = pair
+        .receiver_account
+        .seal_archive(&pair.b.p, &key, b"after seal")
+        .unwrap();
+    let actor = Actor::new(author.account);
+    let crypto = CountingCrypto::new(actor.p.crypto());
+    let mut sink = VecSink::default();
+    let initial: Vec<_> = pair.receiver_account.roster().history().cloned().collect();
+    let (proposal, _) =
+        start_recovery(&actor.p, &pair.recovery_code, &initial, &actor.device, NOW).unwrap();
+    let immediate = open_immediate_seal(
+        &pair.recovery_code,
+        &seals.immediate,
+        author.account,
+        &crypto,
+    )
+    .unwrap();
+    let request =
+        EscrowRequest::for_recovery(author.account, &immediate, &proposal, &crypto).unwrap();
+    let mut view = observe_recovery(&initial, proposal, NOW, &crypto, &mut sink).unwrap();
+    let done = advance(NOW);
+    let (mut reader, _) = complete_recovery(
+        &actor.p,
+        &actor.device,
+        &mut view,
+        &[],
+        &immediate.group_info,
+        immediate.account_group,
+        immediate.account_epoch,
+        done,
+    )
+    .unwrap();
+    reader.begin_escrow(request).unwrap();
+    reader
+        .store_released_share(request.account_epoch, &seals.escrow.share)
+        .unwrap();
+    let released = reader
+        .open_escrowed_index(
+            &pair.recovery_code,
+            &seals.history,
+            &immediate,
+            done,
+            &crypto,
+            &mut sink,
+        )
+        .unwrap();
+    let update = reader
+        .propose_released_removals(
+            &released,
+            &entries,
+            &[(author.device, hash)],
+            done,
+            &crypto,
+            &mut sink,
+        )
+        .unwrap();
+    let mature = advance(done);
+    reader.roster().effective(mature);
+    let manifest = &update
+        .manifests
+        .iter()
+        .find(|(device, _)| *device == author.device)
+        .unwrap()
+        .1;
+    let index = manifest
+        .pages(author.account, author.device)
+        .flat_map(|p| p.hashes)
+        .position(|v| v == hash)
+        .unwrap();
+    let inclusion = frontier::prove(manifest, index as u64, &crypto).unwrap();
+    let proof = ArchiveIndexProof {
+        released: &released,
+        inclusion: &inclusion,
+        removal: None,
+    };
+    let mut pages: Vec<_> = reader
+        .roster()
+        .history()
+        .map(|v| v.tls_serialize_detached().unwrap())
+        .collect();
+    pages.reverse();
+    reader.history_mut().insert(released.history_key().clone());
+    let proofs = crate::authorship::RemovalProofs::from([(hash, inclusion.clone())]);
+    let mut installed_successor = None;
+    for retired in [false, true] {
+        if retired {
+            let successor = retire_account_group(&mut pair);
+            reader
+                .lineage
+                .lock()
+                .unwrap()
+                .record_successor(&successor)
+                .unwrap();
+            installed_successor = Some(successor);
+        }
+        // The ordinary archive API accepts the device-signed escrow backfill for a
+        // live group. A retired signing group additionally requires the group-bound token.
+        crypto.reset();
+        let without_token = reader.open_archive_with_proofs(
+            &covered,
+            author.account,
+            covered.account_epoch,
+            key.space,
+            key.epoch,
+            &proofs,
+            mature,
+            &crypto,
+            &mut sink,
+        );
+        if retired {
+            assert_eq!(without_token.err(), Some(CoreError::AuthorNotCovered));
+            assert_eq!((crypto.hkdf_expands(), crypto.aead_decrypts()), (0, 0));
+        } else {
+            assert_eq!(without_token.unwrap().0.as_bytes(), key.as_bytes());
+        }
+        if retired {
+            // Same group and device key, but a reader whose verified roster does
+            // not contain the recovery cannot borrow its escrow authority.
+            let mut stale: Vec<_> = pair
+                .account
+                .roster()
+                .history()
+                .map(|r| r.tls_serialize_detached().unwrap())
+                .collect();
+            stale.reverse();
+            crypto.reset();
+            assert_eq!(
+                pair.account
+                    .open_archive_with_released_index(
+                        &covered,
+                        covered.account_epoch,
+                        key.space,
+                        key.epoch,
+                        &proof,
+                        &stale,
+                        mature,
+                        &crypto,
+                        &mut sink
+                    )
+                    .err(),
+                Some(CoreError::RemovalSealNotEscrowed)
+            );
+            assert_eq!((crypto.hkdf_expands(), crypto.aead_decrypts()), (0, 0));
+        }
+        for (entry, expected) in [
+            (&covered, Ok(b"covered".to_vec())),
+            (&late, Err(CoreError::AuthorNotCovered)),
+        ] {
+            crypto.reset();
+            let result = reader
+                .open_archive_with_released_index(
+                    entry,
+                    entry.account_epoch,
+                    key.space,
+                    key.epoch,
+                    &proof,
+                    &pages,
+                    mature,
+                    &crypto,
+                    &mut sink,
+                )
+                .map(|(opened, info)| {
+                    assert_eq!(opened.as_bytes(), key.as_bytes());
+                    info
+                });
+            assert_eq!(result, expected);
+            if result.is_err() {
+                assert_eq!((crypto.hkdf_expands(), crypto.aead_decrypts()), (0, 0));
+            }
+        }
+        // Supply the correct removal proof separately. A bad escrow proof must
+        // still reject even when the removal commitment and signature are genuine.
+        let mut wrong = inclusion.clone();
+        wrong.index = manifest.count();
+        let wrong_proof = ArchiveIndexProof {
+            released: &released,
+            inclusion: &wrong,
+            removal: Some(&inclusion),
+        };
+        crypto.reset();
+        assert_eq!(
+            reader
+                .open_archive_with_released_index(
+                    &covered,
+                    covered.account_epoch,
+                    key.space,
+                    key.epoch,
+                    &wrong_proof,
+                    &pages,
+                    mature,
+                    &crypto,
+                    &mut sink
+                )
+                .err(),
+            Some(CoreError::AuthorNotCovered)
+        );
+        assert_eq!((crypto.hkdf_expands(), crypto.aead_decrypts()), (0, 0));
+    }
+    let mut committer = installed_successor.unwrap();
+    let (_, welcome, _) = committer
+        .add_members(
+            &pair.a.p,
+            pair.a.device.signer(),
+            &[actor.device.key_package(&actor.p).unwrap()],
+        )
+        .unwrap();
+    committer.merge_pending_commit(&pair.a.p).unwrap();
+    let (staged, guard) = crate::wire::stage_welcome(
+        &actor.p,
+        &encode(&welcome).unwrap(),
+        crate::MAX_DEVICES_PER_ACCOUNT,
+    )
+    .unwrap();
+    let successor = staged.into_group(&actor.p).unwrap();
+    guard.consume();
+    let id = SpaceId::from_group_id(successor.group_id()).unwrap();
+    let table = reader.lineage.clone();
+    let mut successor_reader = Account::from_recovered(
+        successor,
+        id,
+        reader.roster().clone(),
+        &actor.device,
+        HistoryChain::new(),
+        mature,
+    );
+    crypto.reset();
+    // Its authenticated successor GroupContext only marks an unopened predecessor.
+    assert_eq!(
+        successor_reader
+            .open_archive_with_released_index(
+                &covered,
+                covered.account_epoch,
+                key.space,
+                key.epoch,
+                &proof,
+                &pages,
+                mature,
+                &crypto,
+                &mut sink
+            )
+            .err(),
+        Some(CoreError::MigrationRejected)
+    );
+    assert_eq!((crypto.hkdf_expands(), crypto.aead_decrypts()), (0, 0));
+    successor_reader.lineage = table;
+    let (opened, info) = successor_reader
+        .open_archive_with_released_index(
+            &covered,
+            covered.account_epoch,
+            key.space,
+            key.epoch,
+            &proof,
+            &pages,
+            mature,
+            &crypto,
+            &mut sink,
+        )
+        .unwrap();
+    assert_eq!(opened.as_bytes(), key.as_bytes());
+    assert_eq!(info, b"covered");
+}

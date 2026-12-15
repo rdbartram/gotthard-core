@@ -752,17 +752,23 @@ fn archive_entry_removed_device_fails_closed_including_recovery() {
         object_hash,
         gotthard_core::frontier::prove(&manifest, 0, alice2.p.crypto()).unwrap(),
     )]);
-    let opened = alice2
-        .account
-        .open_all_archives_with_proofs(
-            std::slice::from_ref(&entry_by_alice1),
-            &proofs,
-            t_revoke,
-            alice2.p.crypto(),
-            &mut sink,
-        )
-        .unwrap();
-    assert_eq!(opened[0].1.as_bytes(), k_s.as_bytes());
+    // This proof matches the ordinary revocation root, but there is no
+    // escrowed pre-loss commitment for the entry in this fixture.
+    let counter = CountingCrypto::new(alice2.p.crypto());
+    assert_eq!(
+        alice2
+            .account
+            .open_all_archives_with_proofs(
+                std::slice::from_ref(&entry_by_alice1),
+                &proofs,
+                t_revoke,
+                &counter,
+                &mut sink
+            )
+            .err(),
+        Some(CoreError::AuthorNotCovered)
+    );
+    assert_eq!((counter.hkdf_expands(), counter.aead_decrypts()), (0, 0));
 
     // Total loss: drop alice1/alice2/alice3, recover onto `recovered` (v4, SignerKind::Recovery).
     drop(alice1);

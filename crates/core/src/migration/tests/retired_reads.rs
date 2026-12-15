@@ -1025,4 +1025,5 @@ fn release_attestation_checks_recovery_parent_and_same_account_signer() {
     apply(backfill, &recovering.device).unwrap();
 }
 
+mod archive_entries;
 mod history_sources;
