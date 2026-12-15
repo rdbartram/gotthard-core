@@ -1614,3 +1614,198 @@ fn pending_key_swap_is_refused_on_restart() {
         Some(CoreError::Codec)
     );
 }
+
+const DAY: u64 = NEW_DEVICE_COOL_OFF_SECS;
+
+/// Phone (`a`) and laptop (`b`) are established at `T + 2 * DAY`, when the phone adds X (`c`).
+fn x_added(f: &Setup) -> (RosterView, SignedRoster, u64) {
+    let at = T + 2 * DAY;
+    let mut view = f.view();
+    view.effective(sample(T));
+    let added = device(f.add(), &f.a);
+    assert_eq!(
+        view.apply(added.clone(), sample(at), f.p.crypto()),
+        Ok(RosterChange::Applied)
+    );
+    (view, added, at)
+}
+
+fn removal(f: &Setup, parent: &SignedRoster, target: &Device, signer: &Device) -> SignedRoster {
+    let mut n = successor(f, parent);
+    n.removals = removal_fixture::empty_index_drops(&n, |e| e.device == target.id, f.p.crypto());
+    n.devices.retain(|d| d.device != target.id);
+    device(n, signer)
+}
+
+fn assert_pending(view: &mut RosterView, next: &SignedRoster, at: u64, f: &Setup) {
+    assert_eq!(
+        view.apply(next.clone(), sample(at), f.p.crypto()),
+        Ok(RosterChange::PendingRecovery {
+            effective_at: at + RECOVERY_DELAY_SECS
+        })
+    );
+}
+
+#[test]
+fn device_in_cool_off_cannot_remove_a_peer_at_once() {
+    let f = Setup::new();
+    let (view, added, at) = x_added(&f);
+    let next = removal(&f, &added, &f.b, &f.c);
+    for delay in [1, DAY - 1] {
+        let mut view = view.clone();
+        assert_pending(&mut view, &next, at + delay, &f);
+        let veto = PendingVetoMessage {
+            veto: PendingVeto::sign(next.hash(f.p.crypto()).unwrap(), &f.b).unwrap(),
+            proposal: next.clone(),
+        };
+        view.apply_pending_veto(
+            &veto,
+            sample(at + delay + 1),
+            f.p.crypto(),
+            &mut gotthard_core::VecSink::default(),
+        )
+        .unwrap();
+        assert!(view.pending().is_none());
+        let later = sample(at + delay + RECOVERY_DELAY_SECS);
+        assert!(view.contains_key(f.b.public_key(), later));
+    }
+    // The stated limit: after X's own cool-off the removal is ordinary again.
+    assert_eq!(
+        view.clone().apply(next, sample(at + DAY), f.p.crypto()),
+        Ok(RosterChange::Applied)
+    );
+    // An established device may still remove X at once.
+    assert_eq!(
+        view.clone().apply(
+            removal(&f, &added, &f.c, &f.b),
+            sample(at + 1),
+            f.p.crypto()
+        ),
+        Ok(RosterChange::Applied)
+    );
+}
+
+#[test]
+fn device_in_cool_off_may_remove_only_itself_at_once() {
+    let f = Setup::new();
+    let (mut view, added, at) = x_added(&f);
+    let mut both = removal(&f, &added, &f.c, &f.c).roster;
+    both.removals =
+        removal_fixture::empty_index_drops(&added.roster, |e| e.device != f.a.id, f.p.crypto());
+    both.devices.retain(|d| d.device == f.a.id);
+    assert_pending(&mut view.clone(), &device(both, &f.c), at + 1, &f);
+    assert_eq!(
+        view.apply(
+            removal(&f, &added, &f.c, &f.c),
+            sample(at + 1),
+            f.p.crypto()
+        ),
+        Ok(RosterChange::Applied)
+    );
+}
+
+#[test]
+fn chained_new_device_starts_its_own_cool_off() {
+    let f = Setup::new();
+    let (mut view, added, at) = x_added(&f);
+    let y = Device::generate(&f.p, f.a.account).unwrap();
+    let mut n = successor(&f, &added);
+    n.devices.push(entry(&y));
+    let chained = device(n, &f.c);
+    view.apply(chained.clone(), sample(at + DAY - 1), f.p.crypto())
+        .unwrap();
+    // X is established by now. Y isn't.
+    let next = removal(&f, &chained, &f.b, &y);
+    assert_pending(&mut view, &next, at + DAY, &f);
+}
+
+#[test]
+fn rotation_restarts_the_signers_cool_off() {
+    let f = Setup::new();
+    let (view, added, at) = x_added(&f);
+    let fresh = Device::generate(&f.p, f.a.account).unwrap();
+    let rotate = |mut n: DeviceRoster| {
+        n.devices
+            .iter_mut()
+            .find(|d| d.device == f.c.id)
+            .unwrap()
+            .signature_key = fresh.public_key().to_vec();
+        device(n, &f.c)
+    };
+    // Rotating and removing in one roster doesn't escape the timer.
+    let both = rotate(removal(&f, &added, &f.b, &f.c).roster);
+    assert_pending(&mut view.clone(), &both, at + 1, &f);
+    // Rotating first starts it again.
+    let mut view = view;
+    let rotated = rotate(successor(&f, &added));
+    view.apply(rotated.clone(), sample(at + DAY - 1), f.p.crypto())
+        .unwrap();
+    let next = removal(&f, &rotated, &f.b, &fresh);
+    assert_pending(&mut view.clone(), &next, at + DAY, &f);
+    assert_eq!(
+        view.apply(next, sample(at + 2 * DAY - 1), f.p.crypto()),
+        Ok(RosterChange::Applied)
+    );
+}
+
+#[test]
+fn signer_cool_off_survives_a_restart() {
+    let f = Setup::new();
+    let c = f.p.crypto();
+    let (view, added, at) = x_added(&f);
+    let restart = |v: &RosterView| RosterView::decode_state(&v.encode_state().unwrap(), c).unwrap();
+    let mut view = restart(&view);
+    let next = removal(&f, &added, &f.b, &f.c);
+    assert_pending(&mut view, &next, at + DAY - 1, &f);
+    // The stored proposal is still a valid pending one, with its first deadline.
+    let mut view = restart(&view);
+    assert_eq!(
+        view.pending(),
+        Some((&next, at + DAY - 1 + RECOVERY_DELAY_SECS))
+    );
+    let before = sample(at + DAY - 2 + RECOVERY_DELAY_SECS);
+    assert!(view.contains_key(f.b.public_key(), before));
+    let due = sample(at + DAY - 1 + RECOVERY_DELAY_SECS);
+    assert!(!view.contains_key(f.b.public_key(), due));
+}
+
+#[test]
+fn late_joiner_delays_removals_until_the_signer_is_old_enough_locally() {
+    let f = Setup::new();
+    let (_, added, at) = x_added(&f);
+    let joined = at + 10 * DAY;
+    let chain = [f.g.clone(), added.clone()];
+    let view = RosterView::from_history(&chain, sample(joined), f.p.crypto()).unwrap();
+    // Every device looks new to the joiner, so even an old device's removal waits here.
+    for signer in [&f.a, &f.c] {
+        let next = removal(&f, &added, &f.b, signer);
+        assert_pending(&mut view.clone(), &next, joined + DAY - 1, &f);
+        assert_eq!(
+            view.clone().apply(next, sample(joined + DAY), f.p.crypto()),
+            Ok(RosterChange::Applied)
+        );
+    }
+}
+
+#[test]
+fn first_device_removal_on_day_one_is_delayed() {
+    let f = Setup::new();
+    let added = device(f.add(), &f.a);
+    let mut view = f.view();
+    assert_pending(&mut view.clone(), &removal(&f, &f.g, &f.b, &f.a), T + 1, &f);
+    view.apply(added.clone(), sample(T), f.p.crypto()).unwrap();
+    assert_pending(&mut view, &removal(&f, &added, &f.b, &f.a), T + 1, &f);
+}
+
+#[test]
+fn recovered_device_waits_before_it_removes_a_kept_device() {
+    let f = Setup::new();
+    let mut view = f.view();
+    let recovery = f.recovery();
+    view.apply(recovery.clone(), sample(T), f.p.crypto())
+        .unwrap();
+    let at = T + RECOVERY_DELAY_SECS;
+    assert_eq!(view.effective(sample(at)).version, 1);
+    let next = removal(&f, &recovery, &f.b, &f.c);
+    assert_pending(&mut view, &next, at + 1, &f);
+}
