@@ -130,7 +130,7 @@ fn space_policy_seed() -> SpacePolicy {
         subject: Subject::Account(admin),
         role_id: ROLE_ADMIN,
         expires_at: None,
-        since_policy_seq: Some(1),
+        since_policy_seq: None,
     });
     policy.assignments.push(Assignment {
         subject: Subject::AgentDevice(agent),
@@ -494,11 +494,10 @@ fn committed_fuzz_seeds_are_valid() {
 
     // space_policy
     let policy_wire = std::fs::read(base.join("space_policy/valid_policy.bin")).unwrap();
-    let decoded_policy: SpacePolicy = gotthard_core::decode_exact(&policy_wire).unwrap();
+    let decoded_policy = SpacePolicy::decode(&policy_wire).unwrap();
     assert_eq!(
         decoded_policy.tls_serialize_detached().unwrap(),
         policy_wire
     );
-    decoded_policy.validate().unwrap();
     assert_eq!(decoded_policy, space_policy_seed());
 }

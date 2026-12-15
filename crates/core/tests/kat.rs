@@ -1469,9 +1469,7 @@ fn space_policy_cases(v: &mut Vectors) {
     let family_hash = family.hash(p.crypto()).unwrap();
     v.text("genesis_family", "expect", "ok");
     v.bytes("genesis_family", "policy_hash", &family_hash);
-    let frozen_family: SpacePolicy =
-        decode_exact(&v.sealed("genesis_family", &family_wire)).unwrap();
-    frozen_family.validate().unwrap();
+    let frozen_family = SpacePolicy::decode(&v.sealed("genesis_family", &family_wire)).unwrap();
     assert_eq!(frozen_family, family);
     assert_eq!(frozen_family.hash(p.crypto()).unwrap(), family_hash);
 
@@ -1489,8 +1487,7 @@ fn space_policy_cases(v: &mut Vectors) {
     let biz_hash = business.hash(p.crypto()).unwrap();
     v.text("genesis_business", "expect", "ok");
     v.bytes("genesis_business", "policy_hash", &biz_hash);
-    let frozen_biz: SpacePolicy = decode_exact(&v.sealed("genesis_business", &biz_wire)).unwrap();
-    frozen_biz.validate().unwrap();
+    let frozen_biz = SpacePolicy::decode(&v.sealed("genesis_business", &biz_wire)).unwrap();
     assert_eq!(frozen_biz, business);
     assert_eq!(frozen_biz.hash(p.crypto()).unwrap(), biz_hash);
 
@@ -1516,7 +1513,7 @@ fn space_policy_cases(v: &mut Vectors) {
         subject: Subject::Account(admin),
         role_id: ROLE_ADMIN,
         expires_at: None,
-        since_policy_seq: Some(1),
+        since_policy_seq: None,
     });
     custom.assignments.push(Assignment {
         subject: Subject::AgentDevice(agent),
@@ -1529,9 +1526,8 @@ fn space_policy_cases(v: &mut Vectors) {
     let custom_hash = custom.hash(p.crypto()).unwrap();
     v.text("custom_role_unknown_bits", "expect", "ok");
     v.bytes("custom_role_unknown_bits", "policy_hash", &custom_hash);
-    let frozen_custom: SpacePolicy =
-        decode_exact(&v.sealed("custom_role_unknown_bits", &custom_wire)).unwrap();
-    frozen_custom.validate().unwrap();
+    let frozen_custom =
+        SpacePolicy::decode(&v.sealed("custom_role_unknown_bits", &custom_wire)).unwrap();
     assert_eq!(frozen_custom, custom);
     assert_eq!(wire(&frozen_custom), custom_wire);
     assert!(!frozen_custom

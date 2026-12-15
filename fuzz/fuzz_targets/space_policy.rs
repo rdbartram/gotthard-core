@@ -9,7 +9,9 @@ use tls_codec::Serialize;
 fuzz_target!(|data: &[u8]| {
     if let Ok(policy) = decode_exact::<SpacePolicy>(data) {
         assert_eq!(policy.tls_serialize_detached().unwrap(), data);
-        let _ = policy.validate();
+    }
+    if let Ok(policy) = SpacePolicy::decode(data) {
+        assert_eq!(policy.tls_serialize_detached().unwrap(), data);
         let provider = Provider::default();
         let _ = policy.hash(provider.crypto());
     }

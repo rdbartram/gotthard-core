@@ -56,17 +56,13 @@ fn space_policy_tls_round_trip_and_limits() {
     let family = SpacePolicy::genesis(owner, true, None).unwrap();
     assert!(!family.is_business());
     let family_wire = family.tls_serialize_detached().unwrap();
-    let family_decoded: SpacePolicy = decode_exact(&family_wire).unwrap();
+    let family_decoded = SpacePolicy::decode(&family_wire).unwrap();
     assert_eq!(family_decoded, family);
-    family_decoded.validate().unwrap();
 
     // Trailing bytes rejected.
     let mut with_trailing = family_wire.clone();
     with_trailing.push(0x00);
-    assert_eq!(
-        decode_exact::<SpacePolicy>(&with_trailing),
-        Err(CoreError::Codec)
-    );
+    assert_eq!(SpacePolicy::decode(&with_trailing), Err(CoreError::Codec));
 
     // Business policy with explicit assignments, tenant anchor, and pending takeover round-trip.
     let mut business = SpacePolicy::genesis(owner, false, Some(sample_tenant())).unwrap();
@@ -76,7 +72,7 @@ fn space_policy_tls_round_trip_and_limits() {
         subject: Subject::Account(admin),
         role_id: ROLE_ADMIN,
         expires_at: None,
-        since_policy_seq: Some(1),
+        since_policy_seq: None,
     });
     business.assignments.push(Assignment {
         subject: Subject::AgentDevice(agent),
@@ -93,9 +89,8 @@ fn space_policy_tls_round_trip_and_limits() {
     });
     business.validate().unwrap();
     let biz_wire = business.tls_serialize_detached().unwrap();
-    let biz_decoded: SpacePolicy = decode_exact(&biz_wire).unwrap();
+    let biz_decoded = SpacePolicy::decode(&biz_wire).unwrap();
     assert_eq!(biz_decoded, business);
-    biz_decoded.validate().unwrap();
 
     // Provider hash is deterministic and sensitive to changes.
     let p = Provider::new().unwrap();
@@ -387,7 +382,7 @@ fn unknown_capability_bits_and_kinds_preserved_and_not_granted() {
     let old = SpacePolicy::genesis(owner, false, None).unwrap();
     let live = BTreeSet::from([owner]);
     assert_eq!(
-        check_policy_diff(&old, &escalated, &Subject::Account(owner), &live),
+        check_policy_diff(&old, &escalated, &Subject::Account(owner), &live, &live),
         Err(CoreError::PermissionDenied(
             PermissionReason::CeilingExceeded
         ))
@@ -571,7 +566,13 @@ fn diff_enforces_ceilings_and_owner_immutability() {
     bad_seq.policy_seq = 2;
     bad_seq.members_manage = false;
     assert_eq!(
-        check_policy_diff(&base, &bad_seq, &Subject::Account(owner1), &live_all),
+        check_policy_diff(
+            &base,
+            &bad_seq,
+            &Subject::Account(owner1),
+            &live_all,
+            &live_all
+        ),
         Err(CoreError::PermissionDenied(
             PermissionReason::InvalidPolicyDiff
         ))
@@ -581,7 +582,13 @@ fn diff_enforces_ceilings_and_owner_immutability() {
     let mut noop = base.clone();
     noop.policy_seq = 1;
     assert_eq!(
-        check_policy_diff(&base, &noop, &Subject::Account(owner1), &live_all),
+        check_policy_diff(
+            &base,
+            &noop,
+            &Subject::Account(owner1),
+            &live_all,
+            &live_all
+        ),
         Err(CoreError::PermissionDenied(
             PermissionReason::InvalidPolicyDiff
         ))
@@ -592,7 +599,13 @@ fn diff_enforces_ceilings_and_owner_immutability() {
     edit_owner.policy_seq = 1;
     edit_owner.roles[0].name = b"superowner".to_vec();
     assert_eq!(
-        check_policy_diff(&base, &edit_owner, &Subject::Account(owner1), &live_all),
+        check_policy_diff(
+            &base,
+            &edit_owner,
+            &Subject::Account(owner1),
+            &live_all,
+            &live_all
+        ),
         Err(CoreError::PermissionDenied(
             PermissionReason::ImmutableOwnerRole
         ))
@@ -606,6 +619,7 @@ fn diff_enforces_ceilings_and_owner_immutability() {
             &base,
             &edit_owner_unknown,
             &Subject::Account(owner1),
+            &live_all,
             &live_all
         ),
         Err(CoreError::PermissionDenied(
@@ -618,14 +632,26 @@ fn diff_enforces_ceilings_and_owner_immutability() {
     toggle_mm.policy_seq = 1;
     toggle_mm.members_manage = false;
     assert_eq!(
-        check_policy_diff(&base, &toggle_mm, &Subject::Account(admin), &live_all),
+        check_policy_diff(
+            &base,
+            &toggle_mm,
+            &Subject::Account(admin),
+            &live_all,
+            &live_all
+        ),
         Err(CoreError::PermissionDenied(
             PermissionReason::MissingCapability
         ))
     );
     // Owner CAN toggle members_manage, and member is recorded in demoted_or_removed_accounts.
-    let mm_diff =
-        check_policy_diff(&base, &toggle_mm, &Subject::Account(owner1), &live_all).unwrap();
+    let mm_diff = check_policy_diff(
+        &base,
+        &toggle_mm,
+        &Subject::Account(owner1),
+        &live_all,
+        &live_all,
+    )
+    .unwrap();
     assert!(mm_diff.demoted_or_removed_accounts.contains(&member));
     assert!(!mm_diff.demoted_or_removed_accounts.contains(&owner1));
 
@@ -643,6 +669,7 @@ fn diff_enforces_ceilings_and_owner_immutability() {
             &base,
             &admin_promotes_owner,
             &Subject::Account(admin),
+            &live_all,
             &live_all
         ),
         Err(CoreError::PermissionDenied(
@@ -658,6 +685,7 @@ fn diff_enforces_ceilings_and_owner_immutability() {
             &base,
             &admin_demotes_owner,
             &Subject::Account(admin),
+            &live_all,
             &live_all
         ),
         Err(CoreError::PermissionDenied(
@@ -677,6 +705,7 @@ fn diff_enforces_ceilings_and_owner_immutability() {
             &base,
             &admin_removes_owner,
             &Subject::Account(admin),
+            &live_all,
             &live_without_owner2
         ),
         Err(CoreError::PermissionDenied(
@@ -689,6 +718,7 @@ fn diff_enforces_ceilings_and_owner_immutability() {
         &base,
         &admin_removes_owner,
         &Subject::Account(owner1),
+        &live_all,
         &live_without_owner2,
     )
     .unwrap();
@@ -708,6 +738,7 @@ fn diff_enforces_ceilings_and_owner_immutability() {
         &base,
         &admin_demotes_member,
         &Subject::Account(admin),
+        &live_all,
         &live_all,
     )
     .unwrap();
@@ -729,6 +760,7 @@ fn diff_enforces_ceilings_and_owner_immutability() {
         &base,
         &member_removes_guest,
         &Subject::Account(member),
+        &live_all,
         &live_without_guest,
     )
     .unwrap();
@@ -746,6 +778,7 @@ fn diff_enforces_ceilings_and_owner_immutability() {
             &base,
             &member_removes_admin,
             &Subject::Account(member),
+            &live_all,
             &live_without_admin
         ),
         Err(CoreError::PermissionDenied(
@@ -763,7 +796,14 @@ fn diff_enforces_ceilings_and_owner_immutability() {
         .unwrap()
         .content[0]
         .ops = ContentOps::ANNOTATE;
-    check_policy_diff(&base, &grant_annotate, &Subject::Account(owner1), &live_all).unwrap();
+    check_policy_diff(
+        &base,
+        &grant_annotate,
+        &Subject::Account(owner1),
+        &live_all,
+        &live_all,
+    )
+    .unwrap();
     assert!(grant_annotate.allows_content(
         &Subject::Account(guest),
         &content_kind(ContentType::Mail),
@@ -813,7 +853,13 @@ fn diff_rejects_adding_tenant_anchor_by_non_owner_or_without_settings() {
     // family spaces cannot gain a TenantAnchor via an ordinary policy diff).
     for actor in [member, admin, custom_no_settings, owner] {
         assert_eq!(
-            check_policy_diff(&family, &with_anchor, &Subject::Account(actor), &live),
+            check_policy_diff(
+                &family,
+                &with_anchor,
+                &Subject::Account(actor),
+                &live,
+                &live
+            ),
             Err(CoreError::PermissionDenied(
                 PermissionReason::InvalidPolicyDiff
             ))
@@ -823,6 +869,7 @@ fn diff_rejects_adding_tenant_anchor_by_non_owner_or_without_settings() {
     // Modifying or removing an existing TenantAnchor in a business space is also rejected
     // (must go through chained TenantAnchorRotation in T3a).
     let business = SpacePolicy::genesis(owner, false, Some(sample_tenant())).unwrap();
+    let owner_only = BTreeSet::from([owner]);
     let mut rotated_directly = business.clone();
     rotated_directly.policy_seq = 1;
     rotated_directly.tenant.as_mut().unwrap().tenant_id = [0x88; 32];
@@ -831,7 +878,8 @@ fn diff_rejects_adding_tenant_anchor_by_non_owner_or_without_settings() {
             &business,
             &rotated_directly,
             &Subject::Account(owner),
-            &BTreeSet::from([owner])
+            &owner_only,
+            &owner_only
         ),
         Err(CoreError::PermissionDenied(
             PermissionReason::InvalidPolicyDiff
@@ -846,7 +894,8 @@ fn diff_rejects_adding_tenant_anchor_by_non_owner_or_without_settings() {
             &business,
             &stripped_anchor,
             &Subject::Account(owner),
-            &BTreeSet::from([owner])
+            &owner_only,
+            &owner_only
         ),
         Err(CoreError::PermissionDenied(
             PermissionReason::InvalidPolicyDiff
@@ -887,12 +936,14 @@ fn last_owner_invariant_blocks_zero_owner_state() {
             PermissionReason::LastOwnerProtected
         ))
     );
+    let both_live = BTreeSet::from([owner, admin]);
     assert_eq!(
         check_policy_diff(
             &base,
             &demoted,
             &Subject::Account(owner),
-            &BTreeSet::from([owner, admin])
+            &both_live,
+            &both_live
         ),
         Err(CoreError::PermissionDenied(
             PermissionReason::LastOwnerProtected
@@ -910,6 +961,7 @@ fn last_owner_invariant_blocks_zero_owner_state() {
             &base,
             &self_left,
             &Subject::Account(owner),
+            &both_live,
             &BTreeSet::from([admin])
         ),
         Err(CoreError::PermissionDenied(
@@ -926,7 +978,8 @@ fn last_owner_invariant_blocks_zero_owner_state() {
         &base,
         &handoff,
         &Subject::Account(owner),
-        &BTreeSet::from([owner, admin]),
+        &both_live,
+        &both_live,
     )
     .unwrap();
     assert!(diff.demoted_or_removed_accounts.contains(&owner));
@@ -974,11 +1027,13 @@ fn agent_device_requires_expiry_and_does_not_inherit_account_role() {
         expires_at: Some(1_800_000_000),
         since_policy_seq: None,
     });
+    let owner_live = BTreeSet::from([owner]);
     check_policy_diff(
         &policy,
         &with_agent,
         &Subject::Account(owner),
-        &BTreeSet::from([owner]),
+        &owner_live,
+        &owner_live,
     )
     .unwrap();
 
@@ -1135,7 +1190,7 @@ fn auto_promote_completeness_and_since_policy_seq_immutability() {
     incomplete.auto_promote = true;
     incomplete.assignments[0].since_policy_seq = Some(1);
     assert_eq!(
-        check_policy_diff(&base, &incomplete, &Subject::Account(owner), &live),
+        check_policy_diff(&base, &incomplete, &Subject::Account(owner), &live, &live),
         Err(CoreError::PermissionDenied(
             PermissionReason::InvalidPolicyDiff
         ))
@@ -1150,7 +1205,13 @@ fn auto_promote_completeness_and_since_policy_seq_immutability() {
         since_policy_seq: Some(0),
     });
     assert_eq!(
-        check_policy_diff(&base, &backdated_enable, &Subject::Account(owner), &live),
+        check_policy_diff(
+            &base,
+            &backdated_enable,
+            &Subject::Account(owner),
+            &live,
+            &live
+        ),
         Err(CoreError::PermissionDenied(
             PermissionReason::InvalidPolicyDiff
         ))
@@ -1164,14 +1225,20 @@ fn auto_promote_completeness_and_since_policy_seq_immutability() {
         expires_at: None,
         since_policy_seq: Some(1),
     });
-    check_policy_diff(&base, &complete, &Subject::Account(owner), &live).unwrap();
+    check_policy_diff(&base, &complete, &Subject::Account(owner), &live, &live).unwrap();
 
     // Tampering with an existing since_policy_seq after auto_promote is on is rejected.
     let mut forged_since = complete.clone();
     forged_since.policy_seq = 2;
     forged_since.assignments[1].since_policy_seq = Some(0);
     assert_eq!(
-        check_policy_diff(&complete, &forged_since, &Subject::Account(owner), &live),
+        check_policy_diff(
+            &complete,
+            &forged_since,
+            &Subject::Account(owner),
+            &live,
+            &live
+        ),
         Err(CoreError::PermissionDenied(
             PermissionReason::InvalidPolicyDiff
         ))
@@ -1192,6 +1259,7 @@ fn auto_promote_completeness_and_since_policy_seq_immutability() {
             &complete,
             &backdated_join,
             &Subject::Account(owner),
+            &live,
             &live_with_joiner
         ),
         Err(CoreError::PermissionDenied(
@@ -1206,7 +1274,233 @@ fn auto_promote_completeness_and_since_policy_seq_immutability() {
         &complete,
         &valid_join,
         &Subject::Account(owner),
+        &live,
         &live_with_joiner,
     )
     .unwrap();
+}
+
+#[test]
+fn diff_reports_removed_default_role_member_without_explicit_assignment() {
+    // I1: a default-role member has no row in SpacePolicy.assignments, yet removing them
+    // (present in pre_live, absent from post_live) must report them in demoted_or_removed_accounts.
+    let owner = acct(1);
+    let default_member = acct(2);
+    let base = SpacePolicy::genesis(owner, true, None).unwrap();
+    let pre_live = BTreeSet::from([owner, default_member]);
+    let post_live = BTreeSet::from([owner]);
+
+    let mut next = base.clone();
+    next.policy_seq = 1;
+    next.members_manage = false;
+    let diff = check_policy_diff(
+        &base,
+        &next,
+        &Subject::Account(owner),
+        &pre_live,
+        &post_live,
+    )
+    .unwrap();
+    assert!(diff.demoted_or_removed_accounts.contains(&default_member));
+    assert!(diff
+        .demoted_or_removed_subjects
+        .contains(&Subject::Account(default_member)));
+}
+
+#[test]
+fn dormant_account_rejoin_under_auto_promote_stamps_counter_and_unblocks_edits() {
+    // I2 regression: dormant account has no leaves when auto_promote is turned on (so it
+    // retains since_policy_seq = None). When it later rejoins, stamping since_policy_seq =
+    // new.policy_seq succeeds and subsequent policy changes continue to pass.
+    let owner = acct(1);
+    let dormant_admin = acct(2);
+
+    let mut base = SpacePolicy::genesis(owner, false, None).unwrap();
+    base.assignments.push(Assignment {
+        subject: Subject::Account(dormant_admin),
+        role_id: ROLE_ADMIN,
+        expires_at: None,
+        since_policy_seq: None,
+    });
+    base.validate().unwrap();
+
+    // Step 1: enable auto_promote while dormant_admin is offline (not in live set).
+    let live_only_owner = BTreeSet::from([owner]);
+    let mut enabled = base.clone();
+    enabled.policy_seq = 1;
+    enabled.auto_promote = true;
+    enabled.assignments[0].since_policy_seq = Some(1);
+    // dormant_admin stays None while dormant.
+    check_policy_diff(
+        &base,
+        &enabled,
+        &Subject::Account(owner),
+        &live_only_owner,
+        &live_only_owner,
+    )
+    .unwrap();
+
+    // Step 2: dormant_admin rejoins -> keeping None or backdating to 0 is rejected (I2).
+    let live_both = BTreeSet::from([owner, dormant_admin]);
+    let mut bad_rejoin_none = enabled.clone();
+    bad_rejoin_none.policy_seq = 2;
+    bad_rejoin_none.members_manage = true;
+    assert_eq!(
+        check_policy_diff(
+            &enabled,
+            &bad_rejoin_none,
+            &Subject::Account(owner),
+            &live_only_owner,
+            &live_both,
+        ),
+        Err(CoreError::PermissionDenied(
+            PermissionReason::InvalidPolicyDiff
+        ))
+    );
+
+    let mut bad_rejoin_backdated = enabled.clone();
+    bad_rejoin_backdated.policy_seq = 2;
+    bad_rejoin_backdated.assignments[1].since_policy_seq = Some(1);
+    assert_eq!(
+        check_policy_diff(
+            &enabled,
+            &bad_rejoin_backdated,
+            &Subject::Account(owner),
+            &live_only_owner,
+            &live_both,
+        ),
+        Err(CoreError::PermissionDenied(
+            PermissionReason::InvalidPolicyDiff
+        ))
+    );
+
+    // Step 3: dormant_admin rejoins with since_policy_seq = Some(new.policy_seq) (2) -> succeeds.
+    let mut rejoined = enabled.clone();
+    rejoined.policy_seq = 2;
+    rejoined.assignments[1].since_policy_seq = Some(2);
+    check_policy_diff(
+        &enabled,
+        &rejoined,
+        &Subject::Account(owner),
+        &live_only_owner,
+        &live_both,
+    )
+    .unwrap();
+
+    // Step 4: later ordinary policy change succeeds cleanly.
+    let mut later_edit = rejoined.clone();
+    later_edit.policy_seq = 3;
+    later_edit.members_manage = true;
+    check_policy_diff(
+        &rejoined,
+        &later_edit,
+        &Subject::Account(owner),
+        &live_both,
+        &live_both,
+    )
+    .unwrap();
+}
+
+#[test]
+fn validate_rejects_invalid_since_policy_seq() {
+    // M1: reject since_policy_seq when auto_promote == false, on AgentDevice, or > policy_seq.
+    let owner = acct(1);
+    let agent = dev(9);
+
+    // 1. since_policy_seq set while auto_promote == false -> InvalidPolicyDiff.
+    let mut off_with_since = SpacePolicy::genesis(owner, false, None).unwrap();
+    off_with_since.policy_seq = 2;
+    off_with_since.assignments[0].since_policy_seq = Some(1);
+    assert_eq!(
+        off_with_since.validate(),
+        Err(CoreError::PermissionDenied(
+            PermissionReason::InvalidPolicyDiff
+        ))
+    );
+    let wire = off_with_since.tls_serialize_detached().unwrap();
+    assert_eq!(
+        SpacePolicy::decode(&wire),
+        Err(CoreError::PermissionDenied(
+            PermissionReason::InvalidPolicyDiff
+        ))
+    );
+
+    // 2. since_policy_seq set on AgentDevice even when auto_promote == true -> InvalidPolicyDiff.
+    let mut agent_with_since = SpacePolicy::genesis(owner, false, None).unwrap();
+    agent_with_since.policy_seq = 2;
+    agent_with_since.auto_promote = true;
+    agent_with_since.assignments[0].since_policy_seq = Some(1);
+    agent_with_since.assignments.push(Assignment {
+        subject: Subject::AgentDevice(agent),
+        role_id: ROLE_GUEST,
+        expires_at: Some(2_000_000_000),
+        since_policy_seq: Some(2),
+    });
+    assert_eq!(
+        agent_with_since.validate(),
+        Err(CoreError::PermissionDenied(
+            PermissionReason::InvalidPolicyDiff
+        ))
+    );
+
+    // 3. since_policy_seq > policy_seq -> InvalidPolicyDiff.
+    let mut future_since = SpacePolicy::genesis(owner, false, None).unwrap();
+    future_since.policy_seq = 2;
+    future_since.auto_promote = true;
+    future_since.assignments[0].since_policy_seq = Some(3);
+    assert_eq!(
+        future_since.validate(),
+        Err(CoreError::PermissionDenied(
+            PermissionReason::InvalidPolicyDiff
+        ))
+    );
+}
+
+#[test]
+fn diff_reports_removed_and_demoted_agent_devices() {
+    // M5: agent devices removed/expired-out or demoted appear in demoted_or_removed_subjects.
+    let owner = acct(1);
+    let agent1 = dev(0xA1);
+    let agent2 = dev(0xA2);
+    let owner_live = BTreeSet::from([owner]);
+
+    let mut base = SpacePolicy::genesis(owner, false, None).unwrap();
+    base.assignments.push(Assignment {
+        subject: Subject::AgentDevice(agent1),
+        role_id: ROLE_ADMIN,
+        expires_at: Some(1_800_000_000),
+        since_policy_seq: None,
+    });
+    base.assignments.push(Assignment {
+        subject: Subject::AgentDevice(agent2),
+        role_id: ROLE_ADMIN,
+        expires_at: Some(1_800_000_000),
+        since_policy_seq: None,
+    });
+    base.validate().unwrap();
+
+    // Remove/expire-out agent1 and demote agent2 to guest.
+    let mut next = base.clone();
+    next.policy_seq = 1;
+    next.assignments
+        .retain(|a| a.subject != Subject::AgentDevice(agent1));
+    next.assignments
+        .iter_mut()
+        .find(|a| a.subject == Subject::AgentDevice(agent2))
+        .unwrap()
+        .role_id = ROLE_GUEST;
+    let diff = check_policy_diff(
+        &base,
+        &next,
+        &Subject::Account(owner),
+        &owner_live,
+        &owner_live,
+    )
+    .unwrap();
+    assert!(diff
+        .demoted_or_removed_subjects
+        .contains(&Subject::AgentDevice(agent1)));
+    assert!(diff
+        .demoted_or_removed_subjects
+        .contains(&Subject::AgentDevice(agent2)));
 }

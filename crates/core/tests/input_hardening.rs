@@ -2386,7 +2386,7 @@ fn space_policy_input_hardening() {
     let owner = AccountId([0x11; 32]);
     let valid = SpacePolicy::genesis(owner, true, None).unwrap();
     let wire = valid.tls_serialize_detached().unwrap();
-    assert_eq!(decode_exact::<SpacePolicy>(&wire).unwrap(), valid);
+    assert_eq!(SpacePolicy::decode(&wire).unwrap(), valid);
 
     // 1. Truncated at every prefix byte returns Codec (never panics).
     for cut in 0..wire.len() {
@@ -2452,6 +2452,22 @@ fn space_policy_input_hardening() {
             Err(CoreError::LimitExceeded { what: "TLS vector" })
         );
     }
+
+    // M2: TenantAnchor.signature_key decode bound is strictly 32 bytes.
+    let mut over_32_anchor = vec![0x77; 32];
+    over_32_anchor.push(33);
+    over_32_anchor.extend_from_slice(&[0x42; 33]);
+    assert_eq!(
+        decode_exact::<TenantAnchor>(&over_32_anchor),
+        Err(CoreError::LimitExceeded { what: "TLS vector" })
+    );
+    let mut short_31_anchor = vec![0x77; 32];
+    short_31_anchor.push(31);
+    short_31_anchor.extend_from_slice(&[0x42; 31]);
+    assert_eq!(
+        decode_exact::<TenantAnchor>(&short_31_anchor),
+        Err(CoreError::Codec)
+    );
 
     // 4. Non-minimal TLS varint length (RFC 9420 §2.1.2) rejected as Codec.
     // Encode roles length = 0 using a 2-byte varint [0x40, 0x00].

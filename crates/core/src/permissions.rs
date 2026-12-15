@@ -579,7 +579,10 @@ impl Deserialize for TenantAnchor {
     fn tls_deserialize<R: Read>(bytes: &mut R) -> Result<Self, TlsError> {
         let mut tenant_id = [0u8; 32];
         bytes.read_exact(&mut tenant_id)?;
-        let signature_key = read_bounded_bytes(bytes, MAX_WIRE_MESSAGE_BYTES)?;
+        let signature_key = read_bounded_bytes(bytes, 32)?;
+        if signature_key.len() != 32 {
+            return Err(TlsError::InvalidInput);
+        }
         Ok(Self {
             tenant_id,
             signature_key,
@@ -810,6 +813,17 @@ impl SpacePolicy {
         Ok(cloned)
     }
 
+    /// Decode a canonical TLS-encoded [`SpacePolicy`] with exact byte consumption and
+    /// run full structural and invariant validation ([`Self::validate`]).
+    ///
+    /// Prefer this over bare `decode_exact::<SpacePolicy>` on all admission paths so
+    /// decoding and validation can never drift apart (M3).
+    pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        let policy: Self = crate::decode_exact(bytes)?;
+        policy.validate()?;
+        Ok(policy)
+    }
+
     /// Returns `true` iff this is a business space (`tenant.is_some()`, I3).
     pub fn is_business(&self) -> bool {
         self.tenant.is_some()
@@ -830,6 +844,11 @@ impl SpacePolicy {
     /// - `Subject::Account` uses its explicit assignment if present, otherwise `default_role`.
     /// - `Subject::AgentDevice` uses ONLY its explicit assignment and never inherits
     ///   `default_role` or any person's account role.
+    ///
+    /// **Caller contract (M4):** `SpacePolicy` carries no clock and no MLS leaf list.
+    /// Callers MUST verify MLS membership (T2a) before querying `Subject::Account`, and
+    /// MUST check [`Assignment::expires_at`] against trusted local time (T2b) before
+    /// granting capabilities to a `Subject::AgentDevice`.
     pub fn role_for(&self, subject: &Subject) -> Option<&RoleDef> {
         match subject {
             Subject::Account(_) => {
@@ -964,8 +983,16 @@ impl SpacePolicy {
                     if assignment.expires_at.is_none() {
                         return Err(deny(PermissionReason::AgentExpiryRequired));
                     }
+                    if assignment.since_policy_seq.is_some() {
+                        return Err(deny(PermissionReason::InvalidPolicyDiff));
+                    }
                 }
                 Subject::Account(_) => {
+                    if let Some(since) = assignment.since_policy_seq {
+                        if !self.auto_promote || since > self.policy_seq {
+                            return Err(deny(PermissionReason::InvalidPolicyDiff));
+                        }
+                    }
                     if assignment.role_id == ROLE_OWNER {
                         owner_accounts += 1;
                     }
@@ -1019,8 +1046,13 @@ impl SpacePolicy {
 pub struct PolicyDiff {
     /// Accounts holding `ROLE_OWNER` that were removed from the space in this diff (P2).
     pub removed_owners: Vec<AccountId>,
-    /// Accounts that were removed or lost any group or content capability in this diff (T5).
+    /// Accounts that were removed from the space (`pre_live_accounts - post_live_accounts`
+    /// or dropped from explicit assignments) or lost any group or content capability in
+    /// this diff (T5 P5 frontiers).
     pub demoted_or_removed_accounts: BTreeSet<AccountId>,
+    /// All subjects (both `Account`s and `AgentDevice`s, M5) that were removed/expired-out
+    /// or lost any group or content capability in this diff.
+    pub demoted_or_removed_subjects: BTreeSet<Subject>,
     /// `(subject, new_role_id)` for every explicit assignment role change in this diff.
     pub role_changes: Vec<(Subject, u16)>,
     /// Subjects newly added to `assignments`.
@@ -1071,23 +1103,36 @@ fn check_role_ceiling(
 }
 
 /// Verify an ordinary `0xF0A2 SpacePolicy` transition from `old` to `new` committed by
-/// `actor`, given the post-commit set of `live_accounts` with MLS leaves in the space.
+/// `actor`, given the pre-commit (`pre_live_accounts`) and post-commit (`post_live_accounts`)
+/// sets of accounts holding MLS leaves in the space.
+///
+/// **Caller contract (M4):** callers (T2a `policy::admit` and T2b agent expiry checks) MUST
+/// authenticate `actor` as an active space member (an unknown account would otherwise resolve
+/// to `default_role`) and MUST reject expired `Subject::AgentDevice` actors against trusted
+/// local time before invoking this diff check.
 ///
 /// Enforces:
-/// - full validation of `old` and `new` (including last-owner invariant and agent expiry);
+/// - full validation of `old` and `new` (including last-owner invariant, agent expiry, and
+///   `since_policy_seq` validity);
 /// - `new.policy_seq == old.policy_seq + 1`;
 /// - immutability of `ROLE_OWNER` (`ImmutableOwnerRole`);
 /// - no `tenant` addition/modification/removal (`InvalidPolicyDiff`, I3) and no `pending`
 ///   tampering (`InvalidPolicyDiff`);
 /// - pre-commit capability checks and full-bitmask ceilings on every switch, role, and
 ///   assignment change;
-/// - `auto_promote` completeness (`since_policy_seq` present for every live account) and
-///   immutability of existing `since_policy_seq` values.
+/// - `auto_promote` completeness (`since_policy_seq` present for every post-commit live
+///   account), join/rejoin stamping (`since_policy_seq == new.policy_seq` on enable, new
+///   join, or dormant-account rejoin, I2/I4), and immutability of existing `since_policy_seq`
+///   values for continuously live accounts;
+/// - complete P5 demotion/removal reporting in `demoted_or_removed_accounts` (including
+///   removed default-role members via `pre_live_accounts - post_live_accounts`, I1) and
+///   `demoted_or_removed_subjects` (including removed/expired-out/demoted agent devices, M5).
 pub fn check_policy_diff(
     old: &SpacePolicy,
     new: &SpacePolicy,
     actor: &Subject,
-    live_accounts: &BTreeSet<AccountId>,
+    pre_live_accounts: &BTreeSet<AccountId>,
+    post_live_accounts: &BTreeSet<AccountId>,
 ) -> Result<PolicyDiff, CoreError> {
     old.validate()?;
     new.validate()?;
@@ -1149,15 +1194,17 @@ pub fn check_policy_diff(
         any_change = true;
     }
 
-    // When auto_promote is enabled, every live member account must be listed with since_policy_seq.
-    // On the commit that switches auto_promote on, every live account's since_policy_seq must
-    // equal new.policy_seq (spec/01 I4, preventing committer backdating).
+    // When auto_promote is enabled, every post-commit live account must be listed with
+    // since_policy_seq. On switch-on, new join, or dormant-account rejoin (absent from
+    // pre_live_accounts, present in post_live_accounts), since_policy_seq must equal
+    // new.policy_seq (spec/01 I4, review I2).
     if new.auto_promote {
-        for account in live_accounts {
+        for account in post_live_accounts {
             let Some(assignment) = new.assignment(&Subject::Account(*account)) else {
                 return Err(deny(PermissionReason::InvalidPolicyDiff));
             };
-            if auto_promote_enabled_now {
+            let freshly_live = auto_promote_enabled_now || !pre_live_accounts.contains(account);
+            if freshly_live {
                 if assignment.since_policy_seq != Some(new.policy_seq) {
                     return Err(deny(PermissionReason::InvalidPolicyDiff));
                 }
@@ -1237,17 +1284,27 @@ pub fn check_policy_diff(
             (Some(old_a), Some(new_a)) => {
                 if old_a != new_a {
                     any_change = true;
-                    // Forbid tampering with since_policy_seq except initial population when
-                    // auto_promote is turned on (must equal new.policy_seq, spec/01 I4) or
-                    // clearing when auto_promote is turned off.
+                    // Forbid tampering with since_policy_seq except:
+                    // - initial population when auto_promote is turned on (== new.policy_seq),
+                    // - dormant-account rejoin while auto_promote is on (== new.policy_seq, I2), or
+                    // - clearing when auto_promote is turned off.
                     if old_a.since_policy_seq != new_a.since_policy_seq {
+                        let rejoined = matches!(
+                            subject,
+                            Subject::Account(acct)
+                                if !pre_live_accounts.contains(&acct)
+                                    && post_live_accounts.contains(&acct)
+                        );
                         let initial_populate = auto_promote_enabled_now
                             && old_a.since_policy_seq.is_none()
+                            && new_a.since_policy_seq == Some(new.policy_seq);
+                        let rejoin_stamp = new.auto_promote
+                            && rejoined
                             && new_a.since_policy_seq == Some(new.policy_seq);
                         let cleared_on_disable = old.auto_promote
                             && !new.auto_promote
                             && new_a.since_policy_seq.is_none();
-                        if !initial_populate && !cleared_on_disable {
+                        if !initial_populate && !rejoin_stamp && !cleared_on_disable {
                             return Err(deny(PermissionReason::InvalidPolicyDiff));
                         }
                     }
@@ -1324,7 +1381,7 @@ pub fn check_policy_diff(
                 let old_r = old_roles[&old_a.role_id];
                 let still_live_account = matches!(
                     subject,
-                    Subject::Account(acct) if live_accounts.contains(&acct)
+                    Subject::Account(acct) if post_live_accounts.contains(&acct)
                 );
                 if still_live_account {
                     // Reverting an explicit assignment to new.default_role.
@@ -1360,8 +1417,14 @@ pub fn check_policy_diff(
         return Err(deny(PermissionReason::InvalidPolicyDiff));
     }
 
-    // Compute demoted or removed accounts for P5 frontier coverage (T5).
-    let mut candidate_accounts: BTreeSet<AccountId> = live_accounts.iter().copied().collect();
+    // Compute demoted or removed accounts (I1: includes pre_live - post_live default-role
+    // removals) and demoted or removed subjects (M5: includes removed/expired-out/demoted
+    // agent devices) for P5 frontier coverage (T5).
+    let mut candidate_accounts: BTreeSet<AccountId> = pre_live_accounts
+        .iter()
+        .chain(post_live_accounts.iter())
+        .copied()
+        .collect();
     for subject in old_assignments.keys() {
         if let Subject::Account(acct) = subject {
             candidate_accounts.insert(*acct);
@@ -1370,10 +1433,16 @@ pub fn check_policy_diff(
 
     for acct in candidate_accounts {
         let subj = Subject::Account(acct);
-        if !live_accounts.contains(&acct) {
-            if old_assignments.contains_key(&subj) {
-                diff.demoted_or_removed_accounts.insert(acct);
-            }
+        let removed_from_live =
+            pre_live_accounts.contains(&acct) && !post_live_accounts.contains(&acct);
+        let removed_dormant =
+            !post_live_accounts.contains(&acct) && old_assignments.contains_key(&subj);
+        if removed_from_live || removed_dormant {
+            diff.demoted_or_removed_accounts.insert(acct);
+            diff.demoted_or_removed_subjects.insert(subj);
+            continue;
+        }
+        if !post_live_accounts.contains(&acct) {
             continue;
         }
         let old_caps = old.effective_caps(&subj);
@@ -1388,6 +1457,31 @@ pub fn check_policy_diff(
             .unwrap_or(&[]);
         if !old_caps.is_subset_of(new_caps) || !content_rules_subset_of(old_content, new_content) {
             diff.demoted_or_removed_accounts.insert(acct);
+            diff.demoted_or_removed_subjects.insert(subj);
+        }
+    }
+
+    // M5: include removed/expired-out or demoted agent devices in demoted_or_removed_subjects.
+    for &subj in old_assignments.keys() {
+        if !matches!(subj, Subject::AgentDevice(_)) {
+            continue;
+        }
+        if !new_assignments.contains_key(&subj) {
+            diff.demoted_or_removed_subjects.insert(subj);
+            continue;
+        }
+        let old_caps = old.effective_caps(&subj);
+        let new_caps = new.effective_caps(&subj);
+        let old_content = old
+            .role_for(&subj)
+            .map(|r| r.content.as_slice())
+            .unwrap_or(&[]);
+        let new_content = new
+            .role_for(&subj)
+            .map(|r| r.content.as_slice())
+            .unwrap_or(&[]);
+        if !old_caps.is_subset_of(new_caps) || !content_rules_subset_of(old_content, new_content) {
+            diff.demoted_or_removed_subjects.insert(subj);
         }
     }
 
