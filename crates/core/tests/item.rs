@@ -781,13 +781,146 @@ fn first_epoch_item_opens_after_ten_epochs() {
     assert_eq!(alice.read_item(&mut server, space, item_id).unwrap(), pt);
     assert_eq!(bob.read_item(&mut server, space, item_id).unwrap(), pt);
 
-    // A new member joining after the 10 commits under Allow unwraps the chain and reads it too.
+    // A new member joining after the 10 commits under Allow unwraps the chain, but without
+    // authenticated historical membership records from epoch 1 default `read_item` fails closed.
     alice
         .add_person(&mut server, space, charlie.device.account)
         .unwrap();
     charlie.sync(&mut server, sample(20)).unwrap();
     assert_eq!(charlie.spaces[&space].epoch(), 12);
-    assert_eq!(charlie.read_item(&mut server, space, item_id).unwrap(), pt);
+    assert_eq!(
+        charlie.read_item(&mut server, space, item_id),
+        Err(CoreError::AuthorUnknown)
+    );
+    // Supplying Alice's authenticated observed membership records lets Charlie verify and open it.
+    let sealed: SealedItem =
+        decode_exact(&server.get_blob(&item_blob_key(space, item_id)).unwrap()).unwrap();
+    let item_ref = sealed.trusted_ref();
+    assert_eq!(
+        charlie
+            .read_item_with_membership(&mut server, &item_ref, alice.space_membership(space))
+            .unwrap(),
+        pt
+    );
+}
+
+#[test]
+fn late_joiner_backdated_item_rejected_via_default_read_item() {
+    let mut server = HonestServer::default();
+    let (mut alice, _) = TestClient::first_device(&mut server, sample(1_000));
+    let (mut charlie, _) = TestClient::first_device(&mut server, sample(1_000));
+
+    // Epoch 0: Alice creates an Allow space and posts an item.
+    let space = alice.create_space(
+        &mut server,
+        SpaceRule {
+            history_for_new_people: HistoryAccess::Allow,
+        },
+    );
+    let alice_e0_id = alice.post_item(&mut server, space, b"alice epoch 0");
+    let alice_e0_sealed: SealedItem =
+        decode_exact(&server.get_blob(&item_blob_key(space, alice_e0_id)).unwrap()).unwrap();
+    let alice_e0_ref = alice_e0_sealed.trusted_ref();
+
+    // Epoch 1: Alice advances, then Epoch 2: Alice adds Charlie.
+    alice.update_space(&mut server, space).unwrap();
+    alice
+        .add_person(&mut server, space, charlie.device.account)
+        .unwrap();
+    charlie.sync(&mut server, sample(1_100)).unwrap();
+    assert_eq!(charlie.spaces[&space].epoch(), 2);
+
+    // Under Allow, Charlie reads Alice's epoch-0 item with Alice's observed membership records,
+    // which legitimately unwraps H(0) into Charlie's local history chain.
+    assert_eq!(
+        charlie
+            .read_item_with_membership(&mut server, &alice_e0_ref, alice.space_membership(space))
+            .unwrap(),
+        b"alice epoch 0"
+    );
+    let h0 = charlie.spaces[&space]
+        .history()
+        .get(space, 0)
+        .unwrap()
+        .clone();
+
+    // Charlie (who only joined at epoch 2) now attempts to backdate a validly signed item to
+    // epoch 0 using H(0) and Charlie's own active device key.
+    let backdated_id = ItemId::random(charlie.p.rand()).unwrap();
+    let backdated = seal_item(
+        &h0,
+        backdated_id,
+        1,
+        ContentType::Mail,
+        b"backdated by late joiner",
+        charlie.device.signer(),
+        AuthorRef {
+            account: charlie.device.account,
+            device: charlie.device.id,
+            roster_version: 0,
+        },
+        &charlie.p,
+    )
+    .unwrap();
+    let backdated_ref = backdated.trusted_ref();
+    server.put_blob(
+        item_blob_key(space, backdated_id),
+        backdated.tls_serialize_detached().unwrap(),
+    );
+
+    // Default `read_item` on BOTH Alice (who observed epochs 0..=2) and Charlie (who observed
+    // epoch 2) MUST reject the backdated item with AuthorUnknown.
+    assert_eq!(
+        alice.read_item(&mut server, space, backdated_id),
+        Err(CoreError::AuthorUnknown)
+    );
+    assert_eq!(
+        charlie.read_item(&mut server, space, backdated_id),
+        Err(CoreError::AuthorUnknown)
+    );
+
+    // Prove directly against core with CountingCrypto that rejection happens before signature
+    // verification, HKDF, or AEAD decryption even when Charlie's valid roster is present.
+    let mut rosters = BTreeMap::from([
+        (alice.device.account, alice.account.roster().clone()),
+        (charlie.device.account, charlie.account.roster().clone()),
+    ]);
+    let mut dir = SpaceAuthorDirectory {
+        rosters: &mut rosters,
+        membership: alice.space_membership(space),
+    };
+    let counting_p = Provider::new().unwrap();
+    let counting = CountingCrypto::new(counting_p.crypto());
+    let mut sink = VecSink::default();
+    assert_eq!(
+        open_item_with_ref(
+            &backdated,
+            &backdated_ref,
+            alice.spaces[&space].history(),
+            &mut dir,
+            sample(1_100),
+            &counting,
+            &mut sink,
+        ),
+        Err(CoreError::AuthorUnknown)
+    );
+    assert_eq!(counting.verify_sigs(), 0);
+    assert_eq!(counting.hkdf_expands(), 0);
+    assert_eq!(counting.aead_decrypts(), 0);
+
+    // Positive control: an item Charlie posts at epoch 2 (when Charlie IS a member) opens via
+    // default `read_item` on both Alice and Charlie.
+    let charlie_e2_id = charlie.post_item(&mut server, space, b"charlie epoch 2");
+    assert_eq!(
+        alice.read_item(&mut server, space, charlie_e2_id).unwrap(),
+        b"charlie epoch 2"
+    );
+    assert_eq!(
+        charlie
+            .read_item(&mut server, space, charlie_e2_id)
+            .unwrap(),
+        b"charlie epoch 2"
+    );
 }
 
 #[test]

@@ -29,8 +29,8 @@ use gotthard_core::{
     SpaceId, TimeSample, VecSink, GOTTHARD_SUITE,
 };
 use openmls::prelude::{
-    tls_codec::Serialize, GroupId, KeyPackageIn, MlsGroup, OpenMlsCrypto, OpenMlsProvider,
-    ProtocolVersion,
+    tls_codec::Serialize, GroupId, KeyPackageIn, MlsGroup, MlsMessageBodyIn, MlsMessageIn,
+    OpenMlsCrypto, OpenMlsProvider, ProtocolVersion,
 };
 use openmls_libcrux_crypto::Provider;
 
@@ -39,6 +39,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct TestClient {
     pub spaces: BTreeMap<SpaceId, Space>,
     archived_space_keys: BTreeMap<SpaceId, Vec<HistoryKey>>,
+    space_membership: BTreeMap<SpaceId, Vec<SpaceMembershipInterval>>,
     sync_reports: SyncReports,
     /// Completed work from the most recent sync that returned an error. Cleared on success.
     pub last_sync_error_events: Vec<String>,
@@ -276,6 +277,7 @@ impl TestClient {
             cursor: 0,
             spaces: BTreeMap::new(),
             archived_space_keys: BTreeMap::new(),
+            space_membership: BTreeMap::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),
             last_displaced_sync_error: None,
@@ -373,6 +375,7 @@ impl TestClient {
             cursor,
             spaces: BTreeMap::new(),
             archived_space_keys: BTreeMap::new(),
+            space_membership: BTreeMap::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),
             last_displaced_sync_error: None,
@@ -856,8 +859,10 @@ impl TestClient {
             if let Some(archived) = self.archived_space_keys.remove(&space.id()) {
                 space.history_mut().extend(archived);
             }
+            let space_id = space.id();
             self.write_archive(s, &space)?;
-            self.spaces.insert(space.id(), space);
+            self.spaces.insert(space_id, space);
+            self.record_space_membership(space_id)?;
             s.publish_key_package(self.device.id, bytes(&self.device.key_package(&self.p)?)?);
         }
         // Honest space queues, like account queues, carry one commit per epoch.
@@ -875,9 +880,12 @@ impl TestClient {
                 let changes = space.process(&self.p, &msg, &mut dir, now)?;
                 let epoch_after = space.epoch();
                 let has_key = space.current_history_key().is_some();
-                if epoch_after > epoch_before && has_key {
-                    let space = &self.spaces[&space_id];
-                    self.write_archive(s, space)?;
+                if epoch_after > epoch_before {
+                    if has_key {
+                        let space = &self.spaces[&space_id];
+                        self.write_archive(s, space)?;
+                    }
+                    self.record_space_membership(space_id)?;
                 }
                 for event in changes {
                     let name = match event {
@@ -931,6 +939,9 @@ impl TestClient {
         }
         let id = space.id();
         self.spaces.insert(id, space);
+        if self.record_space_membership(id).is_err() {
+            panic!("space fixture membership recording failed")
+        }
         id
     }
 
@@ -972,6 +983,7 @@ impl TestClient {
             );
         }
         self.write_archive(s, &self.spaces[&id])?;
+        self.record_space_membership(id)?;
         s.post(id.0, result.commit);
         for device in devices {
             s.send_welcome(device, welcome.clone())
@@ -999,6 +1011,7 @@ impl TestClient {
             );
         }
         self.write_archive(s, &self.spaces[&id])?;
+        self.record_space_membership(id)?;
         s.post(id.0, result.commit);
         Ok(())
     }
@@ -1022,6 +1035,7 @@ impl TestClient {
             );
         }
         self.write_archive(s, &self.spaces[&id])?;
+        self.record_space_membership(id)?;
         s.post(id.0, result.commit);
         Ok(())
     }
@@ -1133,31 +1147,58 @@ impl TestClient {
         self.open_decoded_item_with_membership(s, &sealed, expected, membership)
     }
 
-    fn current_space_membership(
-        &self,
+    /// Authenticated space-membership intervals observed locally by this client for `space`.
+    pub fn space_membership(&self, space: SpaceId) -> &[SpaceMembershipInterval] {
+        self.space_membership
+            .get(&space)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn record_epoch_accounts(
+        &mut self,
         space: SpaceId,
-    ) -> Result<Vec<SpaceMembershipInterval>, CoreError> {
-        let sp = self.spaces.get(&space).ok_or(CoreError::ItemOpenFailed)?;
-        let group_id = GroupId::from_slice(&space.0);
-        let group = MlsGroup::load(self.p.storage(), &group_id)
-            .map_err(|_| CoreError::ItemOpenFailed)?
-            .ok_or(CoreError::ItemOpenFailed)?;
-        let last_epoch = sp.epoch();
-        let mut accounts = BTreeSet::new();
-        for member in group.members() {
-            if let Ok((account, _)) = identity_of(&member.credential) {
-                accounts.insert(account);
+        epoch: u64,
+        accounts: impl IntoIterator<Item = AccountId>,
+    ) {
+        let entry = self.space_membership.entry(space).or_default();
+        let unique: BTreeSet<AccountId> = accounts.into_iter().collect();
+        for account in unique {
+            if let Some(interval) = entry.iter_mut().find(|m| {
+                m.space == space
+                    && m.account == account
+                    && (m.first_epoch..=m.last_epoch.saturating_add(1)).contains(&epoch)
+            }) {
+                interval.last_epoch = interval.last_epoch.max(epoch);
+            } else if let Some(interval) = entry.iter_mut().find(|m| {
+                m.space == space && m.account == account && epoch.saturating_add(1) == m.first_epoch
+            }) {
+                interval.first_epoch = epoch;
+            } else {
+                entry.push(SpaceMembershipInterval {
+                    space,
+                    account,
+                    first_epoch: epoch,
+                    last_epoch: epoch,
+                });
             }
         }
-        Ok(accounts
-            .into_iter()
-            .map(|account| SpaceMembershipInterval {
-                space,
-                account,
-                first_epoch: 0,
-                last_epoch,
-            })
-            .collect())
+    }
+
+    fn record_space_membership(&mut self, space: SpaceId) -> Result<(), CoreError> {
+        let _sp = self.spaces.get(&space).ok_or(CoreError::NotInRoster)?;
+        let group_id = GroupId::from_slice(&space.0);
+        let group = MlsGroup::load(self.p.storage(), &group_id)
+            .map_err(|_| CoreError::Mls("load space group failed"))?
+            .ok_or(CoreError::NotInRoster)?;
+        let epoch = group.epoch().as_u64();
+        let mut accounts = BTreeSet::new();
+        for member in group.members() {
+            let (account, _) = identity_of(&member.credential)?;
+            accounts.insert(account);
+        }
+        self.record_epoch_accounts(space, epoch, accounts);
+        Ok(())
     }
 
     fn open_decoded_item(
@@ -1166,7 +1207,10 @@ impl TestClient {
         sealed: &SealedItem,
         expected: &TrustedItemRef,
     ) -> Result<Vec<u8>, CoreError> {
-        let membership = self.current_space_membership(expected.space)?;
+        if !self.spaces.contains_key(&expected.space) {
+            return Err(CoreError::NotInRoster);
+        }
+        let membership = self.space_membership(expected.space).to_vec();
         self.open_decoded_item_with_membership(s, sealed, expected, &membership)
     }
 
@@ -1420,6 +1464,7 @@ impl TestClient {
                 );
             }
             self.write_archive(s, &self.spaces[&id])?;
+            self.record_space_membership(id)?;
             s.post(id.0, result.commit);
             if let Some(welcome) = result.welcome {
                 for device in added_devices {
@@ -1520,7 +1565,10 @@ impl TestClient {
         let latest_spaces = account_grp.archives_to_rejoin(&entries, p.crypto())?;
 
         let mut archived_by_space: BTreeMap<SpaceId, Vec<HistoryKey>> = BTreeMap::new();
-        for (space_id, key, _) in all_archives {
+        let mut archived_membership: Vec<(SpaceId, u64, BTreeSet<AccountId>)> = Vec::new();
+        for (space_id, key, group_info) in all_archives {
+            let accounts = group_info_accounts(&group_info)?;
+            archived_membership.push((space_id, key.epoch, accounts));
             archived_by_space.entry(space_id).or_default().push(key);
         }
 
@@ -1531,12 +1579,16 @@ impl TestClient {
             cursor,
             spaces: BTreeMap::new(),
             archived_space_keys: BTreeMap::new(),
+            space_membership: BTreeMap::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),
             last_displaced_sync_error: None,
             last_security_events: Vec::new(),
             now: complete,
         };
+        for (space_id, epoch, accounts) in archived_membership {
+            client.record_epoch_accounts(space_id, epoch, accounts);
+        }
 
         for (space_id, latest_key, space_gi) in latest_spaces {
             let space_keys = archived_by_space.remove(&space_id).unwrap_or_default();
@@ -1584,6 +1636,7 @@ impl TestClient {
                 }
                 client.write_archive(s, &space)?;
                 client.spaces.insert(space_id, space);
+                client.record_space_membership(space_id)?;
             } else {
                 // Shared space: wait for another member's sync_person; retain archived keys across Deny breaks.
                 let mut retained = space_keys;
@@ -1599,6 +1652,21 @@ impl TestClient {
         client.publish_account_recovery_state(s)?;
         Ok((client, new_code))
     }
+}
+
+fn group_info_accounts(group_info: &[u8]) -> Result<BTreeSet<AccountId>, CoreError> {
+    let msg: MlsMessageIn = decode_exact(group_info)?;
+    let MlsMessageBodyIn::GroupInfo(gi) = msg.extract() else {
+        return Err(CoreError::Codec);
+    };
+    let mut accounts = BTreeSet::new();
+    if let Some(tree_ext) = gi.extensions().ratchet_tree() {
+        for leaf in tree_ext.ratchet_tree().leaves() {
+            let (account, _) = identity_of(leaf.credential())?;
+            accounts.insert(account);
+        }
+    }
+    Ok(accounts)
 }
 
 /// Reconstruct the hash-linked chain ending at the latest entry when an append-only

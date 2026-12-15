@@ -577,17 +577,25 @@ fn a_swapped_history_wrap_is_rejected() {
     assert_eq!(b.spaces[&to].epoch(), 1);
     assert!(b.spaces[&to].history().get(to, 0).is_none());
 
+    let item_sealed: SealedItem =
+        decode_exact(&s.get_blob(&item_blob_key(to, item)).unwrap()).unwrap();
+    let item_ref = item_sealed.trusted_ref();
+
     s.attack(Attack::SwapHistoryWrap { from, to });
     let before = state(&mut b);
     assert_eq!(
-        b.read_item(&mut s, to, item),
+        b.read_item_with_membership(&mut s, &item_ref, a.space_membership(to)),
         Err(CoreError::HistoryWrapInvalid)
     );
     assert!(state(&mut b) == before);
     assert!(b.spaces[&to].history().get(to, 0).is_none());
 
     s.clear_attacks();
-    assert_eq!(b.read_item(&mut s, to, item).unwrap(), b"epoch-0 secret");
+    assert_eq!(
+        b.read_item_with_membership(&mut s, &item_ref, a.space_membership(to))
+            .unwrap(),
+        b"epoch-0 secret"
+    );
 }
 
 #[test]
