@@ -133,6 +133,7 @@ Limits are inclusive. Reject excess input with `LimitExceeded` before allocating
 | `MAX_CONTENT_RULES_PER_ROLE` | 32 | **Draft for Ryan (space permissions):** maximum `ContentRule` entries in one `RoleDef`. |
 | `MAX_ROLE_NAME_BYTES` | 64 | **Draft for Ryan (space permissions):** maximum UTF-8 bytes in `RoleDef.name`. |
 | `MAX_CONTENT_KIND_BYTES` | 64 | **Draft for Ryan (space permissions):** maximum bytes in a `ContentRule.kind` selector (`0` bytes = `"*"`, `1` byte = built-in `ContentType`, other non-empty bytes up to 64 = future/unrecognised selector). |
+| `MAX_DEMOTION_FRONTIERS` | 4,096 | **Draft for Ryan (space permissions, I3):** maximum `DemotionFrontierRecord` entries retained per space in snapshot section 9 (covering current demoted members and removed accounts). |
 | `MAX_BRIDGE_DEPTH` | 8 | Maximum migrations on a history path and Lineage records on one path (counting the outer record plus nested `prev_lineage` records; a ninth hop is rejected). Excess Lineage gives `Codec`. |
 | `MAX_LINEAGE_BYTES` | 4,096 | Complete encoded Lineage including nested values. Excess gives `Codec`. |
 | `MAX_HISTORY_WALK` | 4,096 | Edges per history open or roster replay or verification call. A genesis plus 4,096 successors fits one batch. Each roster message is bounded separately. An authenticated snapshot can persist at most 4,096 roster successors after genesis. |
@@ -278,7 +279,7 @@ Rules:
 | `TakeoverNotEligible` | P3/P4 proposal violates deterministic admission rules (e.g., P3 in family space, P3 targeting non-`admin`, P4 with `auto_promote == 0`, active `pending` already present, or wrong P4 candidate). |
 | `TakeoverNotMatured` | Local two-clock `matured(first_seen, RECOVERY_DELAY_SECS)` has not elapsed on this receiver at activation. |
 | `AgentExpiryRequired` | An `agent_device(2)` assignment omits `expires_at`. |
-| `OwnerRemovalRecordInvalid` | Removal commit's `SpaceCommitAad.owner_removals` is missing, spurious, out-of-order, or malformed pre-merge (or post-merge verification fails). |
+| `OwnerRemovalRecordInvalid` | Removal commit's `SpaceCommitAad.owner_removals` is missing, spurious, out-of-order, or malformed pre-merge. A missing or invalid sealed record discovered post-merge is surfaced as a client warning (the MLS merge cannot be rolled back). |
 
 ## Open questions
 
