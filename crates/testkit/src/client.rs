@@ -1315,7 +1315,7 @@ impl TestClient {
             .ok_or(CoreError::Codec)?;
         let seal: RecoverySeal = decode_exact(&raw_seal)?;
         let immediate = open_immediate_seal(code, &seal, account, p.crypto())?;
-        let acct_gi = immediate.group_info;
+        let acct_gi = immediate.group_info.clone();
 
         s.publish_roster(account, bytes(&proposal)?);
         let mut sink = VecSink::default();
@@ -1357,13 +1357,15 @@ impl TestClient {
             .get_blob(&recovery_history_seal_blob_key(account))
             .ok_or(CoreError::Codec)?;
         let history_seal: RecoverySeal = decode_exact(&raw_history)?;
+        // The share is looked up at the epoch recovery used; open_history_seal binds the seal
+        // to the same (account_group, account_epoch) so an older seal cannot be substituted.
         let raw_share = s
-            .get_blob(&escrow_share_blob_key(account, history_seal.account_epoch))
+            .get_blob(&escrow_share_blob_key(account, immediate.account_epoch))
             .ok_or(CoreError::RecoveryKeyMismatch)?;
         let share = <[u8; ESCROW_SHARE_LEN]>::try_from(raw_share.as_slice())
             .map_err(|_| CoreError::RecoveryKeyMismatch)?;
         let (h_acct_prev, _index_roots) =
-            open_history_seal(code, &share, &history_seal, account, p.crypto())?;
+            open_history_seal(code, &share, &history_seal, &immediate, account, p.crypto())?;
 
         let mut cursor = 0;
         for commit in commits {

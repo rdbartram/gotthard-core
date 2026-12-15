@@ -422,7 +422,19 @@ fn recovery_cases(v: &mut Vectors) {
     let share_bytes = v.frozen("history_share", || fresh.escrow.share.to_vec());
     let share: [u8; ESCROW_SHARE_LEN] = share_bytes.as_slice().try_into().unwrap();
     let open_hist = |s: &RecoverySeal, sh: &[u8; ESCROW_SHARE_LEN]| {
-        open_history_seal(&code, sh, s, account, p.crypto())
+        open_history_seal(
+            &code,
+            sh,
+            s,
+            &ImmediateOpened {
+                account_group: s.account_group,
+                account_epoch: s.account_epoch,
+                group_info: Vec::new(),
+                space_group_infos: Vec::new(),
+            },
+            account,
+            p.crypto(),
+        )
     };
     for (record, sh) in [(&hist, &share), (&fresh.history, &*fresh.escrow.share)] {
         let (opened, got_roots) = open_hist(record, sh).unwrap();

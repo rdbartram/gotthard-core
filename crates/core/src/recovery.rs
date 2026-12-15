@@ -98,13 +98,21 @@ pub struct RecoverySeals {
 }
 
 /// Contents of an opened immediate-tier seal. There is no history key in this tier.
-#[derive(Debug)]
+///
+/// Intentionally does not implement `Debug`: the account `GroupInfo` is confidential (D-021).
+///
+/// `space_group_infos` are **not** binding-checked here: a caller must check each entry with
+/// [`crate::wire::check_optional_group_info_binding`] against the space id and epoch it
+/// expects before using it.
 pub struct ImmediateOpened {
     pub account_group: SpaceId,
     pub account_epoch: u64,
     pub group_info: Vec<u8>,
     pub space_group_infos: Vec<Vec<u8>>,
 }
+
+/// Most single-person-space GroupInfos one immediate-tier seal may carry (spec/02 R1).
+pub const MAX_RECOVERY_SPACE_GROUP_INFOS: usize = 64;
 
 /// Length of the escrow share (32 fresh bytes per history-tier seal).
 pub const ESCROW_SHARE_LEN: usize = 32;
@@ -215,11 +223,21 @@ fn escrow_key(
             &info,
             GOTTHARD_SUITE.aead_key_length(),
         )
-        .map_err(|_| CoreError::RecoveryKeyMismatch)?;
+        .map_err(mls)?;
     Ok(Zeroizing::new(k.as_slice().to_vec()))
 }
 
 /// Strictly ascending by device (so unique), at most `MAX_DEVICES_PER_ACCOUNT`; else `Codec`.
+fn check_space_group_infos<T: AsRef<[u8]>>(infos: &[T]) -> Result<(), CoreError> {
+    if infos.len() > MAX_RECOVERY_SPACE_GROUP_INFOS {
+        return Err(CoreError::Codec);
+    }
+    for gi in infos {
+        limits::wire(gi.as_ref().len())?;
+    }
+    Ok(())
+}
+
 fn check_index_roots(roots: &[IndexCommitment]) -> Result<(), CoreError> {
     if roots.len() > crate::MAX_DEVICES_PER_ACCOUNT {
         return Err(CoreError::Codec);
@@ -269,6 +287,7 @@ pub fn seal_account_for_recovery(
         return Err(CoreError::Codec);
     }
     limits::wire(account_group_info.len())?;
+    check_space_group_infos(space_group_infos)?;
     check_index_roots(index_roots)?;
     let crypto = p.crypto();
     let group = account_key.space;
@@ -439,6 +458,7 @@ pub fn open_immediate_seal_with_keypair(
     if payload.account_group != seal.account_group
         || payload.account_epoch != seal.account_epoch
         || limits::wire(payload.group_info.len()).is_err()
+        || check_space_group_infos(&payload.space_group_infos).is_err()
         || crate::wire::check_optional_group_info_binding(
             &payload.group_info,
             seal.account_group,
@@ -462,26 +482,39 @@ pub fn open_immediate_seal_with_keypair(
 
 /// Open a history-tier [`RecoverySeal`] with the printed recovery code **and** the released
 /// escrow share. The code alone cannot open it. Verifies the outer AEAD before HPKE.
+///
+/// `immediate` is the opened immediate tier that recovery actually used: the history tier
+/// must name the same `(account_group, account_epoch)` (F1, spec/02 Q2.16), so a server
+/// cannot roll recovery back to an older history seal. A mismatch gives
+/// [`CoreError::RecoveryKeyMismatch`] before any cryptography.
 pub fn open_history_seal(
     code: &RecoveryCode,
     share: &[u8; ESCROW_SHARE_LEN],
     seal: &RecoverySeal,
+    immediate: &ImmediateOpened,
     expected_account: AccountId,
     crypto: &impl OpenMlsCrypto,
 ) -> Result<(HistoryKey, Vec<IndexCommitment>), CoreError> {
     let kp = code.seal_keypair(expected_account, crypto)?;
-    open_history_seal_with_keypair(&kp, share, seal, expected_account, crypto)
+    open_history_seal_with_keypair(&kp, share, seal, immediate, expected_account, crypto)
 }
 
 /// Open a history-tier seal with an explicit HPKE keypair (tenant seals, T10/T11).
+/// Same `immediate` binding as [`open_history_seal`].
 pub fn open_history_seal_with_keypair(
     kp: &HpkeKeyPair,
     share: &[u8; ESCROW_SHARE_LEN],
     seal: &RecoverySeal,
+    immediate: &ImmediateOpened,
     expected_account: AccountId,
     crypto: &impl OpenMlsCrypto,
 ) -> Result<(HistoryKey, Vec<IndexCommitment>), CoreError> {
     check_outer(seal, SealKind::History, expected_account)?;
+    if seal.account_group != immediate.account_group
+        || seal.account_epoch != immediate.account_epoch
+    {
+        return Err(CoreError::RecoveryKeyMismatch);
+    }
     if !seal.kem_output.is_empty()
         || seal.ciphertext.len() < NONCE_LEN + GOTTHARD_SUITE.aead_algorithm().tag_size()
     {

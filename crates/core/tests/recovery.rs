@@ -5,8 +5,8 @@ use gotthard_core::{
     history::{ArchiveEntry, HistoryKey},
     recovery::{
         complete_recovery, complete_recovery_with_events, observe_recovery, open_history_seal,
-        open_immediate_seal, seal_account_for_recovery, start_recovery, IndexCommitment,
-        RecoverySeal, SealKind, ESCROW_SHARE_LEN,
+        open_immediate_seal, seal_account_for_recovery, start_recovery, ImmediateOpened,
+        IndexCommitment, RecoverySeal, SealKind, ESCROW_SHARE_LEN, MAX_RECOVERY_SPACE_GROUP_INFOS,
     },
     roster::{
         RosterChange, RosterView, SignedRoster, SignerKind, NEW_DEVICE_COOL_OFF_SECS,
@@ -1046,6 +1046,16 @@ fn r1_fixture() -> (
     )
 }
 
+/// The immediate-tier binding a history-tier open must match (as recovery would have opened it).
+fn bound_to(seal: &RecoverySeal) -> ImmediateOpened {
+    ImmediateOpened {
+        account_group: seal.account_group,
+        account_epoch: seal.account_epoch,
+        group_info: Vec::new(),
+        space_group_infos: Vec::new(),
+    }
+}
+
 #[test]
 fn r1_code_alone_cannot_open_history_tier() {
     let (_s, code, account, _imm, history, _share, p) = r1_fixture();
@@ -1061,6 +1071,7 @@ fn r1_code_alone_cannot_open_history_tier() {
             &code,
             &[0u8; ESCROW_SHARE_LEN],
             &history,
+            &bound_to(&history),
             account,
             p.crypto()
         )
@@ -1081,7 +1092,15 @@ fn immediate_tier_has_no_history_key() {
     assert!(!opened.group_info.is_empty());
     // The history opener refuses the immediate tier, whatever the share.
     assert_eq!(
-        open_history_seal(&code, &[7u8; ESCROW_SHARE_LEN], &imm, account, p.crypto()).err(),
+        open_history_seal(
+            &code,
+            &[7u8; ESCROW_SHARE_LEN],
+            &imm,
+            &opened,
+            account,
+            p.crypto()
+        )
+        .err(),
         Some(CoreError::RecoveryKeyMismatch)
     );
 }
@@ -1089,7 +1108,15 @@ fn immediate_tier_has_no_history_key() {
 #[test]
 fn history_tier_opens_with_code_and_share() {
     let (_s, code, account, _imm, history, share, p) = r1_fixture();
-    let (key, roots) = open_history_seal(&code, &share, &history, account, p.crypto()).unwrap();
+    let (key, roots) = open_history_seal(
+        &code,
+        &share,
+        &history,
+        &bound_to(&history),
+        account,
+        p.crypto(),
+    )
+    .unwrap();
     assert_eq!(
         (key.space, key.epoch),
         (history.account_group, history.account_epoch)
@@ -1103,25 +1130,57 @@ fn wrong_share_or_epoch_fails() {
     let mut wrong = share;
     wrong[31] ^= 0x80;
     assert_eq!(
-        open_history_seal(&code, &wrong, &history, account, p.crypto()).err(),
+        open_history_seal(
+            &code,
+            &wrong,
+            &history,
+            &bound_to(&history),
+            account,
+            p.crypto()
+        )
+        .err(),
         Some(CoreError::RecoveryKeyMismatch)
     );
     let mut moved = history.clone();
     moved.account_epoch += 1;
     assert_eq!(
-        open_history_seal(&code, &share, &moved, account, p.crypto()).err(),
+        open_history_seal(
+            &code,
+            &share,
+            &moved,
+            &bound_to(&moved),
+            account,
+            p.crypto()
+        )
+        .err(),
         Some(CoreError::RecoveryKeyMismatch)
     );
     let mut other_group = history.clone();
     other_group.account_group = SpaceId::random(p.rand()).unwrap();
     assert_eq!(
-        open_history_seal(&code, &share, &other_group, account, p.crypto()).err(),
+        open_history_seal(
+            &code,
+            &share,
+            &other_group,
+            &bound_to(&other_group),
+            account,
+            p.crypto()
+        )
+        .err(),
         Some(CoreError::RecoveryKeyMismatch)
     );
     let mut relabelled = history.clone();
     relabelled.kind = SealKind::Immediate;
     assert_eq!(
-        open_history_seal(&code, &share, &relabelled, account, p.crypto()).err(),
+        open_history_seal(
+            &code,
+            &share,
+            &relabelled,
+            &bound_to(&relabelled),
+            account,
+            p.crypto()
+        )
+        .err(),
         Some(CoreError::RecoveryKeyMismatch)
     );
 }
@@ -1150,8 +1209,15 @@ fn index_roots_over_cap_unsorted_or_duplicate_rejected_on_seal() {
     }
     let ok =
         seal_account_for_recovery(&p, account, &seal_pk, &key, b"gi", &[], &[c(1), c(2)]).unwrap();
-    let (_, roots) =
-        open_history_seal(&code, &ok.escrow.share, &ok.history, account, p.crypto()).unwrap();
+    let (_, roots) = open_history_seal(
+        &code,
+        &ok.escrow.share,
+        &ok.history,
+        &bound_to(&ok.history),
+        account,
+        p.crypto(),
+    )
+    .unwrap();
     assert_eq!(roots, vec![c(1), c(2)]);
 }
 
@@ -1171,6 +1237,193 @@ fn roster_recovery_mode_other_than_escrowed_is_codec() {
         assert_eq!(
             decode_exact::<SignedRoster>(&tampered).err(),
             Some(CoreError::Codec)
+        );
+    }
+}
+
+#[test]
+fn history_tier_from_other_epoch_than_immediate_rejected() {
+    // Direct API: a history seal is only accepted for the immediate tier recovery used.
+    let (_s, code, account, imm, history, share, p) = r1_fixture();
+    let opened = open_immediate_seal(&code, &imm, account, p.crypto()).unwrap();
+    let mut later = bound_to(&history);
+    later.account_epoch += 1;
+    assert_eq!(
+        open_history_seal(&code, &share, &history, &later, account, p.crypto()).err(),
+        Some(CoreError::RecoveryKeyMismatch)
+    );
+    let mut other = bound_to(&history);
+    other.account_group = SpaceId::random(p.rand()).unwrap();
+    assert_eq!(
+        open_history_seal(&code, &share, &history, &other, account, p.crypto()).err(),
+        Some(CoreError::RecoveryKeyMismatch)
+    );
+    assert!(open_history_seal(&code, &share, &history, &opened, account, p.crypto()).is_ok());
+}
+
+#[test]
+fn recovery_rejects_server_rollback_to_older_history_seal() {
+    // A server keeps an older account epoch's history seal (and its share) and serves it
+    // after the account has moved on. Recovery must refuse it rather than open old history.
+    let mut server = HonestServer::default();
+    let (mut alice, code) = TestClient::first_device(&mut server, sample(10));
+    let account = alice.device.account;
+    let old_history = server
+        .get_blob(&recovery_history_seal_blob_key(account))
+        .unwrap();
+    let old: RecoverySeal = decode_exact(&old_history).unwrap();
+    let bob = alice.add_own_device(&mut server, sample(20));
+    let new: RecoverySeal = decode_exact(
+        &server
+            .get_blob(&recovery_history_seal_blob_key(account))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        new.account_epoch > old.account_epoch,
+        "account epoch advanced"
+    );
+    assert!(server
+        .get_blob(&escrow_share_blob_key(account, old.account_epoch))
+        .is_some());
+    drop(alice);
+    drop(bob);
+
+    // The server serves the old seal and its genuine old share under every key it is asked for.
+    let old_share = server
+        .get_blob(&escrow_share_blob_key(account, old.account_epoch))
+        .unwrap();
+    server.put_blob(escrow_share_blob_key(account, new.account_epoch), old_share);
+    server.put_blob(recovery_history_seal_blob_key(account), old_history);
+    let t0 = 10_000;
+    let err = TestClient::recover(
+        &mut server,
+        &code,
+        account,
+        sample(t0),
+        sample(t0 + RECOVERY_DELAY_SECS),
+    )
+    .err();
+    assert_eq!(err, Some(CoreError::RecoveryKeyMismatch));
+}
+
+#[test]
+fn space_group_infos_over_cap_rejected_on_seal() {
+    let (_s, code, account, _imm, _history, _share, p) = r1_fixture();
+    let seal_pk = code.seal_keypair(account, p.crypto()).unwrap().public;
+    let key = HistoryKey::from_bytes(SpaceId::random(p.rand()).unwrap(), 0, [9; 32]);
+    let many = vec![b"gi".to_vec(); MAX_RECOVERY_SPACE_GROUP_INFOS + 1];
+    assert_eq!(
+        seal_account_for_recovery(&p, account, &seal_pk, &key, b"gi", &many, &[]).err(),
+        Some(CoreError::Codec)
+    );
+    let ok = vec![b"gi".to_vec(); MAX_RECOVERY_SPACE_GROUP_INFOS];
+    assert!(seal_account_for_recovery(&p, account, &seal_pk, &key, b"gi", &ok, &[]).is_ok());
+}
+
+#[test]
+fn index_roots_over_cap_unsorted_or_duplicate_rejected_on_open() {
+    // Build authentic history-tier seals whose payload carries bad index_roots, using only the
+    // provider and the spec/02 R1 layout, and check the opener rejects them with Codec.
+    use gotthard_core::{labels, GOTTHARD_SUITE};
+    use openmls_traits::crypto::OpenMlsCrypto;
+    use tls_codec::{VLByteSlice, VLBytes};
+
+    let (_s, code, account, _imm, history, _share, p) = r1_fixture();
+    let crypto = p.crypto();
+    let seal_pk = code.seal_keypair(account, crypto).unwrap().public;
+    let (group, epoch) = (history.account_group, history.account_epoch);
+    let ctx = |kind: u8| -> Vec<u8> {
+        [
+            &gotthard_core::PROTOCOL_VERSION.to_be_bytes()[..],
+            &[kind],
+            &account.0,
+            &group.0,
+            &epoch.to_be_bytes(),
+        ]
+        .concat()
+    };
+    let aad = ctx(2);
+    let label = VLByteSlice(labels::RECOVERY_BIND.as_bytes())
+        .tls_serialize_detached()
+        .unwrap();
+    let info = [label.clone(), aad.clone()].concat();
+    let esc_info = [
+        label,
+        gotthard_core::PROTOCOL_VERSION.to_be_bytes().to_vec(),
+        account.0.to_vec(),
+        group.0.to_vec(),
+        epoch.to_be_bytes().to_vec(),
+        VLByteSlice(b"escrow").tls_serialize_detached().unwrap(),
+    ]
+    .concat();
+    let c = |d: u8| IndexCommitment {
+        device: gotthard_core::DeviceId([d; 16]),
+        root: [0; 32],
+        count: 1,
+    };
+    let bad_sets = [
+        vec![c(2), c(1)],
+        vec![c(1), c(1)],
+        (0..=gotthard_core::MAX_DEVICES_PER_ACCOUNT as u8)
+            .map(c)
+            .collect::<Vec<_>>(),
+    ];
+    let share = [0x5au8; ESCROW_SHARE_LEN];
+    let k_esc = crypto
+        .hkdf_expand(
+            GOTTHARD_SUITE.hash_algorithm(),
+            &share,
+            &esc_info,
+            GOTTHARD_SUITE.aead_key_length(),
+        )
+        .unwrap();
+    for (i, roots) in bad_sets.iter().enumerate() {
+        let pt = [
+            vec![0x42u8; 32],
+            epoch.to_be_bytes().to_vec(),
+            roots.tls_serialize_detached().unwrap(),
+        ]
+        .concat();
+        let inner = crypto
+            .hpke_seal(GOTTHARD_SUITE.hpke_config(), &seal_pk, &info, &aad, &pt)
+            .unwrap();
+        let sealed_inner = [
+            VLBytes::from(inner.kem_output.as_slice().to_vec())
+                .tls_serialize_detached()
+                .unwrap(),
+            VLBytes::from(inner.ciphertext.as_slice().to_vec())
+                .tls_serialize_detached()
+                .unwrap(),
+        ]
+        .concat();
+        let nonce = [i as u8; 12];
+        let ct = crypto
+            .aead_encrypt(
+                GOTTHARD_SUITE.aead_algorithm(),
+                k_esc.as_slice(),
+                &sealed_inner,
+                &nonce,
+                &aad,
+            )
+            .unwrap();
+        let crafted = RecoverySeal {
+            kem_output: Vec::new(),
+            ciphertext: [nonce.to_vec(), ct].concat(),
+            ..history.clone()
+        };
+        assert_eq!(
+            open_history_seal(
+                &code,
+                &share,
+                &crafted,
+                &bound_to(&crafted),
+                account,
+                crypto
+            )
+            .err(),
+            Some(CoreError::Codec),
+            "bad set {i}"
         );
     }
 }
