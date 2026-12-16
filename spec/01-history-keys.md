@@ -376,7 +376,7 @@ Let `e_r` be the last content-bearing epoch of the predecessor. Once a ReInit pr
 
 Only an upgrade this device accepted through ReInit can retire a space it holds. Another group’s claim cannot retire it, even if the predecessor epoch, authenticator and key commitment match. This holds after a restart and in either order of joining the groups.
 
-**Draft for Ryan (GOT-41 C3).** Register local membership on admission and end it on removal. A suspended group stays closed. For a member who missed the first Welcome, a verified bridge to the exact group ID, suite and Lineage in its accepted suspension can complete that local transition. Otherwise, a verified bridge gives access to history only through its own group. Keep each group’s claims, including embedded ancestors, separate from local decisions and from other groups’ claims.
+**Draft for Ryan (GOT-41 C3).** A verified bridge gives access to history only through its own group. It never retires a space. A member who missed the epoch-1 Welcome and was added to the successor later reads the old history through that successor, while the suspended predecessor stays closed and stays in the saved inventory. After removal from a space, another group’s claim cannot block reads of the epochs the device held there. Refuse a new group that reuses the ID of a space this device has retired.
 
 #### Encoding and opening
 

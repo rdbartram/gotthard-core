@@ -168,7 +168,7 @@ fn bridge_cannot_retire_locally_held_space() {
         .content_read_authority([&other, &pair.receiver_space])
         .unwrap();
     let mut table = account.lineage.lock().unwrap();
-    table.record_edge(other.mls_group(), None).unwrap();
+    table.record_edge(other.mls_group()).unwrap();
     assert!(table
         .context_via(other.id(), pair.receiver_space.id())
         .is_ok());

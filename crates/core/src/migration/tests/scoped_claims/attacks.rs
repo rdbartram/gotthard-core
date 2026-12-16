@@ -152,7 +152,7 @@ fn insider_bridge_cannot_retire_a_waiting_space() {
 // A device removed from S keeps the reads it had, whatever another group claims.
 #[test]
 fn a_claim_cannot_block_reads_of_a_space_the_device_left() {
-    for restarted in [false, true] {
+    for (claim_first, restarted) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut pair = Pair::new(true);
         let (mut l, mut la) = late();
         let mut dir = rosters(&mut pair, &l, &mut la);
@@ -173,19 +173,6 @@ fn a_claim_cannot_block_reads_of_a_space_the_device_left() {
             .unwrap()
             .unwrap();
         let members = s.membership_at_current_epoch().unwrap();
-        let version = pair.account.author_ref().roster_version;
-        let commit = pair
-            .sender_space
-            .remove_person(&pair.a.p, &pair.a.device, version, l.device.account)
-            .unwrap();
-        s.process(&l.p, &commit.commit, &mut dir, NOW).unwrap();
-        assert!(!s.mls_group().is_active());
-        if restarted {
-            let (account, _, p) = restart(&la, &l.p, &l.device, &[]).unwrap();
-            la = account;
-            l.p = p;
-        }
-
         let (m, mut ma) = person(64);
         dir.insert(m.device.account, ma.roster().clone());
         let (_, welcome) = group_with(
@@ -194,7 +181,24 @@ fn a_claim_cannot_block_reads_of_a_space_the_device_left() {
             &m,
             &[&l],
         );
-        let h = Space::join(&l.p, &l.device, &welcome, &mut dir, NOW).unwrap();
+        let mut h =
+            claim_first.then(|| Space::join(&l.p, &l.device, &welcome, &mut dir, NOW).unwrap());
+        let version = pair.account.author_ref().roster_version;
+        let commit = pair
+            .sender_space
+            .remove_person(&pair.a.p, &pair.a.device, version, l.device.account)
+            .unwrap();
+        s.process(&l.p, &commit.commit, &mut dir, NOW).unwrap();
+        assert!(!s.mls_group().is_active());
+        if restarted {
+            let live: Vec<_> = h.iter().collect();
+            let (account, spaces, p) = restart(&la, &l.p, &l.device, &live).unwrap();
+            la = account;
+            h = spaces.into_values().next();
+            l.p = p;
+        }
+
+        let h = h.unwrap_or_else(|| Space::join(&l.p, &l.device, &welcome, &mut dir, NOW).unwrap());
         let mut read = |account: &Account, live: &Space, p: &Provider| {
             let mut roster = pair.account.roster().clone();
             let authority = account.content_read_authority([live]).unwrap();
