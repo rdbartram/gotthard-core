@@ -39,6 +39,9 @@ else
   echo "crates/core/tests/history.rs not present yet (added in Task 10); skipping --release history check"
 fi
 
+step "Release invitation tests (full)"
+cargo test --locked --release -p gotthard-core --test invitations --test invite_honest -- --ignored
+
 step "cargo deny"; cargo deny --locked check
 step "cargo deny (fuzz)"; cargo deny --locked --manifest-path fuzz/Cargo.toml --config deny.toml check advisories bans sources
 
