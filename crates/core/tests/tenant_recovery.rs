@@ -3,8 +3,9 @@
 use gotthard_core::{
     device::Device,
     events::{SecurityEvent, VecSink},
+    recovery::{complete_recovery, observe_tenant_recovery, start_tenant_recovery},
     roster::*,
-    AccountId, CoreError, PROTOCOL_VERSION,
+    AccountId, CoreError, SpaceId, PROTOCOL_VERSION,
 };
 use gotthard_testkit::sample;
 use openmls_libcrux_crypto::Provider;
@@ -374,7 +375,6 @@ fn tenant_policy_must_match_signer_kind() {
 
 #[test]
 fn admin_flow_builds_and_observes_tenant_recovery() {
-    use gotthard_core::recovery::{observe_tenant_recovery, start_tenant_recovery};
     for (access, immediate) in [
         (TenantAccountAccess::Immediate, true),
         (TenantAccountAccess::Delayed, false),
@@ -433,6 +433,50 @@ fn admin_flow_builds_and_observes_tenant_recovery() {
             ),
             Err(CoreError::RosterUnauthorisedSigner)
         ));
+    }
+}
+
+/// A thief's laptop publishes its own next version while an admin recovers the person. The new
+/// phone can't tell which came first, so it stops, also when the recovery applied at once.
+#[test]
+fn a_valid_rival_in_the_log_stops_admin_recovery() {
+    for access in [TenantAccountAccess::Immediate, TenantAccountAccess::Delayed] {
+        let f = Setup::new(access);
+        let crypto = f.p.crypto();
+        let chain = [f.g.clone()];
+        let now = sample(T + 1);
+        let done = sample(T + 1 + RECOVERY_DELAY_SECS);
+        let proposal =
+            start_tenant_recovery(&f.p, f.tenant.signer(), &chain, &f.fresh, now).unwrap();
+        let mut rival = f.g.roster.clone();
+        rival.version = 1;
+        rival.prev = f.g.hash(crypto).unwrap();
+        let added = Device::generate(&f.p, f.a.account).unwrap();
+        rival.devices.push(entry(&added));
+        let rival = rival.sign(f.a.signer(), SignerKind::Device).unwrap();
+        let complete = |updates: &[SignedRoster]| {
+            let sink = &mut VecSink::default();
+            let mut view =
+                observe_tenant_recovery(&chain, proposal.clone(), now, crypto, sink).unwrap();
+            let group = f.a.account;
+            let got = complete_recovery(
+                &f.p,
+                &f.fresh,
+                &mut view,
+                updates,
+                &[],
+                SpaceId(group.0),
+                0,
+                done,
+            );
+            got.map(|_| ()).unwrap_err()
+        };
+        // Without a rival the log check passes, and only the missing GroupInfo stops it here.
+        assert_eq!(complete(std::slice::from_ref(&proposal)), CoreError::Codec);
+        for log in [[&proposal, &rival], [&rival, &proposal]] {
+            let log = log.map(Clone::clone);
+            assert_eq!(complete(&log), CoreError::RosterFork, "{access:?}");
+        }
     }
 }
 

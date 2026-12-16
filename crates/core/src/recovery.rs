@@ -801,6 +801,8 @@ pub fn complete_recovery(
 /// Callers MUST apply any incoming [`crate::roster::PendingVetoMessage`]s from the veto channel
 /// via [`RosterView::apply_pending_veto`] before calling this function. `updates` carries genuine
 /// ordinary successor rosters (which may also supersede the pending recovery):
+/// - An invalid entry is skipped; one that shows a fork or a missing list is an error (spec/02,
+///   "Reading a published log").
 /// - If a surviving device vetoed or superseded the recovery: returns [`CoreError::RecoveryCancelled`].
 /// - If the two-clock 72 h delay has not yet elapsed: returns
 ///   [`CoreError::RecoveryNotYetEffective`] with the earliest wall-clock bound.
@@ -823,11 +825,24 @@ pub fn complete_recovery_with_events(
     sink: &mut dyn SecurityEventSink,
 ) -> Result<(Account, Vec<Vec<u8>>), CoreError> {
     limits::wire(account_group_info.len())?;
-    limits::history_walk(updates.len())?;
+    // The version this recovery started from. The recovery can take effect while a veto message or
+    // an update is applied, and a list that competes with it must still be seen then.
+    let tip = view.tip();
+    let in_effect = tip.signer_kind == SignerKind::Recovery
+        && tip.roster.devices.iter().any(|d| d.device == new_device.id);
+    let settled = tip.roster.version - u64::from(in_effect && tip.roster.version > 0);
+    let account = tip.roster.account;
+    let newer = || {
+        updates
+            .iter()
+            .filter(|u| u.roster.account == account && u.roster.version > settled)
+    };
 
-    for update in updates {
-        let tip_ver = view.tip().roster.version;
-        if update.roster.version <= tip_ver {
+    let mut index = Default::default();
+    for update in newer() {
+        // Before applying: even a refused list moves the clock, the recovery then takes effect,
+        // and a genuine cancellation behind it would look old.
+        if view.may_skip(update, &mut index, p.crypto())? {
             continue;
         }
         match view.apply_with_events(update.clone(), now, p.crypto(), sink) {
