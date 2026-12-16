@@ -5,6 +5,7 @@
 //! choice to the content, which opens only under the key it was sealed with.
 use super::*;
 use crate::authorship::{AcceptedObject, VerifiedAuthor};
+use crate::DeviceId;
 use std::collections::BTreeSet;
 
 /// Outcome of one bounded page step in [`HistoryWalker::next_page_into`].
@@ -20,9 +21,12 @@ pub enum WalkStep {
     Gap { epoch: u64 },
 }
 
-/// What one account signed for the edge being read.
+/// One key that a device signed for the edge being read, with the wraps that contain it.
 #[derive(Clone)]
 struct Signed<'a> {
+    device: DeviceId,
+    /// How many other keys this device had already signed for the edge, in canonical order.
+    rank: usize,
     key: HistoryKey,
     wraps: Vec<(&'a WrappedHistoryKey, VerifiedAuthor)>,
 }
@@ -31,9 +35,7 @@ struct Signed<'a> {
 #[derive(Clone, Default)]
 struct Edge<'a> {
     next: usize,
-    /// `None` once an account signed two different keys for this edge. It stays in the map, so
-    /// a later wrap cannot bring the account back.
-    accounts: BTreeMap<AccountId, Option<Signed<'a>>>,
+    accounts: BTreeMap<AccountId, Vec<Signed<'a>>>,
     error: Option<CoreError>,
 }
 
@@ -55,25 +57,61 @@ impl<'a> Edge<'a> {
         }
     }
 
+    /// Wraps arrive grouped by device, because [`index_wraps`] sorts them that way.
     fn record(&mut self, wrap: &'a WrappedHistoryKey, author: VerifiedAuthor, opened: HistoryKey) {
-        use std::collections::btree_map::Entry;
-        match self.accounts.entry(author.account) {
-            Entry::Vacant(slot) => {
-                slot.insert(Some(Signed {
-                    key: opened,
-                    wraps: vec![(wrap, author)],
-                }));
-            }
-            Entry::Occupied(mut slot) => {
-                let Some(signed) = slot.get_mut() else {
-                    return;
-                };
-                if signed.key.as_bytes() == opened.as_bytes() {
-                    signed.wraps.push((wrap, author));
-                } else {
-                    slot.insert(None);
-                }
-            }
+        let signed = self.accounts.entry(author.account).or_default();
+        let by_device = signed
+            .iter()
+            .rev()
+            .take_while(|s| s.device == author.device);
+        let rank = by_device.count();
+        let first = signed.len() - rank;
+        let same = |s: &&mut Signed<'a>| s.key.as_bytes() == opened.as_bytes();
+        if let Some(held) = signed[first..].iter_mut().find(same) {
+            held.wraps.push((wrap, author));
+        } else if rank < crate::MAX_WRAP_CANDIDATES_PER_EDGE {
+            // One device cannot fill more branches than there are, so more keys need no memory.
+            signed.push(Signed {
+                device: author.device,
+                rank,
+                key: opened,
+                wraps: vec![(wrap, author)],
+            });
+        }
+    }
+}
+
+/// Whether one account signed different keys for the same edge.
+fn conflicting(signed: &[Signed<'_>]) -> bool {
+    signed
+        .windows(2)
+        .any(|pair| pair[0].key.as_bytes() != pair[1].key.as_bytes())
+}
+
+/// Keys chosen for an edge, with the wraps that lead to them.
+struct Kept<'a> {
+    keys: Vec<HistoryKey>,
+    receipts: Vec<(&'a WrappedHistoryKey, VerifiedAuthor)>,
+}
+
+impl<'a> Kept<'a> {
+    /// Follow this key too, unless it disagrees with a known key or every branch is in use.
+    /// Returns whether the key is followed.
+    fn add_key(&mut self, key: HistoryKey) -> bool {
+        if self.keys.iter().any(|k| k.as_bytes() == key.as_bytes()) {
+            return true;
+        }
+        let known = self.keys.first().is_some_and(|k| !k.is_unconfirmed());
+        if known || self.keys.len() == crate::MAX_WRAP_CANDIDATES_PER_EDGE {
+            return false;
+        }
+        self.keys.push(key);
+        true
+    }
+
+    fn add(&mut self, signed: Signed<'a>) {
+        if self.add_key(signed.key) {
+            self.receipts.extend(signed.wraps);
         }
     }
 }
@@ -132,7 +170,12 @@ fn index_wraps(
 /// foreign-space, malformed, or out-of-range wraps are ignored rather than failing the walk.
 /// Rejects `wraps.len() > MAX_WRAP_SLICE_PER_CALL` with [`CoreError::LimitExceeded`] so one
 /// call cannot be forced to scan an unbounded slice; callers paging across larger histories
-/// should use [`HistoryWalker`], which also lets them name the current members.
+/// should use [`HistoryWalker`].
+///
+/// This function cannot rank current members first, so accounts with lower IDs can push out the
+/// true key more easily. For a space, use [`HistoryWalker::with_current_members`]. An account
+/// group has only one account, so nothing is lost there.
+///
 /// If an edge has matching candidates and none open, returns a failure from that edge; if no
 /// candidate matches the edge, returns [`CoreError::HistoryGap`].
 /// Supply the reader's lineage authority and evidence for the exact retired wraps. Use
@@ -176,6 +219,14 @@ pub fn unwrap_chain(
 /// wrap, and at most [`crate::MAX_WRAP_CANDIDATES_PER_EDGE`] opens for each verified wrap.
 /// Wraps with a bad signature or an unknown author never use up a branch.
 ///
+/// The walker does not limit that total: the caller does, by how much it fetches. It must not
+/// cut an edge short to stay below a number of its own, because the true wrap could be among
+/// those left out. Spend the time page by page instead, and stop or resume between pages.
+///
+/// An account that signed different keys for one edge raises
+/// [`SecurityEvent::HistoryKeyConflict`](crate::SecurityEvent::HistoryKeyConflict), at most once
+/// per edge in one walk. Its keys rank last and are followed only while branches are free.
+///
 /// Recovered keys are [unconfirmed](HistoryKey::is_unconfirmed).
 ///
 /// Intentionally does not implement `Debug` so key material cannot leak in logs or panic messages.
@@ -189,6 +240,9 @@ pub struct HistoryWalker<'a> {
     page_size: usize,
     page_checks: usize,
     current_members: BTreeSet<AccountId>,
+    /// Conflicts on edges from this epoch up are reported already. A page that rolls back does
+    /// not report them again.
+    reported_down_to: u64,
     by_to_epoch: HashMap<u64, Vec<&'a WrappedHistoryKey>>,
 }
 
@@ -205,6 +259,7 @@ impl<'a> HistoryWalker<'a> {
         Ok(Self {
             space: newest.space,
             epoch: newest.epoch,
+            reported_down_to: newest.epoch,
             by_to_epoch: index_wraps(newest.space, down_to, newest.epoch, wraps),
             branches: vec![newest],
             edge: Edge::default(),
@@ -307,38 +362,55 @@ impl<'a> HistoryWalker<'a> {
         }
 
         let edge = std::mem::take(&mut self.edge);
+        let from_epoch = self.epoch - 1;
+        if from_epoch < self.reported_down_to {
+            self.reported_down_to = from_epoch;
+            for (account, _) in edge.accounts.iter().filter(|(_, s)| conflicting(s)) {
+                verification
+                    .sink
+                    .emit(crate::SecurityEvent::HistoryKeyConflict {
+                        space: self.space,
+                        from_epoch,
+                        account: *account,
+                    });
+            }
+        }
         let known = held.iter().find(|key| !key.is_unconfirmed());
-        let mut kept: Vec<HistoryKey> = known.cloned().into_iter().collect();
-        let mut receipts = Vec::new();
+        let mut kept = Kept {
+            keys: known.cloned().into_iter().collect(),
+            receipts: Vec::new(),
+        };
         // Current members first, then ascending account ID.
         let (current, other): (Vec<_>, Vec<_>) = edge
             .accounts
             .into_iter()
             .partition(|(account, _)| self.current_members.contains(account));
+        let mut conflicts = Vec::new();
         for (_, signed) in current.into_iter().chain(other) {
-            let Some(Signed { key, wraps }) = signed else {
-                continue;
-            };
-            if !kept.iter().any(|k| k.as_bytes() == key.as_bytes()) {
-                if known.is_some() || kept.len() == crate::MAX_WRAP_CANDIDATES_PER_EDGE {
-                    continue;
-                }
-                kept.push(key);
+            if conflicting(&signed) {
+                conflicts.extend(signed);
+            } else {
+                signed.into_iter().for_each(|s| kept.add(s));
             }
-            receipts.extend(wraps);
         }
-        if kept.is_empty() {
-            // An earlier walk may have crossed this edge before its wraps disappeared.
-            kept.extend_from_slice(held);
+        // Keys from an earlier walk go ahead of those of accounts that signed several, so one
+        // account cannot evict them.
+        for key in held {
+            kept.add_key(key.clone());
         }
-        if kept.is_empty() {
+        // One stolen device is enough to put an honest account here, so its keys stay while
+        // branches are free. Every device's first key goes ahead of any device's second, so
+        // that device cannot fill the branches either.
+        conflicts.sort_by_key(|s| s.rank);
+        conflicts.into_iter().for_each(|s| kept.add(s));
+        if kept.keys.is_empty() {
             return if wraps.is_some() {
                 Err(edge.error.unwrap_or(CoreError::HistoryWrapInvalid))
             } else {
                 Ok(EdgeStep::Gap)
             };
         }
-        for (wrap, author) in receipts {
+        for (wrap, author) in kept.receipts {
             lineage_index::observe(
                 verification.sink,
                 wrap.space,
@@ -348,8 +420,8 @@ impl<'a> HistoryWalker<'a> {
             )?;
             accepted(AcceptedObject(author));
         }
-        self.branches = kept;
-        self.epoch -= 1;
+        self.branches = kept.keys;
+        self.epoch = from_epoch;
         Ok(EdgeStep::Advanced)
     }
 

@@ -108,8 +108,8 @@ impl HistoryKey {
 
     /// Construct a known `HistoryKey` from persisted or synthetic 32-byte key material.
     ///
-    /// Use this only for keys that were known when they were saved. Walk again after a restart
-    /// instead of saving [unconfirmed](Self::is_unconfirmed) keys.
+    /// Use this only for bytes from [`known_bytes`](Self::known_bytes). Walk again after a
+    /// restart to recover [unconfirmed](Self::is_unconfirmed) keys.
     pub fn from_bytes(space: SpaceId, epoch: u64, mut bytes: [u8; HISTORY_KEY_LEN]) -> Self {
         let key = Zeroizing::new(bytes.to_vec());
         bytes.zeroize();
@@ -136,8 +136,26 @@ impl HistoryKey {
         self.walked
     }
 
-    /// Read the raw 32-byte history key. Treat the returned slice as secret key material.
+    /// The raw key, for saving it across a restart. Treat the returned slice as secret.
+    ///
+    /// Fails with [`CoreError::HistoryWrapInvalid`] for an
+    /// [unconfirmed](Self::is_unconfirmed) key. [`from_bytes`](Self::from_bytes) would turn it
+    /// into a known one, which wins over the walk and can be wrapped and archived.
+    pub fn known_bytes(&self) -> Result<&[u8], CoreError> {
+        if self.is_unconfirmed() {
+            return Err(CoreError::HistoryWrapInvalid);
+        }
+        Ok(&self.key)
+    }
+
+    /// Raw bytes of any key, also an unconfirmed one. Public in test builds only.
+    #[cfg(feature = "testkit")]
     pub fn as_bytes(&self) -> &[u8] {
+        &self.key
+    }
+
+    #[cfg(not(feature = "testkit"))]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.key
     }
 }
@@ -224,7 +242,8 @@ impl HistoryChain {
         }
     }
 
-    /// Every key that may be the true one for this epoch.
+    /// Every key that may be the true one for this epoch. Do not save these: use
+    /// [`known_keys`](Self::known_keys) for that.
     pub fn candidates(&self, space: SpaceId, epoch: u64) -> &[HistoryKey] {
         self.keys.get(&(space, epoch)).map_or(&[], Vec::as_slice)
     }
@@ -234,7 +253,8 @@ impl HistoryChain {
         self.get(space, epoch).filter(|key| !key.is_unconfirmed())
     }
 
-    /// All known keys. These are the keys to save across a restart.
+    /// All known keys. These are the keys to save across a restart, with
+    /// [`HistoryKey::known_bytes`].
     pub fn known_keys(&self) -> impl Iterator<Item = &HistoryKey> {
         self.keys
             .values()

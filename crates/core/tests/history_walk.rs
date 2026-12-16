@@ -817,7 +817,8 @@ fn false_branch_continues_beside_the_true_one_and_names_its_signer() {
     restarted.extend(
         chain
             .known_keys()
-            .map(|k| HistoryKey::from_bytes(SPACE, k.epoch, k.as_bytes().try_into().unwrap())),
+            .map(|k| (k.epoch, k.known_bytes().unwrap().try_into().unwrap()))
+            .map(|(epoch, bytes)| HistoryKey::from_bytes(SPACE, epoch, bytes)),
     );
     assert_eq!(restarted.len(), 2);
     crowd
@@ -836,6 +837,11 @@ fn unconfirmed_keys_are_never_signed_or_archived() {
     let (chain, _) = crowd.walk(&new, &wraps, &[]).unwrap();
     let walked = chain.get(SPACE, 0).unwrap();
     assert!(walked.is_unconfirmed() && chain.known(SPACE, 0).is_none());
+    // Saving and restoring its bytes would turn it into a known key.
+    for k in chain.candidates(SPACE, 0) {
+        assert_eq!(k.known_bytes().err(), Some(CoreError::HistoryWrapInvalid));
+    }
+    assert!(new.known_bytes().unwrap() == new.as_bytes());
     let d = &crowd.devices[0];
     assert_eq!(
         wrap(walked, &new, &crowd.p, d.signer(), author(d)).err(),
@@ -1013,10 +1019,10 @@ fn own_keys_restored_by_the_platform_survive_a_false_wrap_after_a_real_restart()
     use gotthard_core::{account::Account, store::StateStore};
     let w = World::new();
     let before = &w.alice.spaces[&w.space];
-    let saved: Vec<_> = before
+    let saved: Vec<(u64, [u8; 32])> = before
         .history()
         .known_keys()
-        .map(|k| (k.epoch, <[u8; 32]>::try_from(k.as_bytes()).unwrap()))
+        .map(|k| (k.epoch, k.known_bytes().unwrap().try_into().unwrap()))
         .collect();
     assert_eq!(saved.len(), 3);
 
