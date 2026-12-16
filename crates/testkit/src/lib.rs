@@ -2,6 +2,7 @@
 pub mod client;
 mod keystore;
 pub use keystore::InMemoryKeyStore;
+pub mod log_server;
 pub mod malicious;
 pub mod server;
 pub use client::{
