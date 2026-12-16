@@ -32,7 +32,7 @@ use gotthard_core::{
     VecSink, GOTTHARD_SUITE,
 };
 use openmls::prelude::{
-    tls_codec::Serialize, KeyPackageIn, MlsMessageBodyIn, MlsMessageIn, OpenMlsCrypto,
+    tls_codec::Serialize, KeyPackage, KeyPackageIn, MlsMessageBodyIn, MlsMessageIn, OpenMlsCrypto,
     OpenMlsProvider, ProtocolVersion,
 };
 use openmls_libcrux_crypto::Provider;
@@ -447,12 +447,23 @@ impl TestClient {
         s: &mut dyn DeliveryServer,
         now: TimeSample,
     ) -> Result<Self, CoreError> {
+        self.try_add_own_device_with(s, now, |device, p| device.key_package(p))
+    }
+
+    /// [`Self::try_add_own_device`] with a key package made by the test, such as one that
+    /// expires soon.
+    pub fn try_add_own_device_with(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+        key_package: impl FnOnce(&Device, &Provider) -> Result<KeyPackage, CoreError>,
+    ) -> Result<Self, CoreError> {
         // Simulate the QR scan. This is the only out-of-band transfer.
         let offer = self.account.start_pairing(&self.p)?;
         let scanned = PairingOffer::from_bytes(&offer.to_bytes())?;
         let p = provider()?;
         let device = Device::generate(&p, scanned.account)?;
-        let kp = device.key_package(&p)?;
+        let kp = key_package(&device, &p)?;
         s.publish_key_package(device.id, seal_key_package(&p, &scanned, &kp)?);
         let incoming = s
             .claim_key_package(device.id)
