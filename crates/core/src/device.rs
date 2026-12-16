@@ -1,11 +1,15 @@
 //! Provider-generated Ed25519 device identity and MLS credentials.
-use crate::{AccountId, CoreError, DeviceId, GOTTHARD_SUITE};
+use crate::{AccountId, CoreError, DeviceId, TimeSample, GOTTHARD_SUITE};
 use openmls::prelude::{
-    BasicCredential, Credential, CredentialType, CredentialWithKey, KeyPackage,
+    BasicCredential, Credential, CredentialType, CredentialWithKey, KeyPackage, KeyPackageBundle,
+    KeyPackageRef,
 };
+use openmls::treesync::LeafNodeSource;
 use openmls_libcrux_crypto::CryptoProvider;
 use openmls_traits::signatures::{Signer, SignerError};
+use openmls_traits::storage::StorageProvider;
 use openmls_traits::{crypto::OpenMlsCrypto, types::SignatureScheme, OpenMlsProvider};
+use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 use zeroize::Zeroizing;
 
@@ -171,6 +175,82 @@ impl Device {
             .map_err(|_| CoreError::Mls("key package creation failed"))?;
         Ok(bundle.key_package().clone())
     }
+
+    /// Delete unused key-package bundles belonging to this device whose lifetime ended at least
+    /// `KEY_PACKAGE_DELETE_GRACE_SECS` before `now.wall_secs`.
+    ///
+    /// Pass **this device's own local wall clock** in `now` (never the server's clock); unlike
+    /// two-clock waits, this check uses `now.wall_secs` alone. Do not call this concurrently while
+    /// an invitation (`Space::join` or `Account::join`) is in progress, because welcome staging
+    /// removes the package and restores it on refusal.
+    ///
+    /// Consumed packages (already used to join a group) are no longer in key-package storage and
+    /// are returned in `absent`; joined group keys and this device's signature key are never
+    /// touched.
+    ///
+    /// Rules for the app's `candidates` list and server sync:
+    /// 1. Save each `KeyPackageRef` to the app's list and then the device state, both **before**
+    ///    publishing the package.
+    /// 2. After each call: save a new device snapshot, then withdraw the packages in `deleted`
+    ///    **and** `absent` from the delivery server, and only then drop them from the list. After a
+    ///    crash or while offline, keep the names and repeat the call.
+    /// 3. Any package missing from `candidates` keeps its private keys indefinitely, with no
+    ///    warning from the core.
+    /// 4. Because OpenMLS's `StorageProvider` cannot list packages, a lost list must be rebuilt by
+    ///    the platform enumerating its own storage backend (refs fetched from the server are also
+    ///    safe to pass because only this device's own expired packages are deleted, though the
+    ///    server may omit entries).
+    /// 5. Without the withdrawal, honest members keep claiming deleted packages that are still
+    ///    valid for them.
+    pub fn prune_expired_key_packages(
+        &self,
+        p: &impl OpenMlsProvider,
+        candidates: &[KeyPackageRef],
+        now: TimeSample,
+    ) -> Result<PrunedKeyPackages, CoreError> {
+        let mut out = PrunedKeyPackages::default();
+        let mut seen = BTreeSet::new();
+        for hash_ref in candidates {
+            if !seen.insert(hash_ref.as_slice()) {
+                continue;
+            }
+            let Some(bundle) = p
+                .storage()
+                .key_package::<KeyPackageRef, KeyPackageBundle>(hash_ref)
+                .map_err(|_| CoreError::Mls("key package lookup failed"))?
+            else {
+                out.absent.push(hash_ref.clone());
+                continue;
+            };
+            let leaf = bundle.key_package().leaf_node();
+            if leaf.signature_key().as_slice() != self.public_key() {
+                continue;
+            }
+            let LeafNodeSource::KeyPackage(lifetime) = leaf.leaf_node_source() else {
+                continue;
+            };
+            if now.wall_secs
+                >= lifetime
+                    .not_after()
+                    .saturating_add(crate::KEY_PACKAGE_DELETE_GRACE_SECS)
+            {
+                p.storage()
+                    .delete_key_package(hash_ref)
+                    .map_err(|_| CoreError::Mls("key package deletion failed"))?;
+                out.deleted.push(hash_ref.clone());
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Outcome of [`Device::prune_expired_key_packages`].
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PrunedKeyPackages {
+    /// Unused expired packages deleted from MLS key-package storage in this call.
+    pub deleted: Vec<KeyPackageRef>,
+    /// Candidate references no longer in MLS key-package storage (already joined or pruned).
+    pub absent: Vec<KeyPackageRef>,
 }
 
 pub fn identity_of(c: &Credential) -> Result<(AccountId, DeviceId), CoreError> {

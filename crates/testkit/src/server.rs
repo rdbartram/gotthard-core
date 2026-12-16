@@ -50,6 +50,7 @@ pub trait DeliveryServer {
         self.rosters(account)
     }
     fn publish_key_package(&mut self, device: DeviceId, kp: Vec<u8>);
+    fn withdraw_key_packages(&mut self, _device: DeviceId, _kps: &[Vec<u8>]) {}
     fn claim_key_package(&mut self, device: DeviceId) -> Option<Vec<u8>>;
     fn all_stored_bytes(&self) -> Vec<Vec<u8>>;
 
@@ -728,6 +729,12 @@ impl DeliveryServer for HonestServer {
 
     fn publish_key_package(&mut self, device: DeviceId, kp: Vec<u8>) {
         self.packages.entry(device).or_default().push_back(kp);
+    }
+
+    fn withdraw_key_packages(&mut self, device: DeviceId, kps: &[Vec<u8>]) {
+        if let Some(q) = self.packages.get_mut(&device) {
+            q.retain(|stored| !kps.iter().any(|drop| drop == stored));
+        }
     }
 
     fn claim_key_package(&mut self, device: DeviceId) -> Option<Vec<u8>> {
