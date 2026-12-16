@@ -451,7 +451,13 @@ impl SignedRoster {
     ) -> Result<(), CoreError> {
         let next = &self.roster;
         for old in &parent.roster.devices {
-            if next.devices.iter().any(|d| d.device == old.device) {
+            if let Some(kept) = next.devices.iter().find(|d| d.device == old.device) {
+                // Only the retiring key may name its successor under the same device ID
+                // (spec/02, removal seals). Otherwise a stolen device, a recovery code or the
+                // tenant could take over a listed device without removing it.
+                if kept.signature_key != old.signature_key && self.signer_key != old.signature_key {
+                    return Err(CoreError::Codec);
+                }
                 continue;
             }
             if !next
@@ -1088,23 +1094,25 @@ impl RosterView {
         {
             return true;
         }
-        // A just-added key cannot stand in for an established peer. A pure
-        // addition without removing a peer is not sensitive.
+        // A just-added key cannot stand in for an established peer, and it cannot
+        // remove one at once either. A pure addition without removing a peer is
+        // not sensitive.
         let mut removed = false;
+        let mut established_peer = false;
+        let mut established_signer = false;
         for (id, (key, start)) in &self.starts {
             if key == &next.signer_key {
+                established_signer = now.matured(*start, NEW_DEVICE_COOL_OFF_SECS);
                 continue;
             }
             let retained = new
                 .devices
                 .iter()
                 .any(|d| d.device == *id && d.signature_key == *key);
-            if retained && now.matured(*start, NEW_DEVICE_COOL_OFF_SECS) {
-                return false;
-            }
+            established_peer |= retained && now.matured(*start, NEW_DEVICE_COOL_OFF_SECS);
             removed |= !retained;
         }
-        removed
+        removed && !(established_peer && established_signer)
     }
 
     /// Decode network inputs with [`crate::decode_exact`] first. A RosterFork
