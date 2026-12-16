@@ -359,11 +359,13 @@ fn a_second_successor_cannot_replace_the_first() {
 #[test]
 fn a_saved_successor_row_needs_its_local_link() {
     let mut pair = Pair::new(true);
-    migrate_pair(&mut pair, SpaceId([42; 32]));
-    let live = &pair.receiver_space;
+    let mut dir = BTreeMap::from([(pair.a.device.account, pair.account.roster().clone())]);
+    // This group claims the live space, but no local transition leads to it.
+    let (_, claiming) = hostile(&pair.alice, &pair.a, &pair.b, 177, &mut dir);
+    let live = &claiming;
     let mut snap = pair
         .receiver_account
-        .snapshot_with_spaces(export_storage(&pair.b), &[live])
+        .snapshot_with_spaces(export_storage(&pair.b), &[&pair.receiver_space, live])
         .unwrap();
     let body = &live
         .mls_group()
@@ -371,7 +373,6 @@ fn a_saved_successor_row_needs_its_local_link() {
         .unknown(crate::space::LINEAGE)
         .unwrap()
         .0;
-    // The terminal row alone, without the retired predecessor that points to it.
     let mut rows = Vec::new();
     crate::store::put(&mut rows, &live.id()).unwrap();
     crate::store::put(&mut rows, &u16::from(crate::GOTTHARD_SUITE)).unwrap();
