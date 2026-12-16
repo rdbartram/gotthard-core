@@ -163,7 +163,7 @@ It closes a trap. While a thief's change is pending, an admin's recovery is refu
 | A bad admin has the person's code, `immediate` | They can take over the account even while the person is leaving. Everyone is told. They can't quietly hold the person in place. |
 | A leave is pending and the person starts recovery with the code | Refused with `RosterFork`, as today, until the leave is vetoed or takes effect. |
 | A leave is pending and a co-signed removal arrives | The leave is discarded. The person asks again if they want to leave. |
-| A server withholds a veto for 72 hours | The leave takes effect on the devices that didn't see the veto. On those, a late veto changes nothing and reports `ForkDetected`. A device that was offline can refuse the leave for good until it accepts the [published end of the wait](02-device-group.md#a-device-alone-never-removes-another-at-once-draft-for-ryan). |
+| A server withholds a veto for 72 hours | The leave takes effect on the devices that didn't see the veto. On those, a late veto changes nothing and reports `ForkDetected`. The device that vetoed in time keeps refusing. A device that was offline gets both at once and refuses too, until the key log proves that the leave took effect ([02](02-device-group.md#a-device-alone-never-removes-another-at-once-draft-for-ryan)). |
 | Accounts enrolled before this change | They are enrolled again with a newly signed policy. Only test accounts should exist at that point; if that is wrong, this needs a migration. |
 
 **Draft for Ryan. Race.** A change by the thief's device that is accepted first makes a rescue void, as for a [removal](02-device-group.md#what-two-factors-cant-solve-draft-for-ryan). The admin and the code must sign again.

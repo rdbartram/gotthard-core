@@ -306,9 +306,10 @@ A wait starts when each device first sees the request and needs both [clocks](#t
 - A `PendingVeto` by one device alone gives `PendingVetoInvalid`. One exception: the device that asked can withdraw its own request alone.
 - It is stopped by a **co-signed veto**: a `PendingVeto` by any device of version `n`, followed by a `CoSignature` of the code over the veto's signed input.
 - Under `immediate`, a tenant recovery replaces it. This widens what that recovery may replace ([S2](#tenant-signed-rosters-got-42-g4)), so Ryan must confirm it.
-- **Conflicting requests stop each other.** Two removals with the code conflict if one of them removes the device that asked for the other. Both then count as vetoed. A request is also stopped if it conflicts with one that was already stopped or refused under the same version. So with requests by the laptop (L) and two by the phone (P1, P2), every order ends with none waiting.
-- **Requests that don't conflict don't stop each other.** The first stays, and a later one is refused. If the person asks on the laptop and again on the tablet to remove the phone, the laptop's request goes on. Which one is "first" is the server's order; a server that shows devices different orders can split them, and only the published entry settles that.
-- A veto or a withdrawal stops one request, identified by its hash. A newly signed request with other bytes is a new request with a new wait. After a conflict, an ordinary roster change must come first, because the stopped request still counts under the old version.
+- **A conflict voids them all.** Two removals with the code conflict if one of them removes the device that asked for the other. As soon as two requests under one version conflict, every removal with the code under that version is void, also one that arrives later, and the device reports it. It doesn't matter whether the two were waiting, refused or stopped, or which came first.
+- To see every conflict, a device also remembers refused and stopped requests, but only those that name an asking device or a device to remove that it hasn't recorded in that role yet. Before a conflict that is at most one request per listed device. After one, it keeps only the two that conflicted. So repeated requests can't fill the store.
+- **Requests that don't conflict depend on the order.** The first stays, and a later one is refused. If the person asks on the laptop and again on the tablet to remove the phone, the laptop's request goes on. The server decides which is "first", and if it shows devices different orders, it can split them.
+- A veto or a withdrawal stops one request, identified by its hash. A newly signed request with other bytes is a new request with a new wait. After a conflict, another roster change must take effect first, because the conflict counts for the whole version.
 
 `PendingVetoMessage` carries one more field, `optional<CoSignature>`, only if its proposal is a co-signed removal. Other veto messages keep their bytes. The existing veto store and snapshot section 5 hold these messages and the stopped requests, within the existing limit, so both survive a restart ([07](07-state-store.md#pending-vetoes-and-group-maintenance)).
 
@@ -350,18 +351,34 @@ After the removal takes effect it can still read new messages in a space until a
 - **Against an active thief, a person without the code and without an admin can't get the phone out**, however many devices they have. The only way out is a new account, and the app should say so. Today they can if they are faster.
 - **A stranger's device can't be thrown out quickly any more.** If the phone adds a device X, the laptop can remove X an hour later at once today, if it has three established devices. Under this rule that waits 72 hours, and X itself can veto it. A device paired by mistake also stays until it signs itself out or the code is used.
 
-**Draft for Ryan. Not before the published end of the wait.** The wait creates a hole for whoever was offline. The phone is out after 72 hours and only then signs a veto, or a change of its own such as "add device X". A device or contact that was offline sees everything at once:
+**Draft for Ryan. Not before the key log is ready.** The wait creates a hole for whoever was offline. The phone is out after 72 hours and only then signs a veto, or a change of its own such as "add device X". A device or contact that was offline sees everything at once:
 
 - with the veto first, it refuses the removal for good (`PendingVetoed`), and the phone stays valid for it;
 - with "add X" first, it installs that and then refuses the true removal (`RosterFork`).
 
 This needs no dishonest server. Under PR #47 it can already happen where a change waits: after a recovery with the code, and with two devices. This rule would spread it to every removal by a device. So:
 
-1. The 72-hour rule **comes into force only when receivers accept the published end of a wait**. Until then PR #47's rule stays.
-2. The key log publishes that a waiting change took effect (`PendingMatured`, S0b T5). A receiver that has verified this entry, its history and the elapsed wait installs the change at once, **despite a later veto or a rival change** under the same parent. If it has already installed the rival, the published change replaces it, and the device reports `ForkDetected`.
-3. A removal with the code is less exposed: the phone alone can't veto it. A late "add X" that arrives first still blocks it for an offline receiver. The server's rule above closes that with an honest server, and the published end also with a dishonest one.
+1. The 72-hour rule **comes into force only when the key log is ready** (S0b T5, T7 and T9). Until then PR #47's rule stays.
+2. From now on the [server rule](#nothing-late-the-server-rule-draft-for-ryan) below covers this case with an honest server.
+3. With the key log, a receiver follows **the log first, nothing is undone**:
+   - Before it decides on a waiting change, a veto or an added device, it fetches a fresh view of the log. Removing a device never waits for the log.
+   - If the log proves that a change took effect after its full wait, the device installs it. A veto or a rival that arrives afterwards is late.
+   - **What is installed is never replaced.** If the log disagrees, the device keeps what it has and warns.
+   - **A veto in time stays a veto.** It counts as in time if the device signed it itself, or received it while it already held the request and its own wait was still running. Then it keeps refusing, whatever the log says, and warns: "The server hid a Stop."
 
-Until then, a late veto follows today's rule on a device that has already installed the change: the chain stays, and the device reports `ForkDetected` and returns `RosterFork`.
+S0b T5 defines the proof and T9 how the wait is measured, also for a device that was offline the whole time. **The limit:** this settles honest delays. A dishonest server can still hide the end, the veto or the rival, and so block or split devices. The person's devices can notice that.
+
+Without this proof, a late veto follows today's rule on a device that has already installed the change: the chain stays, and the device reports `ForkDetected` and returns `RosterFork`.
+
+### Nothing late: the server rule (draft for Ryan)
+
+**Draft for Ryan.** This applies to every waiting change, also under PR #47's rule, and needs no key log.
+
+- The server measures the wait of each change from the moment it stored it: 72 hours, or 48 for a removal with the code.
+- After that, it refuses a veto or a rival change under the old version with **"already took effect"**, and never delivers one. A veto in time works as before.
+- **There are two clocks.** A device counts from when it first saw the change. A laptop that comes online after 80 hours would show 72 hours left to stop it, but the server refuses its "Stop". The app must then say that the change already took effect, and must not go on showing the time left.
+
+This stops a removed device whose server is honest. It does nothing against a server that helps the thief.
 
 ### What two factors can't solve (draft for Ryan)
 

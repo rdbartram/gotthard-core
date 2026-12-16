@@ -10,6 +10,7 @@ Already settled: with the code a removal waits 24 to 48 hours, you can undo it u
 - **Recommended: yes**, and any of your devices can stop it.
 - *Example:* a thief has your unlocked phone, and you have a laptop and a tablet. Today the thief can throw out the laptop in seconds. With this rule you press "Stop".
 - *Price:* the thief can press "Stop" too. Then you need your recovery code or an admin. A new laptop costs nothing: you sign out on the old one.
+- This starts only when the key log is ready. Until then today's rule stays.
 
 **2. With your recovery code, should it take one day or two?**
 - **Recommended: two.**
@@ -37,7 +38,7 @@ Already settled: with the code a removal waits 24 to 48 hours, you can undo it u
 | Device and code: wait 24 to 48 hours | Decided 2026-12-16. Which of the two is decision 2; 48 is drafted. |
 | A removal can be undone for about 72 hours | Wish of 2026-12-16. Only someone still in the account, or an admin, can do it. |
 | Device and admin: at once | Approved earlier. Under `delayed` we propose no shortcut (decision 3). |
-| Device alone: always 72 hours | Open (decision 1). Comes into force only with the published end of the wait. |
+| Device alone: always 72 hours | Open (decision 1). Starts only when the key log is ready. |
 | An immediate tenant recovery replaces a waiting removal signed with the code; a veto of a code recovery doesn't block it; the rescue | Open (decision 3). **Changes S2.** |
 | No separate cancel for an admin with the code | Follows from decision 3 |
 | Two values for leaving | Decided 2026-12-15 |
@@ -49,9 +50,12 @@ Already settled: with the code a removal waits 24 to 48 hours, you can undo it u
 This exists under #47's rule and needs its own ticket, whatever Ryan decides here. It was run on `RosterView` by the reviewer, not end to end.
 
 - **What happens:** you recover with the code because your phone is stolen, or you remove it with your only other device. After 72 hours the phone is out. Only then it signs a veto, or a change of its own. A contact or device that was offline receives everything at once, and then refuses the true change for good. For it the thief's phone stays valid.
-- **Smallest fix without the key log: a server rule.** Once the server counts a waiting change as in effect, it refuses any later veto or rival change under the old version. It also never delivers one. The server already has to keep this clock for the escrow release (S0b T2). It needs the rule in spec/02, in the test server and in the sync API (S0b T13), with one test for each: late veto, late rival change, veto in time still works.
-- **What it doesn't cover:** a server that helps the thief, and a veto that arrives just before the end, when some devices have already installed the change. Only the published end of the wait (S0b T5) settles those.
-- **No fix on the receiving device alone was found.** It can't tell a late veto from one in time, because the signature carries no trusted time. Accepting a later change by the kept device as proof would let a thief with the code skip the wait.
+- **Smallest fix: the [server rule](../../spec/02-device-group.md#nothing-late-the-server-rule-draft-for-ryan).** Once a waiting change is in effect by the server's clock, the server refuses anything that comes late with "already took effect". It needs the test server and the sync API (S0b T13).
+- **What it doesn't cover:** a server that helps the thief, and a veto just before the end, when some devices have already installed the change.
+- **Ask the person.** No device can decide this by itself, because the signature carries no trusted time. But the person knows the answer:
+  - *Your own device* shows both versions: "Your laptop removed your phone on 3 December. The phone objects. Which is right?" It keeps refusing until you answer. Without any new code, you can also pair that device again as a new one.
+  - *A contact* only warns, and may accept only after asking you another way, in person or by phone. A simple "Accept" button would help a thief who has the code.
+  - This needs one small core call, "the person chose this version", in the same ticket. It also helps against a dishonest server.
 
 ## Format changes
 
@@ -91,9 +95,9 @@ The rule that a device alone always waits changes no format, only when a removal
 | File | Property | Controls |
 |---|---|---|
 | `device_group.pv` | A co-signed removal is accepted only with a signature by a device of the parent **and** by a recovery signer of the parent. The attacker holds one device key. | Second signature not checked; not bound to the roster; reason not signed (stripping) |
-| `device_group.pv` | A waiting co-signed removal is stopped only by the asking device, by a device with the code, by a conflicting co-signed removal, or by a tenant recovery. | A veto by one device alone is enough |
+| `device_group.pv` | A waiting co-signed removal is stopped only by the asking device, by a device with the code, by a conflict between two co-signed removals, or by a tenant recovery. | A veto by one device alone is enough |
 | `device_group.pv` | An attacker with one device key, who can add devices, never removes an honest device without a delay. | The rule on main: an established third device is enough |
-| `device_group.pv` | A receiver that holds the published end of the wait installs the change, whatever veto or rival it has seen. Without it, a late veto wins: this must be reachable. | Published end not bound to the change |
+| `device_group.pv` | A receiver with proof from the log that the change took effect installs it despite a late veto. Without the proof the late veto wins: this must be reachable. | Proof not bound to the change; **an installed change is replaced**; **a veto that the device signed itself is overridden** |
 | `device_group.pv` | A removed device is listed again only if a device of the then-current roster or a recovery signer signed it. | Undo by the removed device with the code |
 | `admin_recovery.pv` | Under `company_approves`, the tenant entry changes only with the tenant's signature for that account, parent and change. | Not checked; not bound to the parent; policy changes exempt |
 | `admin_recovery.pv` | A rescue needs the tenant **and** the code. | Tenant signature alone is enough |
@@ -111,7 +115,7 @@ Not modelled, as in the files today: real time, delivery races, and which device
 - `code_alone_cannot_replace_waiting_removal`, `asking_device_withdraws_alone`
 - `tenant_co_signed_veto_refused`
 - `device_and_code_veto_stops_removal`, `co_signed_veto_survives_restore`, `late_co_signed_veto_reports_fork`
-- `conflicting_removals_stop_each_other_in_every_order` (two and three requests), `two_requests_for_the_same_device_keep_the_first`, `stopped_requests_survive_restore`
+- `any_conflict_voids_all_code_removals_in_every_order` (two to four requests), `conflict_with_a_refused_request_counts`, `conflict_survives_restore`, `repeated_requests_do_not_grow_the_store`, `two_requests_for_the_same_device_keep_the_first`
 - `server_stores_no_other_change_while_removal_waits`
 - `veto_stops_one_request_only`, `repeated_requests_need_repeated_vetoes_is_a_stated_residual`
 - `removal_replaces_pending_change_and_ignores_earlier_veto`
@@ -130,7 +134,13 @@ Not modelled, as in the files today: real time, delivery races, and which device
 - `receivers_with_different_clocks_agree_that_a_removal_waits`
 - `old_device_signs_itself_out_at_once_and_loses_nothing`
 - `added_stranger_can_veto_its_removal_is_a_stated_cost`
-- `published_end_installs_despite_late_veto`, `published_end_replaces_late_rival`, `unverified_end_changes_nothing`, `late_veto_without_published_end_still_blocks` (the reason for the order below)
+- the tests for the log are in S0b T5, T7 and T9
+
+**Draft for Ryan. Nothing late.**
+
+- `late_veto_refused_as_already_took_effect`, `late_rival_refused_as_already_took_effect`, `veto_in_time_still_works`, each for 72 and 48 hours
+- `device_with_time_left_learns_that_the_change_took_effect`
+- `person_chooses_a_version_after_a_late_veto`, `nothing_is_chosen_without_the_person`
 
 **Draft for Ryan. Undo.**
 
@@ -155,13 +165,13 @@ Not modelled, as in the files today: real time, delivery races, and which device
 **Draft for Ryan.**
 
 1. #47, then the ticket for the late veto with its server rule.
-2. Ryan's four decisions. Then the models for the second signature and the late veto, with their controls, **before anything is built**. The fix for the late veto and the conflict rule have not been attacked or modelled.
+2. Ryan's four decisions. Then the models for the second signature and the late veto, with their controls, **before anything is built**. The server rule, "the log first, nothing is undone", asking the person and the conflict rule are neither modelled nor attacked. Only the conflict rule was checked, by a small script that tries every order.
 3. The second signature with the removal, then the rescue, then `leave`.
-4. The 72-hour rule for a device alone comes **last**: after S0b T5 (the published entry), T7 (its verification) and T9 (the elapsed wait). Until then #47's rule stays.
+4. The 72-hour rule for a device alone comes **last**: after S0b T5 (the entry and its proof), T7 (its verification) and T9 (the elapsed wait). Until then #47's rule stays.
 5. S0b changes:
-   - **T2 and T13:** the server's rules: nothing late, and no other change while a removal with the code waits.
+   - **T2 and T13:** the server's rules: nothing late (with the answer "already took effect"), and no other change while a removal with the code waits.
    - **T3:** the policy gains `leave`, and `propose_tenant_policy_update` takes an optional second signature.
-   - **T5:** `PendingMatured` is what lets `RosterView` install a change despite a later veto or a rival. With step 4, every removal by a device alone goes from `PendingSet` to `PendingMatured`. A removal with the code does so after 48 hours. One co-signed by the tenant may appear as installed at once.
+   - **T5, T7, T9:** the proof that a change took effect, also for a device that was offline, and the removal with the code as its own kind of entry. With step 4, every removal by a device alone goes from `PendingSet` to `PendingMatured`. A removal with the code does so after 48 hours. One co-signed by the tenant may appear as installed at once.
    - **T8:** share the "added by" function. `removals()` shows who co-signed. Its text must say that a deceived admin can leave the person with no safe copy at once, and that a thief with the phone and the code can do so after 48 hours.
    - **T12a:** limit roster changes per device.
    - **T17:** offer "Sign out on the old device" first; sync before a removal; the wait; "Undo" until hour 72; the warning to keep a second copy of the code; and "without the code or an admin, the only way out is a new account". Locking a removed device is at most an app choice; nothing is deleted.
