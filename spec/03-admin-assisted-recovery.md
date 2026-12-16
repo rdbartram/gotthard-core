@@ -56,6 +56,7 @@ The tenant sets a `TenantRecoveryPolicy` ([02](02-device-group.md#tenant-signed-
 - **History.** The tenant seal has the R1 tiers ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)). The server releases the tenant history share:
   - immediately, if the policy is `two_admins_immediate` and it holds two `AdminApproval`s from **distinct admin accounts** in the tenant's current admin set;
   - otherwise after `RECOVERY_DELAY_SECS` with no device-signed cancel and no veto.
+  - **Draft for Ryan.** Both need the version that the recovery builds on to be in effect by the server's clock, also with two admins. The 72 hours start when the server stored the recovery or when that version took effect, whichever is later ([02](02-device-group.md#late-changes)).
 - **Release rule** (GOT-42 T11):
   - The user seal and the tenant seal each have their own escrow share. A roster signed by the parent's `user_recovery` signer can release only the user share; a roster signed by its `tenant_recovery` signer only the tenant share. Any other pairing is refused.
   - The policy and the tenant key are read from the **parent** roster, never from the proposal.

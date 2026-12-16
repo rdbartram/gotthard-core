@@ -147,6 +147,8 @@ impl crate::account::Account {
             .lineage
             .lock()
             .map_err(|_| CoreError::MigrationRejected)?;
+        // The account group's own older keys are read through this gate too.
+        table.observe_local_space(self.id());
         let owner = self.author_ref();
         for space in spaces {
             let group = space.mls_group();

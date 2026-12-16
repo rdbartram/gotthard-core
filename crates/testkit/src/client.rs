@@ -1,4 +1,6 @@
 //! Honest fixtures for pairing and processing account-group delivery.
+#[cfg(test)]
+mod backfill_tests;
 mod reports;
 
 use self::reports::{Report, ReportScan, SyncReports};
@@ -32,7 +34,7 @@ use gotthard_core::{
     VecSink, GOTTHARD_SUITE,
 };
 use openmls::prelude::{
-    tls_codec::Serialize, KeyPackageIn, MlsMessageBodyIn, MlsMessageIn, OpenMlsCrypto,
+    tls_codec::Serialize, KeyPackage, KeyPackageIn, MlsMessageBodyIn, MlsMessageIn, OpenMlsCrypto,
     OpenMlsProvider, ProtocolVersion,
 };
 use openmls_libcrux_crypto::Provider;
@@ -44,7 +46,7 @@ pub struct TestClient {
     recovery_index: Option<gotthard_core::account::ReleasedIndex>,
     recovery_checkpoint: Option<HistoryKey>,
     recovery_backfill: Option<[u8; 32]>,
-    /// Omitted devices from the latest successful proposal, retained through settlement.
+    /// Omitted devices from the latest proposal or final all-omitted result.
     pub backfill_omissions: BTreeMap<DeviceId, BackfillOmission>,
     personal_archive_epochs: BTreeSet<(SpaceId, u64)>,
     pub spaces: BTreeMap<SpaceId, Space>,
@@ -75,6 +77,8 @@ struct SyncEvents {
     awaiting_remove: Option<u64>,
     applied_despite_veto: u64,
     pending_veto: u64,
+    /// The account queue waits behind a delayed change, so owed reports come first.
+    waiting: bool,
 }
 
 impl SyncEvents {
@@ -452,12 +456,23 @@ impl TestClient {
         s: &mut dyn DeliveryServer,
         now: TimeSample,
     ) -> Result<Self, CoreError> {
+        self.try_add_own_device_with(s, now, |device, p| device.key_package(p))
+    }
+
+    /// [`Self::try_add_own_device`] with a key package made by the test, such as one that
+    /// expires soon.
+    pub fn try_add_own_device_with(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+        key_package: impl FnOnce(&Device, &Provider) -> Result<KeyPackage, CoreError>,
+    ) -> Result<Self, CoreError> {
         // Simulate the QR scan. This is the only out-of-band transfer.
         let offer = self.account.start_pairing(&self.p)?;
         let scanned = PairingOffer::from_bytes(&offer.to_bytes())?;
         let p = provider()?;
         let device = Device::generate(&p, scanned.account)?;
-        let kp = device.key_package(&p)?;
+        let kp = key_package(&device, &p)?;
         s.publish_key_package(device.id, seal_key_package(&p, &scanned, &kp)?);
         let incoming = s
             .claim_key_package(device.id)
@@ -781,7 +796,7 @@ impl TestClient {
         if batch.awaiting_remove.is_some() {
             self.sync_reports.defer(Report::Fork, 1);
         }
-        match self.finish_sync(work, retry) {
+        match self.finish_sync(work, retry || batch.waiting) {
             Ok(()) => {
                 self.last_sync_error_events.clear();
                 Ok(batch.events)
@@ -811,6 +826,7 @@ impl TestClient {
         // conflict or persistent overflow veto (S2).
         self.poll_veto_blobs(s, now, sink, &mut deferred_err)?;
         let rosters = s.rosters_for(self.device.account, self.device.id);
+        let mut blocked: Option<CoreError> = None;
         for (seq, msg) in s.fetch(self.account.id().0, self.cursor) {
             // Re-poll vetoes for the current parent before each queued commit so multi-commit
             // catch-up applies deferred vetoes as soon as their parent is installed (S1).
@@ -929,7 +945,10 @@ impl TestClient {
                 self.sync_reports.defer(Report::Vetoed, 1);
                 return Ok(());
             } else if let Some(at) = pending_at {
-                return Err(CoreError::RecoveryNotYetEffective { at });
+                // The commit stays queued. The scan below keeps the first observation, so a
+                // later sync does not restart the wait, and reports every rival change.
+                blocked = Some(CoreError::RecoveryNotYetEffective { at });
+                break;
             } else if let Some(err) = first_err {
                 return Err(err);
             } else if saw_rate_limit {
@@ -946,7 +965,13 @@ impl TestClient {
             let changes = match self.receive_account_message_with_events(s, &msg, now, sink) {
                 Ok(event) => event,
                 Err(e) => {
+                    let vetoed = auto_veto.is_some();
                     *self.account.roster() = auto_veto.unwrap_or(old);
+                    if pending_at.is_some() && !vetoed {
+                        // The queued commit can belong to the waiting change instead.
+                        blocked = Some(e);
+                        break;
+                    }
                     return Err(e);
                 }
             };
@@ -1062,6 +1087,10 @@ impl TestClient {
                 }
             }
             self.sync_reports.last_roster_scan = scan.prefix();
+        }
+        if let Some(err) = blocked {
+            batch.waiting = true;
+            return Err(err);
         }
         for welcome in s.take_welcomes(self.device.id) {
             let own_roster = self.account.roster().clone();
@@ -1181,22 +1210,37 @@ impl TestClient {
         }
         if let Some(released) = &self.recovery_index {
             let entries = load_index_archives(s, self.device.account, self.device.id);
-            let update = self.account.propose_released_removals(
+            match self.account.propose_released_removals(
                 released,
                 entries,
                 &[],
                 now,
                 self.p.crypto(),
                 sink,
-            )?;
-            self.backfill_omissions = update.omitted;
-            for (device, manifest) in &update.manifests {
-                crate::server::publish_removal_manifest(s, self.device.account, *device, manifest)?;
+            ) {
+                Ok(update) => {
+                    self.backfill_omissions = update.omitted;
+                    for (device, manifest) in &update.manifests {
+                        crate::server::publish_removal_manifest(
+                            s,
+                            self.device.account,
+                            *device,
+                            manifest,
+                        )?;
+                    }
+                    self.recovery_backfill = Some(update.roster.hash(self.p.crypto())?);
+                    s.publish_roster(self.device.account, bytes(&update.roster)?)
+                        .map_err(roster_refused)?;
+                    return Ok(());
+                }
+                Err(CoreError::BackfillAllOmitted { omitted }) => {
+                    // Publication is final even if history still needs a proof.
+                    self.backfill_omissions = omitted;
+                    self.recovery_index = None;
+                    self.recovery_backfill = None;
+                }
+                Err(err) => return Err(err),
             }
-            self.recovery_backfill = Some(update.roster.hash(self.p.crypto())?);
-            s.publish_roster(self.device.account, bytes(&update.roster)?)
-                .map_err(roster_refused)?;
-            return Ok(());
         }
         let account_group = self.account.id();
         let entries = load_archives(s, self.device.account)?;
@@ -2739,6 +2783,7 @@ mod tests {
         let tablet = laptop.add_own_device(s, sample(30));
         let watch = laptop.add_own_device(s, sample(40));
         let now = sample(100 + 2 * NEW_DEVICE_COOL_OFF_SECS);
+        s.set_server_time(ServerTime(now.wall_secs));
         remove_fully(s, &mut laptop, &watch, &tablet.device, now);
 
         let tip = laptop.account.roster().history().last().unwrap();
