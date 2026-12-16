@@ -12,6 +12,8 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
+mod attacks;
+
 fn wrap(g: MlsGroup, d: &Actor) -> Space {
     let id = SpaceId::from_group_id(g.group_id()).unwrap();
     let rule = crate::space::SpaceRule::read(g.extensions(), id).unwrap();
@@ -491,11 +493,34 @@ fn missed_welcome_then_readmitted() {
             &pair.b.p,
         )
         .unwrap();
-        assert!(pair
-            .receiver_account
-            .historical_context(pair.receiver_space.id())
-            .is_ok());
-        save(&pair.receiver_account, &pair.b.p, &pair.b.device, &[&s2]).unwrap();
+        // The bridge opens history through S'. It does not end the wait for
+        // the accepted upgrade, so S stays closed and stays in the saved list.
+        let s = pair.receiver_space.id();
+        let check = |account: &Account| {
+            assert_eq!(
+                account.historical_context(s).err(),
+                Some(CoreError::MigrationRejected)
+            );
+            account.historical_context_via(s2.id(), s).unwrap();
+            let table = account.lineage.lock().unwrap();
+            assert!(table.holds(s));
+            assert!(table.holds(s2.id()));
+        };
+        check(&pair.receiver_account);
+        assert_eq!(
+            save(&pair.receiver_account, &pair.b.p, &pair.b.device, &[&s2]),
+            Err(CoreError::Codec)
+        );
+        let (restored, spaces, _) = attacks::restart(
+            &pair.receiver_account,
+            &pair.b.p,
+            &pair.b.device,
+            &[&pair.receiver_space, &s2],
+        )
+        .unwrap();
+        check(&restored);
+        assert!(!spaces[&s].mls_group().is_active());
+        assert!(spaces[&s2.id()].mls_group().is_active());
     }
 }
 

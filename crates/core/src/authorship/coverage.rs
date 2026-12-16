@@ -283,7 +283,7 @@ impl<D: AuthorDirectory> ContentAuthorDirectory<'_, D> {
                 .lock()
                 .map_err(|_| CoreError::MigrationRejected)?;
             match self.authority.1 {
-                ReadPath::Local => table.content_context(space)?,
+                ReadPath::Local => table.content_context_at(space, epoch)?,
                 ReadPath::History(anchor) => Some(table.context_via(anchor, space)?),
             }
         };
@@ -397,5 +397,27 @@ impl<D: AuthorDirectory> ContentAuthorDirectory<'_, D> {
             }
         }
         Ok(AuthorVerification::Accepted(author))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Coverage checked through one group's bridge says nothing about local receipts.
+    #[test]
+    fn local_receipt_needs_the_local_path() {
+        let (space, hash) = (SpaceId([1; 32]), [2; 32]);
+        let reader = ContentReadAuthority(Arc::default(), ReadPath::Local);
+        let receipt = LocalReceipt {
+            reader: reader.clone(),
+            space,
+            hash,
+        };
+        assert_eq!(receipt.check(&reader, space, hash), Ok(()));
+        assert_eq!(
+            receipt.check(&reader.via(SpaceId([3; 32])), space, hash),
+            Err(CoreError::AuthorNotCovered)
+        );
     }
 }

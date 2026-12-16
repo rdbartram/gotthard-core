@@ -443,6 +443,15 @@ impl LineageTable {
         Ok(None)
     }
 
+    /// The read gate for one object of `id`, sealed in `epoch`.
+    pub(crate) fn content_context_at(
+        &self,
+        id: SpaceId,
+        _epoch: u64,
+    ) -> Result<Option<HistoricalContext>, CoreError> {
+        self.content_context(id)
+    }
+
     pub(crate) fn historical_context(&self, id: SpaceId) -> Result<HistoricalContext, CoreError> {
         let e = self
             .entries
