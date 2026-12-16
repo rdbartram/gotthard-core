@@ -1085,12 +1085,21 @@ impl TestClient {
                 }
             }
         }
-        self.retry_pending_vetoes(s)?;
-        self.restore_released_history(s, now, sink)?;
-        if let Some(err) = deferred_err {
-            return Err(err);
-        }
-        Ok(())
+        self.finish_retries(s, now, sink, deferred_err)
+    }
+
+    fn finish_retries(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+        sink: &mut dyn gotthard_core::SecurityEventSink,
+        deferred_err: Option<CoreError>,
+    ) -> Result<(), CoreError> {
+        // Complete retry work, preserving the earliest error for this sync.
+        let retry = self
+            .retry_pending_vetoes(s)
+            .and_then(|()| self.restore_released_history(s, now, sink));
+        deferred_err.map_or(Ok(()), Err).and(retry)
     }
 
     /// Commit an account epoch and upload its immutable history tier, including
@@ -1125,6 +1134,24 @@ impl TestClient {
         let Some(key) = &self.recovery_checkpoint else {
             return Ok(());
         };
+        let crypto = self.p.crypto();
+        let view = self.account.roster();
+        view.effective_with_events(now, crypto, sink);
+        if let Some(expected) = self.recovery_backfill {
+            if let Some((pending, _)) = view.pending() {
+                if pending.hash(crypto)? == expected {
+                    return Ok(());
+                }
+            }
+            // A veto or intervening change can displace our proposal. Only
+            // a settled match consumes the release, otherwise try again.
+            for row in view.history() {
+                if row.hash(crypto)? == expected {
+                    self.recovery_index = None;
+                    break;
+                }
+            }
+        }
         if let Some(released) = &self.recovery_index {
             let entries = load_index_archives(s, self.device.account, self.device.id);
             let update = self.account.propose_released_removals(
@@ -1140,21 +1167,6 @@ impl TestClient {
             }
             self.recovery_backfill = Some(update.roster.hash(self.p.crypto())?);
             s.publish_roster(self.device.account, bytes(&update.roster)?);
-            self.recovery_index = None;
-        }
-        let view = self.account.roster();
-        view.effective_with_events(now, self.p.crypto(), sink);
-        let Some(expected) = self.recovery_backfill else {
-            return Ok(());
-        };
-        let mut installed = false;
-        for roster in view.history() {
-            if roster.hash(self.p.crypto())? == expected {
-                installed = true;
-                break;
-            }
-        }
-        if !installed {
             return Ok(());
         }
         let account_group = self.account.id();
@@ -2594,6 +2606,55 @@ mod tests {
             .err(),
             Some(CoreError::Codec)
         );
+    }
+
+    #[test]
+    fn backfill_release_survives_until_effective() {
+        use gotthard_core::roster::RECOVERY_DELAY_SECS;
+        let mut s = HonestServer::default();
+        let (old, code) = TestClient::first_device(&mut s, sample(10));
+        let done = sample(50000 + RECOVERY_DELAY_SECS);
+        let (mut client, _) =
+            TestClient::recover(&mut s, &code, old.device.account, sample(50000), done).unwrap();
+        let proposal = client.recovery_backfill.unwrap();
+        assert!(client.recovery_index.is_some());
+        client.sync(&mut s, done).unwrap();
+        assert_eq!(client.recovery_backfill, Some(proposal));
+        assert!(client.recovery_index.is_some());
+        client
+            .sync(&mut s, sample(done.wall_secs + RECOVERY_DELAY_SECS))
+            .unwrap();
+        assert!(client.recovery_index.is_none());
+    }
+
+    #[test]
+    fn deferred_error_precedes_cancelled_backfill_and_release_stays_available() {
+        let mut s = HonestServer::default();
+        let (old, code) = TestClient::first_device(&mut s, sample(10));
+        let done = sample(50000 + gotthard_core::roster::RECOVERY_DELAY_SECS);
+        let (mut client, _) =
+            TestClient::recover(&mut s, &code, old.device.account, sample(50000), done).unwrap();
+        let mut sink = VecSink::default();
+        client
+            .account
+            .roster()
+            .deny_pending(
+                client.recovery_backfill.unwrap(),
+                client.device.signer(),
+                done,
+                client.p.crypto(),
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!(
+            client.finish_retries(&mut s, done, &mut sink, Some(CoreError::Codec)),
+            Err(CoreError::Codec)
+        );
+        assert_eq!(
+            client.finish_retries(&mut s, done, &mut sink, None),
+            Err(CoreError::PendingVetoed)
+        );
+        assert!(client.recovery_index.is_some());
     }
 
     #[test]
