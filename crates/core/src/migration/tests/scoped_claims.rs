@@ -12,6 +12,7 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
+mod account_claims;
 mod attacks;
 
 fn wrap(g: MlsGroup, d: &Actor) -> Space {

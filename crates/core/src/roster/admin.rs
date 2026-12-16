@@ -301,7 +301,6 @@ pub(crate) fn distinct_admin_approvals(
     given: EscrowApprovals<'_>,
     crypto: &impl OpenMlsCrypto,
 ) -> Result<usize, CoreError> {
-    limits::history_walk(given.approvals.len())?;
     let tenant_key = signer.signature_key.as_slice();
     let Ok(set) = given.admin_set.verify(tenant_key, crypto) else {
         return Ok(0);
