@@ -604,7 +604,7 @@ impl Account {
         let mut retained = BTreeSet::new();
         for member in group.members() {
             if member.encryption_key.len() != HYBRID_LEN
-                || !retained.insert(retained_id(&member, &state.roster)?)
+                || !retained.insert(restored_id(&member, &state.roster)?)
             {
                 return Err(CoreError::Codec);
             }
@@ -2104,6 +2104,22 @@ pub(crate) fn retained_id(member: &Member, view: &RosterView) -> Result<DeviceId
             } else {
                 Err(deny(AdmissionReason::KeyNotInRoster))
             }
+        }
+        other => other,
+    }
+}
+
+/// [`retained_id`] for opening saved state. Before the restart, this device already had
+/// every leaf that its own authenticated chain has ever listed, so a removal that took
+/// effect at once may still wait for its MLS Remove. This only lets the group open: sending,
+/// receiving and commits keep their own, stricter checks.
+pub(crate) fn restored_id(member: &Member, view: &RosterView) -> Result<DeviceId, CoreError> {
+    let (_, id) = identity_of(&member.credential)?;
+    match retained_id(member, view) {
+        Err(CoreError::AdmissionDenied(AdmissionReason::KeyNotInRoster))
+            if view.was_listed(id, &member.signature_key) =>
+        {
+            Ok(id)
         }
         other => other,
     }
