@@ -1910,6 +1910,11 @@ impl Space {
         include_updates: bool,
         selected_refs: Option<&BTreeSet<Vec<u8>>>,
     ) -> Result<SpaceCommit, CoreError> {
+        // The commit builder would replace a commit staged earlier, such as a ReInit
+        // awaiting confirmation, and a failure below would clear it.
+        if self.group.pending_commit().is_some() {
+            return Err(mls(()));
+        }
         let own = self.group.own_leaf_node().ok_or(CoreError::NotInRoster)?;
         if own.signature_key().as_slice() != device.public_key()
             || identity_of(own.credential())? != (device.account, device.id)
@@ -2517,5 +2522,31 @@ mod tests {
         );
         assert_eq!(space.epoch(), 0);
         assert!(space.group.pending_commit().is_some());
+    }
+
+    #[test]
+    fn local_commit_does_not_replace_a_staged_one() {
+        let p = Provider::new().unwrap();
+        let account = AccountId::random(p.rand()).unwrap();
+        let device = Device::generate(&p, account).unwrap();
+        let now = TimeSample {
+            wall_secs: 1,
+            mono_secs: 0,
+            boot_id: [1; 16],
+        };
+        let mut space = Space::create(&p, &device, SpaceRule::default(), now).unwrap();
+        space.stage_update(&p, &device, 0).unwrap();
+        let staged = |space: &Space| {
+            let commit = space.group.pending_commit().unwrap();
+            commit.group_context().confirmed_transcript_hash().to_vec()
+        };
+        let before = staged(&space);
+        assert_eq!(
+            space.stage_update(&p, &device, 0).err(),
+            Some(CoreError::Mls("space group operation failed"))
+        );
+        assert_eq!(staged(&space), before);
+        space.merge_pending_commit_at(&p, now).unwrap();
+        assert_eq!(space.epoch(), 1);
     }
 }
