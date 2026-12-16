@@ -99,6 +99,12 @@ Every GOT-42 wire and snapshot change exists **only at `PROTOCOL_VERSION = 2`**.
 8. the C3 ReInit Lineage extension, history bridge, kind 5, bridge label and mandatory snapshot section 8 ([01](01-history-keys.md#reinit-and-cross-group-history-q16), [07](07-state-store.md#lineage));
 9. **draft for Ryan (space permissions):** capability-based `0xF0A2 SpacePolicy`, durable P2 `OwnerRemovalRecord`, P3 tenant appointment and P4 auto-promotion (`PendingTakeover`), P5 `DemotionFrontier`, epoch policy binding (Q-P3) and snapshot section 9 ([01](01-history-keys.md#space-permissions-roles-and-group-change-authority-0xf0a2-draft-for-ryan), [03](03-admin-assisted-recovery.md#space-admin-appointment-p3-draft-for-ryan), [05](05-share-links.md), [07](07-state-store.md#space-permissions-state-draft-for-ryan)).
 
+**Draft for Ryan.** If Ryan approves them, version 2 also gains the changes below. They alter version-2 bytes that are already on main, so he must decide whether they still belong to version 2 or need a new version.
+
+- the `leave` byte in `TenantRecoveryPolicy`, which changes every roster with a tenant signer ([03](03-admin-assisted-recovery.md#leaving-a-tenant-draft-for-ryan));
+- `ChangeReason` value 4 (`CoSigned`) with one `CoSignature` after the roster signature, and an optional `CoSignature` of the recovery code in veto messages for a co-signed removal ([02](02-device-group.md#rosters-with-a-second-signature-draft-for-ryan));
+- the label `gotthard/v1/co-signature`.
+
 **Migration.** Version-1 encodings, signatures and KATs stay frozen, and a version-2 client rejects them (`UnsupportedVersion`); there is no dual-version reader. No persistent version-1 data exists, because the openmls 0.10 code-point change already forces a flag day (design-got41 C1). Groups, rosters and snapshots are therefore created afresh at version 2, and a version-1 snapshot is refused rather than upgraded.
 
 Historical dispatch requires an explicitly supported predecessor (space ID, suite, protocol version) in authenticated Lineage. Only retired objects for that exact context use their historical algorithms and headers. Object or server input cannot select an algorithm, enable a legacy reader, or change live admission, session or snapshot floors. The present registry adds no older suite.
@@ -206,6 +212,7 @@ Every implemented label is a constant in `crates/core/src/labels.rs`. This regis
 | `gotthard/v1/item-sig` | Author signatures on items |
 | `gotthard/v1/admin-approval` | Business admin approvals of a tenant recovery ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)); version 2 only. Ryan approved this addition to the registry frozen at G0 on 2026-12-15. |
 | `gotthard/v1/space-authority` | **Draft for Ryan (space permissions, Q-P2):** tenant-anchor-signed `Appointment` (`tag = 1`) and `TenantAnchorRotation` (`tag = 2`) ([03](03-admin-assisted-recovery.md#space-admin-appointment-p3-draft-for-ryan)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
+| `gotthard/v1/co-signature` | **Draft for Ryan:** second signature on a roster (by the recovery code or the tenant) or on a veto (by the recovery code) ([02](02-device-group.md#rosters-with-a-second-signature-draft-for-ryan)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
 
 G0 (2026-12-12, see spec/README.md, G0 decisions 4) adopted two labels, `gotthard/v1/index-manifest` (manifest signatures, 04 Q4.2) and `gotthard/v1/item-sig` (author signatures on items, 01 Q1.7), bringing the G0 registry to 12 labels. The local state store adds `gotthard/v1/state`. D-024 adds the two chunked-sealing labels (`gotthard/v1/item-chunk` for the chunk root and `gotthard/v1/item-chunk-key` for the per-object chunk key). They were added while `PROTOCOL_VERSION` was 1 ([06](06-chunked-sealing.md) Q6.3). Like every label, they are now used with `PROTOCOL_VERSION = 2`.
 
@@ -281,6 +288,17 @@ Rules:
 | `TakeoverNotMatured` | Local two-clock `matured(first_seen, RECOVERY_DELAY_SECS)` has not elapsed on this receiver at activation. |
 | `AgentExpiryRequired` | An `agent_device(2)` assignment omits `expires_at`. |
 | `OwnerRemovalRecordInvalid` | Removal commit's `SpaceCommitAad.owner_removals` is missing, spurious, out-of-order, or malformed pre-merge. A missing or invalid sealed record discovered post-merge is surfaced as a client warning (the MLS merge cannot be rolled back). |
+
+### Rosters with a second signature: errors and events (draft for Ryan)
+
+**Draft for Ryan.** New errors:
+
+| Error | When |
+|---|---|
+| `CoSignatureInvalid` | A required second signature is missing or doesn't verify, or the roster does something its use doesn't allow ([02](02-device-group.md#rosters-with-a-second-signature-draft-for-ryan)). |
+| `AddedDevicesNotCovered { devices }` | Local check only: the device to be removed added these, and the caller neither removes nor keeps them. |
+
+**Draft for Ryan.** No new events. The events for a pending, cancelled or applied change gain an optional field that names the second signer's role.
 
 ## Open questions
 
