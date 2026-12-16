@@ -568,6 +568,67 @@ fn an_expired_invitation_cannot_be_moved_to_a_current_package() {
     assert_eq!(format!("{error:?}"), "WelcomeDamaged");
 }
 
+/// A silent member's expired package does not block Carol, and it does not hide the damage.
+#[test]
+fn a_spoiled_invitation_next_to_an_expired_package_is_still_reported_as_damaged() {
+    let (mut a, mut silent, mut c) = (client(), client(), client());
+    let mut space = Space::create(&a.p, &a.device, SpaceRule::default(), sample(T)).unwrap();
+    let mut dir = directory([&mut a, &mut silent, &mut c]);
+    let kp = short_lived(&silent.device, &silent.p);
+    invite(&a, &mut space, &silent, &mut dir, kp);
+    wait_for_expiry();
+    let kp = c.device.key_package(&c.p).unwrap();
+    let sent = invite(&a, &mut space, &c, &mut dir, kp);
+    let original = sent.welcome.as_ref().unwrap();
+    let spoiled = without_path_secret(&c, original);
+
+    let before = stored(&c.p);
+    assert_eq!(
+        join(&c, &spoiled, &mut dir).map(|_| ()),
+        Err(CoreError::WelcomeDamaged)
+    );
+    assert!(stored(&c.p) == before);
+    restart(&mut c, None);
+    let mut joined = join(&c, original, &mut dir).unwrap();
+    assert!(follows(&a, &mut space, &c, &mut joined, &mut dir));
+}
+
+/// Carol's own package has expired and Bob spoiled the invitation. The spoiled copy is reported
+/// as damaged and the original as a failed invitation, in any order. Neither uses up a package.
+#[test]
+fn damage_and_an_expired_own_package_do_not_hide_each_other() {
+    let (mut a, mut c) = (client(), client());
+    let mut space = Space::create(&a.p, &a.device, SpaceRule::default(), sample(T)).unwrap();
+    let mut dir = directory([&mut a, &mut c]);
+    let kp = short_lived(&c.device, &c.p);
+    let sent = invite(&a, &mut space, &c, &mut dir, kp);
+    let original = sent.welcome.as_ref().unwrap();
+    let spoiled = without_path_secret(&c, original);
+    let fresh = c.device.key_package(&c.p).unwrap();
+    wait_for_expiry();
+
+    let before = stored(&c.p);
+    for _ in 0..2 {
+        assert_eq!(
+            join(&c, &spoiled, &mut dir).map(|_| ()),
+            Err(CoreError::WelcomeDamaged)
+        );
+        assert!(stored(&c.p) == before);
+        assert_eq!(
+            join(&c, original, &mut dir).map(|_| ()),
+            Err(CoreError::Mls("Welcome processing failed"))
+        );
+        assert!(stored(&c.p) == before);
+        restart(&mut c, None);
+    }
+
+    // The device's other package still opens a new invitation.
+    let mut other = Space::create(&a.p, &a.device, SpaceRule::default(), sample(T)).unwrap();
+    let sent = invite(&a, &mut other, &c, &mut dir, fresh);
+    let mut joined = join(&c, sent.welcome.as_ref().unwrap(), &mut dir).unwrap();
+    assert!(follows(&a, &mut other, &c, &mut joined, &mut dir));
+}
+
 // ---- Every member as a false signer, on random trees ----
 // The honest counterpart is in invite_honest.rs.
 
