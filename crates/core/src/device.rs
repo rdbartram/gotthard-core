@@ -82,6 +82,10 @@ impl Signer for SignatureKeyPair {
     }
 }
 
+/// Lock order: MLS storage first, then this table. Never read or write MLS
+/// storage, or start a transaction on it, while holding the table. The account's
+/// authored index may be held across a merge: that takes `&mut Account`, and only
+/// `&Account` ever takes the index after the table.
 pub(crate) type LocalTable = std::sync::Weak<std::sync::Mutex<crate::store::lineage::LineageTable>>;
 
 /// This device's identity and signing key.

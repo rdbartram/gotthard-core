@@ -295,7 +295,7 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
-    // Lock after application admission, in MLS transaction -> table order.
+    // Lock after application admission. `LocalTable` states the lock order.
     // Return the locked candidate so a backend commit failure drops it intact.
     fn prepare_binding(
         &self,

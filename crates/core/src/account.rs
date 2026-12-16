@@ -635,7 +635,8 @@ impl Account {
             state.lineage.check_group(space.mls_group())?;
             state.lineage.observe_content_group(space.mls_group())?;
             state.lineage.observe_local_space(*space_id);
-            state.lineage.recall_left_spaces(space.mls_group(), p)?;
+            let left = crate::store::lineage::left_spaces(space.mls_group(), p)?;
+            state.lineage.recall_left_spaces(left);
             if let Some((floor, auth)) = state.floors.remove(space_id) {
                 if space.epoch_authenticator() != auth {
                     return Err(CoreError::AuthoredIndexMismatch);
@@ -1182,11 +1183,15 @@ impl Account {
             .ok_or(CoreError::NotInRoster)?;
         self.roster.effective(now);
         let prev = HistoryKey::current(&self.group, self.id, p.crypto())?;
-        let bundle = self
-            .group
-            .self_update(p, self.signer.as_ref(), LeafNodeParameters::default())
-            .map_err(mls)?;
+        // Not ours to replace or clear.
+        if self.group.pending_commit().is_some() {
+            return Err(mls(()));
+        }
         let result = (|| {
+            let bundle = self
+                .group
+                .self_update(p, self.signer.as_ref(), LeafNodeParameters::default())
+                .map_err(mls)?;
             let staged = self.group.pending_commit().ok_or_else(|| mls(()))?;
             check_commit(&self.group, staged, &self.roster, &member)?;
             let next = HistoryKey::from_staged(
@@ -1200,17 +1205,31 @@ impl Account {
                 history_wrap: wrap(&prev, &next, p, self.signer.as_ref(), self.author_ref())?,
             };
             let (removed, refreshed) = changes(&self.group, staged, true);
-            self.group.merge_pending_commit(p).map_err(mls)?;
+            self.record_and_merge(&message.history_wrap, p)?;
             self.history.insert(next);
             self.activity.observe(now);
             self.activity.reconcile(&self.group, &removed, refreshed);
-            self.record_published_wrap(&message.history_wrap, p.crypto())?;
             Ok(message)
         })();
         if result.is_err() {
             self.group.clear_pending_commit(p.storage()).map_err(mls)?;
         }
         result
+    }
+
+    /// Index our wrap and merge together. No error can follow the merge.
+    fn record_and_merge(
+        &mut self,
+        wrap: &WrappedHistoryKey,
+        p: &impl OpenMlsProvider,
+    ) -> Result<(), CoreError> {
+        let (owner, hash) = self.check_published_wrap(wrap, p.crypto())?;
+        let mut index = self.index.lock().map_err(mls)?;
+        let mut next = index.clone();
+        Arc::make_mut(&mut next).record_wrap(owner, hash, wrap, p.crypto())?;
+        self.group.merge_pending_commit(p).map_err(mls)?;
+        *index = next;
+        Ok(())
     }
 
     pub fn history(&self) -> &HistoryChain {
@@ -1676,6 +1695,7 @@ impl Account {
             None => HistoryKey::current(&self.group, self.id, p.crypto())?,
         };
         // Finish every fallible encoding and sealing step before merging.
+        let before = std::mem::replace(&mut self.roster, candidate);
         let result = (|| {
             let (commit, welcome, _) = self
                 .group
@@ -1706,7 +1726,7 @@ impl Account {
                 },
             )?;
             let (removed, refreshed) = changes(&self.group, staged, true);
-            self.group.merge_pending_commit(p).map_err(mls)?;
+            self.record_and_merge(&history_wrap, p)?;
             self.activity.observe(now);
             self.activity.reconcile(&self.group, &removed, refreshed);
             Ok((
@@ -1722,13 +1742,15 @@ impl Account {
         })();
         match result {
             Ok((approval, h_next)) => {
-                requests.remove(&offer.request_id);
-                self.roster = candidate;
+                let requests = self.pending_requests.get_mut();
+                requests
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&offer.request_id);
                 self.history.insert(h_next);
-                self.record_published_wrap(&approval.history_wrap, p.crypto())?;
                 Ok(approval)
             }
             Err(error) => {
+                self.roster = before;
                 if self.group.clear_pending_commit(p.storage()).is_err() {
                     // Preserve the original error and keep provider details out of logs.
                     use std::io::Write;

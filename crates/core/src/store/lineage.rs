@@ -119,6 +119,32 @@ fn inline_lineage(bytes: &mut &[u8], id: SpaceId) -> Result<Vec<u8>, CoreError> 
     Ok(record.to_vec())
 }
 
+/// Find removals from before a restart for the spaces `group` claims.
+/// The device's own MLS storage decides. The claim only names what to look up.
+pub(crate) fn left_spaces(
+    group: &MlsGroup,
+    p: &impl OpenMlsProvider,
+) -> Result<Vec<(SpaceId, u64)>, CoreError> {
+    let mut left = Vec::new();
+    let mut bytes = group
+        .extensions()
+        .unknown(crate::space::LINEAGE)
+        .map(|e| e.0.as_slice());
+    while let Some(body) = bytes {
+        let claim = Lineage::decode_exact(body)?;
+        bytes = claim.prev_lineage;
+        let id = claim.fields.old_space;
+        // An unreadable group leaves the claim's read gate in place.
+        let stored = MlsGroup::load(p.storage(), &GroupId::from_slice(&id.0));
+        if let Ok(Some(old)) = stored {
+            if let (false, Some(last)) = (old.is_active(), old.epoch().as_u64().checked_sub(1)) {
+                left.push((id, last));
+            }
+        }
+    }
+    Ok(left)
+}
+
 impl LineageTable {
     pub(super) fn decode(
         bytes: &mut &[u8],
@@ -368,37 +394,13 @@ impl LineageTable {
         self.left_spaces.insert(id, last_epoch);
     }
 
-    /// Recover removals from before a restart for the spaces `group` claims.
-    /// The device's own MLS storage decides. The claim only names what to look up.
-    pub(crate) fn recall_left_spaces(
-        &mut self,
-        group: &MlsGroup,
-        p: &impl OpenMlsProvider,
-    ) -> Result<(), CoreError> {
-        let mut bytes = group
-            .extensions()
-            .unknown(crate::space::LINEAGE)
-            .map(|e| e.0.as_slice());
-        while let Some(body) = bytes {
-            let claim = Lineage::decode_exact(body)?;
-            bytes = claim.prev_lineage;
-            let id = claim.fields.old_space;
-            if self.local_spaces.contains(&id)
-                || self.left_spaces.contains_key(&id)
-                || self.successor(id).is_some()
-            {
-                continue;
-            }
-            // An unreadable group leaves the claim's read gate in place.
-            let stored = MlsGroup::load(p.storage(), &GroupId::from_slice(&id.0));
-            if let Ok(Some(old)) = stored {
-                if let (false, Some(last)) = (old.is_active(), old.epoch().as_u64().checked_sub(1))
-                {
-                    self.left_spaces.insert(id, last);
-                }
+    /// Add what [`left_spaces`] found, unless this table already knows better.
+    pub(crate) fn recall_left_spaces(&mut self, left: Vec<(SpaceId, u64)>) {
+        for (id, last) in left {
+            if !self.local_spaces.contains(&id) && self.successor(id).is_none() {
+                self.left_spaces.entry(id).or_insert(last);
             }
         }
-        Ok(())
     }
 
     #[cfg(test)]
