@@ -14,7 +14,7 @@ use crate::{
     },
     roster::{
         DeviceRoster, RecoverySigner, RecoverySignerKind, RosterChange, RosterEntry, RosterView,
-        SignedRoster, SignerKind,
+        SignedRoster, SignedTenantAdminSet, SignedTenantPolicy, SignerKind, TenantEnrolmentAnchor,
     },
     AccountId, AdmissionReason, CoreError, DeviceId, SecurityEventSink, SpaceId, TimeSample,
     GOTTHARD_SUITE, PROTOCOL_VERSION,
@@ -45,6 +45,7 @@ pub struct Account {
     index: Arc<Mutex<Arc<crate::authored_index::AuthoredIndex>>>,
     peer_index_roots: crate::authored_index::PeerRoots,
     freshness: Freshness,
+    kt_state: Option<crate::kt::KtState>,
     activity: GroupActivity,
     group: MlsGroup,
     signer: Arc<SignatureKeyPair>,
@@ -210,14 +211,15 @@ pub(crate) fn check_members(
 }
 
 impl Account {
-    /// Create a fresh account group. The caller supplies the user recovery
-    /// material and, for business accounts only, a tenant signer and seal key.
+    /// Create a fresh account group. The caller supplies the user recovery material.
+    ///
+    /// A new account belongs to no tenant. A business account is created like any other and
+    /// then joins with [`Self::enrol_tenant`], with all its checks, the wait and the veto.
     pub fn create(
         p: &impl OpenMlsProvider,
         device: &Device,
         recovery_public: Vec<u8>,
         recovery_seal_key: Vec<u8>,
-        tenant: Option<(RecoverySigner, Vec<u8>)>,
         now: TimeSample,
     ) -> Result<(Self, SignedRoster), CoreError> {
         Self::create_with_lifetime(
@@ -225,7 +227,6 @@ impl Account {
             device,
             recovery_public,
             recovery_seal_key,
-            tenant,
             now,
             Lifetime::default(),
         )
@@ -236,20 +237,9 @@ impl Account {
         device: &Device,
         recovery_public: Vec<u8>,
         recovery_seal_key: Vec<u8>,
-        tenant: Option<(RecoverySigner, Vec<u8>)>,
         now: TimeSample,
         lifetime: Lifetime,
     ) -> Result<(Self, SignedRoster), CoreError> {
-        let mut recovery_signers = vec![RecoverySigner {
-            kind: RecoverySignerKind::UserRecovery,
-            signature_key: recovery_public,
-            threshold: 1,
-            tenant_policy: None,
-        }];
-        let tenant_seal_key = tenant.map(|(signer, key)| {
-            recovery_signers.push(signer);
-            key
-        });
         let first = DeviceRoster {
             version_tag: PROTOCOL_VERSION,
             account: device.account,
@@ -260,9 +250,14 @@ impl Account {
                 signature_key: device.public_key().to_vec(),
                 added_at: now.wall_secs,
             }],
-            recovery_signers,
+            recovery_signers: vec![RecoverySigner {
+                kind: RecoverySignerKind::UserRecovery,
+                signature_key: recovery_public,
+                threshold: 1,
+                tenant_policy: None,
+            }],
             recovery_seal_key,
-            tenant_seal_key,
+            tenant_seal_key: None,
             recovery_mode: Default::default(),
             removals: Vec::new(),
         }
@@ -292,6 +287,10 @@ impl Account {
         Ok((
             Self {
                 freshness: Freshness::new(now),
+                kt_state: Some(
+                    crate::kt::KtState::new(crate::kt::KT_DIRECTORY_ORIGIN, now)
+                        .expect("default KT directory origin is valid"),
+                ),
                 activity: GroupActivity::new(&group, now),
                 group,
                 id,
@@ -299,7 +298,7 @@ impl Account {
                 signer: device.shared_signer(),
                 own_device: device.id,
                 pending_requests: Mutex::default(),
-                lineage: Default::default(),
+                lineage: device.bind_lineage(Default::default()),
                 frozen_lineages: BTreeMap::new(),
                 index: Arc::default(),
                 peer_index_roots: BTreeMap::new(),
@@ -328,6 +327,71 @@ impl Account {
     /// Poll even when the delivery server sends nothing.
     pub fn check_freshness(&mut self, now: TimeSample, sink: &mut dyn SecurityEventSink) {
         self.freshness.check(self.id, now, sink);
+    }
+
+    /// Poll KT freshness on the device's local clocks even when the server sends nothing
+    /// (S0b T6b, `spec/08-key-transparency.md`).
+    ///
+    /// Emits [`SecurityEvent::KtStaleWarning`] on every poll while stale until an audit at the
+    /// latest root succeeds. On a restored account (until snapshot section 10 lands), initialises
+    /// KT state as unchecked (`KtState::restored_unchecked`, never as a brand-new device), so the
+    /// warning fires immediately and access-widening actions remain blocked until the first
+    /// successful audit. Rollback and split-view memory from before the restart is still lost
+    /// until snapshot section 10 lands.
+    pub fn check_kt_freshness(&mut self, now: TimeSample, sink: &mut dyn SecurityEventSink) {
+        self.kt_state
+            .get_or_insert_with(|| {
+                crate::kt::KtState::restored_unchecked(crate::kt::KT_DIRECTORY_ORIGIN, now)
+                    .expect("default KT directory origin is valid")
+            })
+            .check_freshness(now, sink);
+    }
+
+    /// Gate a user or device action against local KT staleness (O12) and post-restore unchecked
+    /// state (B-I1).
+    ///
+    /// On a restored account with no saved snapshot section 10, treats the account as unchecked
+    /// until its first successful audit: `ApproveDevice` and `WidenRoster` return
+    /// `Err(CoreError::KtStale)`, `BulkExport` returns `Ok(KtGate::StepUp)`, and protective
+    /// actions (`RemoveDevice`, `Veto`, `Cancel`, `DenyTenantHistory`) always return
+    /// `Ok(KtGate::Allow)`.
+    pub fn kt_gate(
+        &self,
+        action: crate::kt::KtAction,
+        now: TimeSample,
+    ) -> Result<crate::kt::KtGate, CoreError> {
+        match &self.kt_state {
+            Some(kt) => kt.gate(action, now),
+            None => match action {
+                crate::kt::KtAction::RemoveDevice
+                | crate::kt::KtAction::Veto
+                | crate::kt::KtAction::Cancel
+                | crate::kt::KtAction::DenyTenantHistory => Ok(crate::kt::KtGate::Allow),
+                crate::kt::KtAction::BulkExport => Ok(crate::kt::KtGate::StepUp),
+                crate::kt::KtAction::ApproveDevice | crate::kt::KtAction::WidenRoster => {
+                    Err(CoreError::KtStale)
+                }
+            },
+        }
+    }
+
+    /// Read-only access to the account's KT state (`None` after restore until snapshot section 10
+    /// lands or [`Self::check_kt_freshness`]/[`Self::kt_state_mut`] initialises an unchecked
+    /// post-restore state).
+    pub fn kt_state(&self) -> Option<&crate::kt::KtState> {
+        self.kt_state.as_ref()
+    }
+
+    /// Mutable access to the account's KT state.
+    ///
+    /// On a restored account with no saved snapshot section 10, initialises as unchecked
+    /// (`KtState::restored_unchecked`) rather than as a brand-new device so restarts never clear
+    /// warnings or access-widening blocks.
+    pub fn kt_state_mut(&mut self, now: TimeSample) -> &mut crate::kt::KtState {
+        self.kt_state.get_or_insert_with(|| {
+            crate::kt::KtState::restored_unchecked(crate::kt::KT_DIRECTORY_ORIGIN, now)
+                .expect("default KT directory origin is valid")
+        })
     }
 
     pub fn id(&self) -> SpaceId {
@@ -375,6 +439,18 @@ impl Account {
         space: SpaceId,
     ) -> Result<crate::store::HistoricalContext, CoreError> {
         self.lineage.lock().map_err(mls)?.historical_context(space)
+    }
+
+    /// Read an opened bridge only via the authenticated successor that supplied it.
+    pub fn historical_context_via(
+        &self,
+        successor: SpaceId,
+        space: SpaceId,
+    ) -> Result<crate::store::HistoricalContext, CoreError> {
+        self.lineage
+            .lock()
+            .map_err(mls)?
+            .context_via(successor, space)
     }
 
     pub fn epoch(&self) -> u64 {
@@ -445,7 +521,13 @@ impl Account {
             &snapshot.index.checkpoints(),
             &self.peer_index_roots,
         )?;
-        let table = self.lineage.lock().map_err(mls)?;
+        let mut table = self.lineage.lock().map_err(mls)?.clone();
+        // A path leaves the snapshot with its anchor, including when an app
+        // deliberately omits that group. Local retirements are never filtered.
+        table
+            .opened
+            .retain(|id, _| spaces.binary_search_by_key(id, |s| s.id()).is_ok());
+        snapshot.opened.clone_from(&table.opened);
         table.check_group(&self.group)?;
         for space in &spaces {
             table.check_group(space.mls_group())?;
@@ -552,6 +634,8 @@ impl Account {
             )?;
             state.lineage.check_group(space.mls_group())?;
             state.lineage.observe_content_group(space.mls_group())?;
+            state.lineage.observe_local_space(*space_id);
+            state.lineage.recall_left_spaces(space.mls_group(), p)?;
             if let Some((floor, auth)) = state.floors.remove(space_id) {
                 if space.epoch_authenticator() != auth {
                     return Err(CoreError::AuthoredIndexMismatch);
@@ -564,9 +648,14 @@ impl Account {
             spaces.insert(*space_id, space);
         }
         state.lineage.check_group(&group)?;
+        let lineage = device.bind_lineage(state.lineage);
+        for space in spaces.values_mut() {
+            space.local_table = Arc::downgrade(&lineage);
+        }
         Ok((
             Self {
                 freshness,
+                kt_state: None,
                 activity,
                 group,
                 id,
@@ -574,7 +663,7 @@ impl Account {
                 signer: device.shared_signer(),
                 own_device: device.id,
                 pending_requests: Mutex::new(state.pending_requests),
-                lineage: Arc::new(Mutex::new(state.lineage)),
+                lineage,
                 frozen_lineages: state.frozen,
                 index: Arc::new(Mutex::new(Arc::new(state.index))),
                 peer_index_roots: state.peers,
@@ -587,7 +676,7 @@ impl Account {
     }
 
     // The first key for an ID uses the original section-6 record. Once the
-    // account rotates or re-adds that ID, separate the new lifetime by its
+    // account rotates that ID's key, separate the new lifetime by its
     // first effective roster version. A late read still uses its signing version.
     fn index_author(
         &self,
@@ -833,6 +922,36 @@ impl Account {
         &mut self.roster
     }
 
+    /// Install a change to the person's own account that this device refuses because of a veto.
+    /// Call it only after the person has said that the change is right (spec/02, Late changes).
+    ///
+    /// A change that only removes devices always goes through. Any other, such as one that lists
+    /// a new device or key or changes a recovery signer, the tenant policy or a seal key, needs
+    /// [`crate::kt::KtAction::WidenRoster`] from [`Self::kt_gate`] and an audit of a new log entry
+    /// that is newer than the Stop, also on a new device that never checked. Without them the call
+    /// gives [`CoreError::KtStale`] and changes nothing: check the key log, then call again. A
+    /// check proves only a recent view of the log, not that the log holds this change.
+    ///
+    /// If the change arrives again meanwhile and no longer has to wait on this device, it is
+    /// installed with [`crate::roster::RosterChange::AppliedDespiteVeto`] (spec/02). The rest is as
+    /// for [`RosterView::accept_denied_change`].
+    pub fn accept_denied_change(
+        &mut self,
+        proposal_hash: [u8; 32],
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<crate::roster::RosterChange, CoreError> {
+        let audited = self.kt_state.as_ref().and_then(|kt| kt.last_audit_at());
+        let may_widen = matches!(
+            self.kt_gate(crate::kt::KtAction::WidenRoster, now),
+            Ok(crate::kt::KtGate::Allow)
+        ) && audited
+            .is_some_and(|at| self.roster.checked_after_stop(&proposal_hash, at));
+        self.roster
+            .accept_denied(proposal_hash, now, may_widen, crypto, sink)
+    }
+
     pub fn due_self_update(&self, now: TimeSample) -> bool {
         self.group.is_active() && self.activity.due(now)
     }
@@ -923,6 +1042,72 @@ impl Account {
         self.roster
             .apply_with_events(proposal.clone(), now, crypto, sink)?;
         Ok((proposal, manifest))
+    }
+
+    /// Join a tenant (spec/03). The signed change is applied to the own view and returned for
+    /// publishing. It is sensitive: 72 hours, and any device can veto it. On an error nothing
+    /// is proposed. While another change is pending it fails with `RecoveryNotYetEffective`;
+    /// repeating the same call returns the same signed change again.
+    pub fn enrol_tenant(
+        &mut self,
+        anchor: &TenantEnrolmentAnchor,
+        policy: &SignedTenantPolicy,
+        set: Option<&SignedTenantAdminSet>,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<SignedRoster, CoreError> {
+        let current = self.roster.effective_with_events(now, crypto, sink);
+        let next = anchor.enrol(current, policy, set, crypto)?;
+        self.sign_tenant_change(next, now, crypto, sink)
+    }
+
+    /// Change the tenant policy, the admin set or both, under the keys already enrolled;
+    /// delayed and vetoable like [`Self::enrol_tenant`]. The tenant can also change them, and
+    /// its keys, in a roster it signs itself: a delayed recovery with the same wait and veto
+    /// (spec/02).
+    pub fn propose_tenant_policy_update(
+        &mut self,
+        anchor: &TenantEnrolmentAnchor,
+        policy: &SignedTenantPolicy,
+        set: Option<&SignedTenantAdminSet>,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<SignedRoster, CoreError> {
+        let current = self.roster.effective_with_events(now, crypto, sink);
+        let next = anchor.update(current, policy, set, crypto)?;
+        self.sign_tenant_change(next, now, crypto, sink)
+    }
+
+    fn sign_tenant_change(
+        &mut self,
+        mut next: DeviceRoster,
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<SignedRoster, CoreError> {
+        next.removals = Vec::new();
+        next.version = next
+            .version
+            .checked_add(1)
+            .ok_or(CoreError::RosterChainMissing)?;
+        next.prev = self.roster.tip().hash(crypto)?;
+        // Never sign a competing child of a pending change: applying it would report a fork
+        // that nobody made. A retry gets the identical proposal back.
+        if let Some((pending, at)) = self.roster.pending() {
+            if pending.signer_kind == SignerKind::Device
+                && pending.signer_key == self.signer.public()
+                && pending.roster == next
+            {
+                return Ok(pending.clone());
+            }
+            return Err(CoreError::RecoveryNotYetEffective { at });
+        }
+        let proposal = next.sign(&self.signer, SignerKind::Device)?;
+        self.roster
+            .apply_with_events(proposal.clone(), now, crypto, sink)?;
+        Ok(proposal)
     }
 
     /// Bind the expiry to all objects accepted locally for this device.
@@ -1048,6 +1233,10 @@ impl Account {
         roster.bind_group(id, device);
         Self {
             freshness: Freshness::new(now),
+            kt_state: Some(
+                crate::kt::KtState::new(crate::kt::KT_DIRECTORY_ORIGIN, now)
+                    .expect("default KT directory origin is valid"),
+            ),
             activity: GroupActivity::new(&group, now),
             group,
             id,
@@ -1055,7 +1244,7 @@ impl Account {
             signer: device.shared_signer(),
             own_device: device.id,
             pending_requests: Mutex::default(),
-            lineage: Default::default(),
+            lineage: device.bind_lineage(Default::default()),
             frozen_lineages: BTreeMap::new(),
             index: Arc::default(),
             peer_index_roots: BTreeMap::new(),
@@ -1263,7 +1452,7 @@ impl Account {
     }
 
     pub fn current_history_key(&self) -> Option<&HistoryKey> {
-        self.history.get(self.id, self.epoch())
+        self.history.known(self.id, self.epoch())
     }
 
     /// Seal a space `HistoryKey` and its `GroupInfo` into a signed account archive entry
@@ -1482,7 +1671,7 @@ impl Account {
             return Err(deny(AdmissionReason::PendingDevice));
         }
         let tip = roster.hash(p.crypto())?;
-        let h_prev = match self.history.get(self.id, self.group.epoch().as_u64()) {
+        let h_prev = match self.history.known(self.id, self.group.epoch().as_u64()) {
             Some(k) => k.clone(),
             None => HistoryKey::current(&self.group, self.id, p.crypto())?,
         };
@@ -1624,6 +1813,10 @@ impl Account {
         roster.bind_group(id, device);
         Ok(Self {
             freshness: Freshness::new(now),
+            kt_state: Some(
+                crate::kt::KtState::new(crate::kt::KT_DIRECTORY_ORIGIN, now)
+                    .expect("default KT directory origin is valid"),
+            ),
             activity: GroupActivity::new(&group, now),
             group,
             id,
@@ -1631,7 +1824,7 @@ impl Account {
             signer: device.shared_signer(),
             own_device: device.id,
             pending_requests: Mutex::default(),
-            lineage: Default::default(),
+            lineage: device.bind_lineage(Default::default()),
             frozen_lineages: BTreeMap::new(),
             index: Arc::default(),
             peer_index_roots: BTreeMap::new(),
@@ -1772,7 +1965,7 @@ impl Account {
         {
             return Err(mls(()));
         }
-        let processed = group.process_message(p, message).map_err(mls)?;
+        let processed = crate::wire::process_message(&mut group, p, message).map_err(mls)?;
         let Sender::Member(sender) = *processed.sender() else {
             return Err(deny(AdmissionReason::ExternalJoinNotAllowed));
         };

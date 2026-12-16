@@ -1,6 +1,15 @@
 //! Honest fixtures for pairing and processing account-group delivery.
+#[cfg(test)]
+mod archive_retry_tests;
+mod archive_watch;
+#[cfg(test)]
+mod backfill_tests;
+#[cfg(test)]
+mod index_withheld_tests;
 mod reports;
 
+use self::archive_watch::ArchiveWatch;
+pub use self::archive_watch::{ArchiveSearch, OldHistory};
 use self::reports::{Report, ReportScan, SyncReports};
 use crate::{DeliveryServer, PublishRefusal};
 use gotthard_core::{
@@ -32,7 +41,7 @@ use gotthard_core::{
     VecSink, GOTTHARD_SUITE, PROTOCOL_VERSION,
 };
 use openmls::prelude::{
-    tls_codec::Serialize, KeyPackageIn, MlsMessageBodyIn, MlsMessageIn, OpenMlsCrypto,
+    tls_codec::Serialize, KeyPackage, KeyPackageIn, MlsMessageBodyIn, MlsMessageIn, OpenMlsCrypto,
     OpenMlsProvider, ProtocolVersion,
 };
 use openmls_libcrux_crypto::Provider;
@@ -43,8 +52,12 @@ pub struct TestClient {
     index_cursor: std::cell::RefCell<gotthard_core::account::IndexArchiveCursor>,
     recovery_index: Option<gotthard_core::account::ReleasedIndex>,
     recovery_checkpoint: Option<HistoryKey>,
+    /// This device's own wrap from the first account epoch after the released one.
+    first_wrap: Option<WrappedHistoryKey>,
+    /// Set once the backfill has settled and the old history is being opened.
+    archive_watch: Option<ArchiveWatch>,
     recovery_backfill: Option<[u8; 32]>,
-    /// Omitted devices from the latest successful proposal, retained through settlement.
+    /// Omitted devices from the latest proposal or final all-omitted result.
     pub backfill_omissions: BTreeMap<DeviceId, BackfillOmission>,
     personal_archive_epochs: BTreeSet<(SpaceId, u64)>,
     pub spaces: BTreeMap<SpaceId, Space>,
@@ -52,7 +65,7 @@ pub struct TestClient {
     pub historical_membership: Vec<SpaceMembershipInterval>,
     /// Untrusted side-object proofs. Core verifies each against the effective roster.
     pub removal_proofs: RemovalProofs,
-    archived_space_keys: BTreeMap<SpaceId, Vec<HistoryKey>>,
+    archived_space_keys: BTreeMap<SpaceId, HistoryChain>,
     sync_reports: SyncReports,
     /// Completed work from the most recent sync that returned an error. Cleared on success.
     pub last_sync_error_events: Vec<String>,
@@ -75,6 +88,8 @@ struct SyncEvents {
     awaiting_remove: Option<u64>,
     applied_despite_veto: u64,
     pending_veto: u64,
+    /// The account queue waits behind a delayed change, so owed reports come first.
+    waiting: bool,
 }
 
 impl SyncEvents {
@@ -251,6 +266,7 @@ fn is_invalid_pending_veto_input(err: &CoreError) -> bool {
     matches!(
         err,
         CoreError::Codec
+            | CoreError::DeviceIdReused
             | CoreError::UnsupportedVersion { .. }
             | CoreError::UnsupportedSuite
             | CoreError::RosterChainMissing
@@ -316,18 +332,12 @@ fn load_index_archives(
         })
 }
 
-fn load_archives(
-    s: &mut dyn DeliveryServer,
-    account: AccountId,
-) -> Result<Vec<ArchiveEntry>, CoreError> {
+fn load_archives(s: &mut dyn DeliveryServer, account: AccountId) -> Vec<ArchiveEntry> {
     let prefix = format!("archive/{}/", hex(&account.0)).into_bytes();
-    let mut entries = Vec::new();
-    for key in s.list_blobs(&prefix) {
-        if let Some(raw) = s.get_blob(&key) {
-            entries.push(decode_exact(&raw)?);
-        }
-    }
-    Ok(entries)
+    s.list_blobs(&prefix)
+        .iter()
+        .filter_map(|key| decode_exact(&s.get_blob(key)?).ok())
+        .collect()
 }
 
 // An authenticated account group contains exactly one account for its entire lifetime.
@@ -372,10 +382,12 @@ fn unwrap_space_history(
     if start_epoch <= down_to {
         return Ok(());
     }
-    let Some(start_key) = space.history().get(space.id(), start_epoch).cloned() else {
+    let Some(start_key) = space.history().known(space.id(), start_epoch).cloned() else {
         return Ok(());
     };
-    let mut walker = HistoryWalker::new(start_key, wraps, down_to)?;
+    let members = space.membership_at_current_epoch()?;
+    let mut walker = HistoryWalker::new(start_key, wraps, down_to)?
+        .with_current_members(members.into_iter().map(|m| m.account));
     while walker.next_page_into_observing(space.history_mut(), crypto, verification, |r| {
         receipts.push(r)
     })? == WalkStep::More
@@ -402,7 +414,7 @@ impl TestClient {
         let device = Device::generate(&p, id)?;
         let (code, public) = generate_recovery_key(&p)?;
         let seal = code.seal_keypair(id, p.crypto())?.public;
-        let (account, first) = Account::create(&p, &device, public, seal, None, now)?;
+        let (account, first) = Account::create(&p, &device, public, seal, now)?;
         s.publish_roster(id, bytes(&first)?)
             .map_err(roster_refused)?;
         s.publish_key_package(device.id, bytes(&device.key_package(&p)?)?);
@@ -416,6 +428,8 @@ impl TestClient {
             removal_proofs: RemovalProofs::new(),
             recovery_index: None,
             recovery_checkpoint: None,
+            first_wrap: None,
+            archive_watch: None,
             recovery_backfill: None,
             backfill_omissions: BTreeMap::new(),
             personal_archive_epochs: BTreeSet::new(),
@@ -465,13 +479,24 @@ impl TestClient {
         s: &mut dyn DeliveryServer,
         now: TimeSample,
     ) -> Result<Self, CoreError> {
+        self.try_add_own_device_with(s, now, |device, p| device.key_package(p))
+    }
+
+    /// [`Self::try_add_own_device`] with a key package made by the test, such as one that
+    /// expires soon.
+    pub fn try_add_own_device_with(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+        key_package: impl FnOnce(&Device, &Provider) -> Result<KeyPackage, CoreError>,
+    ) -> Result<Self, CoreError> {
         check_server_format(s)?;
         // Simulate the QR scan. This is the only out-of-band transfer.
         let offer = self.account.start_pairing(&self.p)?;
         let scanned = PairingOffer::from_bytes(&offer.to_bytes())?;
         let p = provider()?;
         let device = Device::generate(&p, scanned.account)?;
-        let kp = device.key_package(&p)?;
+        let kp = key_package(&device, &p)?;
         s.publish_key_package(device.id, seal_key_package(&p, &scanned, &kp)?);
         let incoming = s
             .claim_key_package(device.id)
@@ -577,6 +602,8 @@ impl TestClient {
             removal_proofs: RemovalProofs::new(),
             recovery_index: None,
             recovery_checkpoint: None,
+            first_wrap: None,
+            archive_watch: None,
             recovery_backfill: None,
             backfill_omissions: BTreeMap::new(),
             personal_archive_epochs: BTreeSet::new(),
@@ -678,7 +705,7 @@ impl TestClient {
 
     /// Send a veto. If the server says that the change already took effect, tell the person
     /// once, and keep the veto. Only the person can settle it
-    /// ([`RosterView::accept_denied_change`]), because a dishonest server could otherwise cancel
+    /// ([`Account::accept_denied_change`]), because a dishonest server could otherwise cancel
     /// a Stop.
     fn post_veto(&mut self, s: &mut dyn DeliveryServer, message: &PendingVetoMessage) {
         match s.post_veto(message) {
@@ -812,7 +839,7 @@ impl TestClient {
         if batch.awaiting_remove.is_some() {
             self.sync_reports.defer(Report::Fork, 1);
         }
-        match self.finish_sync(work, retry) {
+        match self.finish_sync(work, retry || batch.waiting) {
             Ok(()) => {
                 self.last_sync_error_events.clear();
                 Ok(batch.events)
@@ -842,6 +869,7 @@ impl TestClient {
         // conflict or persistent overflow veto (S2).
         self.poll_veto_blobs(s, now, sink, &mut deferred_err)?;
         let rosters = s.rosters_for(self.device.account, self.device.id);
+        let mut blocked: Option<CoreError> = None;
         for (seq, msg) in s.fetch(self.account.id().0, self.cursor) {
             // Re-poll vetoes for the current parent before each queued commit so multi-commit
             // catch-up applies deferred vetoes as soon as their parent is installed (S1).
@@ -960,7 +988,10 @@ impl TestClient {
                 self.sync_reports.defer(Report::Vetoed, 1);
                 return Ok(());
             } else if let Some(at) = pending_at {
-                return Err(CoreError::RecoveryNotYetEffective { at });
+                // The commit stays queued. The scan below keeps the first observation, so a
+                // later sync does not restart the wait, and reports every rival change.
+                blocked = Some(CoreError::RecoveryNotYetEffective { at });
+                break;
             } else if let Some(err) = first_err {
                 return Err(err);
             } else if saw_rate_limit {
@@ -977,7 +1008,13 @@ impl TestClient {
             let changes = match self.receive_account_message_with_events(s, &msg, now, sink) {
                 Ok(event) => event,
                 Err(e) => {
+                    let vetoed = auto_veto.is_some();
                     *self.account.roster() = auto_veto.unwrap_or(old);
+                    if pending_at.is_some() && !vetoed {
+                        // The queued commit can belong to the waiting change instead.
+                        blocked = Some(e);
+                        break;
+                    }
                     return Err(e);
                 }
             };
@@ -1077,6 +1114,7 @@ impl TestClient {
                     }
                     Err(
                         CoreError::Codec
+                        | CoreError::DeviceIdReused
                         | CoreError::UnsupportedVersion { .. }
                         | CoreError::UnsupportedSuite
                         | CoreError::RosterChainMissing
@@ -1093,13 +1131,17 @@ impl TestClient {
             }
             self.sync_reports.last_roster_scan = scan.prefix();
         }
+        if let Some(err) = blocked {
+            batch.waiting = true;
+            return Err(err);
+        }
         for welcome in s.take_welcomes(self.device.id) {
             let own_roster = self.account.roster().clone();
             let mut dir = Directory::new(s, &self.p, self.device.id, now);
             dir.views.insert(self.device.account, own_roster);
             let mut space = Space::join(&self.p, &self.device, &welcome, &mut dir, now)?;
             if let Some(archived) = self.archived_space_keys.remove(&space.id()) {
-                space.history_mut().extend(archived);
+                space.history_mut().extend(archived.keys().cloned());
             }
             self.write_archive(s, &space)?;
             record_membership(&mut self.historical_membership, &space)?;
@@ -1188,22 +1230,47 @@ impl TestClient {
         now: TimeSample,
         sink: &mut dyn gotthard_core::SecurityEventSink,
     ) -> Result<(), CoreError> {
-        let Some(key) = &self.recovery_checkpoint else {
-            return Ok(());
-        };
+        let published = self.publish_backfill(s, now, sink);
+        // Other devices' lists can be effective while one index is missing. From here the
+        // server's blobs decide what opens, so a bad or missing one only keeps its own
+        // entries closed until a later look.
+        if matches!(published, Ok(true) | Err(CoreError::RemovalSealNotEscrowed)) {
+            if let Some(released) = self.recovery_checkpoint.take() {
+                self.archive_watch = Some(ArchiveWatch::new(released.epoch));
+                self.account.history_mut().insert(released);
+            }
+        }
+        self.look_for_archives(s, now, sink);
+        published.map(|_| ())
+    }
+
+    /// Returns whether publication is settled. A missing index is an error on every call.
+    fn publish_backfill(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+        sink: &mut dyn gotthard_core::SecurityEventSink,
+    ) -> Result<bool, CoreError> {
+        if self.recovery_index.is_none() {
+            return Ok(true);
+        }
         let crypto = self.p.crypto();
         let view = self.account.roster();
         view.effective_with_events(now, crypto, sink);
         if let Some(expected) = self.recovery_backfill {
             if let Some((pending, _)) = view.pending() {
                 if pending.hash(crypto)? == expected {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
-            // A veto or intervening change can displace our proposal. Only
-            // a settled match consumes the release, otherwise try again.
+            // A veto or intervening change can displace our proposal. Only a settled
+            // match without a missing index consumes the release, otherwise try again.
+            let incomplete = self
+                .backfill_omissions
+                .values()
+                .any(|reason| *reason == BackfillOmission::IndexMissing);
             for row in view.history() {
-                if row.hash(crypto)? == expected {
+                if !incomplete && row.hash(crypto)? == expected {
                     self.recovery_index = None;
                     break;
                 }
@@ -1212,127 +1279,73 @@ impl TestClient {
         if let Some(released) = &self.recovery_index {
             check_server_format(s)?;
             let entries = load_index_archives(s, self.device.account, self.device.id);
-            let update = self.account.propose_released_removals(
+            match self.account.propose_released_removals(
                 released,
                 entries,
                 &[],
                 now,
                 self.p.crypto(),
                 sink,
-            )?;
-            self.backfill_omissions = update.omitted;
-            for (device, manifest) in &update.manifests {
-                crate::server::publish_removal_manifest(s, self.device.account, *device, manifest)?;
-            }
-            self.recovery_backfill = Some(update.roster.hash(self.p.crypto())?);
-            s.publish_roster(self.device.account, bytes(&update.roster)?)
-                .map_err(roster_refused)?;
-            return Ok(());
-        }
-        let account_group = self.account.id();
-        let entries = load_archives(s, self.device.account)?;
-        let oldest = entries
-            .iter()
-            .map(|e| e.account_epoch)
-            .min()
-            .unwrap_or(key.epoch)
-            .min(key.epoch);
-        let wraps = load_wraps(s, account_group)?;
-        let membership = [account_membership(
-            account_group,
-            self.device.account,
-            self.account.epoch(),
-        )];
-        let authority = self.account.content_read_authority(self.spaces.values())?;
-        let mut tracked = self.account.lineage_sink(sink);
-        let mut directory = Directory::new(s, &self.p, self.device.id, now);
-        directory.own = Some((self.device.account, self.account.roster()));
-        let mut receipts = Vec::new();
-        let keys = unwrap_chain_paginated(
-            key,
-            &wraps,
-            oldest,
-            self.p.crypto(),
-            &mut WrapVerification {
-                authors: SpaceAuthorDirectory {
-                    rosters: &mut directory,
-                    membership: &membership,
-                }
-                .for_content(authority),
-                now,
-                sink: &mut tracked,
-            },
-            &mut receipts,
-        )?;
-        self.account.history_mut().extend(keys);
-        for receipt in receipts {
-            self.account.record_accepted(receipt, self.p.crypto())?;
-        }
-        let mut opened = BTreeMap::new();
-        let mut complete = true;
-        for entry in entries {
-            let mut source = Directory::new(s, &self.p, self.device.id, now);
-            let (key, info) = match self.account.open_archived_space_with_proof_source(
-                &entry,
-                &mut source,
-                now,
-                self.p.crypto(),
-                sink,
             ) {
-                Ok(pair) => pair,
-                Err(
-                    CoreError::AuthorNotCovered
-                    | CoreError::AuthorRemovedUnsealed
-                    | CoreError::HistoryGap { .. },
-                ) => {
-                    complete = false;
-                    continue;
+                Ok(update) => {
+                    self.backfill_omissions = update.omitted;
+                    for (device, manifest) in &update.manifests {
+                        crate::server::publish_removal_manifest(
+                            s,
+                            self.device.account,
+                            *device,
+                            manifest,
+                        )?;
+                    }
+                    self.recovery_backfill = Some(update.roster.hash(self.p.crypto())?);
+                    s.publish_roster(self.device.account, bytes(&update.roster)?)
+                        .map_err(roster_refused)?;
+                    return Ok(false);
+                }
+                Err(CoreError::BackfillAllOmitted { omitted }) => {
+                    // Publication is final even if history still needs a proof.
+                    self.backfill_omissions = omitted;
+                    self.recovery_index = None;
+                    self.recovery_backfill = None;
                 }
                 Err(err) => return Err(err),
-            };
-            let accounts = group_info_accounts(&info, key.space, key.epoch)?;
-            if !accounts.contains(&self.device.account) {
-                return Err(CoreError::NotInRoster);
-            }
-            if let Some((prior, _)) = opened.insert((key.space, key.epoch), (key.clone(), accounts))
-            {
-                if prior.as_bytes() != key.as_bytes() {
-                    return Err(CoreError::HistoryWrapInvalid);
-                }
             }
         }
-        for ((space, epoch), (key, accounts)) in opened {
-            if accounts.len() == 1 {
-                self.personal_archive_epochs.insert((space, epoch));
-            }
-            for account in accounts {
-                if !self.historical_membership.iter().any(|m| {
-                    m.space == space
-                        && m.account == account
-                        && m.first_epoch <= epoch
-                        && epoch <= m.last_epoch
-                }) {
-                    self.historical_membership.push(SpaceMembershipInterval {
-                        space,
-                        account,
-                        first_epoch: epoch,
-                        last_epoch: epoch,
-                    });
-                }
-            }
-            if let Some(joined) = self.spaces.get_mut(&space) {
-                joined.history_mut().insert(key);
-            } else {
-                let keys = self.archived_space_keys.entry(space).or_default();
-                if !keys.iter().any(|k| k.epoch == epoch) {
-                    keys.push(key);
-                }
+        Ok(true)
+    }
+
+    /// Keep an authenticated archived key with the membership its GroupInfo shows.
+    fn record_archive(
+        &mut self,
+        key: HistoryKey,
+        accounts: BTreeSet<AccountId>,
+        sink: &mut dyn gotthard_core::SecurityEventSink,
+    ) {
+        let (space, epoch) = (key.space, key.epoch);
+        if accounts.len() == 1 {
+            self.personal_archive_epochs.insert((space, epoch));
+        }
+        for account in accounts {
+            if !self.historical_membership.iter().any(|m| {
+                m.space == space
+                    && m.account == account
+                    && m.first_epoch <= epoch
+                    && epoch <= m.last_epoch
+            }) {
+                self.historical_membership.push(SpaceMembershipInterval {
+                    space,
+                    account,
+                    first_epoch: epoch,
+                    last_epoch: epoch,
+                });
             }
         }
-        if complete {
-            self.recovery_checkpoint = None;
+        if let Some(joined) = self.spaces.get_mut(&space) {
+            joined.history_mut().insert_archived(key, sink);
+        } else {
+            let keys = self.archived_space_keys.entry(space).or_default();
+            keys.insert_archived(key, sink);
         }
-        Ok(())
     }
 
     /// Upload both seal tiers and the escrow share; returns the sealed account epoch.
@@ -1707,7 +1720,12 @@ impl TestClient {
             self.account.record_accepted(receipt, self.p.crypto())?;
         }
         self.last_security_events.extend(events.0);
-        result
+        // Contradictory archive keys are held, but no walk starts from them.
+        if sp.history().candidates(space, epoch).is_empty() {
+            result
+        } else {
+            Ok(())
+        }
     }
 
     /// Fetch `item/<space>/<item>`, validate the header against an authenticated single-shot
@@ -1865,12 +1883,16 @@ impl TestClient {
             {
                 return Err(CoreError::NotInRoster);
             }
-            let key = self
+            let keys = self
                 .archived_space_keys
                 .get(&expected.space)
-                .and_then(|keys| keys.iter().find(|key| key.epoch == expected.epoch))
-                .ok_or(CoreError::NotInRoster)?;
-            archived.insert(key.clone());
+                .map_or(&[][..], |keys| {
+                    keys.candidates(expected.space, expected.epoch)
+                });
+            if keys.is_empty() {
+                return Err(CoreError::NotInRoster);
+            }
+            archived.extend(keys.iter().cloned());
         }
         Ok(archived)
     }
@@ -2192,7 +2214,7 @@ impl TestClient {
 
         let h_acct_prev = released.history_key().clone();
         // Only walk old account wraps when an archive actually needs an older key.
-        let entries = load_archives(s, account)?;
+        let entries = load_archives(s, account);
         let oldest_required = entries
             .iter()
             .map(|entry| entry.account_epoch)
@@ -2217,40 +2239,42 @@ impl TestClient {
             sink: &mut tracked,
         };
         let mut receipts = Vec::new();
-        let recovered_acct = match unwrap_chain_paginated(
-            &h_acct_prev,
-            &acct_wraps,
-            oldest_required,
-            p.crypto(),
-            &mut verification,
-            &mut receipts,
-        ) {
-            Ok(keys) => keys,
-            Err(CoreError::AuthorRemovedUnsealed) => vec![h_acct_prev.clone()],
-            Err(err) => return Err(err),
-        };
+        let mut recovered_acct = HistoryChain::new();
+        recovered_acct.insert(h_acct_prev.clone());
+        // Keep what was reached before a missing or bad wrap. Later looks continue there.
+        if let Ok(mut walker) =
+            HistoryWalker::new(h_acct_prev.clone(), &acct_wraps, oldest_required)
+        {
+            while let Ok(WalkStep::More) = walker.next_page_into_observing(
+                &mut recovered_acct,
+                p.crypto(),
+                &mut verification,
+                |receipt| receipts.push(receipt),
+            ) {}
+        }
         for receipt in receipts {
             account_grp.record_accepted(receipt, p.crypto())?;
         }
-        account_grp.history_mut().extend(recovered_acct);
+        let group = account_grp.id();
+        account_grp.history_mut().extend(
+            (oldest_required..=h_acct_prev.epoch)
+                .flat_map(|epoch| recovered_acct.candidates(group, epoch))
+                .cloned(),
+        );
         // Open verified account archive entries; hold (fail closed, do not open or rejoin)
-        // unsealed pre-loss entries from devices dropped by recovery until their
-        // escrow-derived removal seals mature locally.
+        // all others. Unsealed pre-loss entries from devices dropped by recovery wait for
+        // their escrow-derived removal seals. Later looks try every closed entry again.
         let mut all_archives = Vec::new();
         let mut openable_entries = Vec::new();
         for entry in &entries {
-            match account_grp.open_all_archives(
+            if let Ok(mut opened) = account_grp.open_all_archives(
                 std::slice::from_ref(entry),
                 complete,
                 p.crypto(),
                 &mut sink,
             ) {
-                Ok(mut opened) => {
-                    all_archives.append(&mut opened);
-                    openable_entries.push(entry.clone());
-                }
-                Err(CoreError::AuthorRemovedUnsealed) => {}
-                Err(err) => return Err(err),
+                all_archives.append(&mut opened);
+                openable_entries.push(entry.clone());
             }
         }
         let latest_spaces =
@@ -2262,6 +2286,7 @@ impl TestClient {
         }
 
         // Publish signed wraps bridging the external join and lost-device removal commits.
+        let mut first_wrap = None;
         for ep in h_acct_prev.epoch.saturating_add(1)..=account_grp.epoch() {
             if let (Some(older), Some(newer)) = (
                 account_grp.history().get(account_grp.id(), ep - 1),
@@ -2269,6 +2294,9 @@ impl TestClient {
             ) {
                 let w = wrap(older, newer, &p, device.signer(), account_grp.author_ref())?;
                 account_grp.record_published_wrap(&w, p.crypto())?;
+                if older.epoch == h_acct_prev.epoch {
+                    first_wrap = Some(w.clone());
+                }
                 let wrap_bytes = bytes(&w)?;
                 s.put_blob(
                     wrap_blob_key(account_grp.id(), ep, &wrap_bytes, p.crypto())?,
@@ -2295,6 +2323,8 @@ impl TestClient {
             removal_proofs: RemovalProofs::new(),
             recovery_index: None,
             recovery_checkpoint: None,
+            first_wrap: None,
+            archive_watch: None,
             recovery_backfill: None,
             backfill_omissions: BTreeMap::new(),
             personal_archive_epochs: BTreeSet::new(),
@@ -2309,6 +2339,7 @@ impl TestClient {
         };
         client.recovery_index = Some(released);
         client.recovery_checkpoint = Some(h_acct_prev);
+        client.first_wrap = first_wrap;
         for (space_id, epoch, accounts) in archived_membership {
             client
                 .historical_membership
@@ -2418,7 +2449,10 @@ impl TestClient {
                 // Shared space: wait for another member's sync_person; retain archived keys across Deny breaks.
                 let mut retained = space_keys;
                 retained.push(latest_key);
-                client.archived_space_keys.insert(space_id, retained);
+                let keys = client.archived_space_keys.entry(space_id).or_default();
+                for key in retained {
+                    keys.insert_archived(key, &mut sink);
+                }
             }
         }
 
@@ -2673,8 +2707,8 @@ mod tests {
     }
 
     #[test]
-    fn backfill_exposes_the_returned_device_while_publishing_the_other_list() {
-        use gotthard_core::roster::{RosterEntry, SignerKind, RECOVERY_DELAY_SECS};
+    fn backfill_exposes_the_omitted_device_while_publishing_the_other_list() {
+        use gotthard_core::roster::{RemovalSeal, RosterEntry, SignerKind, RECOVERY_DELAY_SECS};
         let mut s = HonestServer::default();
         let (mut old, code) = TestClient::first_device(&mut s, sample(10));
         let other = old.add_own_device(&mut s, sample(20));
@@ -2688,28 +2722,208 @@ mod tests {
         next.prev = tip.hash(client.p.crypto()).unwrap();
         next.version += 1;
         next.removals.clear();
-        next.devices.push(RosterEntry {
+        let lost = RosterEntry {
             device: old.device.id,
             signature_key: old.device.public_key().to_vec(),
             added_at: done.wall_secs,
-        });
-        let returned = next
+        };
+        let mut returning = next.clone();
+        returning.devices.push(lost.clone());
+        let returning = returning
             .sign(client.device.signer(), SignerKind::Device)
             .unwrap();
-        // Apply the signed roster before publication. Sync alone does not
-        // adopt a device addition without its matching MLS commit.
         assert_eq!(
-            client.receive_roster(&mut s, returned, done),
-            Ok(RosterChange::Applied)
+            client.receive_roster(&mut s, returning, done),
+            Err(CoreError::DeviceIdReused)
         );
-        client.sync(&mut s, done).unwrap();
+        // A list for the lost device that took effect earlier is not published again.
+        next.removals =
+            vec![RemovalSeal::from_index(&lost, &Default::default(), client.p.crypto()).unwrap()];
+        let sealed = next
+            .sign(client.device.signer(), SignerKind::Device)
+            .unwrap();
+        assert!(matches!(
+            client.receive_roster(&mut s, sealed, done),
+            Ok(RosterChange::PendingRecovery { .. })
+        ));
+        client
+            .sync(&mut s, sample(done.wall_secs + RECOVERY_DELAY_SECS))
+            .unwrap();
         assert_eq!(
             client.backfill_omissions,
-            BTreeMap::from([(old.device.id, BackfillOmission::Returned)])
+            BTreeMap::from([(old.device.id, BackfillOmission::AlreadySealed)])
         );
         let (pending, _) = client.account.roster().pending().unwrap();
         assert_eq!(pending.roster.removals.len(), 1);
         assert_eq!(pending.roster.removals[0].device, other.device.id);
+    }
+
+    /// The laptop signs the removal, and the watch commits the matching MLS Remove.
+    fn remove_fully(
+        s: &mut HonestServer,
+        laptop: &mut TestClient,
+        watch: &TestClient,
+        target: &Device,
+        now: TimeSample,
+    ) {
+        use openmls::prelude::{GroupId, MlsGroup};
+        laptop.revoke_device(s, target.id, now).unwrap();
+        let id = laptop.account.id();
+        let mut group = MlsGroup::load(watch.p.storage(), &GroupId::from_slice(&id.0))
+            .unwrap()
+            .unwrap();
+        let leaf = group
+            .members()
+            .find(|m| m.signature_key == target.public_key())
+            .unwrap()
+            .index;
+        let (remove, _, _) = group
+            .remove_members(&watch.p, watch.device.signer(), &[leaf])
+            .unwrap();
+        group.merge_pending_commit(&watch.p).unwrap();
+        s.post(id.0, bytes(&remove).unwrap());
+        laptop.sync(s, now).unwrap();
+        let key = target.public_key();
+        assert!(!laptop.account.roster().contains_key(key, now));
+    }
+
+    struct ReusedIds {
+        laptop: TestClient,
+        watch: TestClient,
+        phone: TestClient,
+        code: RecoveryCode,
+        now: TimeSample,
+        lists: [SignedRoster; 2],
+    }
+
+    /// The laptop removed a tablet; the hostile phone is still listed. The phone signs two lists
+    /// that reuse a device ID: one lists the tablet again, one gives the laptop another key.
+    fn lists_that_reuse_an_id(s: &mut HonestServer) -> ReusedIds {
+        use gotthard_core::roster::{RosterEntry, SignerKind, NEW_DEVICE_COOL_OFF_SECS};
+        let (mut laptop, code) = TestClient::first_device(s, sample(10));
+        let phone = laptop.add_own_device(s, sample(20));
+        let tablet = laptop.add_own_device(s, sample(30));
+        let watch = laptop.add_own_device(s, sample(40));
+        let now = sample(100 + 2 * NEW_DEVICE_COOL_OFF_SECS);
+        s.set_server_time(ServerTime(now.wall_secs));
+        remove_fully(s, &mut laptop, &watch, &tablet.device, now);
+
+        let tip = laptop.account.roster().history().last().unwrap();
+        let mut next = tip.roster.clone();
+        next.version += 1;
+        next.prev = tip.hash(laptop.p.crypto()).unwrap();
+        next.removals.clear();
+        // Both are sensitive, so that they also fit into a veto message.
+        next.recovery_seal_key[0] ^= 1;
+        let mut returned = next.clone();
+        returned.devices.push(RosterEntry {
+            device: tablet.device.id,
+            signature_key: tablet.device.public_key().to_vec(),
+            added_at: now.wall_secs,
+        });
+        let mut swapped = next;
+        let other = Device::generate(&laptop.p, laptop.device.account).unwrap();
+        let entry = swapped
+            .devices
+            .iter_mut()
+            .find(|d| d.device == laptop.device.id)
+            .unwrap();
+        entry.signature_key = other.public_key().to_vec();
+        let lists =
+            [returned, swapped].map(|r| r.sign(phone.device.signer(), SignerKind::Device).unwrap());
+        for list in &lists {
+            assert_eq!(
+                laptop
+                    .account
+                    .roster()
+                    .clone()
+                    .apply(list.clone(), now, laptop.p.crypto()),
+                Err(CoreError::DeviceIdReused)
+            );
+        }
+        ReusedIds {
+            laptop,
+            watch,
+            phone,
+            code,
+            now,
+            lists,
+        }
+    }
+
+    /// The laptop removes the phone, which then posts both lists as veto messages.
+    fn posted_as_vetoes(s: &mut HonestServer) -> ReusedIds {
+        use gotthard_core::roster::PendingVeto;
+        let mut f = lists_that_reuse_an_id(s);
+        remove_fully(s, &mut f.laptop, &f.watch, &f.phone.device, f.now);
+        for proposal in f.lists.clone() {
+            let hash = proposal.hash(f.phone.p.crypto()).unwrap();
+            let veto = PendingVeto::sign(hash, &f.phone.device).unwrap();
+            s.post_veto(&PendingVetoMessage { proposal, veto }).unwrap();
+        }
+        f
+    }
+
+    #[test]
+    fn published_list_that_reuses_an_id_does_not_stop_sync() {
+        for i in 0..2 {
+            let mut s = HonestServer::default();
+            let ReusedIds {
+                mut laptop,
+                watch,
+                phone,
+                now,
+                lists,
+                ..
+            } = lists_that_reuse_an_id(&mut s);
+            let before = laptop.account.roster().effective(now).clone();
+            s.publish_roster(laptop.device.account, bytes(&lists[i]).unwrap())
+                .unwrap();
+            for _ in 0..3 {
+                laptop.sync(&mut s, now).unwrap();
+            }
+            assert_eq!(laptop.account.roster().effective(now), &before);
+            assert!(laptop.account.roster().pending().is_none());
+            // The laptop can still remove the phone.
+            remove_fully(&mut s, &mut laptop, &watch, &phone.device, now);
+        }
+    }
+
+    #[test]
+    fn veto_message_that_reuses_an_id_does_not_stop_sync() {
+        let mut s = HonestServer::default();
+        let ReusedIds {
+            mut laptop, now, ..
+        } = posted_as_vetoes(&mut s);
+        for _ in 0..3 {
+            laptop.sync(&mut s, now).unwrap();
+        }
+        assert_eq!(laptop.account.roster().pending_vetoes().count(), 0);
+        let tv = laptop.add_own_device(&mut s, now);
+        assert!(laptop
+            .account
+            .roster()
+            .contains_key(tv.device.public_key(), now));
+    }
+
+    #[test]
+    fn veto_message_that_reuses_an_id_does_not_stop_recovery() {
+        use gotthard_core::roster::RECOVERY_DELAY_SECS;
+        let mut s = HonestServer::default();
+        let ReusedIds {
+            laptop,
+            phone,
+            code,
+            now,
+            ..
+        } = posted_as_vetoes(&mut s);
+        let done = sample(now.wall_secs + RECOVERY_DELAY_SECS);
+        let (mut client, _) =
+            TestClient::recover(&mut s, &code, laptop.device.account, now, done).unwrap();
+        let key = client.device.public_key().to_vec();
+        assert!(client.account.roster().contains_key(&key, done));
+        let key = phone.device.public_key();
+        assert!(!client.account.roster().contains_key(key, done));
     }
 
     #[test]

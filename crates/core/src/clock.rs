@@ -33,7 +33,7 @@ pub(crate) struct ElapsedClock {
 }
 
 /// A point on both local timelines. The elapsed coordinate spans boots.
-#[derive(Clone, Copy, TlsDeserialize, TlsSerialize, TlsSize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TlsDeserialize, TlsSerialize, TlsSize)]
 pub(crate) struct Observation {
     pub(crate) wall: u64,
     elapsed: u64,
@@ -124,6 +124,12 @@ impl ElapsedClock {
         self.max_wall = self.max_wall.max(sample.wall_secs);
         self.elapsed_secs = self.elapsed_secs.saturating_add(credit);
         self.current()
+    }
+
+    /// The current boot and its uptime. Two of them in one boot show which came first, whatever
+    /// the wall clock does.
+    pub(crate) fn uptime(&self) -> ([u8; 16], u64) {
+        (self.last_boot, self.last_mono)
     }
 
     pub(crate) fn current(&self) -> Observation {

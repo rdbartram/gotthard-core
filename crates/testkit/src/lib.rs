@@ -8,7 +8,7 @@ pub use client::{
     archive_blob_key, chunked_blob_key, deliver_tenant_history_denies, item_blob_key,
     post_tenant_history_deny, recovery_history_seal_blob_key, recovery_seal_blob_key,
     select_settled_chain, tenant_history_seal_blob_key, tenant_seal_blob_key, wrap_blob_key,
-    wrap_edge_prefix, TestClient,
+    wrap_edge_prefix, ArchiveSearch, OldHistory, TestClient,
 };
 pub use malicious::{Attack, MaliciousServer};
 pub use server::{DeliveryServer, HonestServer, PublishRefusal};
@@ -74,4 +74,36 @@ pub fn snapshot_inventory(
         }
     }
     snapshot_groups(&provider, ids)
+}
+
+/// Enrol `account` at `now` in a tenant without an admin set, and let the change take effect
+/// 72 hours later. Returns the device-signed roster.
+pub fn enrol_tenant(
+    account: &mut gotthard_core::account::Account,
+    p: &impl openmls::prelude::OpenMlsProvider,
+    tenant_key: &gotthard_core::device::SignatureKeyPair,
+    seal_key: Vec<u8>,
+    (account_access, history): (
+        gotthard_core::roster::TenantAccountAccess,
+        gotthard_core::roster::TenantHistoryRelease,
+    ),
+    now: gotthard_core::TimeSample,
+) -> Result<gotthard_core::roster::SignedRoster, gotthard_core::CoreError> {
+    use gotthard_core::{roster::*, TenantId, VecSink};
+    let id = TenantId::random(p.rand())?;
+    let anchor = TenantEnrolmentAnchor::new(id, tenant_key.public().to_vec(), seal_key)?;
+    let policy = TenantRecoveryPolicy {
+        account_access,
+        history,
+        admin_set_version: 0,
+        admin_set_hash: [0; 32],
+    };
+    let policy = SignedTenantPolicy::sign(id, 1, policy, tenant_key)?;
+    let sink = &mut VecSink::default();
+    let signed = account.enrol_tenant(&anchor, &policy, None, now, p.crypto(), sink)?;
+    let mut later = now;
+    later.wall_secs += RECOVERY_DELAY_SECS;
+    later.mono_secs += RECOVERY_DELAY_SECS;
+    assert_eq!(account.roster().effective(later), &signed.roster);
+    Ok(signed)
 }

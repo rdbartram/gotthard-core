@@ -4,6 +4,9 @@ use crate::CoreError;
 pub const FRESHNESS_WARN_SECS: u64 = 604_800;
 pub const SELF_UPDATE_SECS: u64 = 604_800;
 pub const DEVICE_EXPIRY_SECS: u64 = 7_776_000;
+/// Draft for Ryan: grace period after a key package's `not_after` before deleting its unused
+/// private keys (`Device::prune_expired_key_packages`).
+pub const KEY_PACKAGE_DELETE_GRACE_SECS: u64 = 86_400;
 
 pub const MAX_DEVICES_PER_ACCOUNT: usize = 32;
 /// Fail-closed per-parent resource bound on retained pending-veto guards (spec/00 §4).
@@ -21,6 +24,7 @@ pub const MAX_LINEAGE_BYTES: usize = 4096;
 /// Total work budget for one streamed held manifest, measured in object hashes.
 pub const MAX_HELD_MANIFEST_HASHES: usize = 65_536;
 pub const MAX_HISTORY_WALK: usize = 4096;
+/// Distinct history keys followed per epoch, and bridge candidates read per migration.
 pub const MAX_WRAP_CANDIDATES_PER_EDGE: usize = 16;
 pub const MAX_WRAP_SLICE_PER_CALL: usize = MAX_HISTORY_WALK * MAX_WRAP_CANDIDATES_PER_EDGE;
 pub const CHUNK_BYTES: usize = 65_536;
@@ -34,6 +38,23 @@ pub const MAX_ROLES: usize = 32;
 pub const MAX_CONTENT_RULES_PER_ROLE: usize = 32;
 pub const MAX_ROLE_NAME_BYTES: usize = 64;
 pub const MAX_CONTENT_KIND_BYTES: usize = 64;
+pub const KT_MAX_NOTE_BYTES: usize = 131_072;
+pub const KT_MAX_NOTE_SIGNATURES: usize = 32;
+pub const KT_MAX_KEY_NAME_BYTES: usize = 255;
+pub const KT_MAX_EXTERNALS: usize = 7;
+pub const KT_MAX_FUTURE_SECS: u64 = 300;
+/// Draft for Ryan (O12): age before the device emits `SecurityEvent::KtStaleWarning` (24 h).
+pub const KT_WARN_SECS: u64 = 86_400;
+/// Draft for Ryan (O12): age after which access-widening actions fail closed with `KtStale` (48 h).
+pub const KT_BLOCK_SECS: u64 = 172_800;
+/// Draft for Ryan (O13): oldest audited KT view accepted for device admission or admin counting (24 h).
+pub const KT_MAX_STALENESS_SECS: u64 = 86_400;
+/// Draft for Ryan (S0b T6b): maximum retained pending-recovery attested-time anchor entries in
+/// `KtState` (T6b/T9).
+pub const MAX_KT_PENDING: usize = 8;
+/// Draft for Ryan (S0b T6b): expiry window after which an unreferenced pending anchor entry is
+/// dropped (30 days).
+pub const KT_PENDING_EXPIRY_SECS: u64 = 30 * 86_400;
 
 pub(crate) fn check(n: usize, max: usize, what: &'static str) -> Result<(), CoreError> {
     if n > max {

@@ -151,16 +151,14 @@ impl RosterView {
             .any(|v| self.stops_recoveries(&v.proposal))
     }
 
-    /// Refuse account-group ReInit while this device's own effective view is unsettled
-    /// Precondition check for staging an account-group ReInit (spec/02, Account-group
-    /// migration): refuses a pending user or tenant recovery, a recovery veto retained
-    /// under the effective parent, or the local device's ordinary new-device cool-off.
+    /// Check whether this device may stage an account-group ReInit (spec/02).
+    /// A pending user or tenant recovery, a recovery veto retained under the effective
+    /// parent, or the local device's new-device cool-off blocks staging.
     ///
-    /// Ordinary new-device cool-off is enforced only by the staging committer. Confirmation
-    /// and receipt instead call [`Self::check_account_reinit_unsettled`] together with
-    /// [`Self::in_post_recovery_cool_off`] so an ordinarily paired device (< 24 h old) can
-    /// still accept another device's winning ReInit.
-    /// A refusal is retryable: nothing but the local clock advances here.
+    /// Confirmation and receipt still check for pending recoveries and vetoes, but
+    /// only post-recovery cool-off applies. An ordinarily paired device can accept
+    /// another device's winning ReInit during its first 24 hours.
+    /// A refusal is retryable. Only the local clock advances here.
     pub fn check_account_reinit(
         &mut self,
         local_device: DeviceId,
@@ -234,10 +232,22 @@ impl RosterView {
         self.vetoes
             .denied
             .insert(message.veto.proposal_hash, message.clone());
+        let uptime = self.clock.as_ref().map(ElapsedClock::uptime);
+        self.vetoes
+            .stopped_at
+            .insert(message.veto.proposal_hash, uptime);
         if cancels_pending {
             self.pending = None;
         }
         Ok(cancels_pending)
+    }
+
+    /// True if a key log check at `check` is newer than the Stop of `proposal_hash`. The same
+    /// second doesn't count, because the order isn't known.
+    pub(crate) fn checked_after_stop(&self, proposal_hash: &[u8; 32], check: TimeSample) -> bool {
+        self.vetoes.stopped_at.get(proposal_hash).is_none_or(|at| {
+            at.is_some_and(|(boot, uptime)| check.boot_id == boot && check.mono_secs > uptime)
+        })
     }
 
     pub(super) fn sign_veto(
@@ -372,6 +382,14 @@ impl RosterView {
         let account = parent.roster.account;
         if let Some(installed) = self.effective_version(version) {
             if installed == &message.proposal {
+                if installed.is_tenant_immediate(&parent.roster) {
+                    // It never waited, so this is not a Stop that came too late, but the "no"
+                    // to the release of old messages.
+                    if let Some(install) = &mut self.tenant_install {
+                        install.denied |= install.version == version;
+                    }
+                    return Ok(());
+                }
                 if sink.wants_events() && self.remember_fork(message.veto.proposal_hash) {
                     sink.emit(SecurityEvent::ForkDetected { account, version });
                 }
@@ -389,8 +407,12 @@ impl RosterView {
         Ok(())
     }
 
-    /// Install a change this device refuses because of a veto. Call it only after the person
-    /// has said that the change is right; for a contact, only after asking them another way.
+    /// Install a contact's change that this device refuses because of a veto. Call it only after
+    /// the person has asked the contact another way. The key log doesn't cover contacts yet.
+    ///
+    /// For the person's own account, call [`crate::account::Account::accept_denied_change`]. The
+    /// own view can't ask the key log, so here it takes only a change that just removes devices.
+    /// Any other gives [`CoreError::KtStale`] and changes nothing.
     ///
     /// The server's "already took effect" is never enough, because a dishonest server could
     /// otherwise cancel a Stop. This is local: nothing is signed or sent.
@@ -407,6 +429,20 @@ impl RosterView {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<RosterChange, CoreError> {
+        // Only the view of an `Account` is bound to a group.
+        let may_widen = self.vetoes.group.is_none();
+        self.accept_denied(proposal_hash, now, may_widen, crypto, sink)
+    }
+
+    /// `may_widen` is the key log's answer for a change that does more than remove devices.
+    pub(crate) fn accept_denied(
+        &mut self,
+        proposal_hash: [u8; 32],
+        now: TimeSample,
+        may_widen: bool,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<RosterChange, CoreError> {
         // A wait that has ended comes first, so the person can't undo what it installed.
         let observed = self.advance_with_events(now, crypto, sink);
         let message = self
@@ -415,6 +451,9 @@ impl RosterView {
             .get(&proposal_hash)
             .ok_or(CoreError::NoPendingProposal)?;
         message.verify(&self.current, self.history.iter(), crypto)?;
+        if !may_widen && message.proposal.roster.widens(&self.current.roster) {
+            return Err(CoreError::KtStale);
+        }
         let proposal = message.proposal.clone();
 
         let account = self.current.roster.account;

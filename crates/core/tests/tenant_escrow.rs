@@ -212,6 +212,354 @@ fn waiting() -> ReleaseDecision {
     }
 }
 
+// Exercise both public decisions with the same signed prefix. The final recovery
+// uses the matching recovery key and a real replacement with unsealed removals.
+fn release_decisions(f: &Setup, chain: &mut Vec<SignedRoster>) -> [ReleaseDecision; 2] {
+    let since = ServerTime(T);
+    let now = ServerTime(T + RECOVERY_DELAY_SECS);
+    let crypto = f.p.crypto();
+    let user = f.code_signed();
+    let hash = f.hash(&user);
+    chain.push(user);
+    let personal = escrow_release_allowed(f.account, chain, &[], hash, since, now, crypto);
+    chain.pop();
+
+    let tenant = f.tenant_signed();
+    let hash = f.hash(&tenant);
+    chain.push(tenant);
+    let company =
+        tenant_escrow_release_allowed(f.account, chain, &[], hash, since, now, None, crypto);
+    chain.pop();
+    [personal, company]
+}
+
+fn device_successor(f: &Setup) -> SignedRoster {
+    let mut next = f.g.roster.clone();
+    next.version += 1;
+    next.prev = f.hash(&f.g);
+    next.sign(f.a.signer(), SignerKind::Device).unwrap()
+}
+
+// Full depth takes thousands of signature checks, so these run in the release step of
+// scripts/ci-local.sh.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow: run with --release")]
+fn release_bound_counts_successors_after_genesis_for_both_seals() {
+    let mut f = two_admins();
+    let mut chain = vec![f.g.clone()];
+    // Advance the fixture's parent once per version. Sign the prefix just once.
+    for _ in 1..4095 {
+        f.g = device_successor(&f);
+        chain.push(f.g.clone());
+    }
+    let below = release_decisions(&f, &mut chain); // 4,096 versions including recovery
+    f.g = device_successor(&f);
+    chain.push(f.g.clone());
+    let at = release_decisions(&f, &mut chain); // 4,097 versions
+    let sibling = device_successor(&f);
+    chain.push(sibling.clone());
+    let cancelled = release_decisions(&f, &mut chain); // same depth plus a device sibling
+    f.g = sibling;
+    let above = release_decisions(&f, &mut chain); // 4,098 versions on one path
+
+    assert_eq!(below, [ReleaseDecision::Release; 2]);
+    assert_eq!(at, [ReleaseDecision::Release; 2]);
+    assert_eq!(cancelled, [ReleaseDecision::Cancelled; 2]);
+    assert_eq!(above, [ReleaseDecision::Unverified; 2]);
+}
+
+/// More than any limit on the number of lists, Stops or approvals there has been.
+const FLOOD: usize = 5_000;
+
+/// Both decisions after 72 hours: the code recovery's, then the tenant's. The recoveries
+/// themselves are added at the end of `lists`.
+fn both(f: &Setup, lists: &[SignedRoster], stops: &[PendingVetoMessage]) -> [ReleaseDecision; 2] {
+    let (user, tenant) = (f.code_signed(), f.tenant_signed());
+    let mut lists = lists.to_vec();
+    lists.extend([user.clone(), tenant.clone()]);
+    let (since, now) = (ServerTime(T), ServerTime(T + RECOVERY_DELAY_SECS));
+    let crypto = f.p.crypto();
+    [
+        escrow_release_allowed(f.account, &lists, stops, f.hash(&user), since, now, crypto),
+        tenant_escrow_release_allowed(
+            f.account,
+            &lists,
+            stops,
+            f.hash(&tenant),
+            since,
+            now,
+            None,
+            crypto,
+        ),
+    ]
+}
+
+fn stop_by(f: &Setup, proposal: &SignedRoster, by: &Device) -> PendingVetoMessage {
+    PendingVetoMessage {
+        proposal: proposal.clone(),
+        veto: PendingVeto::sign(f.hash(proposal), by).unwrap(),
+    }
+}
+
+/// Lists that look like a device's change beside the recovery, and are not one.
+fn junk_lists(f: &Setup) -> Vec<SignedRoster> {
+    let rival = device_successor(f);
+    let resign = |change: &dyn Fn(&mut DeviceRoster), by: &Device| {
+        let mut r = rival.roster.clone();
+        change(&mut r);
+        r.sign(by.signer(), SignerKind::Device).unwrap()
+    };
+    let mut unsigned = rival.clone();
+    unsigned.signature = vec![0; 64];
+    // Over a size limit. The decoder refuses these, so only a caller's mistake brings them here.
+    let mut long_key = rival.clone();
+    long_key.signer_key.push(0);
+    let mut long_signature = rival.clone();
+    long_signature.signature.push(0);
+    let mut too_many = rival.clone();
+    too_many.roster.devices = vec![entry(&f.a); 33];
+    vec![
+        unsigned,
+        long_key,
+        long_signature,
+        too_many,
+        resign(&|_| {}, &f.outsider),
+        resign(&|r| r.version += 1, &f.a),
+        resign(&|r| r.prev = [9; 32], &f.a),
+        resign(&|r| r.account = AccountId([9; 32]), &f.a),
+        // Drops a device without a removal seal.
+        resign(&|r| r.devices.truncate(1), &f.a),
+        // The first version, once more.
+        f.g.clone(),
+    ]
+}
+
+/// Messages that look like a Stop of a recovery, and are not one.
+fn junk_stops(f: &Setup) -> Vec<PendingVetoMessage> {
+    let recovery = f.code_signed();
+    let good = stop_by(f, &recovery, &f.a);
+    let mut unsigned = good.clone();
+    unsigned.veto.sig = [0; 64];
+    let mut wrong_device = good.clone();
+    wrong_device.veto.signer_device = f.b.id;
+    let mut other_hash = good.clone();
+    other_hash.veto.proposal_hash = [9; 32];
+    let mut forged_proposal = recovery.clone();
+    forged_proposal.signature = vec![0; 64];
+    let mut long_key = good.clone();
+    long_key.proposal.signer_key.push(0);
+    let mut other_parent = recovery.roster.clone();
+    other_parent.prev = [9; 32];
+    let other_parent = other_parent
+        .sign(f.user.signer(), SignerKind::Recovery)
+        .unwrap();
+    vec![
+        unsigned,
+        wrong_device,
+        other_hash,
+        long_key,
+        stop_by(f, &forged_proposal, &f.a),
+        stop_by(f, &other_parent, &f.a),
+        stop_by(f, &recovery, &f.outsider),
+        // Stops a device's change, not a recovery.
+        stop_by(f, &device_successor(f), &f.a),
+    ]
+}
+
+/// Copies of `junk` up to `n`, each with other bytes.
+fn flood<J: Clone>(junk: &[J], n: usize, number: impl Fn(&mut J, u64)) -> Vec<J> {
+    (0..n)
+        .map(|i| {
+            let mut j = junk[i % junk.len()].clone();
+            number(&mut j, i as u64);
+            j
+        })
+        .collect()
+}
+
+fn many_stops(f: &Setup) -> Vec<PendingVetoMessage> {
+    flood(&junk_stops(f)[..1], FLOOD, |s, i| {
+        s.veto.sig[..8].copy_from_slice(&i.to_be_bytes());
+    })
+}
+
+fn many_lists(f: &Setup) -> Vec<SignedRoster> {
+    flood(&junk_lists(f)[..1], FLOOD, |r, i| {
+        r.signature[..8].copy_from_slice(&i.to_be_bytes());
+    })
+}
+
+#[test]
+fn junk_stops_do_not_block_a_recovery() {
+    let f = two_admins();
+    let lists = [f.g.clone()];
+    for stop in junk_stops(&f) {
+        assert_eq!(both(&f, &lists, &[stop]), [ReleaseDecision::Release; 2]);
+    }
+}
+
+#[test]
+fn junk_lists_do_not_block_a_recovery() {
+    let f = two_admins();
+    for junk in junk_lists(&f) {
+        let lists = [f.g.clone(), junk];
+        assert_eq!(both(&f, &lists, &[]), [ReleaseDecision::Release; 2]);
+    }
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow: run with --release")]
+fn no_amount_of_junk_blocks_a_recovery() {
+    let f = two_admins();
+    let path = [f.g.clone()];
+    let mut stops = many_stops(&f);
+    assert_eq!(both(&f, &path, &stops), [ReleaseDecision::Release; 2]);
+    // The real Stop counts behind all of them, for both recoveries (the F2 rule).
+    stops.push(stop_by(&f, &f.code_signed(), &f.a));
+    assert_eq!(both(&f, &path, &stops), [ReleaseDecision::Vetoed; 2]);
+
+    let mut lists = many_lists(&f);
+    // The same list over and over is no different.
+    lists.extend(vec![f.g.clone(); FLOOD]);
+    assert_eq!(both(&f, &lists, &[]), [ReleaseDecision::Release; 2]);
+    lists.push(device_successor(&f));
+    assert_eq!(both(&f, &lists, &[]), [ReleaseDecision::Cancelled; 2]);
+}
+
+/// Dropping a real change or Stop would release old messages to a thief. So it has to count at
+/// every place among the junk, whichever way round the server hands everything over.
+#[test]
+fn junk_never_hides_a_device_change_or_a_stop() {
+    let mut f = two_admins();
+    let mut path = vec![f.g.clone()];
+    for _ in 0..2 {
+        f.g = device_successor(&f);
+        path.push(f.g.clone());
+    }
+    let rival = device_successor(&f);
+    let stop = stop_by(&f, &f.tenant_signed(), &f.b);
+    let mut lists = junk_lists(&f);
+    lists.extend(path);
+    let stops = junk_stops(&f);
+    let turned = |n: usize, back: bool| {
+        let (mut l, mut s) = (lists.clone(), stops.clone());
+        let (a, b) = (n % l.len(), n % s.len());
+        l.rotate_left(a);
+        s.rotate_left(b);
+        if back {
+            l.reverse();
+            s.reverse();
+        }
+        (l, s)
+    };
+    for n in 0..lists.len() {
+        for back in [false, true] {
+            let (l, s) = turned(n, back);
+            assert_eq!(both(&f, &l, &s), [ReleaseDecision::Release; 2]);
+            let mut with_rival = l.clone();
+            with_rival.insert(n, rival.clone());
+            assert_eq!(both(&f, &with_rival, &s), [ReleaseDecision::Cancelled; 2]);
+            let mut with_stop = s.clone();
+            with_stop.insert(n % (s.len() + 1), stop.clone());
+            assert_eq!(both(&f, &l, &with_stop), [ReleaseDecision::Vetoed; 2]);
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow: run with --release")]
+fn junk_never_hides_a_device_change_or_a_stop_at_full_depth() {
+    let mut f = two_admins();
+    let mut path = vec![f.g.clone()];
+    for _ in 0..4095 {
+        f.g = device_successor(&f);
+        path.push(f.g.clone());
+    }
+    let rival = device_successor(&f);
+    let stop = stop_by(&f, &f.code_signed(), &f.a);
+    let mut lists = many_lists(&f);
+    lists.extend(junk_lists(&f));
+    lists.extend(path.into_iter().rev());
+    let mut stops = many_stops(&f);
+    stops.extend(junk_stops(&f));
+    assert_eq!(both(&f, &lists, &stops), [ReleaseDecision::Release; 2]);
+    for first in [false, true] {
+        let mut with_rival = lists.clone();
+        with_rival.insert(if first { 0 } else { lists.len() }, rival.clone());
+        assert_eq!(
+            both(&f, &with_rival, &stops),
+            [ReleaseDecision::Cancelled; 2]
+        );
+        let mut with_stop = stops.clone();
+        with_stop.insert(if first { 0 } else { stops.len() }, stop.clone());
+        assert_eq!(both(&f, &lists, &with_stop), [ReleaseDecision::Vetoed; 2]);
+    }
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow: run with --release")]
+fn junk_approvals_do_not_block_two_admins() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let h = f.hash(&r);
+    let mut junk = f.approve(&f.adm1, h);
+    junk.signature = vec![0; 64];
+    let mut approvals = flood(&[junk], FLOOD, |a, i| {
+        a.signature[..8].copy_from_slice(&i.to_be_bytes());
+    });
+    let later = T + RECOVERY_DELAY_SECS;
+    assert_eq!(f.decide(&r, &[], &approvals, &f.set, T + 1), waiting());
+    assert_eq!(
+        f.decide(&r, &[], &approvals, &f.set, later),
+        ReleaseDecision::Release
+    );
+    approvals.extend([f.approve(&f.adm1, h), f.approve(&f.adm2, h)]);
+    assert_eq!(
+        f.decide(&r, &[], &approvals, &f.set, T + 1),
+        ReleaseDecision::Release
+    );
+}
+
+/// A forged Stop for the same change and device must not take the place of the real one.
+#[test]
+fn a_server_keeps_the_real_stop() {
+    let f = two_admins();
+    let r = f.code_signed();
+    let h = f.hash(&r);
+    let stop = stop_by(&f, &r, &f.a);
+    let mut forged = stop.clone();
+    forged.veto.sig = [0; 64];
+    let server = |messages: &[&PendingVetoMessage]| {
+        let mut s = HonestServer::default();
+        s.set_server_time(ServerTime(T));
+        for list in [&f.g, &r] {
+            s.publish_roster(f.account, list.tls_serialize_detached().unwrap())
+                .unwrap();
+        }
+        for m in messages {
+            let _ = s.post_veto(m);
+        }
+        s.set_server_time(ServerTime(T + RECOVERY_DELAY_SECS));
+        s
+    };
+    assert_eq!(
+        server(&[&forged]).escrow_decision(f.account, h),
+        ReleaseDecision::Release
+    );
+    for order in [[&stop, &forged], [&forged, &stop]] {
+        let mut s = server(&order);
+        assert_eq!(s.escrow_decision(f.account, h), ReleaseDecision::Vetoed);
+        let wire = stop.tls_serialize_detached().unwrap();
+        // Nor does anything else posted under the key it has.
+        let keys = s.list_blobs(b"pending-veto/");
+        for key in &keys {
+            s.put_blob(key.clone(), vec![0; 7]);
+        }
+        assert!(keys.iter().any(|k| s.get_blob(k) == Some(wire.clone())));
+        assert_eq!(s.escrow_decision(f.account, h), ReleaseDecision::Vetoed);
+    }
+}
+
 #[test]
 fn two_distinct_admin_approvals_release_history_immediately() {
     let f = two_admins();
@@ -1611,7 +1959,7 @@ fn stop(f: &Setup, proposal: &SignedRoster, by: &Device) -> PendingVetoMessage {
 fn restart(f: &Setup, view: &RosterView) -> RosterView {
     let user = f.user.public_key().to_vec();
     let now = sample(T);
-    let (account, _) = Account::create(&f.p, &f.a, user, vec![1; 1216], None, now).unwrap();
+    let (account, _) = Account::create(&f.p, &f.a, user, vec![1; 1216], now).unwrap();
     let mut snapshot = account.snapshot(Vec::new()).unwrap();
     let held: Vec<_> = view.pending_vetoes().collect();
     let mut vetoes = u16::try_from(held.len()).unwrap().to_be_bytes().to_vec();
@@ -1688,6 +2036,174 @@ fn an_early_no_to_old_messages_does_not_stop_the_admin_recovery() {
                     Err(CoreError::PendingVetoed)
                 );
             }
+        }
+    }
+}
+
+/// An honest "no" is no attack, so it raises no alarm, whichever arrives first, also when it is
+/// delivered again. The device ends in the same saved state each time.
+#[test]
+fn a_no_to_old_messages_raises_no_alarm_in_either_order() {
+    let f = two_admins();
+    let r = without_phone(&f, &f.fresh);
+    let next = add_device(&f, &r, &f.a);
+    let h = f.hash(&r);
+    let good = [f.approve(&f.adm1, h), f.approve(&f.adm2, h)];
+    for sender in [&f.a, &f.b] {
+        let no = history_no(&f, &r, sender);
+        let mut saved = Vec::new();
+        for (no_first, later) in [(true, false), (false, false), (true, true), (false, true)] {
+            for restarts in [false, true] {
+                let mut view = offline(&f);
+                let sink = &mut VecSink::default();
+                let no_arrives = |view: &mut RosterView, sink: &mut VecSink| {
+                    view.apply_pending_veto(&no, sample(INSTALL), f.p.crypto(), sink)
+                };
+                if no_first {
+                    assert_eq!(no_arrives(&mut view, sink), Ok(()));
+                }
+                if restarts {
+                    view = restart(&f, &view);
+                }
+                assert_eq!(
+                    view.apply_with_events(r.clone(), sample(INSTALL), f.p.crypto(), sink),
+                    Ok(RosterChange::Applied)
+                );
+                if later {
+                    view.apply_with_events(next.clone(), sample(INSTALL), f.p.crypto(), sink)
+                        .unwrap();
+                }
+                if restarts {
+                    view = restart(&f, &view);
+                }
+                // The second delivery is what a sync does when it checks the vetoes again.
+                for _ in 0..2 {
+                    assert_eq!(no_arrives(&mut view, sink), Ok(()));
+                }
+                let alarm = |e: &SecurityEvent| matches!(e, SecurityEvent::ForkDetected { .. });
+                assert!(!sink.0.iter().any(alarm));
+                assert_eq!(view.pending_vetoes().count(), 0);
+                if !later {
+                    saved.push(view.encode_state().unwrap());
+                }
+                for at in [INSTALL, INSTALL + 2 * WAIT] {
+                    assert_eq!(
+                        gate(&f, &mut view, &r, sample(at), &good, &f.set),
+                        Err(CoreError::PendingVetoed)
+                    );
+                }
+            }
+        }
+        assert!(saved.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+}
+
+/// After a second admin recovery, a "no" to the first one raises no alarm and leaves the second
+/// one alone.
+#[test]
+fn a_late_no_to_an_older_admin_recovery_leaves_the_newer_one_open() {
+    let f = two_admins();
+    let first = without_phone(&f, &f.fresh);
+    let second = recoveries_on(&f, &first)[1].clone();
+    let mut view = installed_view(&f, &first);
+    assert_eq!(
+        view.apply(second.clone(), sample(INSTALL), f.p.crypto()),
+        Ok(RosterChange::Applied)
+    );
+    let sink = &mut VecSink::default();
+    let no = history_no(&f, &first, &f.b);
+    assert_eq!(
+        view.apply_pending_veto(&no, sample(INSTALL), f.p.crypto(), sink),
+        Ok(())
+    );
+    assert!(sink.0.is_empty());
+    let ready = sample(INSTALL + WAIT);
+    assert_eq!(gate(&f, &mut view, &second, ready, &[], &f.set), Ok(()));
+    assert!(gate(&f, &mut view, &first, ready, &[], &f.set).is_err());
+}
+
+/// After a second admin recovery, a "no" to the first one does not undo a "no" to the second.
+#[test]
+fn a_late_no_to_an_older_admin_recovery_keeps_the_no_to_the_newer_one() {
+    let f = two_admins();
+    let first = without_phone(&f, &f.fresh);
+    let second = recoveries_on(&f, &first)[1].clone();
+    let mut view = installed_view(&f, &first);
+    assert_eq!(
+        view.apply(second.clone(), sample(INSTALL), f.p.crypto()),
+        Ok(RosterChange::Applied)
+    );
+    // A device of the first recovery's list says "no" to the second one.
+    let by = &f.fresh;
+    let sink = &mut VecSink::default();
+    for no in [stop(&f, &second, by), history_no(&f, &first, &f.b)] {
+        assert_eq!(
+            view.apply_pending_veto(&no, sample(INSTALL), f.p.crypto(), sink),
+            Ok(())
+        );
+    }
+    assert!(sink.0.is_empty());
+    assert_eq!(
+        gate(&f, &mut view, &second, sample(INSTALL + WAIT), &[], &f.set),
+        Err(CoreError::PendingVetoed)
+    );
+}
+
+/// A "no" with a bad signature closes nothing.
+#[test]
+fn a_late_no_must_be_signed() {
+    let f = two_admins();
+    let r = without_phone(&f, &f.fresh);
+    let mut no = history_no(&f, &r, &f.a);
+    no.veto = history_no(&f, &f.tenant_signed(), &f.a).veto;
+    no.veto.proposal_hash = f.hash(&r);
+    let mut view = installed_view(&f, &r);
+    let sink = &mut VecSink::default();
+    assert_eq!(
+        view.apply_pending_veto(&no, sample(INSTALL), f.p.crypto(), sink),
+        Err(CoreError::RosterBadSignature)
+    );
+    assert_eq!(
+        gate(&f, &mut view, &r, sample(INSTALL + WAIT), &[], &f.set),
+        Ok(())
+    );
+}
+
+/// A Stop of a recovery that had to wait, and that this device has installed, still means that
+/// devices disagree. It raises the alarm once, as before.
+#[test]
+fn a_late_stop_of_a_recovery_that_waited_still_raises_the_alarm() {
+    let f = two_admins();
+    let [code, tenant] = recoveries_on(&f, &f.g);
+    let mut slow = tenant.roster;
+    slow.recovery_seal_key = vec![9; 1216];
+    let slow = slow.sign(f.tenant.signer(), SignerKind::Recovery).unwrap();
+    for recovery in [code, slow] {
+        let recovery = waits(&f, recovery);
+        let late = stop(&f, &recovery, &f.a);
+        for restarts in [false, true] {
+            let mut view = offline(&f);
+            let done = sample(INSTALL + WAIT);
+            view.apply(recovery.clone(), sample(INSTALL), f.p.crypto())
+                .unwrap();
+            assert_eq!(view.effective(done), &recovery.roster);
+            if restarts {
+                view = restart(&f, &view);
+            }
+            let sink = &mut VecSink::default();
+            for _ in 0..2 {
+                assert_eq!(
+                    view.apply_pending_veto(&late, done, f.p.crypto(), sink),
+                    Err(CoreError::RosterFork)
+                );
+            }
+            assert_eq!(
+                sink.0,
+                [SecurityEvent::ForkDetected {
+                    account: f.account,
+                    version: 1
+                }]
+            );
         }
     }
 }

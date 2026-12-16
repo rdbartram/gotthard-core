@@ -3,6 +3,7 @@ mod admin;
 mod decode;
 mod escrow;
 mod state;
+mod tenant_directory;
 pub use state::HistoricalAuthorKey;
 mod veto;
 use crate::clock::{ElapsedClock, Observation};
@@ -24,6 +25,7 @@ use openmls_traits::{
     types::{HashType, SignatureScheme},
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+pub use tenant_directory::{SignedTenantPolicy, TenantEnrolmentAnchor};
 use tls_codec::{Serialize, TlsDeserialize, TlsSerialize, TlsSize};
 pub use veto::{PendingVeto, PendingVetoMessage};
 
@@ -340,6 +342,22 @@ impl DeviceRoster {
                 .all(|signer| other.recovery_signers.contains(signer))
     }
 
+    /// Whether this successor does more than remove devices: it lists a new device or key, or
+    /// changes the recovery signers (the tenant policy is part of them), a seal key or the
+    /// recovery mode.
+    fn widens(&self, parent: &Self) -> bool {
+        self.recovery_signers != parent.recovery_signers
+            || self.recovery_seal_key != parent.recovery_seal_key
+            || self.tenant_seal_key != parent.tenant_seal_key
+            || self.recovery_mode != parent.recovery_mode
+            || self.devices.iter().any(|new| {
+                !parent
+                    .devices
+                    .iter()
+                    .any(|old| old.device == new.device && old.signature_key == new.signature_key)
+            })
+    }
+
     fn same_content(&self, other: &Self) -> bool {
         if self.devices.len() != other.devices.len()
             || !self.same_recovery_signers(other)
@@ -448,13 +466,29 @@ impl SignedRoster {
         crypto: &impl OpenMlsCrypto,
     ) -> Result<(), CoreError> {
         let next = &self.roster;
+        // A removed device returns only under a new ID, whoever signs (spec/02). The chain
+        // always starts at genesis, so no earlier use can be hidden.
+        let listed = |r: &DeviceRoster, id| r.devices.iter().any(|d| d.device == id);
+        let added: BTreeSet<_> = next
+            .devices
+            .iter()
+            .map(|d| d.device)
+            .filter(|id| !listed(&parent.roster, *id))
+            .collect();
+        if !added.is_empty()
+            && ancestors
+                .clone()
+                .any(|r| r.roster.devices.iter().any(|d| added.contains(&d.device)))
+        {
+            return Err(CoreError::DeviceIdReused);
+        }
         for old in &parent.roster.devices {
             if let Some(kept) = next.devices.iter().find(|d| d.device == old.device) {
                 // Only the retiring key may name its successor under the same device ID
                 // (spec/02, removal seals). Otherwise a stolen device, a recovery code or the
                 // tenant could take over a listed device without removing it.
                 if kept.signature_key != old.signature_key && self.signer_key != old.signature_key {
-                    return Err(CoreError::Codec);
+                    return Err(CoreError::DeviceIdReused);
                 }
                 continue;
             }
@@ -643,6 +677,9 @@ struct Pending {
 #[derive(Clone, Default)]
 struct PendingVetoState {
     denied: BTreeMap<[u8; 32], PendingVetoMessage>,
+    /// Boot and uptime of each Stop recorded since this view was created or restored. Not saved:
+    /// a restart also forgets every key log check, so a later check is newer than a restored Stop.
+    stopped_at: BTreeMap<[u8; 32], Option<([u8; 16], u64)>>,
     /// In-memory latch recording a current effective version installed via `AppliedDespiteVeto`
     /// so `Account::process` surfaces `AccountEvent::AppliedDespiteVeto(version)` when merging
     /// the next MLS commit while that version is current. Never persisted in section 5.
@@ -985,6 +1022,7 @@ impl RosterView {
             .push(std::mem::replace(&mut self.current, next));
         self.vetoes.applied_despite_veto_version = despite_veto.then_some(version);
         self.vetoes.denied.clear();
+        self.vetoes.stopped_at.clear();
         self.vetoes.seen.retain(|id, _| {
             self.current.roster.devices.iter().any(|d| {
                 d.device == *id

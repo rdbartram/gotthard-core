@@ -64,6 +64,7 @@ pub trait DeliveryServer {
         self.rosters(account)
     }
     fn publish_key_package(&mut self, device: DeviceId, kp: Vec<u8>);
+    fn withdraw_key_packages(&mut self, _device: DeviceId, _kps: &[Vec<u8>]) {}
     fn claim_key_package(&mut self, device: DeviceId) -> Option<Vec<u8>>;
     fn all_stored_bytes(&self) -> Vec<Vec<u8>>;
 
@@ -93,6 +94,9 @@ pub trait DeliveryServer {
 
 #[derive(Default)]
 pub struct HonestServer {
+    /// Blobs fetched by exact name, to check that clients do bounded work.
+    #[cfg(test)]
+    pub(crate) blob_reads: usize,
     messages: BTreeMap<[u8; 32], Vec<Vec<u8>>>,
     blobs: BTreeMap<Vec<u8>, Vec<u8>>,
     welcomes: BTreeMap<DeviceId, Vec<Vec<u8>>>,
@@ -426,6 +430,16 @@ impl HonestServer {
         self.escrow.insert((account, account_epoch), share);
     }
 
+    /// Withhold every blob under `prefix`. Put the returned blobs back to deliver them late.
+    /// Tests only.
+    pub fn withhold_blobs(&mut self, prefix: &[u8]) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let (held, kept) = std::mem::take(&mut self.blobs)
+            .into_iter()
+            .partition(|(key, _)| key.starts_with(prefix));
+        self.blobs = kept;
+        held
+    }
+
     /// The release policy for `recovery_hash` against this server's public state and clock.
     pub fn escrow_decision(&self, account: AccountId, recovery_hash: [u8; 32]) -> ReleaseDecision {
         let p = openmls_libcrux_crypto::Provider::default();
@@ -602,8 +616,17 @@ impl HonestServer {
                 state.replay(p.crypto());
             }
         }
-        self.store_blob(key, wire);
+        self.keep_veto(key, wire);
         Ok(())
+    }
+
+    /// Anyone can post under any key, so nothing on the veto channel replaces what is there. A
+    /// forged veto would otherwise erase the real one of the same device.
+    fn keep_veto(&mut self, mut key: Vec<u8>, bytes: Vec<u8>) {
+        while self.blobs.get(&key).is_some_and(|held| *held != bytes) {
+            key.push(b'+');
+        }
+        self.store_blob(key, bytes);
     }
 
     /// Store a roster whatever is in effect. Only the dishonest server calls it directly.
@@ -727,15 +750,20 @@ impl DeliveryServer for HonestServer {
 
     fn put_blob(&mut self, key: Vec<u8>, bytes: Vec<u8>) {
         if key.starts_with(b"pending-veto/") {
-            if let Ok(message) = decode_exact::<PendingVetoMessage>(&bytes) {
-                let _ = self.accept_veto(key, bytes, &message);
-                return;
+            match decode_exact::<PendingVetoMessage>(&bytes) {
+                Ok(message) => drop(self.accept_veto(key, bytes, &message)),
+                Err(_) => self.keep_veto(key, bytes),
             }
+            return;
         }
         self.store_blob(key, bytes);
     }
 
     fn get_blob(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        #[cfg(test)]
+        {
+            self.blob_reads += 1;
+        }
         self.blobs.get(key).cloned()
     }
 
@@ -825,6 +853,12 @@ impl DeliveryServer for HonestServer {
 
     fn publish_key_package(&mut self, device: DeviceId, kp: Vec<u8>) {
         self.packages.entry(device).or_default().push_back(kp);
+    }
+
+    fn withdraw_key_packages(&mut self, device: DeviceId, kps: &[Vec<u8>]) {
+        if let Some(q) = self.packages.get_mut(&device) {
+            q.retain(|stored| !kps.iter().any(|drop| drop == stored));
+        }
     }
 
     fn claim_key_package(&mut self, device: DeviceId) -> Option<Vec<u8>> {
