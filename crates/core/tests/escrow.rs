@@ -16,7 +16,7 @@ use gotthard_core::{
 };
 use gotthard_testkit::{
     recovery_history_seal_blob_key, recovery_seal_blob_key, sample, Attack, DeliveryServer,
-    HonestServer, InMemoryKeyStore, MaliciousServer, TestClient,
+    HonestServer, InMemoryKeyStore, MaliciousServer, PublishRefusal, TestClient,
 };
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::OpenMlsProvider;
@@ -73,7 +73,8 @@ fn begin_recovery(
     let immediate = open_immediate_seal(code, &immediate_seal, account, p.crypto()).unwrap();
     let request = EscrowRequest::for_recovery(account, &immediate, &proposal, p.crypto()).unwrap();
     s.set_server_time(ServerTime(T0));
-    s.publish_roster(account, proposal.tls_serialize_detached().unwrap());
+    s.publish_roster(account, proposal.tls_serialize_detached().unwrap())
+        .unwrap();
     Recovering {
         p,
         device,
@@ -230,14 +231,8 @@ fn r1_veto_blocks_release() {
     let r = begin_recovery(&mut server, &code, account);
     // A sibling recovery proposal under the same parent.
     let sibling = begin_recovery(&mut server, &code, account);
-    server.set_server_time(ServerTime(T0 + RECOVERY_DELAY_SECS));
-    // Without a veto the matured recovery would be released.
-    assert_eq!(
-        server.escrow_decision(account, r.request.roster_hash),
-        ReleaseDecision::Release
-    );
-
-    // A surviving device stages and denies the first proposal.
+    // A surviving device stages and denies the first proposal one second before the release.
+    server.set_server_time(ServerTime(T0 + RECOVERY_DELAY_SECS - 1));
     let _ = b.sync(&mut server, sample(T0));
     let mut sink = VecSink::default();
     b.deny_pending(
@@ -248,6 +243,7 @@ fn r1_veto_blocks_release() {
     )
     .unwrap();
 
+    server.set_server_time(ServerTime(T0 + RECOVERY_DELAY_SECS));
     for hash in [r.request.roster_hash, sibling.request.roster_hash] {
         assert_eq!(
             server.escrow_decision(account, hash),
@@ -260,6 +256,59 @@ fn r1_veto_blocks_release() {
     }
 }
 
+/// Once the server's 72 hours are over, the recovery is in effect: a veto or cancel is refused
+/// and the release goes ahead.
+#[test]
+fn r1_late_veto_or_cancel_does_not_block_release() {
+    let mut server = HonestServer::default();
+    let (mut a, code) = TestClient::first_device(&mut server, sample(10));
+    let mut b = a.add_own_device(&mut server, sample(10));
+    b.sync(&mut server, sample(10)).unwrap();
+    let account = a.device.account;
+    let parent = chain(&mut server, account).pop().unwrap();
+    let r = begin_recovery(&mut server, &code, account);
+    server.set_server_time(ServerTime(T0 + RECOVERY_DELAY_SECS));
+
+    let _ = b.sync(&mut server, sample(T0));
+    let hash = r.request.roster_hash;
+    b.deny_pending(&mut server, hash, sample(T0 + 10), &mut VecSink::default())
+        .unwrap();
+    assert!(b.already_took_effect.contains(&hash));
+    assert!(server.list_blobs(b"pending-veto/").is_empty());
+    let cancel = cancel_by_adding_a_device(&r.p, &a, &parent);
+    assert_eq!(
+        server.publish_roster(account, cancel.tls_serialize_detached().unwrap()),
+        Err(PublishRefusal::AlreadyTookEffect)
+    );
+
+    assert_eq!(
+        server.escrow_decision(account, hash),
+        ReleaseDecision::Release
+    );
+    assert!(server
+        .escrow_release(account, r.request.account_epoch, hash)
+        .is_some());
+}
+
+/// An ordinary `n+1` by `signer` under `parent`.
+fn cancel_by_adding_a_device(
+    p: &Provider,
+    signer: &TestClient,
+    parent: &SignedRoster,
+) -> SignedRoster {
+    let extra = Device::generate(p, signer.device.account).unwrap();
+    let mut next = parent.roster.clone();
+    next.version += 1;
+    next.prev = parent.hash(p.crypto()).unwrap();
+    next.devices.push(RosterEntry {
+        device: extra.id,
+        signature_key: extra.public_key().to_vec(),
+        added_at: T0 + 10,
+    });
+    next.sign(signer.device.signer(), SignerKind::Device)
+        .unwrap()
+}
+
 #[test]
 fn r1_cancel_blocks_release() {
     let mut server = HonestServer::default();
@@ -268,25 +317,15 @@ fn r1_cancel_blocks_release() {
     let parent = chain(&mut server, account).pop().unwrap();
 
     let r = begin_recovery(&mut server, &code, account);
+    // The surviving device signs an ordinary n+1 under the same parent one second before the
+    // release: a cancel.
+    server.set_server_time(ServerTime(T0 + RECOVERY_DELAY_SECS - 1));
+    let cancel = cancel_by_adding_a_device(&r.p, &a, &parent);
+    server
+        .publish_roster(account, cancel.tls_serialize_detached().unwrap())
+        .unwrap();
+
     server.set_server_time(ServerTime(T0 + RECOVERY_DELAY_SECS));
-    assert_eq!(
-        server.escrow_decision(account, r.request.roster_hash),
-        ReleaseDecision::Release
-    );
-
-    // The surviving device signs an ordinary n+1 under the same parent: a cancel.
-    let extra = Device::generate(&r.p, account).unwrap();
-    let mut next = parent.roster.clone();
-    next.version += 1;
-    next.prev = parent.hash(r.p.crypto()).unwrap();
-    next.devices.push(RosterEntry {
-        device: extra.id,
-        signature_key: extra.public_key().to_vec(),
-        added_at: T0 + 10,
-    });
-    let cancel = next.sign(a.device.signer(), SignerKind::Device).unwrap();
-    server.publish_roster(account, cancel.tls_serialize_detached().unwrap());
-
     assert_eq!(
         server.escrow_decision(account, r.request.roster_hash),
         ReleaseDecision::Cancelled
@@ -305,8 +344,11 @@ fn r1_cancel_blocks_release() {
     let mut forged = parent2.roster.clone();
     forged.version += 1;
     forged.prev = parent2.hash(r2.p.crypto()).unwrap();
+    let extra = Device::generate(&r.p, account).unwrap();
     let forged = forged.sign(extra.signer(), SignerKind::Device).unwrap();
-    server2.publish_roster(account2, forged.tls_serialize_detached().unwrap());
+    server2
+        .publish_roster(account2, forged.tls_serialize_detached().unwrap())
+        .unwrap();
     server2.set_server_time(ServerTime(T0 + RECOVERY_DELAY_SECS));
     assert_eq!(
         server2.escrow_decision(account2, r2.request.roster_hash),

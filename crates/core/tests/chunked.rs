@@ -2051,8 +2051,18 @@ fn testkit_read_chunked_item_validates_descriptor_before_fetching_wraps() {
         fn take_welcomes(&mut self, device: DeviceId) -> Vec<Vec<u8>> {
             self.inner.take_welcomes(device)
         }
-        fn publish_roster(&mut self, account: AccountId, r: Vec<u8>) {
+        fn publish_roster(
+            &mut self,
+            account: AccountId,
+            r: Vec<u8>,
+        ) -> Result<(), gotthard_testkit::PublishRefusal> {
             self.inner.publish_roster(account, r)
+        }
+        fn post_veto(
+            &mut self,
+            message: &gotthard_core::roster::PendingVetoMessage,
+        ) -> Result<(), gotthard_testkit::PublishRefusal> {
+            self.inner.post_veto(message)
         }
         fn escrow_upload(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>) {
             self.inner.escrow_upload(account, account_epoch, share)

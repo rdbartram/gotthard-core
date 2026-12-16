@@ -4,7 +4,7 @@ use gotthard_core::{
     decode_exact, device::Device, events::VecSink, roster::*, AccountId, CoreError,
     PROTOCOL_VERSION,
 };
-use gotthard_testkit::{sample, DeliveryServer, HonestServer};
+use gotthard_testkit::{sample, DeliveryServer, HonestServer, PublishRefusal};
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::OpenMlsProvider;
 use tls_codec::Serialize as _;
@@ -553,8 +553,10 @@ fn server_releases_tenant_share_only_for_tenant_roster() {
     let h = f.hash(&r);
     let mut s = HonestServer::default();
     s.set_server_time(ServerTime(T));
-    s.publish_roster(f.account, f.g.tls_serialize_detached().unwrap());
-    s.publish_roster(f.account, r.tls_serialize_detached().unwrap());
+    s.publish_roster(f.account, f.g.tls_serialize_detached().unwrap())
+        .unwrap();
+    s.publish_roster(f.account, r.tls_serialize_detached().unwrap())
+        .unwrap();
     s.escrow_upload(f.account, 4, vec![0xaa; 32]);
     s.tenant_escrow_upload(f.account, 3, vec![0x11; 32]);
     s.tenant_escrow_upload(f.account, 4, vec![0xbb; 32]);
@@ -749,6 +751,183 @@ fn tenant_gate_history_deny_reaches_the_opener_through_the_server() {
         gate(&f, &mut opener, &r, sample(T + 2), &good, &f.set),
         Err(CoreError::PendingVetoed)
     );
+}
+
+/// A thief with the printed code starts a recovery and the admin answers with an immediate one.
+/// The Stop that a laptop sends for the thief's recovery is late by then, so the thief must not
+/// get the old messages without it.
+#[test]
+fn a_recovery_that_lost_gets_no_old_messages() {
+    let f = two_admins();
+    let (theft, rescue) = (f.code_signed(), f.tenant_signed());
+    let (theft_hash, rescue_hash) = (f.hash(&theft), f.hash(&rescue));
+    let stop = PendingVetoMessage {
+        veto: PendingVeto::sign(theft_hash, &f.a).unwrap(),
+        proposal: theft.clone(),
+    };
+    for with_stop in [true, false] {
+        let mut s = HonestServer::default();
+        for (roster, at) in [(&f.g, T), (&theft, INSTALL)] {
+            s.set_server_time(ServerTime(at));
+            s.publish_roster(f.account, roster.tls_serialize_detached().unwrap())
+                .unwrap();
+        }
+        s.escrow_upload(f.account, 5, vec![3; 32]);
+        s.tenant_escrow_upload(f.account, 5, vec![4; 32]);
+        // Until another version takes effect, the recovery only waits.
+        assert!(matches!(
+            s.escrow_decision(f.account, theft_hash),
+            ReleaseDecision::NotYet { .. }
+        ));
+        s.set_server_time(ServerTime(INSTALL + 1));
+        s.publish_roster(f.account, rescue.tls_serialize_detached().unwrap())
+            .unwrap();
+        if with_stop {
+            assert_eq!(s.post_veto(&stop), Err(PublishRefusal::AlreadyTookEffect));
+        }
+        for wait in [0, RECOVERY_DELAY_SECS, 2 * RECOVERY_DELAY_SECS] {
+            s.set_server_time(ServerTime(INSTALL + 1 + wait));
+            assert_eq!(
+                s.escrow_decision(f.account, theft_hash),
+                ReleaseDecision::Cancelled
+            );
+            assert_eq!(s.escrow_release(f.account, 5, theft_hash), None);
+            // Other refusals keep their reason: the tenant's share was never for this recovery.
+            assert_eq!(
+                s.tenant_escrow_decision(f.account, theft_hash),
+                ReleaseDecision::Unverified
+            );
+        }
+        // The recovery in effect still gets its own share.
+        assert_eq!(
+            s.tenant_escrow_release(f.account, rescue_hash),
+            Some((5, vec![4; 32]))
+        );
+    }
+}
+
+/// The same for the tenant's share: here the recovery with the code came first.
+#[test]
+fn a_tenant_recovery_that_lost_gets_no_old_messages() {
+    let f = Setup::new(
+        TenantAccountAccess::Delayed,
+        TenantHistoryRelease::TwoAdminsImmediate,
+    );
+    let (first, second) = (f.code_signed(), f.tenant_signed());
+    let second_hash = f.hash(&second);
+    let mut s = HonestServer::default();
+    for (roster, at) in [(&f.g, T), (&first, INSTALL), (&second, INSTALL + 1)] {
+        s.set_server_time(ServerTime(at));
+        s.publish_roster(f.account, roster.tls_serialize_detached().unwrap())
+            .unwrap();
+    }
+    s.escrow_upload(f.account, 5, vec![3; 32]);
+    s.tenant_escrow_upload(f.account, 5, vec![4; 32]);
+    s.set_server_time(ServerTime(INSTALL + RECOVERY_DELAY_SECS));
+    // Not even two admins release it now.
+    s.set_tenant_admin_set(f.set.clone());
+    s.put_admin_approval(f.approve(&f.adm1, second_hash));
+    s.put_admin_approval(f.approve(&f.adm2, second_hash));
+    for wait in [0, 1, RECOVERY_DELAY_SECS] {
+        s.set_server_time(ServerTime(INSTALL + RECOVERY_DELAY_SECS + wait));
+        assert_eq!(
+            s.tenant_escrow_decision(f.account, second_hash),
+            ReleaseDecision::Cancelled
+        );
+        assert_eq!(s.tenant_escrow_release(f.account, second_hash), None);
+    }
+    assert_eq!(
+        s.escrow_release(f.account, 5, f.hash(&first)),
+        Some(vec![3; 32])
+    );
+}
+
+/// The one exception to "already took effect": the person's "no" to the release of old messages
+/// is always sent after the immediate admin recovery took effect.
+#[test]
+fn history_deny_after_immediate_tenant_recovery_is_still_delivered() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let h = f.hash(&r);
+    let late = Err(PublishRefusal::AlreadyTookEffect);
+    let publish = |s: &mut HonestServer, r: &SignedRoster, at| {
+        s.set_server_time(ServerTime(at));
+        s.publish_roster(f.account, r.tls_serialize_detached().unwrap())
+    };
+    let deny = installed_view(&f, &r)
+        .deny_tenant_history(h, f.a.id, f.a.signer(), f.p.crypto())
+        .unwrap();
+    let wire = deny.tls_serialize_detached().unwrap();
+    let mut next = r.roster.clone();
+    next.version += 1;
+    next.prev = h;
+    next.removals.clear();
+    next.devices.push(entry(&f.outsider));
+    let next = next.sign(f.fresh.signer(), SignerKind::Device).unwrap();
+
+    // Also once the server's 72 hours are over, and under a later version.
+    for (at, later_version) in [
+        (INSTALL, false),
+        (INSTALL + RECOVERY_DELAY_SECS, false),
+        (INSTALL + RECOVERY_DELAY_SECS, true),
+    ] {
+        let mut s = HonestServer::default();
+        publish(&mut s, &f.g, T).unwrap();
+        publish(&mut s, &r, INSTALL).unwrap();
+        // The tenant roster is in effect: a rival is late.
+        assert_eq!(publish(&mut s, &f.code_signed(), INSTALL), late);
+        if later_version {
+            publish(&mut s, &next, INSTALL + 1).unwrap();
+        }
+        s.set_server_time(ServerTime(at));
+        s.put_blob(b"pending-veto/x".to_vec(), wire.clone());
+        assert_eq!(s.get_blob(b"pending-veto/x"), Some(wire.clone()));
+        assert_eq!(
+            gotthard_testkit::post_tenant_history_deny(&mut s, &deny),
+            Ok(())
+        );
+        let mut opener = installed_view(&f, &r);
+        assert_eq!(
+            gotthard_testkit::deliver_tenant_history_denies(
+                &mut s,
+                &mut opener,
+                f.account,
+                f.fresh.id,
+                f.p.crypto(),
+            ),
+            1
+        );
+        assert_eq!(
+            s.tenant_escrow_decision(f.account, h),
+            ReleaseDecision::Vetoed
+        );
+        // A veto of another recovery is no history deny, so it stays late.
+        let code = f.code_signed();
+        let veto = PendingVetoMessage {
+            veto: PendingVeto::sign(f.hash(&code), &f.a).unwrap(),
+            proposal: code,
+        };
+        assert_eq!(s.post_veto(&veto), late);
+    }
+
+    // A tenant recovery that waited gets no exception.
+    let f = Setup::new(
+        TenantAccountAccess::Delayed,
+        TenantHistoryRelease::AfterDelay,
+    );
+    let r = f.tenant_signed();
+    let mut s = HonestServer::default();
+    for (roster, at) in [(&f.g, T), (&r, INSTALL)] {
+        s.set_server_time(ServerTime(at));
+        s.publish_roster(f.account, roster.tls_serialize_detached().unwrap())
+            .unwrap();
+    }
+    let veto = PendingVetoMessage {
+        veto: PendingVeto::sign(f.hash(&r), &f.a).unwrap(),
+        proposal: r,
+    };
+    s.set_server_time(ServerTime(INSTALL + RECOVERY_DELAY_SECS));
+    assert_eq!(s.post_veto(&veto), late);
 }
 
 #[test]

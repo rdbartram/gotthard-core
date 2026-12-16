@@ -11,9 +11,18 @@ use gotthard_core::{
 use openmls::prelude::OpenMlsProvider;
 use std::collections::{BTreeMap, VecDeque};
 
+/// Why the server did not take a published object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublishRefusal {
+    /// "already took effect": by the server's clock, the version that the object opposes is in
+    /// effect. The sender must not take this as proof, because a dishonest server can claim it.
+    AlreadyTookEffect,
+}
+
 pub trait DeliveryServer {
     fn post(&mut self, group: [u8; 32], msg: Vec<u8>) -> u64;
     fn fetch(&mut self, group: [u8; 32], since: u64) -> Vec<(u64, Vec<u8>)>;
+    /// Store a blob. A late veto under `pending-veto/` is dropped, as [`Self::post_veto`] would.
     fn put_blob(&mut self, key: Vec<u8>, bytes: Vec<u8>);
     fn get_blob(&mut self, key: &[u8]) -> Option<Vec<u8>>;
     /// A recipient-aware read lets test servers model selective withholding of veto blobs.
@@ -27,7 +36,14 @@ pub trait DeliveryServer {
     }
     fn send_welcome(&mut self, device: DeviceId, bytes: Vec<u8>);
     fn take_welcomes(&mut self, device: DeviceId) -> Vec<Vec<u8>>;
-    fn publish_roster(&mut self, account: AccountId, r: Vec<u8>);
+    /// Publish a signed roster. The server refuses a valid rival of a version that is already
+    /// in effect by its own clock (spec/02, Late changes). Anything else is stored, also what
+    /// devices refuse themselves.
+    fn publish_roster(&mut self, account: AccountId, r: Vec<u8>) -> Result<(), PublishRefusal>;
+    /// Publish a veto on the account's veto channel. The server refuses a valid veto against a
+    /// version that is already in effect, except a person's history deny for a tenant recovery
+    /// that applied at once.
+    fn post_veto(&mut self, message: &PendingVetoMessage) -> Result<(), PublishRefusal>;
     fn rosters(&mut self, account: AccountId) -> Vec<Vec<u8>>;
     /// A recipient-aware read lets test servers model selective withholding.
     fn rosters_for(&mut self, account: AccountId, _recipient: DeviceId) -> Vec<Vec<u8>> {
@@ -243,6 +259,17 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Vetoes use a separate transport channel from the append-only roster log.
+pub(crate) fn veto_key(message: &PendingVetoMessage) -> Vec<u8> {
+    format!(
+        "pending-veto/{}/{}/{}",
+        hex(&message.proposal.roster.account.0),
+        hex(&message.veto.proposal_hash),
+        hex(&message.veto.signer_device.0)
+    )
+    .into_bytes()
+}
+
 impl DeliveryServer for HonestServer {
     fn post(&mut self, group: [u8; 32], msg: Vec<u8>) -> u64 {
         let log = self.messages.entry(group).or_default();
@@ -285,7 +312,15 @@ impl DeliveryServer for HonestServer {
         self.welcomes.remove(&device).unwrap_or_default()
     }
 
-    fn publish_roster(&mut self, account: AccountId, r: Vec<u8>) {
+    fn post_veto(&mut self, message: &PendingVetoMessage) -> Result<(), PublishRefusal> {
+        use openmls::prelude::tls_codec::Serialize;
+        if let Ok(wire) = message.tls_serialize_detached() {
+            self.blobs.insert(veto_key(message), wire);
+        }
+        Ok(())
+    }
+
+    fn publish_roster(&mut self, account: AccountId, r: Vec<u8>) -> Result<(), PublishRefusal> {
         if let Ok(signed) = decode_exact::<SignedRoster>(&r) {
             if signed.signer_kind == SignerKind::Recovery {
                 let p = openmls_libcrux_crypto::Provider::default();
@@ -295,6 +330,7 @@ impl DeliveryServer for HonestServer {
             }
         }
         self.rosters.entry(account).or_default().push(r);
+        Ok(())
     }
 
     fn rosters(&mut self, account: AccountId) -> Vec<Vec<u8>> {

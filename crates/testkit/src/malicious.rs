@@ -1,6 +1,6 @@
 //! Deterministic delivery faults. Writes always go to the honest store.
 //! Reads apply matching faults in order, leaving the original log intact.
-use crate::{chunked_blob_key, item_blob_key, DeliveryServer, HonestServer};
+use crate::{chunked_blob_key, item_blob_key, DeliveryServer, HonestServer, PublishRefusal};
 use gotthard_core::{
     chunked::{ChunkDescriptor, DESCRIPTOR_WIRE_LEN},
     decode_exact,
@@ -20,6 +20,11 @@ use openmls::prelude::{
 use std::collections::BTreeMap;
 
 pub enum Attack {
+    /// Store and deliver late rosters and vetoes of `account` that an honest server refuses with
+    /// "already took effect". The sender is told that they were accepted.
+    DeliverLateObjects {
+        account: AccountId,
+    },
     /// Release the escrow share of `account` on request, ignoring the release policy
     /// (no delay, cancel or veto check). The client gate must still refuse it.
     EarlyEscrowRelease {
@@ -591,7 +596,11 @@ impl DeliveryServer for MaliciousServer {
         welcomes
     }
 
-    fn publish_roster(&mut self, account: AccountId, r: Vec<u8>) {
+    fn post_veto(&mut self, message: &PendingVetoMessage) -> Result<(), PublishRefusal> {
+        self.inner.post_veto(message)
+    }
+
+    fn publish_roster(&mut self, account: AccountId, r: Vec<u8>) -> Result<(), PublishRefusal> {
         if let Ok(signed) = decode_exact::<SignedRoster>(&r) {
             if signed.signer_kind == SignerKind::Recovery {
                 let p = openmls_libcrux_crypto::Provider::default();
@@ -875,8 +884,8 @@ mod tests {
         let v0 = s.rosters(account)[0].clone();
         let v1_recovery = make(1, SignerKind::Recovery);
         let v1_veto = make(1, SignerKind::Device);
-        s.publish_roster(account, v1_recovery.clone());
-        s.publish_roster(account, v1_veto.clone());
+        s.publish_roster(account, v1_recovery.clone()).unwrap();
+        s.publish_roster(account, v1_veto.clone()).unwrap();
 
         s.attack(Attack::SuppressRoster {
             account,
@@ -976,7 +985,8 @@ mod tests {
         .unwrap();
         let hash = proposal.hash(p_new.crypto()).unwrap();
         s.set_server_time(ServerTime(200));
-        s.publish_roster(account, proposal.tls_serialize_detached().unwrap());
+        s.publish_roster(account, proposal.tls_serialize_detached().unwrap())
+            .unwrap();
         a.account
             .roster()
             .apply(proposal, crate::sample(200), a.p.crypto())

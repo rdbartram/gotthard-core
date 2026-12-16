@@ -2,7 +2,7 @@
 mod reports;
 
 use self::reports::{Report, ReportScan, SyncReports};
-use crate::DeliveryServer;
+use crate::{DeliveryServer, PublishRefusal};
 use gotthard_core::{
     account::{seal_key_package, Account, AccountEvent, BackfillOmission, PairingOffer},
     authorship::{
@@ -59,6 +59,9 @@ pub struct TestClient {
     /// Work error displaced by an owed report in the latest sync or veto-only sync.
     pub last_displaced_sync_error: Option<CoreError>,
     pub last_security_events: Vec<gotthard_core::SecurityEvent>,
+    /// Proposals whose veto the server refused with "already took effect". The device still
+    /// refuses them. The app must show this to the person, once for each proposal.
+    pub already_took_effect: BTreeSet<[u8; 32]>,
     now: TimeSample,
     pub p: Provider,
     pub device: Device,
@@ -182,19 +185,12 @@ pub fn wrap_blob_key(
     Ok(format!("wrap/{}/{}/{}", hex(&space.0), to_epoch, hex(&digest)).into_bytes())
 }
 
-/// Vetoes use a separate transport channel from the append-only roster log.
-fn broadcast_veto(
-    s: &mut dyn DeliveryServer,
-    message: &PendingVetoMessage,
-) -> Result<(), CoreError> {
-    let key = format!(
-        "pending-veto/{}/{}/{}",
-        hex(&message.proposal.roster.account.0),
-        hex(&message.veto.proposal_hash),
-        hex(&message.veto.signer_device.0)
-    );
-    s.put_blob(key.into_bytes(), bytes(message)?);
-    Ok(())
+/// A version already in effect at the server conflicts with the one this device published.
+/// Like every `RosterFork`, it needs the person's attention. The server's word installs nothing.
+fn roster_refused(refusal: PublishRefusal) -> CoreError {
+    match refusal {
+        PublishRefusal::AlreadyTookEffect => CoreError::RosterFork,
+    }
 }
 
 /// Post a parent device's tenant history deny ([`RosterView::deny_tenant_history`]) on the
@@ -202,8 +198,8 @@ fn broadcast_veto(
 pub fn post_tenant_history_deny(
     s: &mut dyn DeliveryServer,
     message: &PendingVetoMessage,
-) -> Result<(), CoreError> {
-    broadcast_veto(s, message)
+) -> Result<(), PublishRefusal> {
+    s.post_veto(message)
 }
 
 /// Hand the opener's view every tenant history deny the server holds for the tenant roster
@@ -392,7 +388,8 @@ impl TestClient {
         let (code, public) = generate_recovery_key(&p)?;
         let seal = code.seal_keypair(id, p.crypto())?.public;
         let (account, first) = Account::create(&p, &device, public, seal, None, now)?;
-        s.publish_roster(id, bytes(&first)?);
+        s.publish_roster(id, bytes(&first)?)
+            .map_err(roster_refused)?;
         s.publish_key_package(device.id, bytes(&device.key_package(&p)?)?);
         let mut client = Self {
             p,
@@ -413,6 +410,7 @@ impl TestClient {
             last_sync_error_events: Vec::new(),
             last_displaced_sync_error: None,
             last_security_events: Vec::new(),
+            already_took_effect: BTreeSet::new(),
             now,
         };
         client.publish_account_recovery_state(s)?;
@@ -432,7 +430,8 @@ impl TestClient {
         self.last_security_events.extend(events.0);
         let (proposal, manifest) = result?;
         crate::server::publish_removal_manifest(s, self.device.account, target, &manifest)?;
-        s.publish_roster(self.device.account, bytes(&proposal)?);
+        s.publish_roster(self.device.account, bytes(&proposal)?)
+            .map_err(roster_refused)?;
         Ok(proposal)
     }
 
@@ -473,7 +472,8 @@ impl TestClient {
             )?,
             wrap_bytes,
         );
-        s.publish_roster(self.device.account, bytes(&approval.roster)?);
+        s.publish_roster(self.device.account, bytes(&approval.roster)?)
+            .map_err(roster_refused)?;
         self.cursor = s.post(self.account.id().0, approval.commit);
         // Carry the delivery cursor as queue metadata alongside the paired response.
         s.send_welcome(
@@ -569,6 +569,7 @@ impl TestClient {
             last_sync_error_events: Vec::new(),
             last_displaced_sync_error: None,
             last_security_events: Vec::new(),
+            already_took_effect: BTreeSet::new(),
             now,
             account,
         })
@@ -585,7 +586,7 @@ impl TestClient {
             .roster()
             .apply(proposal, now, self.p.crypto())?;
         if let RosterChange::BroadcastPendingVeto(message) = &change {
-            broadcast_veto(s, message)?;
+            self.post_veto(s, message);
         }
         Ok(change)
     }
@@ -604,7 +605,7 @@ impl TestClient {
             self.p.crypto(),
             sink,
         )?;
-        broadcast_veto(s, &message)?;
+        self.post_veto(s, &message);
         self.sync_reports.remember(proposal_hash, Report::Vetoed);
         Ok(message)
     }
@@ -628,7 +629,7 @@ impl TestClient {
         let events = self.account.process_with_events(&self.p, msg, now, sink)?;
         for event in &events {
             if let AccountEvent::BroadcastPendingVeto(message) = event {
-                broadcast_veto(s, message)?;
+                self.post_veto(s, message);
             }
         }
         Ok(events)
@@ -636,10 +637,19 @@ impl TestClient {
 
     /// Republish retained vetoes on each sync so a lost broadcast can be delivered.
     pub fn retry_pending_vetoes(&mut self, s: &mut dyn DeliveryServer) -> Result<(), CoreError> {
-        for veto in self.account.roster().pending_vetoes() {
-            broadcast_veto(s, veto)?;
+        let held: Vec<_> = self.account.roster().pending_vetoes().cloned().collect();
+        for veto in &held {
+            self.post_veto(s, veto);
         }
         Ok(())
+    }
+
+    /// Send a veto. If the server says that the change already took effect, tell the person
+    /// once, and keep the veto. Only the person can settle it
+    /// ([`RosterView::accept_denied_change`]), because a dishonest server could otherwise cancel
+    /// a Stop.
+    fn post_veto(&mut self, s: &mut dyn DeliveryServer, message: &PendingVetoMessage) {
+        let _ = s.post_veto(message);
     }
 
     pub fn sync_pending_vetoes(
@@ -660,7 +670,7 @@ impl TestClient {
         message: &PendingVetoMessage,
         batch: &mut SyncEvents,
     ) -> Result<(), CoreError> {
-        broadcast_veto(server, message)?;
+        self.post_veto(server, message);
         self.sync_reports
             .remember(message.veto.proposal_hash, Report::Vetoed);
         batch.record_veto();
@@ -1171,7 +1181,8 @@ impl TestClient {
                 crate::server::publish_removal_manifest(s, self.device.account, *device, manifest)?;
             }
             self.recovery_backfill = Some(update.roster.hash(self.p.crypto())?);
-            s.publish_roster(self.device.account, bytes(&update.roster)?);
+            s.publish_roster(self.device.account, bytes(&update.roster)?)
+                .map_err(roster_refused)?;
             return Ok(());
         }
         let account_group = self.account.id();
@@ -2071,7 +2082,8 @@ impl TestClient {
 
         // Simulation: the server's own clock reads `start` when it first sees the proposal.
         s.set_server_time(ServerTime(start.wall_secs));
-        s.publish_roster(account, bytes(&proposal)?);
+        s.publish_roster(account, bytes(&proposal)?)
+            .map_err(roster_refused)?;
         let mut sink = VecSink::default();
         let mut view = observe_recovery(&initial_chain, proposal, start, p.crypto(), &mut sink)?;
 
@@ -2247,6 +2259,7 @@ impl TestClient {
             last_sync_error_events: Vec::new(),
             last_displaced_sync_error: None,
             last_security_events: Vec::new(),
+            already_took_effect: BTreeSet::new(),
             now: complete,
         };
         client.recovery_index = Some(released);

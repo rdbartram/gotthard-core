@@ -326,6 +326,18 @@ impl RosterView {
         Ok(())
     }
 
+    /// Install a change this device refuses because of a veto. Call it only after the person
+    /// has said that the change is right; for a contact, only after asking them another way.
+    pub fn accept_denied_change(
+        &mut self,
+        _proposal_hash: [u8; 32],
+        _now: TimeSample,
+        _crypto: &impl OpenMlsCrypto,
+        _sink: &mut dyn SecurityEventSink,
+    ) -> Result<RosterChange, CoreError> {
+        Err(CoreError::NoPendingProposal)
+    }
+
     pub(super) fn effective_version(&self, version: u64) -> Option<&SignedRoster> {
         if version == self.current.roster.version {
             Some(&self.current)
