@@ -18,6 +18,9 @@ fn restart_before_late_proof_reopens_saved_tiers_without_republishing() {
     already_sealed(Proof::AfterRestart);
 }
 
+/// The entry was delivered but cannot open before the proof arrives.
+const WAITING: OldHistory = OldHistory::LookingForMore { unopened: 1 };
+
 enum Proof {
     OnTime,
     Late,
@@ -81,13 +84,10 @@ fn already_sealed(proof: Proof) {
     if !matches!(proof, Proof::OnTime) {
         // The roster is settled, but the proof for the old account wrap
         // is still in transit. Only restoring history should need a retry.
-        assert_eq!(
-            client.sync(&mut s, settled),
-            Err(CoreError::AuthorNotCovered)
-        );
+        client.sync(&mut s, settled).unwrap();
+        assert_eq!(client.old_history(), WAITING);
         assert_eq!(client.backfill_omissions, omissions);
         assert!(client.recovery_index.is_none());
-        assert!(client.recovery_checkpoint.is_some());
         assert!(!client.archived_space_keys.contains_key(&space));
     }
     if let Some((request, seal, history, share)) = saved {
@@ -122,7 +122,9 @@ fn already_sealed(proof: Proof) {
             )
             .unwrap();
         client.recovery_checkpoint = Some(key);
-        assert_eq!(client.sync(&mut s, now), Err(CoreError::AuthorNotCovered));
+        client.sync(&mut s, now).unwrap();
+        assert_eq!(client.old_history(), WAITING);
+        assert!(!client.archived_space_keys.contains_key(&space));
         assert!(client.recovery_index.is_none());
         assert_eq!(s.rosters(id), published);
     }
@@ -133,7 +135,10 @@ fn already_sealed(proof: Proof) {
     assert_eq!(client.backfill_omissions, omissions);
     assert!(client.recovery_index.is_none());
     assert!(client.recovery_backfill.is_none());
-    assert!(client.recovery_checkpoint.is_none());
+    assert_eq!(
+        client.old_history(),
+        OldHistory::LookingForMore { unopened: 0 }
+    );
     assert_eq!(
         client.read_item(&mut s, space, item).unwrap(),
         b"before recovery"
@@ -189,7 +194,9 @@ fn restart(client: TestClient, now: TimeSample) -> TestClient {
         now,
         recovery_index: None,
         recovery_checkpoint: None,
+        first_wrap: None,
         recovery_backfill: None,
+        archive_watch: None,
         backfill_omissions: client.backfill_omissions,
         index_cursor: Default::default(),
         spaces: Default::default(),

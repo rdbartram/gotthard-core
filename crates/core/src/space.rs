@@ -1,6 +1,6 @@
 //! Shared MLS groups. The history rule travels in the authenticated GroupContext.
 use crate::freshness::Freshness;
-use crate::trial::Trial;
+use crate::trial::{AccountReceiveStorage, ReceiveProvider, Trial};
 use crate::{
     device::{identity_of, Device},
     events::{NoopSink, SecurityEvent, SecurityEventSink},
@@ -206,17 +206,18 @@ impl Space {
         Ok(())
     }
 
-    fn register_admission(
+    pub(crate) fn register_admission(
         group: &MlsGroup,
         device: &Device,
         p: &impl OpenMlsProvider,
     ) -> Result<(), CoreError> {
         Self::check_local_member(group, device.account, device.id, device.public_key())?;
         if let Some(shared) = device.local_table().upgrade() {
+            let left = crate::store::lineage::left_spaces(group, p)?;
             let mut table = shared.lock().map_err(mls)?;
             table.observe_content_group(group)?;
             table.observe_local_space(SpaceId::from_group_id(group.group_id())?);
-            table.recall_left_spaces(group, p)?;
+            table.recall_left_spaces(left);
         }
         Ok(())
     }
@@ -632,13 +633,16 @@ impl Space {
     /// `device.account` to already have a leaf in the archived group's ratchet tree,
     /// and the `GroupInfo` signer leaf to be in the current effective roster
     /// (non-signer leaves are authenticated against the trusted roster history).
-    pub fn rejoin_external(
-        p: &impl OpenMlsProvider,
+    pub fn rejoin_external<P: OpenMlsProvider>(
+        p: &P,
         device: &Device,
         group_info: &[u8],
         dir: &mut dyn RosterDirectory,
         now: TimeSample,
-    ) -> Result<(Space, Vec<u8>), CoreError> {
+    ) -> Result<(Space, Vec<u8>), CoreError>
+    where
+        P::StorageProvider: AccountReceiveStorage<P>,
+    {
         Self::rejoin_external_inner(p, device, group_info, None, dir, now)
     }
 
@@ -651,15 +655,18 @@ impl Space {
     /// that account's immediate predecessor roster (`version - 1`). Once any subsequent
     /// roster update is installed, or for devices removed earlier than `version - 1`, the
     /// signer must be in the current effective roster.
-    pub fn rejoin_external_for_recovery(
-        p: &impl OpenMlsProvider,
+    pub fn rejoin_external_for_recovery<P: OpenMlsProvider>(
+        p: &P,
         device: &Device,
         group_info: &[u8],
         expected_space: SpaceId,
         expected_epoch: u64,
         dir: &mut dyn RosterDirectory,
         now: TimeSample,
-    ) -> Result<(Space, Vec<u8>), CoreError> {
+    ) -> Result<(Space, Vec<u8>), CoreError>
+    where
+        P::StorageProvider: AccountReceiveStorage<P>,
+    {
         Self::rejoin_external_inner(
             p,
             device,
@@ -670,14 +677,17 @@ impl Space {
         )
     }
 
-    fn rejoin_external_inner(
-        p: &impl OpenMlsProvider,
+    fn rejoin_external_inner<P: OpenMlsProvider>(
+        p: &P,
         device: &Device,
         group_info: &[u8],
         expected: Option<(SpaceId, u64)>,
         dir: &mut dyn RosterDirectory,
         now: TimeSample,
-    ) -> Result<(Space, Vec<u8>), CoreError> {
+    ) -> Result<(Space, Vec<u8>), CoreError>
+    where
+        P::StorageProvider: AccountReceiveStorage<P>,
+    {
         let recovery = expected.is_some();
         let gi = crate::wire::decode_group_info(group_info, crate::MAX_GROUP_LEAVES)?;
         let id = SpaceId::from_group_id(gi.group_id())?;
@@ -755,25 +765,33 @@ impl Space {
         let params = LeafNodeParameters::builder()
             .with_capabilities(capabilities())
             .build();
-        let (group, bundle) = MlsGroup::external_commit_builder()
-            .with_config(config)
-            // As in `wire::stage_welcome`: a silent member's expired package blocks nobody.
-            .skip_lifetime_validation()
-            .build_group(p, gi, device.credential_with_key())
-            .map_err(mls)?
-            .leaf_node_parameters(params)
-            .load_psks(p.storage())
-            .map_err(mls)?
-            .build(p.rand(), p.crypto(), device.signer(), |_| true)
-            .map_err(mls)?
-            .finalize(p)
-            .map_err(mls)?;
+        // An error leaves nothing stored, so the caller can try again.
+        let (group, commit, history) = p.storage().with_account_transaction(p, |storage| {
+            let p = &ReceiveProvider {
+                provider: p,
+                storage,
+            };
+            let (group, bundle) = MlsGroup::external_commit_builder()
+                .with_config(config)
+                // As in `wire::stage_welcome`: a silent member's expired package blocks nobody.
+                .skip_lifetime_validation()
+                .build_group(p, gi, device.credential_with_key())
+                .map_err(mls)?
+                .leaf_node_parameters(params)
+                .load_psks(p.storage())
+                .map_err(mls)?
+                .build(p.rand(), p.crypto(), device.signer(), |_| true)
+                .map_err(mls)?
+                .finalize(p)
+                .map_err(mls)?;
 
-        let commit = encode(bundle.commit())?;
-        let h = HistoryKey::current(&group, id, p.crypto())?;
-        let mut history = HistoryChain::new();
-        history.insert(h);
-        Self::register_admission(&group, device, p)?;
+            let commit = encode(bundle.commit())?;
+            let h = HistoryKey::current(&group, id, p.crypto())?;
+            let mut history = HistoryChain::new();
+            history.insert(h);
+            Self::register_admission(&group, device, p)?;
+            Ok((group, commit, history))
+        })?;
         Ok((
             Self {
                 freshness: Freshness::new(now),
@@ -1154,11 +1172,11 @@ impl Space {
         let pending = self.group.pending_commit().ok_or_else(|| mls(()))?;
         let pending_epoch = pending.group_context().epoch().as_u64();
         let (removed, refreshed) = changes(&self.group, pending, true);
-        if let Some(ref k) = self.pending_history_key {
-            if k.epoch != pending_epoch {
-                return Err(CoreError::HistoryWrapInvalid);
-            }
-        }
+        let key = match &self.pending_history_key {
+            Some(k) if k.epoch != pending_epoch => return Err(CoreError::HistoryWrapInvalid),
+            Some(k) => k.clone(),
+            None => HistoryKey::from_staged(pending, self.id, pending_epoch, p.crypto())?,
+        };
         let rule = SpaceRule::ordinary(
             self.group.extensions(),
             pending.group_context().extensions(),
@@ -1176,11 +1194,8 @@ impl Space {
         }
         self.activity.reconcile(&self.group, &removed, refreshed);
         self.freshness.forget_removed(removed);
-        self.rule = SpaceRule::read(self.group.extensions(), self.id)?;
-        let key = match self.pending_history_key.take() {
-            Some(k) => k,
-            None => HistoryKey::current(&self.group, self.id, p.crypto())?,
-        };
+        self.rule = rule;
+        self.pending_history_key = None;
         self.history.insert(key);
         Ok(())
     }
@@ -1305,6 +1320,8 @@ impl Space {
                 let (removed, refreshed) = changes(&self.group, &commit, false);
                 let parent = (self.epoch(), self.epoch_authenticator().to_vec());
                 let ordinary = commit.reinit_proposal().is_none();
+                // Nothing may fail once the commit is merged.
+                let activity = self.record_activity(sender.as_ref(), dir, now, p.crypto(), sink)?;
                 trial.merge_staged_commit(p, *commit).map_err(mls)?;
                 self.activity.observe(now);
                 if let Some((member, _)) = &sender {
@@ -1317,7 +1334,7 @@ impl Space {
                     if let Some(shared) = self.local_table.upgrade() {
                         shared
                             .lock()
-                            .map_err(mls)?
+                            .unwrap_or_else(|e| e.into_inner())
                             .leave_local_space(self.id, parent.0);
                     }
                 }
@@ -1336,9 +1353,7 @@ impl Space {
                 for event in removals {
                     sink.emit(event)
                 }
-                if let Some(event) = self.record_activity(sender, dir, now, p.crypto(), sink)? {
-                    events.push(event);
-                }
+                events.extend(activity);
                 Ok(events)
             }
             ProcessedMessageContent::ApplicationMessage(data) => {
@@ -1346,6 +1361,7 @@ impl Space {
                 let message = crate::wire::protocol(msg)?
                     .try_into_protocol_message()
                     .map_err(mls)?;
+                let activity = self.record_activity(sender.as_ref(), dir, now, p.crypto(), sink)?;
                 self.group.process_message(p, message).map_err(mls)?;
                 let bytes = data.into_bytes();
                 let mut heartbeat = false;
@@ -1362,7 +1378,7 @@ impl Space {
                 if !heartbeat {
                     events.push(SpaceEvent::Application(bytes));
                 }
-                events.extend(self.record_activity(sender, dir, now, p.crypto(), sink)?);
+                events.extend(activity);
                 Ok(events)
             }
             ProcessedMessageContent::ProposalMessage(q)
@@ -1392,18 +1408,18 @@ impl Space {
 
     fn record_activity(
         &mut self,
-        sender: Option<(Member, (AccountId, DeviceId))>,
+        sender: Option<&(Member, (AccountId, DeviceId))>,
         dir: &mut dyn RosterDirectory,
         now: TimeSample,
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<Option<SpaceEvent>, CoreError> {
         if let Some((member, (account, device))) = sender {
-            if let Some(view) = dir.view(&account) {
+            if let Some(view) = dir.view(account) {
                 let veto = view.received(
                     self.id,
-                    (device, &member.signature_key),
-                    (account == self.own_account).then_some(self.signer.as_ref()),
+                    (*device, &member.signature_key),
+                    (*account == self.own_account).then_some(self.signer.as_ref()),
                     now,
                     crypto,
                     sink,

@@ -14,8 +14,8 @@ use gotthard_core::{
     MAX_WRAP_SLICE_PER_CALL,
 };
 use gotthard_testkit::{
-    recovery_seal_blob_key, sample, select_settled_chain, DeliveryServer, HonestServer,
-    InMemoryKeyStore, TestClient,
+    recovery_seal_blob_key, sample, select_settled_chain, Attack, DeliveryServer, HonestServer,
+    InMemoryKeyStore, MaliciousServer, PublishRefusal, TestClient,
 };
 use openmls::prelude::{GroupId, MlsGroup};
 use openmls_libcrux_crypto::Provider;
@@ -2243,7 +2243,8 @@ fn s2_historical_veto_and_overflow_veto_do_not_block_later_work() {
 
 #[test]
 fn s3_standalone_scan_emits_pending_notification_and_surfaces_competing_delayed_child() {
-    let (mut server, mut a, _b, mut c, code) = three_devices();
+    let mut server = MaliciousServer::default();
+    let (mut a, _b, mut c, code) = three_devices_on(&mut server);
     let account = a.device.account;
     let chain: Vec<_> = a.account.roster().history().cloned().collect();
     let t1 = T + 500;
@@ -2252,10 +2253,16 @@ fn s3_standalone_scan_emits_pending_notification_and_surfaces_competing_delayed_
     let dev1 = Device::generate(&p1_prov, account).unwrap();
     let (p1, _) = start_recovery(&p1_prov, &code, &chain, &dev1, sample(t1)).unwrap();
 
-    // Publish P1 (no commit) plus a malformed roster blob (must be skipped cleanly).
-    server
-        .publish_roster(account, vec![0xFF, 0x00, 0x11])
-        .unwrap();
+    // Publish P1 (no commit) plus a malformed roster blob (must be skipped cleanly). An honest
+    // server refuses the blob, so a dishonest one delivers it.
+    let junk = vec![0xFF, 0x00, 0x11];
+    assert_eq!(
+        server.publish_roster(account, junk.clone()),
+        Err(PublishRefusal::UnknownFormat)
+    );
+    server.attack(Attack::DeliverLateObjects { account });
+    server.publish_roster(account, junk.clone()).unwrap();
+    assert!(server.rosters(account).contains(&junk));
     server
         .publish_roster(account, p1.tls_serialize_detached().unwrap())
         .unwrap();

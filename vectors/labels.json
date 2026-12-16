@@ -79,6 +79,18 @@
       "label": "676f7474686172642f76312f6b742d65706f63682d726f6f74",
       "okm": "c4658a6ea7d56ca3e319957d983b4212"
     },
+    "gotthard/v1/kt-retire": {
+      "expect": "ok",
+      "info": "15676f7474686172642f76312f6b742d726574697265000204ec4bf141e8defc332991392fabc599",
+      "label": "676f7474686172642f76312f6b742d726574697265",
+      "okm": "b382e720850053c7dab21901a8a9028d"
+    },
+    "gotthard/v1/kt-tenant-publish": {
+      "expect": "ok",
+      "info": "1d676f7474686172642f76312f6b742d74656e616e742d7075626c697368000204ec4bf141e8defc332991392fabc599",
+      "label": "676f7474686172642f76312f6b742d74656e616e742d7075626c697368",
+      "okm": "dfc93cc5e88f4a19d48ed6f62b99d83b"
+    },
     "gotthard/v1/pairing-code": {
       "expect": "ok",
       "info": "18676f7474686172642f76312f70616972696e672d636f6465000204ec4bf141e8defc332991392fabc599",
@@ -108,6 +120,12 @@
       "info": "12676f7474686172642f76312f726f73746572000204ec4bf141e8defc332991392fabc599",
       "label": "676f7474686172642f76312f726f73746572",
       "okm": "eeda697d4adfc167a5c4711781fcf286"
+    },
+    "gotthard/v1/seal-anchor": {
+      "expect": "ok",
+      "info": "17676f7474686172642f76312f7365616c2d616e63686f72000204ec4bf141e8defc332991392fabc599",
+      "label": "676f7474686172642f76312f7365616c2d616e63686f72",
+      "okm": "b9edcd05bb2b010e46aa17e5d5c6a0e2"
     },
     "gotthard/v1/share-link": {
       "expect": "ok",

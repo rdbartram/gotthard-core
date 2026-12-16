@@ -325,6 +325,7 @@ impl<'a> CheckedLineage<'a> {
             key: plaintext,
             // `check_old` compares it with the commitment agreed by the group.
             walked: None,
+            archived: None,
         };
         self.check_old(&old, c)?;
         Ok(old)

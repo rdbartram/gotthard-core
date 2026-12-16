@@ -1,7 +1,7 @@
 //! Authenticated authored-index archives and post-release removal proposals.
 use super::*;
 use crate::{
-    authored_index::{rebuild, AuthoredIndexArchive, SignedDelta},
+    authored_index::{rebuild, Author, AuthoredIndexArchive, ObjectHash, SignedDelta},
     authorship::{ciphertext_hash, verify_object_or_hold, AuthorVerification, SignedKind},
     frontier::{FrontierAccumulator, RemovalManifest},
     history::{archive_info_and_aad, decrypt_archive_payload, seal_archive_payload},
@@ -16,7 +16,7 @@ const INDEX_SPACE: SpaceId = SpaceId([0; 32]);
 #[derive(Default)]
 pub struct IndexArchiveCursor {
     state: FrontierAccumulator,
-    owner: Option<(crate::authored_index::Author, Vec<u8>)>,
+    owner: Option<(Author, Vec<u8>)>,
 }
 
 /// Authority to rebuild roots for exactly the recovery whose history tier opened.
@@ -27,8 +27,11 @@ pub struct IndexArchiveCursor {
 /// encrypted tiers. Keep the code used for this recovery separate from the
 /// share and tiers. The newly issued code cannot reopen them. Retry through
 /// the local release gate. Once the backfill takes effect or returns
-/// `BackfillAllOmitted`, stop publishing. Keep the request, share and tiers
-/// until the old history has also been restored.
+/// `BackfillAllOmitted`, stop publishing and delete the request, share, tiers
+/// and any stored copy of the old code. The search for old history needs only
+/// the released epoch and this device's first wrap above it. Save those two
+/// before publishing, not only when deleting the rest.
+/// While [`BackfillOmission::IndexMissing`] remains, publication is not finished.
 pub struct ReleasedIndex {
     pub(crate) recovery: [u8; 32],
     pub(crate) roots: Vec<IndexCommitment>,
@@ -45,6 +48,9 @@ impl ReleasedIndex {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackfillOmission {
     AlreadySealed,
+    /// Its committed index could not be rebuilt from what was delivered. Not final:
+    /// keep the release and publish again once this backfill is effective.
+    IndexMissing,
 }
 
 pub struct RecoveryManifests {
@@ -61,6 +67,16 @@ impl Account {
         wrap: &WrappedHistoryKey,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<(), CoreError> {
+        let (owner, hash) = self.check_published_wrap(wrap, crypto)?;
+        let mut index = self.index.lock().map_err(mls)?;
+        Arc::make_mut(&mut *index).record_wrap(owner, hash, wrap, crypto)
+    }
+
+    pub(super) fn check_published_wrap(
+        &self,
+        wrap: &WrappedHistoryKey,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<(Author, ObjectHash), CoreError> {
         use crate::authorship::{encode_author_sig_input, AuthorRef};
         let own = self.checked_author_ref()?;
         if wrap.author.account != own.account
@@ -105,12 +121,10 @@ impl Account {
         {
             return Err(CoreError::HistoryWrapInvalid);
         }
-        self.record_output(
-            author,
+        Ok((
+            self.index_author(author.account, author.device, author.roster_version),
             hash,
-            Some((wrap.space, wrap.from_epoch..=wrap.to_epoch)),
-            crypto,
-        )
+        ))
     }
 
     pub fn next_index_archive(
@@ -297,6 +311,10 @@ impl Account {
     }
 
     /// Publish only complete manifests bound to the opened tier and its recovery edge.
+    /// A device whose index cannot be rebuilt yet is omitted as
+    /// [`BackfillOmission::IndexMissing`], so it does not hold back the others. If no
+    /// device with a pre-loss index is complete, this returns
+    /// [`CoreError::RemovalSealNotEscrowed`] and signs nothing.
     /// If every dropped device was excluded, [`CoreError::BackfillAllOmitted`]
     /// carries the same reasons as [`RecoveryManifests::omitted`] on partial success.
     pub fn propose_released_removals<E: std::borrow::Borrow<ArchiveEntry>>(
@@ -381,10 +399,17 @@ impl Account {
                 continue;
             }
             // Charge before signature verification or AEAD, including duplicates
-            // and entries that turn out to be invalid. Never sign a partial result.
-            *remaining = remaining
-                .checked_sub(1)
-                .ok_or(CoreError::RemovalSealNotEscrowed)?;
+            // and entries that turn out to be invalid. Never sign a partial result: a
+            // device over its budget counts as missing.
+            let Some(left) = remaining.checked_sub(1) else {
+                budgets.remove(&entry.author.device);
+                candidates.remove(&entry.author.device);
+                if budgets.is_empty() {
+                    break;
+                }
+                continue;
+            };
+            *remaining = left;
             match self.verified_index_delta(
                 entry,
                 Some((released, &next.removals)),
@@ -410,25 +435,41 @@ impl Account {
             }
         }
         let mut manifests = Vec::new();
+        let mut missing = BTreeSet::new();
         for seal in &mut next.removals {
             let manifest = match released
                 .roots
                 .iter()
                 .find(|root| root.device == seal.device)
             {
-                Some(commitment) if commitment.count > 0 => rebuild(
+                Some(commitment) if commitment.count > 0 => match rebuild(
                     commitment,
                     candidates
                         .get(&seal.device)
                         .map(Vec::as_slice)
                         .unwrap_or(&[]),
                     crypto,
-                )?,
+                ) {
+                    Ok(manifest) => manifest,
+                    Err(CoreError::RemovalSealNotEscrowed) => {
+                        missing.insert(seal.device);
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                },
                 _ => crate::frontier::build(&[], crypto)?,
             };
             seal.authored_count = manifest.count();
             seal.authored_root = Some(manifest.root());
             manifests.push((seal.device, manifest));
+        }
+        if !missing.is_empty() {
+            // Empty lists alone restore nothing, and their delay would hold up the rest.
+            if manifests.iter().all(|(_, manifest)| manifest.count() == 0) {
+                return Err(CoreError::RemovalSealNotEscrowed);
+            }
+            next.removals.retain(|seal| !missing.contains(&seal.device));
+            omitted.extend(missing.iter().map(|d| (*d, BackfillOmission::IndexMissing)));
         }
         // Caller requests do not contribute values to a seal. Every requested
         // hash must already occur in the authenticated, completely rebuilt manifest.

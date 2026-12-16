@@ -149,7 +149,7 @@ On the wire: the fields from `tenant_id` on, then `opaque signature<V>` of exact
 
 **Highest version.** A set with the highest possible `admin_set_version` blocks every later set on that account, because no set can be newer. An admin who holds the tenant key could sign one before leaving. No update repairs this. The tenant has to sign a roster that names a lower version, as a delayed recovery, and that roster should also replace the tenant key, because the departed admin may still hold it.
 
-**Known gap.** The roster does not store `policy_version`, so a device cannot yet refuse an older policy. A server can replay one that the tenant really signed: at enrolment, or in an update if it names the same admin set. The tenant's key-transparency entry closes this in a later S0b task. Two effects matter:
+**Known gap.** The roster does not store `policy_version`, so a device cannot yet refuse an older policy. A server can replay one that the tenant really signed: at enrolment, or in an update if it names the same admin set. The tenant's key-transparency entry ([08](08-key-transparency.md#tenant-entry)) names the current policy. Devices don't look it up yet; that closes the gap in a later S0b task. Two effects matter:
 
 - It can lower the protection, for example from `delayed` back to `immediate`.
 - At enrolment, an old policy together with its old admin set makes a **removed admin** count again.
