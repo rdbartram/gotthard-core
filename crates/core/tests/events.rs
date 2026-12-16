@@ -379,7 +379,7 @@ fn key_change_under_known_device_id_emits_key_changed_and_cool_off() {
         .unwrap();
     let parent = device(f.add(), &f.a);
     let later = T + 2 * NEW_DEVICE_COOL_OFF_SECS;
-    // Replace c's key while a and b stay: not sensitive, so it applies at once.
+    // c rotates its own key while a and b stay: not sensitive, so it applies at once.
     let d = Device::generate(&f.p, f.account).unwrap();
     let mut n = parent.roster.clone();
     n.version = 2;
@@ -388,7 +388,7 @@ fn key_change_under_known_device_id_emits_key_changed_and_cool_off() {
     n.devices[2].signature_key = d.public_key().to_vec();
     let mut sink = VecSink::default();
     assert_eq!(
-        v.apply_with_events(device(n, &f.a), sample(later), f.p.crypto(), &mut sink),
+        v.apply_with_events(device(n, &f.c), sample(later), f.p.crypto(), &mut sink),
         Ok(RosterChange::Applied)
     );
     assert_eq!(
