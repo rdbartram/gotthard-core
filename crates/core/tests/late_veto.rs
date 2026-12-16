@@ -23,6 +23,8 @@ const HOUR: u64 = 3_600;
 /// When the change under test is published. Every device of the genesis is established then.
 const T0: u64 = T + 10 * DAY;
 const LATE: Result<(), PublishRefusal> = Err(PublishRefusal::AlreadyTookEffect);
+const LOST: Result<(), PublishRefusal> = Err(PublishRefusal::BuiltOnLostChange);
+const UNKNOWN: Result<(), PublishRefusal> = Err(PublishRefusal::UnknownFormat);
 
 fn entry(d: &Device) -> RosterEntry {
     RosterEntry {
@@ -358,7 +360,7 @@ fn invalid_or_foreign_objects_never_count_as_late() {
     ] {
         assert_eq!(f.publish(&mut s, &r, after), Ok(()));
     }
-    assert_eq!(s.publish_roster(f.account(), vec![0xFF; 7]), Ok(()));
+    assert_eq!(s.publish_roster(f.account(), vec![0xFF; 7]), UNKNOWN);
 
     let mut bad_veto = f.veto(&change, &f.b);
     bad_veto.veto.sig[0] ^= 1;
@@ -988,4 +990,540 @@ fn recovered_devices_start_cool_off_after_accept() {
     assert!(view.in_cool_off(f.fresh.id, sample(at + DAY - 1)));
     assert!(!view.in_cool_off(f.a.id, sample(at + DAY - 1)));
     assert!(!view.in_cool_off(f.fresh.id, sample(at + DAY)));
+}
+
+// --- Lists built on a change that lost ---
+
+/// A thief with the printed code tries a recovery, the laptop stops it, and the person makes
+/// another change instead. The thief builds two lists on the stopped attempt.
+struct Theft {
+    attempt: SignedRoster,
+    stop: PendingVetoMessage,
+    child: SignedRoster,
+    grandchild: SignedRoster,
+}
+
+impl Theft {
+    fn new(f: &Setup, instead: &SignedRoster) -> Self {
+        let attempt = f.recover(&f.fresh);
+        let mut child = f.next(&attempt);
+        // The thief copies the public keys of the person's new code.
+        child
+            .recovery_signers
+            .clone_from(&instead.roster.recovery_signers);
+        child
+            .recovery_seal_key
+            .clone_from(&instead.roster.recovery_seal_key);
+        let child = child.sign(f.fresh.signer(), SignerKind::Device).unwrap();
+        Self {
+            stop: f.veto(&attempt, &f.a),
+            grandchild: f.add(&child, &f.device(), &f.fresh),
+            attempt,
+            child,
+        }
+    }
+}
+
+/// The person replaces the recovery code, which waits 72 hours.
+fn new_code(f: &Setup) -> SignedRoster {
+    let mut n = f.next(&f.g);
+    n.recovery_signers[0].signature_key = f.device().public_key().to_vec();
+    n.recovery_seal_key = vec![7; 1216];
+    n.sign(f.a.signer(), SignerKind::Device).unwrap()
+}
+
+fn stored(f: &Setup, s: &mut dyn DeliveryServer, r: &SignedRoster) -> bool {
+    s.rosters(f.account())
+        .contains(&r.tls_serialize_detached().unwrap())
+}
+
+/// Every order of `0..n`.
+fn orders(n: usize) -> Vec<Vec<usize>> {
+    if n == 0 {
+        return vec![Vec::new()];
+    }
+    let shorter = orders(n - 1);
+    let insert = |at: usize| {
+        shorter.iter().map(move |order| {
+            let mut order = order.clone();
+            order.insert(at, n - 1);
+            order
+        })
+    };
+    (0..n).flat_map(insert).collect()
+}
+
+#[test]
+fn a_list_built_on_a_stopped_or_lost_attempt_is_refused() {
+    let f = Setup::new();
+    // One change waits, the other applies at once.
+    for instead in [new_code(&f), f.add(&f.g, &f.device(), &f.a)] {
+        for with_stop in [true, false] {
+            let t = Theft::new(&f, &instead);
+            let mut s = f.server();
+            f.publish(&mut s, &t.attempt, T0).unwrap();
+            if with_stop {
+                f.post(&mut s, &t.stop, T0 + 1).unwrap();
+            }
+            f.publish(&mut s, &instead, T0 + 2).unwrap();
+            // While the attempt itself waits and wasn't stopped, it can still win.
+            let open = !with_stop && instead.roster.devices == f.g.roster.devices;
+            let expected = if open { Ok(()) } else { LOST };
+            let before = s.all_stored_bytes();
+            assert_eq!(f.publish(&mut s, &t.child, T0 + 3), expected);
+            if open {
+                continue;
+            }
+            // Refused alone, the first list leaves the second without a parent.
+            assert_eq!(s.all_stored_bytes(), before);
+            for at in [T0 + 4, T0 + WAIT + 2, T0 + 30 * DAY] {
+                assert_eq!(f.publish(&mut s, &t.child, at), LOST);
+            }
+            assert_eq!(s.all_stored_bytes(), before);
+            // The person's own next change is fine.
+            let next = f.add(&instead, &f.device(), &f.a);
+            assert_eq!(f.publish(&mut s, &next, T0 + 31 * DAY), Ok(()));
+            assert!(stored(&f, &mut s, &next));
+            // The server still knows all of this after a restart.
+            s.restart();
+            assert_eq!(f.publish(&mut s, &t.child, T0 + 31 * DAY), LOST);
+            assert!(stored(&f, &mut s, &next));
+        }
+    }
+}
+
+/// In every order, also when the server starts again from what it accepted: no device gets a
+/// list together with the lost attempt under it.
+#[test]
+fn no_order_delivers_a_list_built_on_a_lost_attempt() {
+    let f = Setup::new();
+    for instead in [new_code(&f), f.add(&f.g, &f.device(), &f.a)] {
+        let t = Theft::new(&f, &instead);
+        let lists = [&t.attempt, &instead, &t.child, &t.grandchild];
+        for order in orders(5) {
+            let mut s = f.server();
+            let mut accepted = Vec::new();
+            let send = |s: &mut HonestServer, what: usize, at| match lists.get(what) {
+                Some(list) => f.publish(s, list, at),
+                None => f.post(s, &t.stop, at),
+            };
+            for (what, at) in order.iter().zip(T0..) {
+                if send(&mut s, *what, at).is_ok() {
+                    accepted.push((*what, at));
+                }
+            }
+            let mut again = f.server();
+            for (what, at) in accepted {
+                assert_eq!(send(&mut again, what, at), Ok(()), "{order:?}");
+            }
+            assert!(stored(&f, &mut s, &instead), "{order:?}");
+            for at in [T0 + 5, T0 + 2 * WAIT] {
+                for s in [&mut s, &mut again] {
+                    s.set_server_time(ServerTime(at));
+                    let attempt = stored(&f, s, &t.attempt);
+                    let child = stored(&f, s, &t.child);
+                    assert!(!(attempt && child), "{order:?}");
+                    if attempt {
+                        assert_eq!(f.publish(s, &t.child, at), LOST, "{order:?}");
+                    }
+                }
+                assert_eq!(s.rosters(f.account()), again.rosters(f.account()));
+            }
+        }
+    }
+}
+
+/// The laptop stopped a change and the person then accepts it. The server can't know that.
+#[test]
+fn a_list_built_on_a_change_accepted_after_a_stop_is_not_refused() {
+    let f = Setup::new();
+    for change in f.changes() {
+        // Stopped in time. The person changes their mind later.
+        let mut s = f.server();
+        f.publish(&mut s, &change, T0).unwrap();
+        let veto = f.veto(&change, &f.a);
+        f.post(&mut s, &veto, T0 + 1).unwrap();
+        let mut view = f.view(T);
+        f.deliver(&mut s, &mut view, T0 + 2);
+        assert_eq!(view.pending_vetoes().count(), 1);
+        accept(&f, &mut view, &change, T0 + 3).0.unwrap();
+        let next = f.add(&change, &f.device(), &f.a);
+        assert!(view
+            .apply(next.clone(), sample(T0 + 4), f.p.crypto())
+            .is_ok());
+        assert_eq!(f.publish(&mut s, &next, T0 + 4), Ok(()));
+        assert!(stored(&f, &mut s, &next));
+
+        // Stopped too late. The change is in effect at the server.
+        let mut s = f.server();
+        f.publish(&mut s, &change, T0).unwrap();
+        assert_eq!(f.post(&mut s, &veto, T0 + WAIT), LATE);
+        assert_eq!(f.publish(&mut s, &next, T0 + WAIT + 1), Ok(()));
+        assert!(stored(&f, &mut s, &next));
+    }
+}
+
+/// The laptop removes the stolen phone (or recovers), the phone sends a Stop, and the person
+/// accepts the change on the laptop. Returns the laptop's view and its next list.
+fn accepted_after_a_stop(
+    f: &Setup,
+    s: &mut HonestServer,
+    change: &SignedRoster,
+) -> (RosterView, SignedRoster) {
+    f.publish(s, change, T0).unwrap();
+    f.post(s, &f.veto(change, &f.b), T0 + 1).unwrap();
+    let mut view = f.view(T);
+    f.deliver(s, &mut view, T0 + 2);
+    accept(f, &mut view, change, T0 + 2).0.unwrap();
+    let next = f.add(change, &f.device(), &f.a);
+    view.apply(next.clone(), sample(T0 + 2), f.p.crypto())
+        .unwrap();
+    (view, next)
+}
+
+/// A change by the phone that waits 72 hours. `n` makes it differ from the others.
+fn phones_change(f: &Setup, n: u8) -> SignedRoster {
+    let mut rival = f.next(&f.g);
+    rival.recovery_seal_key = vec![n; 1216];
+    rival.sign(f.b.signer(), SignerKind::Device).unwrap()
+}
+
+/// After the person accepted a change, the phone sends another one that waits. The server would
+/// now refuse and hide what the laptop builds, so the laptop can still stop the phone's change.
+#[test]
+fn after_accepting_a_change_the_device_can_still_stop_a_rival() {
+    let f = Setup::new();
+    for change in f.changes() {
+        for stored_first in [true, false] {
+            let mut s = f.server();
+            let (mut view, next) = accepted_after_a_stop(&f, &mut s, &change);
+            if stored_first {
+                f.publish(&mut s, &next, T0 + 2).unwrap();
+            }
+            let mut at = T0 + 3;
+            // The phone tries again after the first Stop.
+            for n in [7, 8] {
+                let rival = phones_change(&f, n);
+                f.publish(&mut s, &rival, at).unwrap();
+                assert_eq!(f.publish(&mut s, &next, at), LOST);
+                assert!(!stored(&f, &mut s, &next));
+
+                // The laptop has moved on to its next list. Also after a restart, the rival
+                // still counts as one, and the laptop refuses it.
+                assert_eq!(
+                    view.apply(rival.clone(), sample(at), f.p.crypto()),
+                    Err(CoreError::RosterRollback { have: 2, got: 1 })
+                );
+                let state = view.encode_state().unwrap();
+                view = RosterView::decode_state(&state, f.p.crypto()).unwrap();
+                let stop = view.deny_rival(&rival, f.a.signer(), f.p.crypto()).unwrap();
+                assert_eq!(view.encode_state().unwrap(), state);
+                // Signing again gives the same message, so a retry is safe.
+                assert_eq!(
+                    view.deny_rival(&rival, f.a.signer(), f.p.crypto()),
+                    Ok(stop.clone())
+                );
+                at += WAIT - 1;
+                assert_eq!(f.post(&mut s, &stop, at), Ok(()));
+                assert_eq!(f.post(&mut s, &stop, at + 30 * DAY), Ok(()));
+                assert_eq!(f.publish(&mut s, &next, at + 30 * DAY), Ok(()));
+                assert!(stored(&f, &mut s, &next));
+                at += 30 * DAY;
+            }
+            s.restart();
+            assert!(stored(&f, &mut s, &next));
+            assert_eq!(view.effective(sample(at)), &next.roster);
+        }
+    }
+}
+
+/// The limit: without a Stop within 72 hours, the server's view wins. The same holds at once for
+/// a rival that doesn't have to wait, because nobody can stop that one.
+#[test]
+fn a_rival_that_nobody_stops_in_time_wins_at_the_server() {
+    let f = Setup::new();
+    for change in f.changes() {
+        let mut s = f.server();
+        let (view, next) = accepted_after_a_stop(&f, &mut s, &change);
+        let rival = phones_change(&f, 7);
+        f.publish(&mut s, &rival, T0 + 3).unwrap();
+        let stop = view.deny_rival(&rival, f.a.signer(), f.p.crypto()).unwrap();
+        assert_eq!(f.post(&mut s, &stop, T0 + 3 + WAIT), LATE);
+        assert_eq!(f.publish(&mut s, &next, T0 + 3 + WAIT), LOST);
+
+        let mut s = f.server();
+        let (view, next) = accepted_after_a_stop(&f, &mut s, &change);
+        let rival = f.add(&f.g, &f.device(), &f.b);
+        f.publish(&mut s, &rival, T0 + 3).unwrap();
+        assert_eq!(
+            view.deny_rival(&rival, f.a.signer(), f.p.crypto()),
+            Err(CoreError::PendingVetoInvalid)
+        );
+        assert_eq!(f.publish(&mut s, &next, T0 + 3), LOST);
+    }
+}
+
+#[test]
+fn only_a_real_rival_can_be_stopped_afterwards() {
+    let f = Setup::new();
+    let [recovery, removal] = f.changes();
+    let mut s = f.server();
+    let (view, next) = accepted_after_a_stop(&f, &mut s, &removal);
+    let deny = |view: &RosterView, r: &SignedRoster, by: &Device| {
+        view.deny_rival(r, by.signer(), f.p.crypto()).err()
+    };
+    let none = Some(CoreError::NoPendingProposal);
+    // What is installed, what comes next, and the first version.
+    let mut later = f.next(&next);
+    later.recovery_seal_key = vec![7; 1216];
+    let later = later.sign(f.a.signer(), SignerKind::Device).unwrap();
+    for r in [&removal, &next, &later, &f.g] {
+        assert_eq!(deny(&view, r, &f.a), none);
+    }
+    // A rival needs a valid signature, and so does the Stop: from a device of the old version.
+    let rival = phones_change(&f, 7);
+    let mut forged = rival.clone();
+    forged.roster.recovery_seal_key = vec![9; 1216];
+    assert!(deny(&view, &forged, &f.a).is_some());
+    assert_eq!(
+        deny(&view, &rival, &f.fresh),
+        Some(CoreError::RosterUnauthorisedSigner)
+    );
+    assert_eq!(deny(&view, &rival, &f.a), None);
+    // A recovery can be a rival too. But a Stop of one recovery stops all under the same
+    // version, so it must never come from a device that has installed one of them.
+    assert_eq!(deny(&view, &recovery, &f.a), None);
+    let (view, _) = accepted_after_a_stop(&f, &mut f.server(), &recovery);
+    assert_eq!(deny(&view, &f.recover(&f.device()), &f.a), none);
+}
+
+/// The same through the client: tablet `c` stopped the laptop's change and then accepts it.
+#[test]
+fn the_client_sends_the_stop_of_a_rival() {
+    let (mut s, [mut a, b, mut c], change, t0) = three_clients::<HonestServer>();
+    let (now, sink) = (sample(t0 + 1), &mut VecSink::default());
+    s.set_server_time(ServerTime(t0 + 1));
+    c.sync(&mut s, now).unwrap();
+    let hash = change.hash(c.p.crypto()).unwrap();
+    c.deny_pending(&mut s, hash, now, sink).unwrap();
+    c.account
+        .roster()
+        .accept_denied_change(hash, now, c.p.crypto(), sink)
+        .unwrap();
+    let parent = a.account.roster().history().last().unwrap().clone();
+    let mut rival = parent.roster.clone();
+    rival.version += 1;
+    rival.prev = parent.hash(a.p.crypto()).unwrap();
+    rival.removals.clear();
+    rival.recovery_seal_key = vec![7; 1216];
+    let rival = rival.sign(b.device.signer(), SignerKind::Device).unwrap();
+    let account = a.device.account;
+    s.publish_roster(account, rival.tls_serialize_detached().unwrap())
+        .unwrap();
+    // The tablet's next list is built on the change that the person accepted.
+    let mut next = change.roster.clone();
+    next.version += 1;
+    next.prev = hash;
+    next.removals.clear();
+    next.recovery_seal_key = vec![8; 1216];
+    let next = next.sign(c.device.signer(), SignerKind::Device).unwrap();
+    let next = next.tls_serialize_detached().unwrap();
+    assert_eq!(s.publish_roster(account, next.clone()), LOST);
+    c.deny_rival(&mut s, &rival).unwrap();
+    assert_eq!(s.publish_roster(account, next), Ok(()));
+    assert!(c.already_took_effect.is_empty());
+    // Too late, the server says so, and the person learns it.
+    let mut other = rival.roster.clone();
+    other.recovery_seal_key = vec![9; 1216];
+    let other = other.sign(b.device.signer(), SignerKind::Device).unwrap();
+    s.publish_roster(account, other.tls_serialize_detached().unwrap())
+        .unwrap();
+    s.set_server_time(ServerTime(t0 + 1 + WAIT));
+    c.deny_rival(&mut s, &other).unwrap();
+    let late = other.hash(c.p.crypto()).unwrap();
+    assert!(c.already_took_effect.contains(&late));
+}
+
+/// A Stop of the change that came instead reopens the question, so nothing stays hidden.
+#[test]
+fn a_list_counts_again_when_the_other_change_is_stopped_too() {
+    let f = Setup::new();
+    let instead = new_code(&f);
+    let t = Theft::new(&f, &instead);
+    let mut s = f.server();
+    f.publish(&mut s, &t.attempt, T0).unwrap();
+    f.post(&mut s, &t.stop, T0 + 1).unwrap();
+    f.publish(&mut s, &t.child, T0 + 2).unwrap();
+    assert!(stored(&f, &mut s, &t.child));
+    f.publish(&mut s, &instead, T0 + 3).unwrap();
+    assert!(!stored(&f, &mut s, &t.child));
+    f.post(&mut s, &f.veto(&instead, &f.a), T0 + 4).unwrap();
+    assert!(stored(&f, &mut s, &t.child));
+}
+
+/// The first list arrived before the Stop. A second one on top of it is refused as well, and
+/// so is a list built on the thief's next attempt, because one Stop ends them all.
+#[test]
+fn deeper_lists_and_further_attempts_are_refused_too() {
+    let f = Setup::new();
+    let instead = new_code(&f);
+    let t = Theft::new(&f, &instead);
+    let other = f.device();
+    let again = f.recover(&other);
+    let on_again = f.add(&again, &f.device(), &other);
+    for grandchild_first in [true, false] {
+        let mut s = f.server();
+        f.publish(&mut s, &t.attempt, T0).unwrap();
+        f.publish(&mut s, &t.child, T0 + 1).unwrap();
+        if grandchild_first {
+            f.publish(&mut s, &t.grandchild, T0 + 2).unwrap();
+            assert!(stored(&f, &mut s, &t.grandchild));
+        }
+        f.post(&mut s, &t.stop, T0 + 3).unwrap();
+        f.publish(&mut s, &instead, T0 + 4).unwrap();
+        assert_eq!(f.publish(&mut s, &t.grandchild, T0 + 5), LOST);
+        assert!(!stored(&f, &mut s, &t.grandchild));
+        f.publish(&mut s, &again, T0 + 6).unwrap();
+        assert_eq!(f.publish(&mut s, &on_again, T0 + 7), LOST);
+    }
+}
+
+/// Two changes wait for the person's decision and nobody stopped either. Both can still win,
+/// so a list built on the later one isn't refused.
+#[test]
+fn a_list_built_on_a_change_that_nobody_stopped_is_not_refused() {
+    let f = Setup::new();
+    let instead = new_code(&f);
+    let t = Theft::new(&f, &instead);
+    let mut s = f.server();
+    f.publish(&mut s, &instead, T0).unwrap();
+    f.publish(&mut s, &t.attempt, T0 + 1).unwrap();
+    assert_eq!(f.publish(&mut s, &t.child, T0 + 2), Ok(()));
+    assert!(stored(&f, &mut s, &t.child));
+    // Once the first one is in effect, the other has lost.
+    s.set_server_time(ServerTime(T0 + WAIT));
+    assert!(!stored(&f, &mut s, &t.child));
+    assert_eq!(f.publish(&mut s, &t.child, T0 + WAIT), LOST);
+}
+
+/// A removal that was stopped takes effect when it is published again after the cool-off.
+#[test]
+fn a_list_built_on_a_removal_published_again_is_not_refused() {
+    let f = Setup::new();
+    let mut s = f.server();
+    let added = f.add(&f.g, &f.fresh, &f.a);
+    f.publish(&mut s, &added, T0).unwrap();
+    let removal = f.remove(&added, &f.b, &f.fresh);
+    f.publish(&mut s, &removal, T0 + 1).unwrap();
+    f.post(&mut s, &f.veto(&removal, &f.b), T0 + 2).unwrap();
+    // The phone has its own change waiting.
+    let mut rival = f.next(&added);
+    rival.recovery_seal_key = vec![7; 1216];
+    let rival = rival.sign(f.b.signer(), SignerKind::Device).unwrap();
+    f.publish(&mut s, &rival, T0 + 3).unwrap();
+    let next = f.add(&removal, &f.device(), &f.a);
+    assert_eq!(f.publish(&mut s, &next, T0 + 4), LOST);
+    f.publish(&mut s, &removal, T0 + 2 * DAY).unwrap();
+    assert_eq!(f.publish(&mut s, &next, T0 + 2 * DAY), Ok(()));
+    assert!(stored(&f, &mut s, &next));
+}
+
+/// The limit: a dishonest server delivers such a list. A device that holds the person's change
+/// still refuses it, and one that was offline doesn't trust the thief either.
+#[test]
+fn a_dishonest_server_can_deliver_a_list_built_on_a_lost_attempt() {
+    let f = Setup::new();
+    let instead = new_code(&f);
+    let t = Theft::new(&f, &instead);
+    let mut s = MaliciousServer::default();
+    f.publish(&mut s, &f.g, T).unwrap();
+    s.attack(Attack::DeliverLateObjects {
+        account: f.account(),
+    });
+    f.publish(&mut s, &t.attempt, T0).unwrap();
+    f.post(&mut s, &t.stop, T0 + 1).unwrap();
+    f.publish(&mut s, &instead, T0 + 2).unwrap();
+    f.publish(&mut s, &t.child, T0 + 3).unwrap();
+    assert!(stored(&f, &mut s, &t.child));
+    let mut view = f.view(T);
+    for at in [T0 + 4, T0 + 4 + WAIT] {
+        f.deliver(&mut s, &mut view, at);
+        assert!(!view.contains_key(f.fresh.public_key(), sample(at)));
+    }
+    assert_eq!(view.effective(sample(T0 + 4 + WAIT)), &instead.roster);
+}
+
+// --- Formats that the server doesn't know ---
+
+/// `roster` in a newer format, properly signed by `signer`.
+fn newer(roster: &SignedRoster, signer: &Device) -> SignedRoster {
+    let mut n = roster.roster.clone();
+    n.version_tag = PROTOCOL_VERSION + 1;
+    n.sign(signer.signer(), roster.signer_kind).unwrap()
+}
+
+#[test]
+fn a_list_in_an_unknown_format_is_refused_and_stores_nothing() {
+    let f = Setup::new();
+    let change = f.remove(&f.g, &f.b, &f.a);
+    let recovery = f.recover(&f.fresh);
+    // Before and after another change took effect, and as the very first list.
+    for start in 0..3 {
+        let mut s = HonestServer::default();
+        s.set_server_time(ServerTime(T));
+        if start > 0 {
+            f.publish(&mut s, &f.g, T).unwrap();
+        }
+        if start > 1 {
+            f.publish(&mut s, &change, T0).unwrap();
+            s.set_server_time(ServerTime(T0 + WAIT));
+        }
+        let before = s.all_stored_bytes();
+        let mut wires: Vec<_> = [
+            newer(&f.g, &f.a),
+            newer(&change, &f.a),
+            newer(&change, &f.b),
+            newer(&recovery, &f.code),
+        ]
+        .iter()
+        .map(|r| r.tls_serialize_detached().unwrap())
+        .collect();
+        // A newer format can have another layout.
+        let mut longer = change.tls_serialize_detached().unwrap();
+        longer.push(0);
+        wires.push(longer);
+        for wire in wires {
+            for _ in 0..2 {
+                assert_eq!(s.publish_roster(f.account(), wire.clone()), UNKNOWN);
+            }
+        }
+        assert_eq!(s.all_stored_bytes(), before);
+        let next = if start == 0 { &f.g } else { &change };
+        assert_eq!(f.publish(&mut s, next, T0 + WAIT), Ok(()));
+    }
+}
+
+/// The limit: a dishonest server delivers such a list. Devices that run still ignore it.
+#[test]
+fn a_dishonest_server_can_deliver_an_unknown_format() {
+    let f = Setup::new();
+    let change = f.remove(&f.g, &f.b, &f.a);
+    let mut s = MaliciousServer::default();
+    f.publish(&mut s, &f.g, T).unwrap();
+    let list = newer(&change, &f.b);
+    assert_eq!(f.publish(&mut s, &list, T0), UNKNOWN);
+    s.attack(Attack::DeliverLateObjects {
+        account: f.account(),
+    });
+    f.publish(&mut s, &list, T0).unwrap();
+    assert!(stored(&f, &mut s, &list));
+    let mut view = f.view(T);
+    assert_eq!(
+        view.apply(list, sample(T0), f.p.crypto()),
+        Err(CoreError::UnsupportedVersion(PROTOCOL_VERSION + 1))
+    );
+    f.publish(&mut s, &change, T0 + 1).unwrap();
+    f.deliver(&mut s, &mut view, T0 + 1);
+    f.deliver(&mut s, &mut view, T0 + 1 + WAIT);
+    assert_eq!(view.effective(sample(T0 + 1 + WAIT)), &change.roster);
 }
