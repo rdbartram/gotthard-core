@@ -227,7 +227,8 @@ fn real_removal_then_paired_welcome_uses_settled_history() {
         .roster()
         .apply(signed.clone(), sample(now), b.p.crypto())
         .unwrap();
-    s.publish_roster(a.device.account, signed.tls_serialize_detached().unwrap());
+    s.publish_roster(a.device.account, signed.tls_serialize_detached().unwrap())
+        .unwrap();
     s.post(a.account.id().0, commit.tls_serialize_detached().unwrap());
     assert_eq!(
         b.account
