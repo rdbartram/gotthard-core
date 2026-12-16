@@ -1,4 +1,6 @@
 //! Honest fixtures for pairing and processing account-group delivery.
+#[cfg(test)]
+mod backfill_tests;
 mod reports;
 
 use self::reports::{Report, ReportScan, SyncReports};
