@@ -136,16 +136,14 @@ impl RosterView {
             .any(|v| v.proposal.signer_kind == SignerKind::Recovery)
     }
 
-    /// Refuse account-group ReInit while this device's own effective view is unsettled
-    /// Precondition check for staging an account-group ReInit (spec/02, Account-group
-    /// migration): refuses a pending user or tenant recovery, a recovery veto retained
-    /// under the effective parent, or the local device's ordinary new-device cool-off.
+    /// Check whether this device may stage an account-group ReInit (spec/02).
+    /// A pending user or tenant recovery, a recovery veto retained under the effective
+    /// parent, or the local device's new-device cool-off blocks staging.
     ///
-    /// Ordinary new-device cool-off is enforced only by the staging committer. Confirmation
-    /// and receipt instead call [`Self::check_account_reinit_unsettled`] together with
-    /// [`Self::in_post_recovery_cool_off`] so an ordinarily paired device (< 24 h old) can
-    /// still accept another device's winning ReInit.
-    /// A refusal is retryable: nothing but the local clock advances here.
+    /// Confirmation and receipt still check for pending recoveries and vetoes, but
+    /// only post-recovery cool-off applies. An ordinarily paired device can accept
+    /// another device's winning ReInit during its first 24 hours.
+    /// A refusal is retryable. Only the local clock advances here.
     pub fn check_account_reinit(
         &mut self,
         local_device: DeviceId,

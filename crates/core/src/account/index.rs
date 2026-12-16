@@ -40,10 +40,9 @@ impl ReleasedIndex {
     }
 }
 
-/// First settled change that made a dropped device ineligible for backfill.
+/// Why a dropped device is left out of a backfill.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackfillOmission {
-    Returned,
     AlreadySealed,
 }
 
@@ -297,6 +296,8 @@ impl Account {
     }
 
     /// Publish only complete manifests bound to the opened tier and its recovery edge.
+    /// If every dropped device was excluded, [`CoreError::BackfillAllOmitted`]
+    /// carries the same reasons as [`RecoveryManifests::omitted`] on partial success.
     pub fn propose_released_removals<E: std::borrow::Borrow<ArchiveEntry>>(
         &mut self,
         released: &ReleasedIndex,
@@ -312,7 +313,7 @@ impl Account {
             return Err(CoreError::RemovalSealNotEscrowed);
         }
         // Only settled, verified versions can connect the opened tier to our tip.
-        // Never carry a drop across a new device lifetime or publish it twice.
+        // Never publish a drop twice. A dropped device ID can't return (spec/02).
         let mut omitted = BTreeMap::new();
         let (recovery, dropped) = {
             let mut chain = self.roster.history();
@@ -325,12 +326,10 @@ impl Account {
             };
             let mut dropped: BTreeSet<_> =
                 recovery.roster.removals.iter().map(|s| s.device).collect();
+            if dropped.is_empty() {
+                return Err(CoreError::RemovalSealNotEscrowed);
+            }
             for row in chain {
-                for device in &row.roster.devices {
-                    if dropped.remove(&device.device) {
-                        omitted.insert(device.device, BackfillOmission::Returned);
-                    }
-                }
                 for seal in &row.roster.removals {
                     if dropped.remove(&seal.device) {
                         omitted.insert(seal.device, BackfillOmission::AlreadySealed);
@@ -338,7 +337,7 @@ impl Account {
                 }
             }
             if dropped.is_empty() {
-                return Err(CoreError::RemovalSealNotEscrowed);
+                return Err(CoreError::BackfillAllOmitted { omitted });
             }
             (recovery, dropped)
         };
@@ -524,7 +523,6 @@ mod tests {
             &device,
             public,
             code.seal_keypair(account, p.crypto()).unwrap().public,
-            None,
             now,
         )
         .unwrap();
@@ -597,7 +595,6 @@ mod tests {
             &device,
             public,
             code.seal_keypair(id, p.crypto()).unwrap().public,
-            None,
             now,
         )
         .unwrap();

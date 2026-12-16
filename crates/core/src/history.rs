@@ -1106,7 +1106,7 @@ mod tests {
             boot_id: [1; 16],
         };
         let (mut acct, _) =
-            crate::account::Account::create(&p, &dev, rec_pk, rec_seal_pk, None, now).unwrap();
+            crate::account::Account::create(&p, &dev, rec_pk, rec_seal_pk, now).unwrap();
         let mut roster = acct.roster().clone();
         let author = crate::authorship::AuthorRef {
             account,
