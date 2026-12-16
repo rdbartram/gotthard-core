@@ -1495,8 +1495,11 @@ fn admin_approval_cases(v: &mut Vectors) {
     v.bytes(case, "signature", &signed_set.signature);
     // The value a device-signed roster's tenant policy names (T11b r1, I1).
     v.bytes(case, "set_hash", &set.hash(p.crypto()).unwrap());
+    let frozen_set: SignedTenantAdminSet =
+        decode_exact(&v.sealed(case, &wire(&signed_set))).unwrap();
+    assert_eq!(frozen_set, signed_set);
     assert_eq!(
-        signed_set.verify(&unhex(RECOVERY_PUBLIC), p.crypto()),
+        frozen_set.verify(&unhex(RECOVERY_PUBLIC), p.crypto()),
         Ok(&set)
     );
     let mut forged = signed_set.clone();
@@ -1505,6 +1508,13 @@ fn admin_approval_cases(v: &mut Vectors) {
         "admin_set_edited",
         forged.verify(&unhex(RECOVERY_PUBLIC), p.crypto()),
         CoreError::RosterBadSignature,
+    );
+    let mut twice = signed_set.clone();
+    twice.set.admins[1] = twice.set.admins[0].clone();
+    v.error(
+        "admin_listed_twice",
+        decode_exact::<SignedTenantAdminSet>(&wire(&twice)),
+        CoreError::Codec,
     );
 
     let approval =

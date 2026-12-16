@@ -220,6 +220,37 @@ fn enrol_refuses_policy_naming_other_admin_set() {
 }
 
 #[test]
+fn enrol_refuses_right_set_hash_under_another_version() {
+    let mut f = Setup::new();
+    let set = f.both(3);
+    let mut policy = f.naming(Some(&set));
+    policy.admin_set_version = 4;
+    let (anchor, policy) = (f.anchor(), f.sign(1, policy));
+    assert_eq!(
+        f.enrol(&anchor, &policy, Some(&set), T),
+        Err(CoreError::AdminSetMismatch)
+    );
+}
+
+#[test]
+fn enrol_after_a_device_was_removed() {
+    let mut f = Setup::new();
+    let mut s = HonestServer::default();
+    f.a = TestClient::first_device(&mut s, sample(T)).0;
+    let b = f.a.add_own_device(&mut s, sample(T));
+    let now = T + NEW_DEVICE_COOL_OFF_SECS;
+    f.a.revoke_device(&mut s, b.device.id, sample(now)).unwrap();
+    let now = now + RECOVERY_DELAY_SECS;
+    let parent = f.effective(now);
+    assert_eq!((parent.devices.len(), parent.removals.len()), (1, 1));
+    let (anchor, policy) = (f.anchor(), f.policy(1, None));
+    let signed = f.enrol(&anchor, &policy, None, now).unwrap();
+    // The new roster doesn't repeat the removal of its parent.
+    assert!(signed.roster.removals.is_empty());
+    assert_eq!(f.effective(now + RECOVERY_DELAY_SECS), signed.roster);
+}
+
+#[test]
 fn enrol_without_admin_set_needs_version_zero() {
     let mut f = Setup::new();
     let anchor = f.anchor();
@@ -359,17 +390,27 @@ fn proposing_device_sees_its_own_pending_change() {
 }
 
 #[test]
-fn failed_proposal_changes_nothing() {
+fn second_change_while_one_is_pending_waits_without_a_false_alarm() {
     let mut f = Setup::new();
     let (anchor, policy) = (f.anchor(), f.policy(1, None));
     let first = f.enrol(&anchor, &policy, None, T).unwrap();
-    // A second delayed change can't replace the pending one.
+    // A second delayed change can't replace the pending one, and nobody forked anything.
     let set = f.both(1);
-    let policy = f.policy(2, Some(&set));
+    let other = f.policy(2, Some(&set));
+    let mut sink = VecSink::default();
+    let crypto = f.a.p.crypto();
+    let mut enrol = |policy: &SignedTenantPolicy, set: Option<&SignedTenantAdminSet>| {
+        let account = &mut f.a.account;
+        account.enrol_tenant(&anchor, policy, set, sample(T + 1), crypto, &mut sink)
+    };
+    let at = T + RECOVERY_DELAY_SECS;
     assert_eq!(
-        f.enrol(&anchor, &policy, Some(&set), T + 1),
-        Err(CoreError::RosterFork)
+        enrol(&other, Some(&set)),
+        Err(CoreError::RecoveryNotYetEffective { at })
     );
+    // A retry of the same call returns the same proposal.
+    assert_eq!(enrol(&policy, None), Ok(first.clone()));
+    assert!(sink.0.is_empty(), "{:?}", sink.0);
     let view = f.a.account.roster();
     assert_eq!(view.pending().map(|(p, _)| p), Some(&first));
     assert_eq!(view.history().count(), 1);
@@ -552,6 +593,63 @@ fn space_anchor_uses_enrolment_key() {
     let anchor = f.anchor().space_anchor();
     assert_eq!(anchor.tenant_id, f.id.0);
     assert_eq!(anchor.signature_key, f.tenant.public_key());
+}
+
+#[test]
+fn admin_set_decode_is_exact_and_bounded() {
+    let f = Setup::new();
+    let signed = f.both(7);
+    let wire = signed.tls_serialize_detached().unwrap();
+    let decode = |b: &[u8]| decode_exact::<SignedTenantAdminSet>(b);
+    assert_eq!(decode(&wire), Ok(signed.clone()));
+    let with = |edit: &dyn Fn(&mut SignedTenantAdminSet)| {
+        let mut s = signed.clone();
+        edit(&mut s);
+        s.tls_serialize_detached().unwrap()
+    };
+    let filled = |n: usize| {
+        with(&|s| {
+            s.set.admins = (0..n)
+                .map(|i| TenantAdmin {
+                    account: AccountId([1; 32]),
+                    device: gotthard_core::DeviceId([i as u8; 16]),
+                    signature_key: vec![i as u8; 32],
+                })
+                .collect()
+        })
+    };
+    assert!(decode(&filled(MAX_TENANT_ADMINS)).is_ok());
+    let mut trailing = wire.clone();
+    trailing.push(0);
+    // A length that lies about the bytes after it: the list (2 entries of 81 bytes, a two-byte
+    // length at 8), the first key (one byte at 58) and the signature.
+    let lying = |at: usize, right: u8, wrong: u8| {
+        let mut b = wire.clone();
+        assert_eq!(b[at], right);
+        b[at] = wrong;
+        b
+    };
+    for bad in [
+        trailing,
+        lying(9, 162, 163),
+        lying(58, 32, 31),
+        lying(wire.len() - 65, 64, 63),
+        wire[..wire.len() - 1].to_vec(),
+        filled(0),
+        filled(MAX_TENANT_ADMINS + 1),
+        with(&|s| s.signature.truncate(63)),
+        with(&|s| s.signature.push(0)),
+        with(&|s| s.set.admins[0].signature_key.truncate(31)),
+        // Two lengths wrong, but the list still has a whole number of entries.
+        with(&|s| {
+            s.set.admins[0].signature_key.truncate(31);
+            s.set.admins[1].signature_key.push(0);
+        }),
+        // One admin device listed twice.
+        with(&|s| s.set.admins[1] = s.set.admins[0].clone()),
+    ] {
+        assert_eq!(decode(&bad).err(), Some(CoreError::Codec));
+    }
 }
 
 #[test]

@@ -111,11 +111,11 @@ The tenant sets a `TenantRecoveryPolicy` ([02](02-device-group.md#tenant-signed-
   ```
   - `signature = Sign(tenant_recovery_sk, tls(TenantAdminSetTBS))`.
   - The tag keeps the set and approval signatures apart under the one new label.
-  - Its transport is described [below](#delivering-the-policy-and-the-admin-set-draft-for-ryan). Its key-transparency entry belongs to a later S0b task. The set that counts is the one the effective device-signed roster names by version and hash ([02](02-device-group.md#tenant-signed-rosters-got-42-g4)), so neither the server nor a holder of the tenant key alone can present another, older or newer. Removing an admin therefore also takes a device-signed roster change. The client checks approvals against it at the tenant gate below, and stores none ([07](07-state-store.md)).
+  - Its transport is described [below](#delivering-the-policy-and-the-admin-set-draft-for-ryan). Its key-transparency entry belongs to a later S0b task. The set that counts is the one the effective device-signed roster names by version and hash ([02](02-device-group.md#tenant-signed-rosters-got-42-g4)), so the server cannot present another, older or newer. A holder of the tenant key alone can change it only with a tenant-signed roster, which is a delayed recovery: 72 hours, and any device can veto it ([02](02-device-group.md#tenant-signed-rosters-got-42-g4)). Removing an admin therefore also takes a roster change, signed by a device or by the tenant. The client checks approvals against it at the tenant gate below, and stores none ([07](07-state-store.md)).
 
 ### Delivering the policy and the admin set (draft for Ryan)
 
-> **Draft for Ryan (S0b T3).** The server only carries these objects. It cannot change them, and a device copies them into its roster only through a device-signed change.
+> **Draft for Ryan (S0b T3).** The server only carries these objects. It cannot change them, and a device copies them into its roster only through a device-signed change. The tenant itself can also change the policy, the set and its keys in a roster it signs, as a delayed recovery ([02](02-device-group.md#tenant-signed-rosters-got-42-g4)). The checks in this section do not run on that path.
 
 **The signed policy.** The tenant recovery key signs the `TenantRecoveryPolicy` under its own label:
 
@@ -131,9 +131,11 @@ struct {
 
 On the wire: the fields from `tenant_id` on, then `opaque signature<V>` of exactly 64 bytes. Decoding is exact. The policy hash is the SHA-256 of `TenantPolicyTBS`.
 
+**The signed admin set.** On the wire: `admin_set_version` and `admins<V>` as in `TenantAdminSetTBS`, then `opaque signature<V>` of exactly 64 bytes. Decoding is exact. It refuses an empty set, more than 64 entries, a key that is not 32 bytes, and a device or key listed twice.
+
 **The enrolment anchor.** The Setup code delivers `TenantEnrolmentAnchor { tenant, recovery_key, seal_key }`. `recovery_key` is the tenant signing key from above, and the same key that business spaces pin in their `TenantAnchor`. `seal_key` is a separate HPKE key. Every use of the signing key has its own label or tag, so a signature for one purpose never verifies for another.
 
-**Enrolment.** In this order:
+**Enrolment.** This is the only way into a tenant. A new account never belongs to one: a business account is created like any other and then enrolled. The price is that the company cannot recover a new account until the enrolment takes effect, 72 hours later. In this order:
 
 1. The account has no `tenant_recovery` signer yet, else `TenantAlreadyEnrolled`.
 2. The policy names the anchor's tenant, and the policy and the admin set verify under the anchor's `recovery_key`, else `TenantSignatureInvalid`.
@@ -142,7 +144,16 @@ On the wire: the fields from `tenant_id` on, then `opaque signature<V>` of exact
 
 **Updates.** A new policy or a new admin set always comes as a newly signed policy. The anchor's `recovery_key` and `seal_key` must be the enrolled ones, else `TenantSignatureInvalid`; an update never changes a key. Steps 2 and 3 then apply. An older admin set, or another one with the same version, gives `AdminSetRollback`. An update that changes nothing gives `Codec`. The result is a sensitive device-signed change like enrolment. Until it takes effect, only the old admin set counts.
 
-**Known gap.** The roster does not store `policy_version`, so a device cannot yet refuse an older policy. A server can replay one that the tenant really signed: at enrolment, or in an update if it names the same admin set. The tenant's key-transparency entry closes this in a later S0b task. Until then the 72-hour wait and the veto are the only protection against it.
+**One change at a time.** While another change is pending, enrolment and updates fail with `RecoveryNotYetEffective` and the time to try again. Nothing is signed and no fork is reported. Repeating the same call returns the same signed roster.
+
+**Highest version.** A set with the highest possible `admin_set_version` blocks every later set on that account, because no set can be newer. An admin who holds the tenant key could sign one before leaving. No update repairs this. The tenant has to sign a roster that names a lower version, as a delayed recovery, and that roster should also replace the tenant key, because the departed admin may still hold it.
+
+**Known gap.** The roster does not store `policy_version`, so a device cannot yet refuse an older policy. A server can replay one that the tenant really signed: at enrolment, or in an update if it names the same admin set. The tenant's key-transparency entry closes this in a later S0b task. Two effects matter:
+
+- It can lower the protection, for example from `delayed` back to `immediate`.
+- At enrolment, an old policy together with its old admin set makes a **removed admin** count again.
+
+Until then the 72-hour wait and the veto are the only protection, and people can only veto what they recognise. `DeviceChangePending` does not say that a company is involved. So before the wait ends, the app must read the pending roster and show the company, and the old and the new policy.
 
 ### Tenant history after account ReInit
 

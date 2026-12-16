@@ -210,14 +210,15 @@ pub(crate) fn check_members(
 }
 
 impl Account {
-    /// Create a fresh account group. The caller supplies the user recovery
-    /// material and, for business accounts only, a tenant signer and seal key.
+    /// Create a fresh account group. The caller supplies the user recovery material.
+    ///
+    /// A new account belongs to no tenant. A business account is created like any other and
+    /// then joins with [`Self::enrol_tenant`], with all its checks, the wait and the veto.
     pub fn create(
         p: &impl OpenMlsProvider,
         device: &Device,
         recovery_public: Vec<u8>,
         recovery_seal_key: Vec<u8>,
-        tenant: Option<(RecoverySigner, Vec<u8>)>,
         now: TimeSample,
     ) -> Result<(Self, SignedRoster), CoreError> {
         Self::create_with_lifetime(
@@ -225,7 +226,6 @@ impl Account {
             device,
             recovery_public,
             recovery_seal_key,
-            tenant,
             now,
             Lifetime::default(),
         )
@@ -236,20 +236,9 @@ impl Account {
         device: &Device,
         recovery_public: Vec<u8>,
         recovery_seal_key: Vec<u8>,
-        tenant: Option<(RecoverySigner, Vec<u8>)>,
         now: TimeSample,
         lifetime: Lifetime,
     ) -> Result<(Self, SignedRoster), CoreError> {
-        let mut recovery_signers = vec![RecoverySigner {
-            kind: RecoverySignerKind::UserRecovery,
-            signature_key: recovery_public,
-            threshold: 1,
-            tenant_policy: None,
-        }];
-        let tenant_seal_key = tenant.map(|(signer, key)| {
-            recovery_signers.push(signer);
-            key
-        });
         let first = DeviceRoster {
             version_tag: PROTOCOL_VERSION,
             account: device.account,
@@ -260,9 +249,14 @@ impl Account {
                 signature_key: device.public_key().to_vec(),
                 added_at: now.wall_secs,
             }],
-            recovery_signers,
+            recovery_signers: vec![RecoverySigner {
+                kind: RecoverySignerKind::UserRecovery,
+                signature_key: recovery_public,
+                threshold: 1,
+                tenant_policy: None,
+            }],
             recovery_seal_key,
-            tenant_seal_key,
+            tenant_seal_key: None,
             recovery_mode: Default::default(),
             removals: Vec::new(),
         }
@@ -927,7 +921,8 @@ impl Account {
 
     /// Join a tenant (spec/03). The signed change is applied to the own view and returned for
     /// publishing. It is sensitive: 72 hours, and any device can veto it. On an error nothing
-    /// is proposed.
+    /// is proposed. While another change is pending it fails with `RecoveryNotYetEffective`;
+    /// repeating the same call returns the same signed change again.
     pub fn enrol_tenant(
         &mut self,
         anchor: &TenantEnrolmentAnchor,
@@ -942,8 +937,10 @@ impl Account {
         self.sign_tenant_change(next, now, crypto, sink)
     }
 
-    /// Change the tenant policy, the admin set or both, under the keys already enrolled. The
-    /// only way to do so after enrolment; delayed and vetoable like [`Self::enrol_tenant`].
+    /// Change the tenant policy, the admin set or both, under the keys already enrolled;
+    /// delayed and vetoable like [`Self::enrol_tenant`]. The tenant can also change them, and
+    /// its keys, in a roster it signs itself: a delayed recovery with the same wait and veto
+    /// (spec/02).
     pub fn propose_tenant_policy_update(
         &mut self,
         anchor: &TenantEnrolmentAnchor,
@@ -971,6 +968,17 @@ impl Account {
             .checked_add(1)
             .ok_or(CoreError::RosterChainMissing)?;
         next.prev = self.roster.tip().hash(crypto)?;
+        // Never sign a competing child of a pending change: applying it would report a fork
+        // that nobody made. A retry gets the identical proposal back.
+        if let Some((pending, at)) = self.roster.pending() {
+            if pending.signer_kind == SignerKind::Device
+                && pending.signer_key == self.signer.public()
+                && pending.roster == next
+            {
+                return Ok(pending.clone());
+            }
+            return Err(CoreError::RecoveryNotYetEffective { at });
+        }
         let proposal = next.sign(&self.signer, SignerKind::Device)?;
         self.roster
             .apply_with_events(proposal.clone(), now, crypto, sink)?;
