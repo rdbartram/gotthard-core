@@ -289,7 +289,7 @@ The stored object is `struct { HistoryWrapAAD aad; opaque nonce[12]; opaque ciph
   3. all further held keys, and the new keys of accounts with several keys: one key from each device before a second key from any. For each device, held keys count before new ones.
 
   So a key from group 3 never takes the place of one from group 1 or 2. A branch with no further wrap ends without stopping the others.
-- **Draft for Ryan. Known keys win.** A key from the device's own MLS state or its account archive ends every branch that disagrees with it. A key from the walk never replaces it.
+- **Draft for Ryan. Known keys win.** A key from the device's own MLS state or its account archive ends every branch that disagrees with it. A key from the walk never replaces it. Two archive entries that disagree make both their keys unconfirmed for good, unless the device's own MLS state holds the key ([02](02-device-group.md#account-archive-entries)).
 - **Draft for Ryan. Unconfirmed keys.** A key from the walk stays marked as unconfirmed, also after an object has opened with it, because the signer of a false wrap can seal objects under the false key. Do not wrap it, archive it or save it as a known key. The core releases the bytes of known keys only. After a restart, walk again from the known keys.
 - **Draft for Ryan. Opening content.** After the author check, try every key held for the object's epoch. Refuse an object that opens under more than one, since AES-GCM does not commit to its key. Opening an object on one branch does not discard another.
 - **Draft for Ryan. Signers.** Each unconfirmed key names the signer of the wrap that contained it and the signer of the first wrap after the last known key. A key held from an earlier walk keeps the names it had then while it stays in group 1 or 2, so nobody can take it over by signing it too. This states who provided the key, not who wrote or checked the content.
@@ -302,6 +302,7 @@ The stored object is `struct { HistoryWrapAAD aad; opaque nonce[12]; opaque ciph
 - **The true key is only held from an earlier walk and the server now withholds its wrap.** If it is held under the name of an honest device, it keeps that device's first place, and 16 other devices are needed to drop it. They can all belong to one dishonest member, who then needs about 16 walks. After a restart nothing is held, so the key is missing as long as the server withholds the wrap.
 - **The attack that needs the fewest devices: the reader got the true key from a dishonest signer.** A stolen device or a dishonest member signs the true key too, and the server delivers that wrap alone, or it ranks ahead of the honest one. The key is then held under that signer's name and counts as one of its keys. While the server withholds the honest wrap, each new false key of that signer pushes it back by one place. One device needs about 16 walks for this, two about 8, and 16 devices of one member only 2. Once the honest wrap is served again, the key is ranked like any other.
 - **The server withholds the true wrap.**
+- **The only account archive entry for an epoch is false.** Its key counts as known and ends the branch with the true key ([02](02-device-group.md#account-archive-entries)).
 
 In these cases the person gets no conflict warning if no account shows two keys in one walk. Old content simply does not open.
 
