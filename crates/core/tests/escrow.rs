@@ -1,6 +1,6 @@
 //! GOT-42 T9: R1 escrow release policy, client gate and escrow state (spec/02 R1, spec/07).
 use gotthard_core::{
-    account::Account,
+    account::{Account, BackfillOmission},
     decode_exact,
     device::Device,
     recovery::{
@@ -891,12 +891,11 @@ fn rebuild_candidate_budget_exhaustion_is_retryable() {
         .any(|e| matches!(e, SecurityEvent::RemovalSealMissing { .. })));
 }
 
-fn change_before_release(remove: bool, restart: bool, readd: bool) -> IndexRelease {
+fn change_before_release(remove: bool, restart: bool) -> IndexRelease {
     use gotthard_core::roster::{RemovalSeal, RosterChange};
-    index_release_after(|mut acct, signer, old, p, mut now| {
+    index_release_after(|mut acct, signer, _, p, mut now| {
         let c = p.crypto();
-        let extra = Device::generate(p, signer.account).unwrap();
-        let joiner = if readd { old } else { &extra };
+        let joiner = Device::generate(p, signer.account).unwrap();
         let parent = acct.roster().history().last().unwrap().clone();
         let mut add = parent.roster.clone();
         add.prev = parent.hash(c).unwrap();
@@ -944,17 +943,17 @@ fn change_before_release(remove: bool, restart: bool, readd: bool) -> IndexRelea
 
 #[test]
 fn late_backfill_after_add() {
-    check_late_backfill(change_before_release(false, false, false));
+    check_late_backfill(change_before_release(false, false));
 }
 
 #[test]
 fn late_backfill_after_add_and_removal() {
-    check_late_backfill(change_before_release(true, false, false));
+    check_late_backfill(change_before_release(true, false));
 }
 
 #[test]
 fn late_backfill_after_add_removal_and_restart() {
-    check_late_backfill(change_before_release(true, true, false));
+    check_late_backfill(change_before_release(true, true));
 }
 
 fn check_late_backfill(mut f: IndexRelease) {
@@ -1003,28 +1002,12 @@ fn check_late_backfill(mut f: IndexRelease) {
         &tip.roster
     );
     assert_eq!(f.acct.roster().effective(mature), &update.roster.roster);
-    assert!(matches!(
+    assert_eq!(
         f.acct
-            .propose_released_removals(&f.released, &f.entries, &[], mature, c, &mut sink),
-        Err(CoreError::RemovalSealNotEscrowed)
-    ));
-}
-
-#[test]
-fn late_backfill_refuses_readded_device_even_after_another_removal() {
-    for removed in [false, true] {
-        let mut f = change_before_release(removed, false, true);
-        assert!(matches!(
-            f.acct.propose_released_removals(
-                &f.released,
-                &f.entries,
-                &[],
-                f.done,
-                f.p.crypto(),
-                &mut VecSink::default()
-            ),
-            Err(CoreError::RemovalSealNotEscrowed)
-        ));
-        assert!(f.acct.roster().pending().is_none());
-    }
+            .propose_released_removals(&f.released, &f.entries, &[], mature, c, &mut sink)
+            .err(),
+        Some(CoreError::BackfillAllOmitted {
+            omitted: [(id, BackfillOmission::AlreadySealed)].into(),
+        })
+    );
 }

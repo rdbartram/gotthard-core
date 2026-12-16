@@ -19,6 +19,9 @@ step "Clippy";        cargo clippy --locked --all-targets -- -D warnings
 step "Default-feature consumer compile check"
 bash scripts/check-default-consumer.sh
 
+step "Browser target refused without a random source"
+bash scripts/check-wasm-no-random-source.sh
+
 step "KAT generator compile check"
 cargo check --locked -p gotthard-core --features kat-gen --tests
 
