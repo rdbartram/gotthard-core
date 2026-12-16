@@ -1809,3 +1809,98 @@ fn recovered_device_waits_before_it_removes_a_kept_device() {
     let next = removal(&f, &recovery, &f.b, &f.c);
     assert_pending(&mut view, &next, at + 1, &f);
 }
+
+/// The stated price of the signer's cool-off: a device that was offline sees a new signer as
+/// young and falls behind, and in that time it can follow a rival signed by the removed device.
+#[test]
+fn device_that_was_offline_falls_behind_a_removal_by_a_new_device() {
+    let f = Setup::new();
+    let c = f.p.crypto();
+    // Phone (a), old laptop (b) and tablet are established. The tablet then goes offline.
+    let (tablet, with_tablet) = with_tablet(&f);
+    let mut online = f.view();
+    online.apply(with_tablet.clone(), sample(T), c).unwrap();
+    online.effective(sample(T + 2 * DAY));
+    let mut offline = online.clone();
+    // Day 5: a new laptop (c) is added. Day 7: it removes the old one.
+    let mut n = successor(&f, &with_tablet);
+    n.devices.push(entry(&f.c));
+    let added = device(n, &f.a);
+    let true_next = removal(&f, &added, &f.b, &f.c);
+    let (day5, day7) = (T + 5 * DAY, T + 7 * DAY);
+    online.apply(added.clone(), sample(day5), c).unwrap();
+    assert_eq!(
+        online.apply(true_next.clone(), sample(day7), c),
+        Ok(RosterChange::Applied)
+    );
+
+    // The tablet comes back and receives both at once.
+    offline.apply(added.clone(), sample(day7), c).unwrap();
+    // A removal signed by a long-standing device applies at once here too.
+    assert_eq!(
+        offline
+            .clone()
+            .apply(removal(&f, &added, &f.b, &f.a), sample(day7), c),
+        Ok(RosterChange::Applied)
+    );
+    assert_pending(&mut offline, &true_next, day7, &f);
+    let mut waiting = offline.clone();
+    let mut later = successor(&f, &true_next);
+    later.devices[0].added_at += 1;
+    assert_eq!(
+        waiting.apply(device(later, &tablet), sample(day7 + DAY), c),
+        Err(CoreError::RosterChainMissing)
+    );
+    assert_eq!(
+        waiting.effective(sample(day7 + RECOVERY_DELAY_SECS)),
+        &true_next.roster
+    );
+
+    // Until then a rival signed by the removed laptop wins here and the true one is refused.
+    let mut n = successor(&f, &added);
+    let thief = Device::generate(&f.p, f.a.account).unwrap();
+    n.devices.push(entry(&thief));
+    let rival = device(n, &f.b);
+    assert_eq!(
+        offline.apply(rival, sample(day7 + 1), c),
+        Ok(RosterChange::RecoveryCancelled)
+    );
+    assert_eq!(
+        offline.apply(true_next, sample(day7 + 2), c),
+        Err(CoreError::RosterFork)
+    );
+}
+
+/// The stated limit of a veto: it holds only while the removal would still wait here.
+#[test]
+fn vetoed_removal_installs_once_its_signer_is_established() {
+    let f = Setup::new();
+    let c = f.p.crypto();
+    let (mut view, added, at) = x_added(&f);
+    let next = removal(&f, &added, &f.b, &f.c);
+    assert_pending(&mut view, &next, at + 1, &f);
+    let veto = PendingVetoMessage {
+        veto: PendingVeto::sign(next.hash(c).unwrap(), &f.b).unwrap(),
+        proposal: next.clone(),
+    };
+    let mut sink = gotthard_core::VecSink::default();
+    view.apply_pending_veto(&veto, sample(at + 2), c, &mut sink)
+        .unwrap();
+    assert_eq!(
+        view.clone().apply(next.clone(), sample(at + DAY - 1), c),
+        Err(CoreError::PendingVetoed)
+    );
+    assert_eq!(
+        view.clone().apply(next.clone(), sample(at + DAY), c),
+        Ok(RosterChange::AppliedDespiteVeto)
+    );
+    // Removing X in time is what settles it.
+    assert_eq!(
+        view.apply(removal(&f, &added, &f.c, &f.b), sample(at + 3), c),
+        Ok(RosterChange::Applied)
+    );
+    assert_eq!(
+        view.apply(next, sample(at + DAY), c),
+        Err(CoreError::RosterFork)
+    );
+}
