@@ -1,10 +1,15 @@
 //! GOT-42 T11: G4 part 2, history release for the tenant seal with one or two admins
 //! (spec/03 "Business recovery policy", spec/02 "R1").
 use gotthard_core::{
-    decode_exact, device::Device, events::VecSink, roster::*, AccountId, CoreError,
-    PROTOCOL_VERSION,
+    account::Account,
+    decode_exact,
+    device::Device,
+    events::VecSink,
+    roster::*,
+    store::{StateStore, PENDING_VETO_STATE, ROSTER_VIEW},
+    AccountId, CoreError, SecurityEvent, PROTOCOL_VERSION,
 };
-use gotthard_testkit::{sample, DeliveryServer, HonestServer, PublishRefusal};
+use gotthard_testkit::{sample, DeliveryServer, HonestServer, InMemoryKeyStore, PublishRefusal};
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::OpenMlsProvider;
 use tls_codec::Serialize as _;
@@ -32,6 +37,7 @@ struct Setup {
     p: Provider,
     account: AccountId,
     a: Device,
+    b: Device,
     fresh: Device,
     user: Device,
     tenant: Device,
@@ -106,6 +112,7 @@ impl Setup {
             p,
             account,
             a,
+            b,
             fresh,
             user,
             tenant,
@@ -928,6 +935,297 @@ fn history_deny_after_immediate_tenant_recovery_is_still_delivered() {
     };
     s.set_server_time(ServerTime(INSTALL + RECOVERY_DELAY_SECS));
     assert_eq!(s.post_veto(&veto), late);
+}
+
+/// An immediate admin recovery that keeps the laptop `a` and removes the phone `b`.
+fn without_phone(f: &Setup, new: &Device) -> SignedRoster {
+    let mut n = f.replacement();
+    n.devices = vec![entry(&f.a), entry(new)];
+    n.removals = vec![RemovalSeal::unsealed(&entry(&f.b))];
+    n.sign(f.tenant.signer(), SignerKind::Recovery).unwrap()
+}
+
+/// The "no" to the release of old messages that `by` sends for the tenant roster `r`.
+fn history_no(f: &Setup, r: &SignedRoster, by: &Device) -> PendingVetoMessage {
+    installed_view(f, r)
+        .deny_tenant_history(f.hash(r), by.id, by.signer(), f.p.crypto())
+        .unwrap()
+}
+
+fn offline(f: &Setup) -> RosterView {
+    let mut view = RosterView::genesis(f.g.clone(), f.p.crypto()).unwrap();
+    view.effective(sample(T));
+    view
+}
+
+fn stop(f: &Setup, proposal: &SignedRoster, by: &Device) -> PendingVetoMessage {
+    PendingVetoMessage {
+        veto: PendingVeto::sign(f.hash(proposal), by).unwrap(),
+        proposal: proposal.clone(),
+    }
+}
+
+/// Save and reopen the laptop's state, held vetoes included. They have their own section, so
+/// `encode_state` alone would lose them.
+fn restart(f: &Setup, view: &RosterView) -> RosterView {
+    let user = f.user.public_key().to_vec();
+    let now = sample(T);
+    let (account, _) = Account::create(&f.p, &f.a, user, vec![1; 1216], None, now).unwrap();
+    let mut snapshot = account.snapshot(Vec::new()).unwrap();
+    let held: Vec<_> = view.pending_vetoes().collect();
+    let mut vetoes = u16::try_from(held.len()).unwrap().to_be_bytes().to_vec();
+    for message in held {
+        vetoes.extend(message.tls_serialize_detached().unwrap());
+    }
+    vetoes.extend([0; 3]); // no device activity and no groups
+    for (id, section) in &mut snapshot.sections {
+        match *id {
+            ROSTER_VIEW => *section = view.encode_state().unwrap(),
+            PENDING_VETO_STATE => section.clone_from(&vetoes),
+            _ => {}
+        }
+    }
+    let mut keys = InMemoryKeyStore::new().unwrap();
+    let mut store = StateStore::new(&mut keys, f.a.id);
+    let wire = store.seal(None, &snapshot, &f.p).unwrap();
+    let sink = &mut VecSink::default();
+    let restored = store.open(&wire, f.p.crypto(), sink).unwrap().roster;
+    assert!(restored.pending_vetoes().eq(view.pending_vetoes()));
+    restored
+}
+
+/// The "no" to the old messages may reach a device before the immediate admin recovery. Either
+/// way the recovery installs and the old messages stay closed, also when the removed phone
+/// sent the "no" and when the device restarts in between.
+#[test]
+fn an_early_no_to_old_messages_does_not_stop_the_admin_recovery() {
+    let f = two_admins();
+    let r = without_phone(&f, &f.fresh);
+    let h = f.hash(&r);
+    let good = [f.approve(&f.adm1, h), f.approve(&f.adm2, h)];
+    for sender in [&f.a, &f.b] {
+        let no = history_no(&f, &r, sender);
+        for (no_first, restarts) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut view = offline(&f);
+            let mut sink = VecSink::default();
+            if no_first {
+                view.apply_pending_veto(&no, sample(T + 1), f.p.crypto(), &mut sink)
+                    .unwrap();
+                assert!(sink.0.is_empty());
+            }
+            if restarts && no_first {
+                view = restart(&f, &view);
+            }
+            assert_eq!(
+                view.apply_with_events(r.clone(), sample(INSTALL), f.p.crypto(), &mut sink),
+                Ok(RosterChange::Applied)
+            );
+            assert!(sink.0.contains(&SecurityEvent::TenantRecoveryApplied {
+                account: f.account,
+                admin_approvals: 0,
+            }));
+            // No alarm: the "no" is expected.
+            assert!(!sink.0.iter().any(|e| matches!(
+                e,
+                SecurityEvent::RecoveryRateLimited { .. } | SecurityEvent::ForkDetected { .. }
+            )));
+            if restarts {
+                view = restart(&f, &view);
+            }
+            if !no_first {
+                view.receive_tenant_history_deny(&no, f.p.crypto()).unwrap();
+            }
+            if restarts {
+                view = restart(&f, &view);
+            }
+            assert_eq!(view.effective(sample(INSTALL)), &r.roster);
+            assert_eq!(view.pending_vetoes().count(), 0);
+            // Neither two admins nor the 72 hours open the old messages.
+            for at in [INSTALL, INSTALL + 2 * RECOVERY_DELAY_SECS] {
+                assert_eq!(
+                    gate(&f, &mut view, &r, sample(at), &good, &f.set),
+                    Err(CoreError::PendingVetoed)
+                );
+            }
+        }
+    }
+}
+
+/// The "no" counts only for the roster it names.
+#[test]
+fn an_early_no_to_another_admin_recovery_closes_nothing() {
+    let f = two_admins();
+    let (r, other) = (without_phone(&f, &f.fresh), without_phone(&f, &f.outsider));
+    let mut view = offline(&f);
+    let no = history_no(&f, &other, &f.b);
+    view.apply_pending_veto(&no, sample(T + 1), f.p.crypto(), &mut VecSink::default())
+        .unwrap();
+    assert_eq!(
+        view.apply(r.clone(), sample(INSTALL), f.p.crypto()),
+        Ok(RosterChange::Applied)
+    );
+    let ready = sample(INSTALL + RECOVERY_DELAY_SECS);
+    assert_eq!(gate(&f, &mut view, &r, ready, &[], &f.set), Ok(()));
+}
+
+/// An early "no" leaves a recovery with the code alone, whichever arrives first, and a restart
+/// doesn't change that.
+#[test]
+fn an_early_no_to_old_messages_leaves_a_code_recovery_waiting() {
+    let f = two_admins();
+    let (r, code) = (without_phone(&f, &f.fresh), f.code_signed());
+    let no = history_no(&f, &r, &f.b);
+    let at = INSTALL + RECOVERY_DELAY_SECS;
+    for no_first in [true, false] {
+        for restarts in [false, true] {
+            let mut view = offline(&f);
+            let sink = &mut VecSink::default();
+            if no_first {
+                view.apply_pending_veto(&no, sample(T), f.p.crypto(), sink)
+                    .unwrap();
+            }
+            assert_eq!(
+                view.apply(code.clone(), sample(INSTALL), f.p.crypto()),
+                Ok(RosterChange::PendingRecovery { effective_at: at })
+            );
+            if !no_first {
+                view.apply_pending_veto(&no, sample(INSTALL + 5), f.p.crypto(), sink)
+                    .unwrap();
+                assert!(sink.0.is_empty());
+            }
+            if restarts {
+                view = restart(&f, &view);
+            }
+            assert_eq!(view.pending(), Some((&code, at)));
+            // The admin recovery still replaces it, and the old messages stay closed.
+            let mut rescued = restart(&f, &view);
+            let sink = &mut VecSink::default();
+            assert_eq!(
+                rescued.apply_with_events(r.clone(), sample(INSTALL + 9), f.p.crypto(), sink),
+                Ok(RosterChange::Applied)
+            );
+            let account = f.account;
+            assert!(sink
+                .0
+                .contains(&SecurityEvent::RecoveryCancelled { account }));
+            assert_eq!(
+                gate(&f, &mut rescued, &r, sample(2 * at), &[], &f.set),
+                Err(CoreError::PendingVetoed)
+            );
+            // Without it the code's recovery takes effect, as if there were no "no".
+            assert_eq!(view.effective(sample(at - 1)), &f.g.roster);
+            assert_eq!(view.effective(sample(at)), &code.roster);
+        }
+    }
+}
+
+/// A Stop of a recovery that has to wait still stops every recovery under its parent.
+#[test]
+fn a_stop_of_a_delayed_recovery_still_stops_them_all() {
+    let f = two_admins();
+    let r = without_phone(&f, &f.fresh);
+    // Signed by the tenant, but it also changes a seal key, so it has to wait.
+    let mut slow = f.replacement();
+    slow.recovery_seal_key = vec![7; 1216];
+    let slow = slow.sign(f.tenant.signer(), SignerKind::Recovery).unwrap();
+    for stopped in [f.code_signed(), slow] {
+        for with_no in [false, true] {
+            let mut view = offline(&f);
+            let sink = &mut VecSink::default();
+            if with_no {
+                let no = history_no(&f, &r, &f.a);
+                view.apply_pending_veto(&no, sample(T), f.p.crypto(), sink)
+                    .unwrap();
+            }
+            view.apply_pending_veto(&stop(&f, &stopped, &f.a), sample(T), f.p.crypto(), sink)
+                .unwrap();
+            for mut view in [restart(&f, &view), view] {
+                assert_eq!(
+                    view.apply(r.clone(), sample(INSTALL), f.p.crypto()),
+                    Err(CoreError::RecoveryRateLimited)
+                );
+                assert_eq!(
+                    view.apply(stopped.clone(), sample(INSTALL), f.p.crypto()),
+                    Err(CoreError::PendingVetoed)
+                );
+                assert_eq!(view.effective(sample(INSTALL)), &f.g.roster);
+            }
+        }
+    }
+
+    // The same tenant roster under a policy that makes it wait.
+    let f = Setup::new(
+        TenantAccountAccess::Delayed,
+        TenantHistoryRelease::TwoAdminsImmediate,
+    );
+    let r = without_phone(&f, &f.fresh);
+    let mut view = offline(&f);
+    view.apply(r.clone(), sample(INSTALL), f.p.crypto())
+        .unwrap();
+    let sink = &mut VecSink::default();
+    view.apply_pending_veto(&stop(&f, &r, &f.a), sample(INSTALL), f.p.crypto(), sink)
+        .unwrap();
+    assert_eq!(view.pending(), None);
+    assert_eq!(
+        view.apply(r, sample(INSTALL + 1), f.p.crypto()),
+        Err(CoreError::PendingVetoed)
+    );
+    assert_eq!(
+        view.apply(f.code_signed(), sample(INSTALL + 1), f.p.crypto()),
+        Err(CoreError::RecoveryRateLimited)
+    );
+}
+
+/// Through the server: an offline device reads the vetoes before the rosters. The server takes
+/// the "no" before the recovery too, and still counts the recovery as in effect.
+#[test]
+fn an_early_no_reaches_an_offline_device_through_the_server() {
+    let f = two_admins();
+    let r = without_phone(&f, &f.fresh);
+    let no = history_no(&f, &r, &f.b);
+    for no_first in [true, false] {
+        let mut s = HonestServer::default();
+        let publish = |s: &mut HonestServer, r: &SignedRoster| {
+            s.publish_roster(f.account, r.tls_serialize_detached().unwrap())
+        };
+        s.set_server_time(ServerTime(T));
+        publish(&mut s, &f.g).unwrap();
+        s.set_server_time(ServerTime(INSTALL));
+        if no_first {
+            s.post_veto(&no).unwrap();
+        }
+        publish(&mut s, &r).unwrap();
+        if !no_first {
+            s.post_veto(&no).unwrap();
+        }
+        assert_eq!(
+            publish(&mut s, &f.code_signed()),
+            Err(PublishRefusal::AlreadyTookEffect)
+        );
+
+        let mut view = offline(&f);
+        let back = sample(INSTALL + RECOVERY_DELAY_SECS);
+        for key in s.list_blobs(b"pending-veto/") {
+            let wire = s.get_blob(&key).unwrap();
+            let message: PendingVetoMessage = decode_exact(&wire).unwrap();
+            let sink = &mut VecSink::default();
+            view.apply_pending_veto(&message, back, f.p.crypto(), sink)
+                .unwrap();
+        }
+        assert_eq!(view.pending_vetoes().count(), 1);
+        for wire in s.rosters(f.account) {
+            let _ = view.apply(decode_exact(&wire).unwrap(), back, f.p.crypto());
+        }
+        assert_eq!(view.effective(back), &r.roster);
+        assert_eq!(
+            gate(&f, &mut view, &r, back, &[], &f.set),
+            Err(CoreError::PendingVetoed)
+        );
+        assert_eq!(
+            s.tenant_escrow_decision(f.account, f.hash(&r)),
+            ReleaseDecision::Vetoed
+        );
+    }
 }
 
 #[test]
