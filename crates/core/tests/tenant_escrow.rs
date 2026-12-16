@@ -1380,11 +1380,19 @@ fn a_recovery_published_after_its_branch_lost_gets_no_old_messages() {
     let branch = phone_change(&f);
     publish(&f, &mut s, &branch, INSTALL + 1).unwrap();
     let theft = recoveries_on(&f, &branch);
+    // The first one is stored while its branch can still win.
+    publish(&f, &mut s, &theft[0], INSTALL + WAIT - 1).unwrap();
     for r in &theft {
-        publish(&f, &mut s, r, INSTALL + WAIT + 1).unwrap();
+        assert_eq!(
+            publish(&f, &mut s, r, INSTALL + WAIT + 1),
+            Err(PublishRefusal::BuiltOnLostChange)
+        );
     }
     let at = INSTALL + 2 * WAIT + 1;
-    assert_eq!(decisions(&f, &mut s, &theft, at), CANCELLED);
+    assert_eq!(
+        decisions(&f, &mut s, &theft, at),
+        [ReleaseDecision::Cancelled, ReleaseDecision::Unverified]
+    );
 }
 
 /// A thief has only the printed code. The person stops the thief's recovery, so the thief builds
@@ -1667,10 +1675,17 @@ fn a_recovery_on_a_forged_first_version_gets_no_old_messages() {
         let forged = forged
             .sign(f.outsider.signer(), SignerKind::Device)
             .unwrap();
-        publish(&f, &mut s, &forged, INSTALL).unwrap();
         let theft = recoveries_on(&f, &forged);
+        // Before the first version below them arrives, the server can't judge them.
         for r in &theft {
             publish(&f, &mut s, r, INSTALL).unwrap();
+        }
+        publish(&f, &mut s, &forged, INSTALL).unwrap();
+        for r in &theft {
+            assert_eq!(
+                publish(&f, &mut s, r, INSTALL),
+                Err(PublishRefusal::BuiltOnLostChange)
+            );
         }
         if restarts {
             s.restart();
@@ -2466,4 +2481,143 @@ fn changing_the_named_admin_set_is_a_sensitive_device_change() {
         view.apply_with_events(next, sample(T + 1), f.p.crypto(), &mut sink),
         Ok(RosterChange::PendingRecovery { .. })
     ));
+}
+
+/// An admin rescues the person from a thief's attempt. Lists built on the rescue are fine, and
+/// lists built on the attempt are not, also when the person's "no" to the old messages or
+/// another change of theirs is there first.
+#[test]
+fn a_list_built_on_an_admin_rescue_is_not_refused() {
+    let f = two_admins();
+    let rescue = without_phone(&f, &f.fresh);
+    let no = history_no(&f, &rescue, &f.a);
+    let (attempt, thief) = (f.code_signed(), &f.fresh);
+    let build = |parent: &SignedRoster, signer: &Device| {
+        let mut n = parent.roster.clone();
+        n.version += 1;
+        n.prev = f.hash(parent);
+        n.removals.clear();
+        n.devices
+            .push(entry(&Device::generate(&f.p, f.account).unwrap()));
+        n.sign(signer.signer(), SignerKind::Device).unwrap()
+    };
+    let mut own = f.g.roster.clone();
+    own.version += 1;
+    own.prev = f.hash(&f.g);
+    own.recovery_seal_key = vec![7; 1216];
+    let own = own.sign(f.a.signer(), SignerKind::Device).unwrap();
+    let (on_rescue, on_attempt, on_own) = (
+        build(&rescue, &f.a),
+        build(&attempt, thief),
+        build(&own, &f.a),
+    );
+    let refused = Err(PublishRefusal::BuiltOnLostChange);
+    let publish = |s: &mut HonestServer, r: &SignedRoster, at| {
+        s.set_server_time(ServerTime(at));
+        s.publish_roster(f.account, r.tls_serialize_detached().unwrap())
+    };
+    let has = |s: &mut HonestServer, r: &SignedRoster| {
+        s.rosters(f.account)
+            .contains(&r.tls_serialize_detached().unwrap())
+    };
+    let start = |first: &SignedRoster, early_no: bool| {
+        let mut s = HonestServer::default();
+        publish(&mut s, &f.g, T).unwrap();
+        publish(&mut s, first, INSTALL).unwrap();
+        if early_no {
+            s.post_veto(&no).unwrap();
+        }
+        s
+    };
+    for early_no in [true, false] {
+        for rescue_first in [true, false] {
+            let mut s = start(&attempt, early_no);
+            if rescue_first {
+                publish(&mut s, &rescue, INSTALL + 1).unwrap();
+                publish(&mut s, &on_rescue, INSTALL + 2).unwrap();
+                assert_eq!(publish(&mut s, &on_attempt, INSTALL + 3), refused);
+            } else {
+                publish(&mut s, &on_attempt, INSTALL + 1).unwrap();
+                publish(&mut s, &on_rescue, INSTALL + 2).unwrap();
+                publish(&mut s, &rescue, INSTALL + 3).unwrap();
+            }
+            assert!(has(&mut s, &rescue) && has(&mut s, &on_rescue));
+            assert!(!has(&mut s, &on_attempt));
+            let more = build(&on_rescue, &f.a);
+            assert_eq!(
+                publish(&mut s, &more, INSTALL + 2 * RECOVERY_DELAY_SECS),
+                Ok(())
+            );
+        }
+
+        // The person's own change waits, so the rescue can't take effect yet. The "no" to the
+        // old messages doesn't stop the rescue, so a list built on it isn't refused.
+        let mut s = start(&own, early_no);
+        publish(&mut s, &rescue, INSTALL + 1).unwrap();
+        assert_eq!(publish(&mut s, &on_rescue, INSTALL + 2), Ok(()));
+        assert_eq!(publish(&mut s, &on_own, INSTALL + 3), Ok(()));
+        assert!(has(&mut s, &on_rescue) && has(&mut s, &on_own));
+        // The phone stops the own change. Now the rescue takes effect, as on a device, and the
+        // thief's attempt is late.
+        s.post_veto(&stop(&f, &own, &f.b)).unwrap();
+        assert_eq!(
+            publish(&mut s, &attempt, INSTALL + 4),
+            Err(PublishRefusal::AlreadyTookEffect)
+        );
+        assert!(has(&mut s, &on_rescue) && !has(&mut s, &on_own));
+        assert_eq!(publish(&mut s, &on_own, INSTALL + 5), refused);
+    }
+}
+
+/// The thief's attempt was stopped and the person's own change took effect. The admin then
+/// recovers the person from that version.
+#[test]
+fn an_admin_rescue_after_a_stopped_attempt_is_not_refused() {
+    let f = two_admins();
+    let attempt = f.code_signed();
+    let mut own = f.g.roster.clone();
+    own.version += 1;
+    own.prev = f.hash(&f.g);
+    own.recovery_seal_key = vec![7; 1216];
+    let own = own.sign(f.a.signer(), SignerKind::Device).unwrap();
+    let new = Device::generate(&f.p, f.account).unwrap();
+    let mut rescue = own.roster.clone();
+    rescue.version += 1;
+    rescue.prev = f.hash(&own);
+    rescue.devices = vec![entry(&new)];
+    rescue.removals = own
+        .roster
+        .devices
+        .iter()
+        .map(RemovalSeal::unsealed)
+        .collect();
+    rescue.removals.sort_by_key(|s| s.device);
+    let rescue = rescue
+        .sign(f.tenant.signer(), SignerKind::Recovery)
+        .unwrap();
+    let mut next = rescue.roster.clone();
+    next.version += 1;
+    next.prev = f.hash(&rescue);
+    next.removals.clear();
+    next.devices
+        .push(entry(&Device::generate(&f.p, f.account).unwrap()));
+    let next = next.sign(new.signer(), SignerKind::Device).unwrap();
+    let mut s = HonestServer::default();
+    let mut publish = |r: &SignedRoster, at, veto: Option<&PendingVetoMessage>| {
+        s.set_server_time(ServerTime(at));
+        s.publish_roster(f.account, r.tls_serialize_detached().unwrap())
+            .unwrap();
+        if let Some(veto) = veto {
+            s.post_veto(veto).unwrap();
+        }
+    };
+    publish(&f.g, T, None);
+    publish(&attempt, INSTALL, Some(&stop(&f, &attempt, &f.a)));
+    publish(&own, INSTALL + 1, None);
+    let at = INSTALL + 1 + RECOVERY_DELAY_SECS;
+    publish(&rescue, at, None);
+    publish(&next, at + RECOVERY_DELAY_SECS, None);
+    assert!(s
+        .rosters(f.account)
+        .contains(&next.tls_serialize_detached().unwrap()));
 }

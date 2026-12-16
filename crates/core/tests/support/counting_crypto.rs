@@ -13,6 +13,8 @@ pub(crate) struct CountingCrypto<'a, C> {
     aead_decrypt_calls: AtomicUsize,
     hkdf_expand_calls: AtomicUsize,
     verify_sig_calls: AtomicUsize,
+    calls: AtomicUsize,
+    limit: usize,
 }
 
 impl<'a, C> CountingCrypto<'a, C> {
@@ -22,7 +24,25 @@ impl<'a, C> CountingCrypto<'a, C> {
             aead_decrypt_calls: AtomicUsize::new(0),
             hkdf_expand_calls: AtomicUsize::new(0),
             verify_sig_calls: AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
+            limit: usize::MAX,
         }
+    }
+
+    /// Every derivation, signature and check fails after `calls` of them.
+    #[allow(dead_code)]
+    pub(crate) fn fail_after(inner: &'a C, calls: usize) -> Self {
+        Self {
+            limit: calls,
+            ..Self::new(inner)
+        }
+    }
+
+    fn spend(&self) -> Result<(), CryptoError> {
+        if self.calls.fetch_add(1, Ordering::Relaxed) >= self.limit {
+            return Err(CryptoError::CryptoLibraryError);
+        }
+        Ok(())
     }
 
     pub(crate) fn reset(&self) {
@@ -78,6 +98,7 @@ impl<C: OpenMlsCrypto> OpenMlsCrypto for CountingCrypto<'_, C> {
         info: &[u8],
         okm_len: usize,
     ) -> Result<SecretVLBytes, CryptoError> {
+        self.spend()?;
         self.hkdf_expand_calls.fetch_add(1, Ordering::Relaxed);
         self.inner.hkdf_expand(hash_type, prk, info, okm_len)
     }
@@ -120,11 +141,13 @@ impl<C: OpenMlsCrypto> OpenMlsCrypto for CountingCrypto<'_, C> {
         pk: &[u8],
         signature: &[u8],
     ) -> Result<(), CryptoError> {
+        self.spend()?;
         self.verify_sig_calls.fetch_add(1, Ordering::Relaxed);
         self.inner.verify_signature(alg, data, pk, signature)
     }
 
     fn sign(&self, alg: SignatureScheme, data: &[u8], key: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        self.spend()?;
         self.inner.sign(alg, data, key)
     }
 
