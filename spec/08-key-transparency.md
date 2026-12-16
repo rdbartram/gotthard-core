@@ -1,6 +1,6 @@
 # 08 Key transparency
 
-Status: **draft for Ryan** (S0b T6a: `§Checkpoints`, `0x04` Ed25519 cosignatures only; `0x06` ML-DSA awaits O2 dependency approval; later S0b tasks add directory values, `KtState`/freshness, lookup/audit, recovery anchors, and attested time).
+Status: **draft for Ryan** (S0b T6a: `§Checkpoints`, `0x04` Ed25519 cosignatures only; `0x06` ML-DSA awaits O2 dependency approval. S0b T6b: `§Freshness`; snapshot section 10 persistence waits for permissions T3b in a separate PR. Later S0b tasks add directory values, lookup/audit, recovery anchors, and attested time).
 
 This file specifies Gotthard's key-transparency (KT) verification rules in `gotthard-core`. All verification runs inside the core, never in the app or services.
 
@@ -89,3 +89,82 @@ Checkpoints are carried as C2SP signed notes (`tlog-checkpoint` + `tlog-cosignat
 ### Stated residuals (O11)
 
 Launch configuration uses `own` AND `1 of ≥3` externals (`external_needed = 1`, `time_externals_needed = 1`). Under `1 of ≥3`, a malicious operator acting alone (with honest externals) can still present a forked log cosigned by a different external, or keep one honest external days behind and serve a device only through it; one colluding external can also shorten client-side attested waits or sign old sizes with a believable timestamp. Closing the single-operator fork and lag attacks requires a strict majority of configured externals (`external_needed > external.len() / 2`, O11) and external auditing before GA.
+
+## Freshness
+
+**Draft for Ryan (S0b T6b).** Freshness is the client's job. A malicious server can withhold checkpoints, replay old roots, or feed backlogged checkpoints; the device tracks its own KT state on local clocks and warns the person directly in the device's own UI (never routed through the operator's alert service).
+
+### Local KT state (`KtState`)
+
+`KtState` (private fields) holds:
+
+- the configured `expected_origin` directory-log name (validated at construction; `KT_DIRECTORY_ORIGIN = "gotthard.ch/kt-dir/v1"` by default on `Account`);
+- whether the state came from a restored account without saved snapshot section 10 (`unchecked_after_restore`);
+- the local two-clock tracker (`ElapsedClock`) and initial observation `first_seen`;
+- the trusted directory-log `Checkpoint` and `highest: EpochRoot`;
+- `last_audit_ok: Option<AuditMark>` recording `{ akd_epoch, evidence_time, observed }` of the most recent completed own-entry audit;
+- `pending_anchors`: map from `(pending_roster_hash, set_seq)` to `{ first_seen, witness_times: BTreeMap<witness_name, earliest_time> }` (for T9 attested time), bounded by `MAX_KT_PENDING = 8` entries and `KT_MAX_EXTERNALS = 7` witnesses per entry. Existing entries are never evicted (a 9th distinct entry fails with `CoreError::LimitExceeded`, delaying rather than shortening any wait). Entries are dropped when an audit or lookup at the latest root no longer shows that pending entry, or after `KT_PENDING_EXPIRY_SECS` (30 days) on both clocks.
+
+### Advancing trusted state (`advance`)
+
+Every lookup and audit goes through `KtState::advance(new, consistency, crypto, sink)` first (there is no event-dropping variant without `sink`):
+
+1. **Origin check (including first observation):** if `new.origin != expected_origin`, return `CoreError::KtInclusion` without pinning or mutating state (so a caller passing a bundle-log checkpoint first cannot lock out the directory log).
+2. **First observation:** requires an empty consistency proof (`Err(KtInclusion)` otherwise), then pins `trusted` and `highest`.
+3. **Split-view detection (priority over rollback):** if `new.size == trusted.size && new.root != trusted.root` OR `new.akd_epoch == highest.akd_epoch && new.root != highest.root`, emit `SecurityEvent::KtSplitView { size, akd_epoch }` and return `CoreError::KtSplitView`.
+   - **Fork at a different (larger) size (stated limit):** a checkpoint from a forked branch at a different tree size fails `verify_consistency` with `CoreError::KtInclusion` and emits no `KtSplitView` event, because the device cannot distinguish a fork at a different size from a broken consistency proof. If no consistent checkpoint arrives, the normal `KtStaleWarning` still fires by `KT_WARN_SECS`; T7 should retry and report repeated consistency failures to the user.
+   - **Open for Ryan (decision 2):** whether detecting a split view should immediately block `ApproveDevice` and `WidenRoster` (rather than waiting for the 48 h staleness bound) is open for Ryan's decision.
+4. **Rollback refusal:** if `new.size < trusted.size` OR `new.akd_epoch < highest.akd_epoch`, return `CoreError::KtRollback`.
+5. **Consistency:** verify `verify_consistency(trusted, new, consistency, crypto)`.
+6. **Same size with matching root:** accepted idempotently without refreshing `highest` or resetting any audit timer. An honest external re-signing the same size with a fresh timestamp never counts as fresh.
+
+### Recording own-entry audits (`record_audit`)
+
+`record_audit(&mut self, root: &VerifiedEpochRoot, now: TimeSample, sink: &mut dyn SecurityEventSink) -> Result<AuditOutcome, CoreError>` is crate-internal (`pub(crate)`; called by T7's `audit_own_history` only after all history proofs and local comparisons succeed):
+
+1. Refuses any `root` whose origin differs from `expected_origin` or that does not match the current `highest` and `trusted` checkpoint (`KtRollback`, `KtSplitView` — emitting `SecurityEvent::KtSplitView` — or `KtInclusion`).
+2. Refuses any leaf whose `logged_at > now.wall_secs + KT_MAX_FUTURE_SECS` (300 s) with `CoreError::KtLoggedAtInvalid` (**Draft for Ryan (S0b T6b)**).
+3. If `root.akd_epoch <= last_audit_ok.akd_epoch`, leaves `last_audit_ok` unchanged and returns `Ok(AuditOutcome::AlreadyCounted)`. The directory logs an empty heartbeat epoch at least every 6 hours so honest idle accounts advance `akd_epoch` and refresh cleanly.
+4. **Future-dated cosignatures:** any external cosignature with `time > now.wall_secs + KT_MAX_FUTURE_SECS` is **ignored for freshness** (it still counts for quorum). If fewer than `time_externals_needed` non-future externals remain, `last_audit_ok` and any post-restore unchecked flag are left unchanged and `Ok(AuditOutcome::WitnessTimeAhead)` is returned so the caller knows why the timer did not refresh.
+5. **`evidence_time`:** `min(leaf.logged_at, time_externals_needed-th latest non-future external cosignature time)`. Records `last_audit_ok`, clears any post-restore unchecked flag, and returns `Ok(AuditOutcome::Refreshed)`.
+6. **Slow device clock (note for T17):** if the device's wall clock is more than 5 minutes behind real time, honest audits fail with `CoreError::KtLoggedAtInvalid` or return `AuditOutcome::WitnessTimeAhead`, which can eventually block `ApproveDevice` / `WidenRoster` after 48 h. T17 should prompt "Check this device's date and time" on those outcomes; correcting the clock clears the failure on the next audit.
+
+### Staleness warning and action gates (O12, O13)
+
+Draft constants for Ryan:
+
+- `KT_WARN_SECS = 86_400` (24 h, O12);
+- `KT_BLOCK_SECS = 172_800` (48 h, O12);
+- `KT_MAX_STALENESS_SECS = 86_400` (24 h, O13).
+
+`Account::check_kt_freshness(&mut self, now, sink)` (delegating to `KtState::check_freshness`) is polled on the device's local clocks even when the server sends nothing. Effective age is `max(wall_age, elapsed_age)`:
+
+- on a **restored account with no saved snapshot section 10** (until its first successful audit): treated as **not checked** (`KtStaleWarning { since: 0 }` on every poll);
+- when `last_audit_ok` is present: `wall_age = now.wall_secs.saturating_sub(evidence_time)`, `elapsed_age = observed.elapsed_since(last_audit_ok.observed)`, `since = evidence_time`;
+- on a device that was created, joined or just recovered with no audit yet: both clocks run from `first_seen`, `since = first_seen.wall`. *(Open for Ryan, decision 1: whether a device that is created, joined or just recovered should also block `ApproveDevice` / `WidenRoster` until its first successful audit.)*
+
+Whenever unchecked after restore or `age >= KT_WARN_SECS`, `SecurityEvent::KtStaleWarning { since }` is emitted on **every** poll until an audit at the latest root succeeds. Setting the wall clock back does not delay the warning because `elapsed_age` advances via monotonic/reboot credits.
+
+`KtState::check_admission_freshness(&self, now)` (O13) requires an audited view with `age < KT_MAX_STALENESS_SECS`, otherwise returning `CoreError::KtStale`.
+
+`Account::kt_gate(&self, action, now)` / `KtState::gate(&self, action: KtAction, now: TimeSample) -> Result<KtGate, CoreError>` (O12):
+
+| Action | Restored (before 1st audit, **Draft for Ryan**) | Fresh (`< 24 h`) | Warning (`24 h..48 h`) | Past block bound (`>= 48 h`) |
+|---|---|---|---|---|
+| `ApproveDevice`, `WidenRoster` | `Err(KtStale)` | `Allow` | `Allow` | `Err(KtStale)` |
+| `BulkExport` | `StepUp` | `Allow` | `StepUp` | `StepUp` |
+| `RemoveDevice`, `Veto`, `Cancel`, `DenyTenantHistory` | `Allow` | `Allow` | `Allow` | `Allow` |
+
+### What a restart means before snapshot section 10 lands (**Draft for Ryan**)
+
+Snapshot section 10 (`KT_STATE`) waits for permissions T3b (section 9) and lands in a separate PR. Until section 10 is enabled, `Account::from_restored` has no saved KT state:
+
+- **Fail-closed staleness and action gating:** a restored account starts as **not checked** (`KtState::restored_unchecked`), never as a brand-new device. Until its first successful audit, `check_kt_freshness` emits `KtStaleWarning { since: 0 }` on every poll, `kt_gate` refuses `ApproveDevice` and `WidenRoster` (`Err(KtStale)`) and requires `StepUp` for `BulkExport`, while `RemoveDevice`, `Veto`, `Cancel`, and `DenyTenantHistory` always stay `Allow`. Apps should run an own-entry audit before polling after startup so an honest online device clears this immediately; without network access to the key log, a user cannot approve a new device right after a restart.
+- **What is still lost across restarts until section 10:** pinned rollback and split-view memory (`trusted` checkpoint and `highest` `EpochRoot`) and `pending_anchors` are lost on restart. Until section 10 lands, a server that withheld or forked the log could present an older or conflicting root as the first checkpoint after a restart (an audit at an old root still shows its old `evidence_time` age). T7, T17, and T19 rely on section 10 to preserve rollback and split-view memory across restarts.
+
+### Freshness residuals (O11)
+
+Neither single-operator forks nor lagged externals are closed by `1 of ≥3` externals:
+
+1. **Fork:** with `1 of ≥3`, the operator alone can serve a device a consistent branch cosigned by a different honest external.
+2. **Lag:** the operator can keep one honest external days behind and serve a device only through it. True `logged_at` values trigger `KtStaleWarning`; falsified future `logged_at` values hide the lag from the lagged device under `1 of ≥3` while leaving the false timestamp permanently in the public log for external auditors. A strict majority of configured externals (`external_needed > external.len() / 2`) closes both.

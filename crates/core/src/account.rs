@@ -45,6 +45,7 @@ pub struct Account {
     index: Arc<Mutex<Arc<crate::authored_index::AuthoredIndex>>>,
     peer_index_roots: crate::authored_index::PeerRoots,
     freshness: Freshness,
+    kt_state: Option<crate::kt::KtState>,
     activity: GroupActivity,
     group: MlsGroup,
     signer: Arc<SignatureKeyPair>,
@@ -292,6 +293,10 @@ impl Account {
         Ok((
             Self {
                 freshness: Freshness::new(now),
+                kt_state: Some(
+                    crate::kt::KtState::new(crate::kt::KT_DIRECTORY_ORIGIN, now)
+                        .expect("default KT directory origin is valid"),
+                ),
                 activity: GroupActivity::new(&group, now),
                 group,
                 id,
@@ -328,6 +333,71 @@ impl Account {
     /// Poll even when the delivery server sends nothing.
     pub fn check_freshness(&mut self, now: TimeSample, sink: &mut dyn SecurityEventSink) {
         self.freshness.check(self.id, now, sink);
+    }
+
+    /// Poll KT freshness on the device's local clocks even when the server sends nothing
+    /// (S0b T6b, `spec/08-key-transparency.md`).
+    ///
+    /// Emits [`SecurityEvent::KtStaleWarning`] on every poll while stale until an audit at the
+    /// latest root succeeds. On a restored account (until snapshot section 10 lands), initialises
+    /// KT state as unchecked (`KtState::restored_unchecked`, never as a brand-new device), so the
+    /// warning fires immediately and access-widening actions remain blocked until the first
+    /// successful audit. Rollback and split-view memory from before the restart is still lost
+    /// until snapshot section 10 lands.
+    pub fn check_kt_freshness(&mut self, now: TimeSample, sink: &mut dyn SecurityEventSink) {
+        self.kt_state
+            .get_or_insert_with(|| {
+                crate::kt::KtState::restored_unchecked(crate::kt::KT_DIRECTORY_ORIGIN, now)
+                    .expect("default KT directory origin is valid")
+            })
+            .check_freshness(now, sink);
+    }
+
+    /// Gate a user or device action against local KT staleness (O12) and post-restore unchecked
+    /// state (B-I1).
+    ///
+    /// On a restored account with no saved snapshot section 10, treats the account as unchecked
+    /// until its first successful audit: `ApproveDevice` and `WidenRoster` return
+    /// `Err(CoreError::KtStale)`, `BulkExport` returns `Ok(KtGate::StepUp)`, and protective
+    /// actions (`RemoveDevice`, `Veto`, `Cancel`, `DenyTenantHistory`) always return
+    /// `Ok(KtGate::Allow)`.
+    pub fn kt_gate(
+        &self,
+        action: crate::kt::KtAction,
+        now: TimeSample,
+    ) -> Result<crate::kt::KtGate, CoreError> {
+        match &self.kt_state {
+            Some(kt) => kt.gate(action, now),
+            None => match action {
+                crate::kt::KtAction::RemoveDevice
+                | crate::kt::KtAction::Veto
+                | crate::kt::KtAction::Cancel
+                | crate::kt::KtAction::DenyTenantHistory => Ok(crate::kt::KtGate::Allow),
+                crate::kt::KtAction::BulkExport => Ok(crate::kt::KtGate::StepUp),
+                crate::kt::KtAction::ApproveDevice | crate::kt::KtAction::WidenRoster => {
+                    Err(CoreError::KtStale)
+                }
+            },
+        }
+    }
+
+    /// Read-only access to the account's KT state (`None` after restore until snapshot section 10
+    /// lands or [`Self::check_kt_freshness`]/[`Self::kt_state_mut`] initialises an unchecked
+    /// post-restore state).
+    pub fn kt_state(&self) -> Option<&crate::kt::KtState> {
+        self.kt_state.as_ref()
+    }
+
+    /// Mutable access to the account's KT state.
+    ///
+    /// On a restored account with no saved snapshot section 10, initialises as unchecked
+    /// (`KtState::restored_unchecked`) rather than as a brand-new device so restarts never clear
+    /// warnings or access-widening blocks.
+    pub fn kt_state_mut(&mut self, now: TimeSample) -> &mut crate::kt::KtState {
+        self.kt_state.get_or_insert_with(|| {
+            crate::kt::KtState::restored_unchecked(crate::kt::KT_DIRECTORY_ORIGIN, now)
+                .expect("default KT directory origin is valid")
+        })
     }
 
     pub fn id(&self) -> SpaceId {
@@ -567,6 +637,7 @@ impl Account {
         Ok((
             Self {
                 freshness,
+                kt_state: None,
                 activity,
                 group,
                 id,
@@ -1048,6 +1119,10 @@ impl Account {
         roster.bind_group(id, device);
         Self {
             freshness: Freshness::new(now),
+            kt_state: Some(
+                crate::kt::KtState::new(crate::kt::KT_DIRECTORY_ORIGIN, now)
+                    .expect("default KT directory origin is valid"),
+            ),
             activity: GroupActivity::new(&group, now),
             group,
             id,
@@ -1624,6 +1699,10 @@ impl Account {
         roster.bind_group(id, device);
         Ok(Self {
             freshness: Freshness::new(now),
+            kt_state: Some(
+                crate::kt::KtState::new(crate::kt::KT_DIRECTORY_ORIGIN, now)
+                    .expect("default KT directory origin is valid"),
+            ),
             activity: GroupActivity::new(&group, now),
             group,
             id,

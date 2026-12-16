@@ -37,7 +37,7 @@ fn node_hash(
     sha256(&buf, crypto)
 }
 
-fn valid_key_name(name: &str) -> bool {
+pub(crate) fn valid_key_name(name: &str) -> bool {
     !name.is_empty()
         && !name
             .chars()
@@ -275,6 +275,26 @@ impl VerifiedCheckpoint {
     /// Verified non-zero timestamps for all external witnesses that signed this checkpoint.
     pub fn external_times(&self) -> &BTreeMap<String, u64> {
         &self.external_times
+    }
+
+    /// Configured `time_externals_needed` threshold from the policy that verified this checkpoint.
+    pub fn time_externals_needed(&self) -> u8 {
+        self.time_externals_needed
+    }
+
+    /// The `time_externals_needed`-th latest external witness timestamp among those at or below
+    /// `max_time`, or `None` if fewer than `time_externals_needed` non-future externals remain.
+    #[allow(dead_code)] // Called by KtState::record_audit (T7 and integration tests under `testkit`).
+    pub(crate) fn external_time_capped(&self, max_time: u64) -> Option<u64> {
+        let mut times: Vec<u64> = self
+            .external_times
+            .values()
+            .copied()
+            .filter(|&t| t <= max_time)
+            .collect();
+        times.sort_unstable_by(|a, b| b.cmp(a));
+        let idx = usize::from(self.time_externals_needed).checked_sub(1)?;
+        times.get(idx).copied()
     }
 }
 

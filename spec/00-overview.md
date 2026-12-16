@@ -149,7 +149,12 @@ Limits are inclusive. Reject excess input with `LimitExceeded` before allocating
 | `KT_MAX_NOTE_BYTES` | 131,072 | **Draft for Ryan (S0b T6a):** maximum bytes in one C2SP signed checkpoint note, checked before decoding ([08](08-key-transparency.md#checkpoints)). Excess gives `Codec`. |
 | `KT_MAX_NOTE_SIGNATURES` | 32 | **Draft for Ryan (S0b T6a):** maximum signature lines in one C2SP signed checkpoint note, checked before decoding ([08](08-key-transparency.md#checkpoints)). Excess gives `Codec`. |
 | `KT_MAX_EXTERNALS` | 7 | **Draft for Ryan (S0b T6a):** maximum configured external witnesses in one `QuorumPolicy` ([08](08-key-transparency.md#checkpoints)). Excess gives `KtPolicyInvalid`. |
-| `KT_MAX_FUTURE_SECS` | 300 | **Draft for Ryan (S0b T6a):** maximum seconds a directory-log `EpochRoot.logged_at` may lie ahead of `VerifiedCheckpoint::external_time()` ([08](08-key-transparency.md#checkpoints)). Excess gives `KtLoggedAtInvalid`. |
+| `KT_MAX_FUTURE_SECS` | 300 | **Draft for Ryan (S0b T6a):** maximum seconds a directory-log `EpochRoot.logged_at` may lie ahead of `VerifiedCheckpoint::external_time()` (and, in T6b, ahead of the device wall clock) ([08](08-key-transparency.md#checkpoints)). Excess gives `KtLoggedAtInvalid`. Also the threshold past which a cosignature is ignored for freshness. |
+| `KT_WARN_SECS` | 86,400 | **Draft for Ryan (S0b T6b, O12):** 24 h. Age on either wall clock (since `evidence_time`) or elapsed credit before `SecurityEvent::KtStaleWarning` repeats on every poll and `BulkExport` requires `StepUp` ([08](08-key-transparency.md#freshness)). |
+| `KT_BLOCK_SECS` | 172,800 | **Draft for Ryan (S0b T6b, O12):** 48 h. Age after which `KtState::gate` refuses `ApproveDevice` and `WidenRoster` with `KtStale` ([08](08-key-transparency.md#freshness)). Protective actions (`RemoveDevice`, `Veto`, `Cancel`, `DenyTenantHistory`) are never blocked. |
+| `KT_MAX_STALENESS_SECS` | 86,400 | **Draft for Ryan (S0b T6b, O13):** 24 h. Oldest audited KT view accepted when admitting a new device or counting an admin set ([08](08-key-transparency.md#freshness)). Excess gives `KtStale`. |
+| `MAX_KT_PENDING` | 8 | **Draft for Ryan (S0b T6b):** maximum retained `(pending_roster_hash, set_seq)` attested-time start entries in `KtState` ([08](08-key-transparency.md#freshness)). Never evicts; excess gives `LimitExceeded`. |
+| `KT_PENDING_EXPIRY_SECS` | 2,592,000 | **Draft for Ryan (S0b T6b):** 30 days. Two-clock maturity after which an unreferenced pending anchor entry is pruned ([08](08-key-transparency.md#freshness)). |
 
 ### Compensating control for RUSTSEC-2026-0331
 
@@ -257,6 +262,8 @@ The recovery seal of 02 Q2.1(A) reuses `recovery-bind`.
 | `TakeoverCancelled { space }` | **Draft for Ryan (space permissions, P3/P4):** an active `PendingTakeover` was cancelled by a returning manager or because its trigger ceased to hold. |
 | `TakeoverActivated { space, kind, target }` | **Draft for Ryan (space permissions, P3/P4):** a matured `PendingTakeover` activated and installed `target`'s role in `SpacePolicy`. |
 | `RoleChanged { space, subject, role_id, by }` | **Draft for Ryan (space permissions):** an authenticated space commit changed a subject's role assignment (`AccountId` or agent `DeviceId`) in `SpacePolicy`. |
+| `KtSplitView { size, akd_epoch }` | **Draft for Ryan (S0b T6b):** `KtState::advance` (or `record_audit`) detected two quorum-verified checkpoints at the same tree size with different roots, or two leaves at the same `akd_epoch` with different directory roots ([08](08-key-transparency.md#freshness)). |
+| `KtStaleWarning { since }` | **Draft for Ryan (S0b T6b):** `Account::check_kt_freshness` / `KtState::check_freshness` found the local KT view unchecked after a restart (`since = 0`) or older than `KT_WARN_SECS` on either wall age (since `evidence_time`) or elapsed credit ([08](08-key-transparency.md#freshness)). Repeats on every poll until an audit at the latest root succeeds; shown in the device's own UI. |
 
 The wall times `effective_at` and `until` are earliest bounds. Consult the local roster view for actual maturity under [Two clocks](02-device-group.md#two-clocks).
 
@@ -295,7 +302,10 @@ Rules:
 | `KtQuorum` | Checkpoint note has a different origin, a missing or invalid log (`0x01`) signature, a malformed or invalid signature from a configured witness key, or fewer verified non-zero cosignatures than required (`own` AND `external_needed` distinct externals). |
 | `KtInclusion` | Directory-log size is `0`, latest-root inclusion proof at index `size - 1` fails, or an RFC 6962 consistency proof fails (including shrinking log `new.size < old.size`, mismatched origin, non-empty proof for equal sizes, or invalid empty-tree root). |
 | `KtPolicyInvalid` | `QuorumPolicy::new` receives duplicate witness names or keys (including `own` repeated as external), a malformed or weak Ed25519 key, invalid witness name, more than `KT_MAX_EXTERNALS` externals, `external_needed == 0` or `> external.len()`, or `time_externals_needed == 0` or `> external_needed`. |
-| `KtLoggedAtInvalid` | `EpochRoot.logged_at` exceeds `VerifiedCheckpoint::external_time() + KT_MAX_FUTURE_SECS` (300 s). |
+| `KtLoggedAtInvalid` | `EpochRoot.logged_at` exceeds `VerifiedCheckpoint::external_time() + KT_MAX_FUTURE_SECS` (300 s), or (**Draft for Ryan (S0b T6b):**) exceeds the device's local wall clock by more than `KT_MAX_FUTURE_SECS`. |
+| `KtSplitView` | **Draft for Ryan (S0b T6b):** two quorum-verified checkpoints have the same tree size and different roots, or two directory-log leaves have the same `akd_epoch` and different directory roots. |
+| `KtRollback` | **Draft for Ryan (S0b T6b):** a checkpoint has a smaller tree size than `KtState`'s trusted checkpoint, or a lower `akd_epoch` than `KtState`'s highest observed epoch. |
+| `KtStale` | **Draft for Ryan (S0b T6b):** local KT view is unchecked after a restart (until first successful audit), exceeds `KT_MAX_STALENESS_SECS` (24 h, O13) for device admission / admin counting, or exceeds `KT_BLOCK_SECS` (48 h, O12) for `ApproveDevice` or `WidenRoster`. |
 
 ## Open questions
 

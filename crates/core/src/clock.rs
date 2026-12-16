@@ -33,7 +33,7 @@ pub(crate) struct ElapsedClock {
 }
 
 /// A point on both local timelines. The elapsed coordinate spans boots.
-#[derive(Clone, Copy, TlsDeserialize, TlsSerialize, TlsSize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TlsDeserialize, TlsSerialize, TlsSize)]
 pub(crate) struct Observation {
     pub(crate) wall: u64,
     elapsed: u64,
