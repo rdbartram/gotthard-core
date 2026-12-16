@@ -1765,16 +1765,19 @@ impl Account {
     }
 
     /// Authenticate the response before processing a Welcome, which consumes
-    /// the matching key package in provider storage.
-    pub fn join(
-        p: &impl OpenMlsProvider,
+    /// the matching key package in provider storage only once the whole join commits.
+    pub fn join<P: OpenMlsProvider>(
+        p: &P,
         device: &Device,
         offer: &PairingOffer,
         welcome: &[u8],
         chain: &[SignedRoster],
         confirmation: &[u8],
         now: TimeSample,
-    ) -> Result<Self, CoreError> {
+    ) -> Result<Self, CoreError>
+    where
+        P::StorageProvider: AccountReceiveStorage<P>,
+    {
         limits::wire(welcome.len())?;
         limits::wire(confirmation.len())?;
         let mismatch = || deny(AdmissionReason::PairingConfirmation);
@@ -1795,41 +1798,48 @@ impl Account {
         {
             return Err(mismatch());
         }
-        let effective = roster.effective(now);
+        let effective = roster.effective(now).clone();
         entry_for(
             &device.credential_with_key().credential,
             device.public_key(),
-            effective,
+            &effective,
         )?;
 
-        let (staged, kp_guard) =
-            crate::wire::stage_welcome(p, welcome, crate::MAX_DEVICES_PER_ACCOUNT)?;
-        let result = (|| {
-            let id = SpaceId::from_group_id(staged.group_context().group_id())
-                .map_err(|_| mismatch())?;
-            if id.0 != binding.group_id {
-                return Err(mismatch());
-            }
-            check_members(staged.members(), effective)?;
-            if !staged.members().any(|m| {
-                m.index == staged.own_leaf_index() && m.signature_key == device.public_key()
-            }) {
-                return Err(CoreError::NotInRoster);
-            }
-            let group = staged.into_group(p).map_err(mls)?;
-            Ok((id, group))
-        })();
-        let (id, group) = match result {
-            Ok(ok) => {
-                kp_guard.consume();
-                ok
-            }
-            Err(err) => {
-                kp_guard.restore()?;
-                return Err(err);
-            }
-        };
-        let h = HistoryKey::current(&group, id, p.crypto())?;
+        let (id, group, h) = p.storage().with_account_transaction(p, |storage| {
+            let p = &ReceiveProvider {
+                provider: p,
+                storage,
+            };
+            let (staged, kp_guard) =
+                crate::wire::stage_welcome(p, welcome, crate::MAX_DEVICES_PER_ACCOUNT)?;
+            let result = (|| {
+                let id = SpaceId::from_group_id(staged.group_context().group_id())
+                    .map_err(|_| mismatch())?;
+                if id.0 != binding.group_id {
+                    return Err(mismatch());
+                }
+                check_members(staged.members(), &effective)?;
+                if !staged.members().any(|m| {
+                    m.index == staged.own_leaf_index() && m.signature_key == device.public_key()
+                }) {
+                    return Err(CoreError::NotInRoster);
+                }
+                let group = staged.into_group(p).map_err(mls)?;
+                Ok((id, group))
+            })();
+            let (id, group) = match result {
+                Ok(ok) => {
+                    kp_guard.consume();
+                    ok
+                }
+                Err(err) => {
+                    kp_guard.restore()?;
+                    return Err(err);
+                }
+            };
+            let h = HistoryKey::current(&group, id, p.crypto())?;
+            Ok((id, group, h))
+        })?;
         let mut history = HistoryChain::new();
         history.insert(h);
         roster.bind_group(id, device);

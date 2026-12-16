@@ -174,6 +174,22 @@ fn encode(msg: &impl Serialize) -> Result<Vec<u8>, CoreError> {
     msg.tls_serialize_detached().map_err(|_| CoreError::Codec)
 }
 
+fn same_members(expected: &[Member], mut actual: impl Iterator<Item = Member>) -> bool {
+    for a in expected {
+        let Some(b) = actual.next() else {
+            return false;
+        };
+        if a.index != b.index
+            || a.credential != b.credential
+            || a.signature_key != b.signature_key
+            || a.encryption_key != b.encryption_key
+        {
+            return false;
+        }
+    }
+    actual.next().is_none()
+}
+
 impl Space {
     /// A retired space keeps its successor after the app deletes its MLS
     /// state. Refuse its ID before a new group with that ID is stored.
@@ -206,20 +222,40 @@ impl Space {
         Ok(())
     }
 
-    pub(crate) fn register_admission(
+    fn prepare_admission(
         group: &MlsGroup,
         device: &Device,
         p: &impl OpenMlsProvider,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Vec<(SpaceId, u64)>, CoreError> {
         Self::check_local_member(group, device.account, device.id, device.public_key())?;
+        let id = SpaceId::from_group_id(group.group_id())?;
+        if let Some(body) = group.extensions().unknown(LINEAGE) {
+            crate::history::bridge::Lineage::decode_for(&body.0, Some(id))?;
+        }
+        crate::store::lineage::left_spaces(group, p)
+    }
+
+    fn record_admission(
+        group: &MlsGroup,
+        device: &Device,
+        left: Vec<(SpaceId, u64)>,
+    ) -> Result<(), CoreError> {
         if let Some(shared) = device.local_table().upgrade() {
-            let left = crate::store::lineage::left_spaces(group, p)?;
             let mut table = shared.lock().map_err(mls)?;
             table.observe_content_group(group)?;
             table.observe_local_space(SpaceId::from_group_id(group.group_id())?);
             table.recall_left_spaces(left);
         }
         Ok(())
+    }
+
+    pub(crate) fn register_admission(
+        group: &MlsGroup,
+        device: &Device,
+        p: &impl OpenMlsProvider,
+    ) -> Result<(), CoreError> {
+        let left = Self::prepare_admission(group, device, p)?;
+        Self::record_admission(group, device, left)
     }
 
     pub fn create(
@@ -766,32 +802,34 @@ impl Space {
             .with_capabilities(capabilities())
             .build();
         // An error leaves nothing stored, so the caller can try again.
-        let (group, commit, history) = p.storage().with_account_transaction(p, |storage| {
-            let p = &ReceiveProvider {
-                provider: p,
-                storage,
-            };
-            let (group, bundle) = MlsGroup::external_commit_builder()
-                .with_config(config)
-                // As in `wire::stage_welcome`: a silent member's expired package blocks nobody.
-                .skip_lifetime_validation()
-                .build_group(p, gi, device.credential_with_key())
-                .map_err(mls)?
-                .leaf_node_parameters(params)
-                .load_psks(p.storage())
-                .map_err(mls)?
-                .build(p.rand(), p.crypto(), device.signer(), |_| true)
-                .map_err(mls)?
-                .finalize(p)
-                .map_err(mls)?;
+        let (group, commit, history, left) =
+            p.storage().with_account_transaction(p, |storage| {
+                let p = &ReceiveProvider {
+                    provider: p,
+                    storage,
+                };
+                let (group, bundle) = MlsGroup::external_commit_builder()
+                    .with_config(config)
+                    // As in `wire::stage_welcome`: a silent member's expired package blocks nobody.
+                    .skip_lifetime_validation()
+                    .build_group(p, gi, device.credential_with_key())
+                    .map_err(mls)?
+                    .leaf_node_parameters(params)
+                    .load_psks(p.storage())
+                    .map_err(mls)?
+                    .build(p.rand(), p.crypto(), device.signer(), |_| true)
+                    .map_err(mls)?
+                    .finalize(p)
+                    .map_err(mls)?;
 
-            let commit = encode(bundle.commit())?;
-            let h = HistoryKey::current(&group, id, p.crypto())?;
-            let mut history = HistoryChain::new();
-            history.insert(h);
-            Self::register_admission(&group, device, p)?;
-            Ok((group, commit, history))
-        })?;
+                let commit = encode(bundle.commit())?;
+                let h = HistoryKey::current(&group, id, p.crypto())?;
+                let mut history = HistoryChain::new();
+                history.insert(h);
+                let left = Self::prepare_admission(&group, device, p)?;
+                Ok((group, commit, history, left))
+            })?;
+        Self::record_admission(&group, device, left)?;
         Ok((
             Self {
                 freshness: Freshness::new(now),
@@ -811,52 +849,116 @@ impl Space {
         ))
     }
 
-    pub fn join(
-        p: &impl OpenMlsProvider,
+    pub fn join<P: OpenMlsProvider>(
+        p: &P,
         device: &Device,
         welcome: &[u8],
         dir: &mut dyn RosterDirectory,
         now: TimeSample,
-    ) -> Result<Self, CoreError> {
-        let (staged, kp_guard) = crate::wire::stage_welcome(p, welcome, crate::MAX_GROUP_LEAVES)?;
-        let result = (|| {
-            let id = SpaceId::from_group_id(staged.group_context().group_id())?;
-            Self::check_not_retired(id, device)?;
-            let rule = SpaceRule::read(staged.group_context().extensions(), id)?;
-            let mut devices = BTreeMap::<AccountId, BTreeSet<DeviceId>>::new();
-            let mut own = false;
-            for m in staged.members() {
-                let (account, id) = check_member(&m, dir, now)?;
-                if !devices.entry(account).or_default().insert(id) {
+    ) -> Result<Self, CoreError>
+    where
+        P::StorageProvider: AccountReceiveStorage<P>,
+    {
+        // Pass 1: open the invitation in a transaction that is always discarded
+        // so we learn the members without consuming the key package or holding
+        // the storage lock while calling the app's RosterDirectory.
+        const PEEK_ABORT: &str = "welcome peek";
+        let mut peeked = None;
+        let peek_err: Result<(), CoreError> = p.storage().with_account_transaction(p, |storage| {
+            let p = &ReceiveProvider {
+                provider: p,
+                storage,
+            };
+            let (staged, kp_guard) =
+                crate::wire::stage_welcome(p, welcome, crate::MAX_GROUP_LEAVES)?;
+            let id = SpaceId::from_group_id(staged.group_context().group_id());
+            let rule = id
+                .as_ref()
+                .ok()
+                .map(|id| SpaceRule::read(staged.group_context().extensions(), *id));
+            let own_leaf = staged.own_leaf_index();
+            let members: Vec<Member> = staged.members().collect();
+            kp_guard.restore()?;
+            let id = id?;
+            rule.transpose()?;
+            peeked = Some((id, own_leaf, members));
+            Err(CoreError::Mls(PEEK_ABORT))
+        });
+        let (peek_id, peek_own, peek_members) = match (peek_err, peeked) {
+            (Err(CoreError::Mls(PEEK_ABORT)), Some(data)) => data,
+            (Err(err), _) => return Err(err),
+            (Ok(()), _) => return Err(CoreError::Mls("welcome peek transaction committed")),
+        };
+
+        // Check membership against the caller's directory outside any storage
+        // transaction so directory implementations that read MLS storage or
+        // query the network cannot deadlock or hold the storage lock across I/O.
+        Self::check_not_retired(peek_id, device)?;
+        let mut devices = BTreeMap::<AccountId, BTreeSet<DeviceId>>::new();
+        let mut own = false;
+        for m in &peek_members {
+            let (account, id) = check_member(m, dir, now)?;
+            if !devices.entry(account).or_default().insert(id) {
+                return Err(AdmissionDenied(IncompleteDeviceSet));
+            }
+            if m.index == peek_own {
+                own = m.signature_key == device.public_key()
+                    && (account, id) == (device.account, device.id);
+            }
+        }
+        if !own {
+            return Err(AdmissionDenied(KeyNotInRoster));
+        }
+        for (account, ids) in devices {
+            check_cover(account, &ids, dir, now)?;
+        }
+
+        // Pass 2: perform the real join in a second transaction without calling
+        // `dir`, verifying the invitation still produces the exact members that
+        // `dir` approved before consuming the key package and committing.
+        let (space, left) = p.storage().with_account_transaction(p, |storage| {
+            let p = &ReceiveProvider {
+                provider: p,
+                storage,
+            };
+            let (staged, kp_guard) =
+                crate::wire::stage_welcome(p, welcome, crate::MAX_GROUP_LEAVES)?;
+            let result = (|| {
+                let id = SpaceId::from_group_id(staged.group_context().group_id())?;
+                Self::check_not_retired(id, device)?;
+                let rule = SpaceRule::read(staged.group_context().extensions(), id)?;
+                if id != peek_id
+                    || staged.own_leaf_index() != peek_own
+                    || !same_members(&peek_members, staged.members())
+                {
                     return Err(AdmissionDenied(IncompleteDeviceSet));
                 }
-                if m.index == staged.own_leaf_index() {
-                    own = m.signature_key == device.public_key()
-                        && (account, id) == (device.account, device.id);
+                if !staged.members().any(|m| {
+                    m.index == staged.own_leaf_index()
+                        && m.signature_key == device.public_key()
+                        && identity_of(&m.credential) == Ok((device.account, device.id))
+                }) {
+                    return Err(AdmissionDenied(KeyNotInRoster));
                 }
-            }
-            if !own {
-                return Err(AdmissionDenied(KeyNotInRoster));
-            }
-            for (account, ids) in devices {
-                check_cover(account, &ids, dir, now)?;
-            }
-            Self::check_no_account_ancestor(staged.group_context().extensions(), p)?;
-            let group = staged.into_group(p).map_err(mls)?;
-            Ok((id, rule, group))
-        })();
-        let (id, rule, group) = match result {
-            Ok(ok) => {
-                kp_guard.consume();
-                ok
-            }
-            Err(err) => {
-                kp_guard.restore()?;
-                return Err(err);
-            }
-        };
-        let space = Self::from_admitted_group(group, id, rule, device, now, p)?;
-        Self::register_admission(&space.group, device, p)?;
+                Self::check_no_account_ancestor(staged.group_context().extensions(), p)?;
+                let group = staged.into_group(p).map_err(mls)?;
+                Ok((id, rule, group))
+            })();
+            let (id, rule, group) = match result {
+                Ok(ok) => {
+                    kp_guard.consume();
+                    ok
+                }
+                Err(err) => {
+                    kp_guard.restore()?;
+                    return Err(err);
+                }
+            };
+            let space = Self::from_admitted_group(group, id, rule, device, now, p)?;
+            let left = Self::prepare_admission(&space.group, device, p)?;
+            Ok((space, left))
+        })?;
+        Self::record_admission(&space.group, device, left)?;
         Ok(space)
     }
 
@@ -1117,14 +1219,15 @@ impl Space {
                 .propose_group_context_extensions(update)
                 .map_err(mls)?;
         }
-        let bundle = builder
+        let staged = builder
             .load_psks(p.storage())
             .map_err(mls)?
             .build(p.rand(), p.crypto(), device.signer(), |_| true)
             .map_err(mls)?
             .stage_commit(p)
-            .map_err(mls)?;
+            .map_err(mls);
         let result = (|| {
+            let bundle = staged?;
             let staged = self.group.pending_commit().ok_or_else(|| mls(()))?;
             let next_epoch = staged.group_context().epoch().as_u64();
             let h_next = HistoryKey::from_staged(staged, self.id, next_epoch, p.crypto())?;
@@ -1584,5 +1687,117 @@ mod tests {
         assert_eq!(staged(&space), before);
         space.merge_pending_commit_at(&p, now).unwrap();
         assert_eq!(space.epoch(), 1);
+    }
+
+    #[test]
+    fn rejoin_external_commit_error_leaves_table_and_storage_unchanged() {
+        use crate::account::Account;
+        use crate::generate_recovery_key;
+
+        let now = TimeSample {
+            wall_secs: 10_000,
+            mono_secs: 0,
+            boot_id: [1; 16],
+        };
+        let pa = Provider::new().unwrap();
+        let acct_a_id = AccountId::random(pa.rand()).unwrap();
+        let dev_a = Device::generate(&pa, acct_a_id).unwrap();
+        let (code_a, pub_a) = generate_recovery_key(&pa).unwrap();
+        let seal_a = code_a.seal_keypair(acct_a_id, pa.crypto()).unwrap().public;
+        let (mut acct_a, _) = Account::create(&pa, &dev_a, pub_a, seal_a, now).unwrap();
+
+        let pc = Provider::new().unwrap();
+        let acct_c_id = AccountId::random(pc.rand()).unwrap();
+        let dev_c = Device::generate(&pc, acct_c_id).unwrap();
+        let (code_c, pub_c) = generate_recovery_key(&pc).unwrap();
+        let seal_c = code_c.seal_keypair(acct_c_id, pc.crypto()).unwrap().public;
+        let (mut acct_c, _) = Account::create(&pc, &dev_c, pub_c, seal_c, now).unwrap();
+
+        let mut space = Space::create(&pa, &dev_a, SpaceRule::default(), now).unwrap();
+        let kp_c = dev_c.key_package(&pc).unwrap();
+        let add = space
+            .add_person(&pa, &dev_a, 0, acct_c.roster(), vec![kp_c], now)
+            .unwrap();
+        let welcome = add.welcome.unwrap();
+        let info = space.export_group_info(&pa, &dev_a).unwrap();
+        let mut dir = BTreeMap::from([
+            (acct_a_id, acct_a.roster().clone()),
+            (acct_c_id, acct_c.roster().clone()),
+        ]);
+
+        let before = pc.storage().values.read().unwrap().clone();
+        let table = dev_c.local_table().upgrade().unwrap();
+
+        // Failed storage commit in Space::join leaves table, storage, and invitation untouched.
+        let err = crate::trial::fail_next_transaction_commit(|| {
+            Space::join(&pc, &dev_c, &welcome, &mut dir, now)
+        })
+        .map(|_| ())
+        .unwrap_err();
+        assert_eq!(err, CoreError::Mls("storage commit failed"));
+        assert_eq!(*pc.storage().values.read().unwrap(), before);
+        assert!(!table.lock().unwrap().holds(space.id()));
+
+        // Failed storage commit in Space::rejoin_external leaves table and storage untouched.
+        let err = crate::trial::fail_next_transaction_commit(|| {
+            Space::rejoin_external(&pc, &dev_c, &info, &mut dir, now)
+        })
+        .map(|_| ())
+        .unwrap_err();
+        assert_eq!(err, CoreError::Mls("storage commit failed"));
+        assert_eq!(*pc.storage().values.read().unwrap(), before);
+        assert!(
+            !table.lock().unwrap().holds(space.id()),
+            "table must not list the space after a failed storage commit"
+        );
+
+        // Retry after the commit failure succeeds and updates the table.
+        let (rejoined, _) = Space::rejoin_external(&pc, &dev_c, &info, &mut dir, now).unwrap();
+        assert_eq!(rejoined.id(), space.id());
+        assert!(table.lock().unwrap().holds(space.id()));
+    }
+
+    #[test]
+    fn same_members_detects_any_change() {
+        let now = TimeSample {
+            wall_secs: 10_000,
+            mono_secs: 0,
+            boot_id: [1; 16],
+        };
+        let p = Provider::new().unwrap();
+        let a_id = AccountId::random(p.rand()).unwrap();
+        let dev_a = Device::generate(&p, a_id).unwrap();
+        let space = Space::create(&p, &dev_a, SpaceRule::default(), now).unwrap();
+        let members: Vec<Member> = space.group.members().collect();
+        assert_eq!(members.len(), 1);
+        assert!(same_members(&members, members.clone().into_iter()));
+
+        // Missing or extra member.
+        assert!(!same_members(&members, std::iter::empty()));
+        let mut extra = members.clone();
+        extra.push(members[0].clone());
+        assert!(!same_members(&members, extra.into_iter()));
+
+        // Changed leaf index.
+        let mut diff_index = members.clone();
+        diff_index[0].index = LeafNodeIndex::new(1);
+        assert!(!same_members(&members, diff_index.into_iter()));
+
+        // Changed signature key.
+        let mut diff_sig = members.clone();
+        diff_sig[0].signature_key[0] ^= 0xff;
+        assert!(!same_members(&members, diff_sig.into_iter()));
+
+        // Changed encryption key.
+        let mut diff_enc = members.clone();
+        diff_enc[0].encryption_key[0] ^= 0xff;
+        assert!(!same_members(&members, diff_enc.into_iter()));
+
+        // Changed credential.
+        let b_id = AccountId::random(p.rand()).unwrap();
+        let dev_b = Device::generate(&p, b_id).unwrap();
+        let mut diff_cred = members.clone();
+        diff_cred[0].credential = dev_b.credential_with_key().credential;
+        assert!(!same_members(&members, diff_cred.into_iter()));
     }
 }

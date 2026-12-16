@@ -2332,6 +2332,21 @@ impl<'a> OpenMlsProvider for FailingRestoreProvider<'a> {
     }
 }
 
+// Intentionally does not discard writes on error; used only to test key-package restore errors.
+impl<'a> gotthard_core::account::AccountReceiveStorage<FailingRestoreProvider<'a>>
+    for FailingKeyPackageStorage<'a>
+{
+    type TransactionStorage<'tx> = Self;
+
+    fn with_account_transaction<T>(
+        &self,
+        _provider: &FailingRestoreProvider<'a>,
+        receive: impl FnOnce(&Self) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        receive(self)
+    }
+}
+
 #[test]
 fn m2_key_package_restore_failure_propagates_error() {
     let mut server = HonestServer::default();
