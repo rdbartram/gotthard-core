@@ -273,7 +273,7 @@ The stored object is `struct { HistoryWrapAAD aad; opaque nonce[12]; opaque ciph
 
 - **Who uploads.** The committer of the commit that creates epoch `e+1` computes `W(e→e+1)` right after merging its own commit, when it holds both `H(e)` and `H(e+1)`, and uploads it. (See Q1.2 for a missing or bad wrap.)
 - **How it is read.** A device that holds `H(j)` fetches `W(j-1→j)`, checks that the stored `aad` matches the expected `space_id`, `j-1`, `j` and version, verifies the device signature over this AAD and `Hash(nonce ‖ ciphertext)` using membership at epoch `j`, then opens it and obtains `H(j-1)`. It repeats backward. A wrap that fails to open is rejected; it never yields a key.
-- **Local storage.** Devices keep the history keys they hold in their own encrypted state, not on the server.
+- **Local storage.** Devices keep the history keys they hold in their own encrypted state, not on the server. **Draft for Ryan (GOT-41 history walk):** the device snapshot ([07](07-state-store.md)) holds no history keys, so the platform saves the [known keys](#disagreeing-wraps) itself and restores them before the next walk. Without them, the device's own earlier epochs come back only as unconfirmed keys, which it cannot use to repair a wrap.
 
 ### Disagreeing wraps
 

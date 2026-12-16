@@ -299,8 +299,21 @@ impl Crowd {
         current: &[AccountId],
         checks: usize,
     ) -> Result<(), CoreError> {
+        self.walk_pages(chain, newest, wraps, current, (checks, 4096))
+    }
+
+    fn walk_pages(
+        &mut self,
+        chain: &mut HistoryChain,
+        newest: HistoryKey,
+        wraps: &[WrappedHistoryKey],
+        current: &[AccountId],
+        (checks, edges): (usize, usize),
+    ) -> Result<(), CoreError> {
+        let most_pages = wraps.len() / checks + newest.epoch as usize / edges + 2;
         let mut walker = HistoryWalker::new(newest, wraps, 0)?
             .with_current_members(current.iter().copied())
+            .with_page_size(edges)?
             .with_page_checks(checks)?;
         let mut rosters = Rosters(&self.devices, &self.removed);
         let mut pages = 0;
@@ -315,8 +328,8 @@ impl Crowd {
                 sink: &mut self.sink,
             };
             pages += 1;
-            // Each page spends its whole signature budget, so paging always finishes.
-            assert!(pages <= wraps.len() / checks + 2);
+            // Each page spends its signature or edge budget, so paging always finishes.
+            assert!(pages <= most_pages);
             match walker.next_page_into(chain, self.p.crypto(), &mut verification)? {
                 WalkStep::More => {}
                 WalkStep::Done => return Ok(()),
@@ -325,7 +338,7 @@ impl Crowd {
         }
     }
 
-    /// Walk in both orders with several page budgets. Every run must give the same keys.
+    /// Walk in both orders with several signature and edge budgets. Every run must give the same keys.
     fn walk(
         &mut self,
         newest: &HistoryKey,
@@ -334,14 +347,14 @@ impl Crowd {
     ) -> Result<(HistoryChain, Keys), CoreError> {
         let mut first = None;
         for reversed in [false, true] {
-            for checks in [1, 3, 1000] {
+            for budget in [(1, 4096), (3, 4096), (1000, 4096), (1000, 1), (2, 2)] {
                 let mut order = wraps.to_vec();
                 if reversed {
                     order.reverse();
                 }
                 let mut chain = HistoryChain::new();
                 let result = self
-                    .walk_into(&mut chain, newest.clone(), &order, current, checks)
+                    .walk_pages(&mut chain, newest.clone(), &order, current, budget)
                     .map(|()| {
                         let keys: Keys = (0..=newest.epoch)
                             .flat_map(|e| chain.candidates(SPACE, e))
@@ -653,4 +666,84 @@ fn keys_from_an_earlier_walk_survive_when_the_server_hides_the_wraps() {
         .unwrap();
     let kept = chain.get(SPACE, 0).unwrap();
     assert!(kept.as_bytes() == old.as_bytes() && kept.is_unconfirmed());
+}
+
+/// Restart through the real snapshot. It holds no history keys: spec/01 has the platform keep
+/// them in its own encrypted state.
+#[test]
+fn own_keys_restored_by_the_platform_survive_a_false_wrap_after_a_real_restart() {
+    use gotthard_core::{account::Account, store::StateStore};
+    let w = World::new();
+    let before = &w.alice.spaces[&w.space];
+    let saved: Vec<_> = before
+        .history()
+        .known_keys()
+        .map(|k| (k.epoch, <[u8; 32]>::try_from(k.as_bytes()).unwrap()))
+        .collect();
+    assert_eq!(saved.len(), 3);
+
+    let (p, device) = (&w.alice.p, &w.alice.device);
+    let snapshot = w
+        .alice
+        .account
+        .snapshot_with_spaces(gotthard_testkit::snapshot_export(p), &[before])
+        .unwrap();
+    let mut keys = gotthard_testkit::InMemoryKeyStore::new().unwrap();
+    let mut store = StateStore::new(&mut keys, device.id);
+    let wire = store
+        .seal_with_inventory(None, &snapshot, p, gotthard_testkit::snapshot_inventory)
+        .unwrap();
+    let state = store
+        .open_with_inventory(
+            &wire,
+            p.crypto(),
+            &mut VecSink::default(),
+            gotthard_testkit::snapshot_inventory,
+        )
+        .unwrap();
+    let id = w.alice.account.id();
+    let (_, mut spaces) =
+        Account::from_restored_with_spaces(p, device, id, state, &[w.space]).unwrap();
+    let space = spaces.get_mut(&w.space).unwrap();
+    assert_eq!(space.history().len(), 1);
+
+    let own = |epoch: u64| HistoryKey::from_bytes(w.space, epoch, saved[epoch as usize].1);
+    let bad = [false_wrap(&w.mallory, w.space, 2, 0xE1)];
+    let mut fixture = wrap_fixture::WrapFixture::new(&w.mallory.device, w.space);
+    let newest = space.current_history_key().unwrap().clone();
+    let sign = |older: &HistoryKey, newer: &HistoryKey| {
+        wrap(
+            older,
+            newer,
+            p,
+            device.signer(),
+            w.alice.account.author_ref(),
+        )
+    };
+
+    // Before the platform has restored its keys, the false key arrives first. It is only a
+    // candidate, and Alice does not repeat it under her own name.
+    let mut walker = HistoryWalker::new(newest.clone(), &bad, 1).unwrap();
+    walker
+        .next_page_into(space.history_mut(), p.crypto(), &mut fixture.verification())
+        .unwrap();
+    let held = space.history().get(w.space, 1).unwrap();
+    assert!(held.is_unconfirmed());
+    assert_eq!(
+        sign(held, &newest).err(),
+        Some(CoreError::HistoryWrapInvalid)
+    );
+
+    // The restored own keys replace it, survive the next walk and can repair the edge.
+    space
+        .history_mut()
+        .extend(saved.iter().map(|(epoch, _)| own(*epoch)));
+    let mut walker = HistoryWalker::new(newest.clone(), &bad, 0).unwrap();
+    walker
+        .next_page_into(space.history_mut(), p.crypto(), &mut fixture.verification())
+        .unwrap();
+    for (epoch, bytes) in &saved {
+        assert!(space.history().known(w.space, *epoch).unwrap().as_bytes() == bytes);
+    }
+    assert!(sign(space.history().known(w.space, 1).unwrap(), &newest).is_ok());
 }
