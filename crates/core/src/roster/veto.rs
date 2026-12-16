@@ -136,16 +136,29 @@ impl RosterView {
             .any(|v| v.proposal.signer_kind == SignerKind::Recovery)
     }
 
-    /// Refuse account-group ReInit while this device's own effective view is unsettled
-    /// Precondition check for staging an account-group ReInit (spec/02, Account-group
-    /// migration): refuses a pending user or tenant recovery, a recovery veto retained
-    /// under the effective parent, or the local device's ordinary new-device cool-off.
+    /// True if a Stop of `proposal` stops every recovery under its parent. A tenant roster that
+    /// the parent's policy applies at once never waits, so a veto that names it can only be the
+    /// "no" to the release of old messages: it stops no recovery, in either order.
+    fn stops_recoveries(&self, proposal: &SignedRoster) -> bool {
+        proposal.signer_kind == SignerKind::Recovery
+            && !proposal.is_tenant_immediate(&self.current.roster)
+    }
+
+    pub(super) fn recovery_stopped(&self) -> bool {
+        self.vetoes
+            .denied
+            .values()
+            .any(|v| self.stops_recoveries(&v.proposal))
+    }
+
+    /// Check whether this device may stage an account-group ReInit (spec/02).
+    /// A pending user or tenant recovery, a recovery veto retained under the effective
+    /// parent, or the local device's new-device cool-off blocks staging.
     ///
-    /// Ordinary new-device cool-off is enforced only by the staging committer. Confirmation
-    /// and receipt instead call [`Self::check_account_reinit_unsettled`] together with
-    /// [`Self::in_post_recovery_cool_off`] so an ordinarily paired device (< 24 h old) can
-    /// still accept another device's winning ReInit.
-    /// A refusal is retryable: nothing but the local clock advances here.
+    /// Confirmation and receipt still check for pending recoveries and vetoes, but
+    /// only post-recovery cool-off applies. An ordinarily paired device can accept
+    /// another device's winning ReInit during its first 24 hours.
+    /// A refusal is retryable. Only the local clock advances here.
     pub fn check_account_reinit(
         &mut self,
         local_device: DeviceId,
@@ -213,7 +226,7 @@ impl RosterView {
         let cancels_pending = self.pending.as_ref().is_some_and(|p| {
             p.signed == message.proposal
                 || (p.signed.signer_kind == SignerKind::Recovery
-                    && message.proposal.signer_kind == SignerKind::Recovery)
+                    && self.stops_recoveries(&message.proposal))
         });
         self.check_veto_capacity(!cancels_pending && self.pending.is_some())?;
         self.vetoes
@@ -324,6 +337,54 @@ impl RosterView {
             }
         }
         Ok(())
+    }
+
+    /// Install a change this device refuses because of a veto. Call it only after the person
+    /// has said that the change is right; for a contact, only after asking them another way.
+    ///
+    /// The server's "already took effect" is never enough, because a dishonest server could
+    /// otherwise cancel a Stop. This is local: nothing is signed or sent.
+    ///
+    /// It takes only a proposal whose veto this view holds under its current version. Anything
+    /// else gives [`CoreError::NoPendingProposal`] and changes nothing, so it never replaces an
+    /// installed version. The change counts as one whose wait has ended: the MLS Remove may
+    /// arrive later, and new devices start their cool-off now. Another waiting proposal is
+    /// dropped and reported as cancelled.
+    pub fn accept_denied_change(
+        &mut self,
+        proposal_hash: [u8; 32],
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<RosterChange, CoreError> {
+        // A wait that has ended comes first, so the person can't undo what it installed.
+        let observed = self.advance_with_events(now, crypto, sink);
+        let message = self
+            .vetoes
+            .denied
+            .get(&proposal_hash)
+            .ok_or(CoreError::NoPendingProposal)?;
+        message.verify(&self.current, self.history.iter(), crypto)?;
+        let proposal = message.proposal.clone();
+
+        let account = self.current.roster.account;
+        let before = self.snapshot(crypto);
+        let expiry_target = self.pending_expiry();
+        if let Some(dropped) = self.pending.take() {
+            if let Some((hash, ..)) = before.pending {
+                self.remember_fork(hash);
+            }
+            emit_cancellation(account, &dropped.signed, expiry_target, sink);
+        }
+        if proposal.signer_kind == SignerKind::Recovery {
+            sink.emit(SecurityEvent::RecoveryCompleted { account });
+        }
+        // The person has settled this conflict, so the same veto again raises no new alarm.
+        self.remember_fork(proposal_hash);
+        self.matured_versions.insert(proposal.roster.version);
+        self.install(proposal, observed, false);
+        self.emit_transitions(&before, crypto, sink);
+        Ok(RosterChange::Applied)
     }
 
     pub(super) fn effective_version(&self, version: u64) -> Option<&SignedRoster> {
