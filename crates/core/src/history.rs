@@ -902,7 +902,7 @@ mod tests {
     use openmls_libcrux_crypto::Provider;
 
     #[test]
-    fn account_that_signs_two_keys_for_an_edge_is_ignored() {
+    fn only_account_on_an_edge_keeps_both_keys_it_signed() {
         let p = Provider::new().unwrap();
         let device = gotthard_core::device::Device::generate(&p, AccountId([7; 32])).unwrap();
         let space = SpaceId::random(p.rand()).unwrap();
@@ -926,19 +926,21 @@ mod tests {
         assert_eq!(ok.len(), 2);
         assert!(ok[1].as_bytes() == h0.as_bytes());
 
-        // One account signing different keys for an edge is dishonest, so neither key is used.
+        // One account signed different keys and nobody else signed the edge, so both stay.
         let w_fork = wrap(&h0_fork, &h1, &p, device.signer(), device.author_ref(0)).unwrap();
-        assert_eq!(
-            unwrap_chain(
-                &h1,
-                &[w_a.clone(), w_fork],
-                0,
-                p.crypto(),
-                &mut WrapFixture::new(&device, h1.space).verification()
-            )
-            .err(),
-            Some(CoreError::HistoryWrapInvalid)
-        );
+        let both = unwrap_chain(
+            &h1,
+            &[w_a.clone(), w_fork],
+            0,
+            p.crypto(),
+            &mut WrapFixture::new(&device, h1.space).verification(),
+        )
+        .unwrap();
+        assert_eq!(both.len(), 3);
+        assert!(both[1..].iter().all(HistoryKey::is_unconfirmed));
+        for key in [&h0, &h0_fork] {
+            assert!(both.iter().any(|k| k.as_bytes() == key.as_bytes()));
+        }
 
         // A tampered or losing-branch wrap alongside a valid wrap on the same edge is skipped.
         let mut w_bad = w_a.clone();
