@@ -949,8 +949,32 @@ impl Account {
             Ok(crate::kt::KtGate::Allow)
         ) && audited
             .is_some_and(|at| self.roster.checked_after_stop(&proposal_hash, at));
+        let widening = may_widen.then_some(()).ok_or(CoreError::KtStale);
         self.roster
-            .accept_denied(proposal_hash, now, may_widen, crypto, sink)
+            .accept_denied(proposal_hash, now, widening, crypto, sink)
+    }
+
+    /// Install a contact's change that this device refuses because of a veto. Call it only after
+    /// the person has asked the contact another way. The key log doesn't cover contacts yet.
+    ///
+    /// The person's own list, or any list that belongs to an [`Account`], gives
+    /// [`CoreError::AcceptThroughAccount`] and changes nothing. If this device has a second
+    /// account, its list counts as a contact's here: the app must accept changes to its own
+    /// lists through the account they belong to, with [`Self::accept_denied_change`].
+    ///
+    /// The rest is as for [`RosterView::accept_denied_change`].
+    pub fn accept_denied_contact_change(
+        &self,
+        contact: &mut RosterView,
+        proposal_hash: [u8; 32],
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<crate::roster::RosterChange, CoreError> {
+        if contact.has_group() || contact.tip().roster.account == self.roster.tip().roster.account {
+            return Err(CoreError::AcceptThroughAccount);
+        }
+        contact.accept_denied(proposal_hash, now, Ok(()), crypto, sink)
     }
 
     pub fn due_self_update(&self, now: TimeSample) -> bool {

@@ -798,7 +798,15 @@ fn accept(
 ) -> (Result<RosterChange, CoreError>, Vec<SecurityEvent>) {
     let mut sink = VecSink::default();
     let hash = f.hash(change);
-    let result = view.accept_denied_change(hash, sample(at), f.p.crypto(), &mut sink);
+    // The list is a contact's here. The key log rule for the own account is in kt_freshness.
+    let (p, id) = (&f.p, AccountId::random(f.p.rand()).unwrap());
+    let (own, code) = (
+        Device::generate(p, id).unwrap(),
+        f.code.public_key().to_vec(),
+    );
+    let (account, _) = Account::create(p, &own, code, vec![1; 1216], sample(at)).unwrap();
+    let result =
+        account.accept_denied_contact_change(view, hash, sample(at), p.crypto(), &mut sink);
     (result, sink.0)
 }
 
