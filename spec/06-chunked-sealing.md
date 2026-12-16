@@ -1,6 +1,6 @@
 # 06 Chunked item sealing
 
-Status: draft for review under D-024 (updated for phase 2 with key separation and review findings m1–m4).
+Status: phase 2 draft under D-024 (with key separation and review findings m1–m4), approved 2026-12-14. Later changes are not all listed; see the git history, the "Draft for Ryan" markers and the [approvals after G0](README.md#approvals-after-g0).
 
 ## Purpose
 
