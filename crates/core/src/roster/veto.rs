@@ -232,10 +232,22 @@ impl RosterView {
         self.vetoes
             .denied
             .insert(message.veto.proposal_hash, message.clone());
+        let uptime = self.clock.as_ref().map(ElapsedClock::uptime);
+        self.vetoes
+            .stopped_at
+            .insert(message.veto.proposal_hash, uptime);
         if cancels_pending {
             self.pending = None;
         }
         Ok(cancels_pending)
+    }
+
+    /// True if a key log check at `check` is newer than the Stop of `proposal_hash`. The same
+    /// second doesn't count, because the order isn't known.
+    pub(crate) fn checked_after_stop(&self, proposal_hash: &[u8; 32], check: TimeSample) -> bool {
+        self.vetoes.stopped_at.get(proposal_hash).is_none_or(|at| {
+            at.is_some_and(|(boot, uptime)| check.boot_id == boot && check.mono_secs > uptime)
+        })
     }
 
     pub(super) fn sign_veto(
@@ -339,8 +351,12 @@ impl RosterView {
         Ok(())
     }
 
-    /// Install a change this device refuses because of a veto. Call it only after the person
-    /// has said that the change is right; for a contact, only after asking them another way.
+    /// Install a contact's change that this device refuses because of a veto. Call it only after
+    /// the person has asked the contact another way. The key log doesn't cover contacts yet.
+    ///
+    /// For the person's own account, call [`crate::account::Account::accept_denied_change`]. The
+    /// own view can't ask the key log, so here it takes only a change that just removes devices.
+    /// Any other gives [`CoreError::KtStale`] and changes nothing.
     ///
     /// The server's "already took effect" is never enough, because a dishonest server could
     /// otherwise cancel a Stop. This is local: nothing is signed or sent.
@@ -357,6 +373,20 @@ impl RosterView {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<RosterChange, CoreError> {
+        // Only the view of an `Account` is bound to a group.
+        let may_widen = self.vetoes.group.is_none();
+        self.accept_denied(proposal_hash, now, may_widen, crypto, sink)
+    }
+
+    /// `may_widen` is the key log's answer for a change that does more than remove devices.
+    pub(crate) fn accept_denied(
+        &mut self,
+        proposal_hash: [u8; 32],
+        now: TimeSample,
+        may_widen: bool,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<RosterChange, CoreError> {
         // A wait that has ended comes first, so the person can't undo what it installed.
         let observed = self.advance_with_events(now, crypto, sink);
         let message = self
@@ -365,6 +395,9 @@ impl RosterView {
             .get(&proposal_hash)
             .ok_or(CoreError::NoPendingProposal)?;
         message.verify(&self.current, self.history.iter(), crypto)?;
+        if !may_widen && message.proposal.roster.widens(&self.current.roster) {
+            return Err(CoreError::KtStale);
+        }
         let proposal = message.proposal.clone();
 
         let account = self.current.roster.account;
