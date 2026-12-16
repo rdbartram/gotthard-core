@@ -1447,7 +1447,7 @@ impl RosterView {
         if vetoed && delayed {
             return Err(CoreError::PendingVetoed);
         }
-        if next.signer_kind == SignerKind::Recovery && self.has_recovery_veto() {
+        if next.signer_kind == SignerKind::Recovery && self.recovery_stopped() {
             return Err(CoreError::RecoveryRateLimited);
         }
         if self.applies_at_once(&next) {
@@ -1459,7 +1459,8 @@ impl RosterView {
             self.tenant_install = Some(TenantInstall {
                 version: self.current.roster.version,
                 installed: now,
-                denied: false,
+                // A held veto of this roster is the "no" to the old messages, and came first.
+                denied: vetoed,
             });
             return Ok(RosterChange::Applied);
         }

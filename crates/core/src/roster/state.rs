@@ -233,7 +233,7 @@ impl RosterView {
         }
         // Older snapshots could retain a recovery alongside a veto for a different
         // recovery under this parent. Apply the cap before exposing its timer.
-        if self.has_recovery_veto() {
+        if self.recovery_stopped() {
             self.pending
                 .take_if(|p| p.signed.signer_kind == SignerKind::Recovery);
         }
