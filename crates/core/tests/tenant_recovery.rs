@@ -661,3 +661,84 @@ fn s2_pending_tenant_key_recovery_blocks_tenant_immediate() {
 
 #[path = "support/removals.rs"]
 mod removal_fixture;
+
+/// A recovery that keeps b's device ID but lists another key for it. Nothing is removed.
+fn swap_b(f: &Setup) -> DeviceRoster {
+    let mut n = f.g.roster.clone();
+    n.version += 1;
+    n.prev = f.g.hash(f.p.crypto()).unwrap();
+    n.devices[1].signature_key = f.fresh.public_key().to_vec();
+    n
+}
+
+#[test]
+fn recovery_signers_cannot_change_a_key_under_a_kept_device_id() {
+    for access in [TenantAccountAccess::Immediate, TenantAccountAccess::Delayed] {
+        let f = Setup::new(access);
+        let c = f.p.crypto();
+        for signer in [&f.tenant, &f.user] {
+            let swap = swap_b(&f)
+                .sign(signer.signer(), SignerKind::Recovery)
+                .unwrap();
+            let mut view = f.view();
+            let mut sink = VecSink::default();
+            assert_eq!(
+                view.apply_with_events(swap.clone(), sample(T + 1), c, &mut sink),
+                Err(CoreError::Codec)
+            );
+            assert!(sink.0.is_empty(), "{:?}", sink.0);
+            assert!(view.pending().is_none());
+            let later = sample(T + 2 * RECOVERY_DELAY_SECS);
+            assert_eq!(view.effective(later), &f.g.roster);
+            // Nor does a chain that already contains the change verify.
+            assert_eq!(
+                RosterView::from_history(&[f.g.clone(), swap], later, c).err(),
+                Some(CoreError::Codec)
+            );
+        }
+    }
+}
+
+#[test]
+fn refused_key_change_keeps_a_pending_recovery() {
+    let f = Setup::new(TenantAccountAccess::Immediate);
+    let c = f.p.crypto();
+    let mut view = f.view();
+    let honest = f.code_signed(&f.g);
+    view.apply(honest.clone(), sample(T + 1), c).unwrap();
+    let swap = swap_b(&f)
+        .sign(f.tenant.signer(), SignerKind::Recovery)
+        .unwrap();
+    assert_eq!(view.apply(swap, sample(T + 2), c), Err(CoreError::Codec));
+    assert_eq!(view.pending().map(|(p, _)| p), Some(&honest));
+}
+
+#[test]
+fn recovery_may_keep_a_device_and_replace_another_under_a_new_id() {
+    let f = Setup::new(TenantAccountAccess::Immediate);
+    let c = f.p.crypto();
+    let mut n = swap_b(&f);
+    n.devices[1] = entry(&f.fresh);
+    n.removals = unsealed_removals(&f.g.roster, &n);
+    let by_tenant = n
+        .clone()
+        .sign(f.tenant.signer(), SignerKind::Recovery)
+        .unwrap();
+    let mut view = f.view();
+    assert_eq!(
+        view.apply(by_tenant, sample(T + 1), c),
+        Ok(RosterChange::Applied)
+    );
+    assert_eq!(view.effective(sample(T + 1)), &n);
+
+    let by_code = n
+        .clone()
+        .sign(f.user.signer(), SignerKind::Recovery)
+        .unwrap();
+    let mut view = f.view();
+    assert!(matches!(
+        view.apply(by_code, sample(T + 1), c),
+        Ok(RosterChange::PendingRecovery { .. })
+    ));
+    assert_eq!(view.effective(sample(T + 1 + RECOVERY_DELAY_SECS)), &n);
+}
