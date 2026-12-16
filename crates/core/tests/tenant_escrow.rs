@@ -14,6 +14,9 @@ use openmls_libcrux_crypto::Provider;
 use openmls_traits::OpenMlsProvider;
 use tls_codec::Serialize as _;
 
+#[path = "support/removals.rs"]
+mod removal_fixture;
+
 const T: u64 = 100_000;
 const SET_VERSION: u64 = 7;
 
@@ -206,6 +209,354 @@ fn two_admins() -> Setup {
 fn waiting() -> ReleaseDecision {
     ReleaseDecision::NotYet {
         release_at: ServerTime(T + RECOVERY_DELAY_SECS),
+    }
+}
+
+// Exercise both public decisions with the same signed prefix. The final recovery
+// uses the matching recovery key and a real replacement with unsealed removals.
+fn release_decisions(f: &Setup, chain: &mut Vec<SignedRoster>) -> [ReleaseDecision; 2] {
+    let since = ServerTime(T);
+    let now = ServerTime(T + RECOVERY_DELAY_SECS);
+    let crypto = f.p.crypto();
+    let user = f.code_signed();
+    let hash = f.hash(&user);
+    chain.push(user);
+    let personal = escrow_release_allowed(f.account, chain, &[], hash, since, now, crypto);
+    chain.pop();
+
+    let tenant = f.tenant_signed();
+    let hash = f.hash(&tenant);
+    chain.push(tenant);
+    let company =
+        tenant_escrow_release_allowed(f.account, chain, &[], hash, since, now, None, crypto);
+    chain.pop();
+    [personal, company]
+}
+
+fn device_successor(f: &Setup) -> SignedRoster {
+    let mut next = f.g.roster.clone();
+    next.version += 1;
+    next.prev = f.hash(&f.g);
+    next.sign(f.a.signer(), SignerKind::Device).unwrap()
+}
+
+// Full depth takes thousands of signature checks, so these run in the release step of
+// scripts/ci-local.sh.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow: run with --release")]
+fn release_bound_counts_successors_after_genesis_for_both_seals() {
+    let mut f = two_admins();
+    let mut chain = vec![f.g.clone()];
+    // Advance the fixture's parent once per version. Sign the prefix just once.
+    for _ in 1..4095 {
+        f.g = device_successor(&f);
+        chain.push(f.g.clone());
+    }
+    let below = release_decisions(&f, &mut chain); // 4,096 versions including recovery
+    f.g = device_successor(&f);
+    chain.push(f.g.clone());
+    let at = release_decisions(&f, &mut chain); // 4,097 versions
+    let sibling = device_successor(&f);
+    chain.push(sibling.clone());
+    let cancelled = release_decisions(&f, &mut chain); // same depth plus a device sibling
+    f.g = sibling;
+    let above = release_decisions(&f, &mut chain); // 4,098 versions on one path
+
+    assert_eq!(below, [ReleaseDecision::Release; 2]);
+    assert_eq!(at, [ReleaseDecision::Release; 2]);
+    assert_eq!(cancelled, [ReleaseDecision::Cancelled; 2]);
+    assert_eq!(above, [ReleaseDecision::Unverified; 2]);
+}
+
+/// More than any limit on the number of lists, Stops or approvals there has been.
+const FLOOD: usize = 5_000;
+
+/// Both decisions after 72 hours: the code recovery's, then the tenant's. The recoveries
+/// themselves are added at the end of `lists`.
+fn both(f: &Setup, lists: &[SignedRoster], stops: &[PendingVetoMessage]) -> [ReleaseDecision; 2] {
+    let (user, tenant) = (f.code_signed(), f.tenant_signed());
+    let mut lists = lists.to_vec();
+    lists.extend([user.clone(), tenant.clone()]);
+    let (since, now) = (ServerTime(T), ServerTime(T + RECOVERY_DELAY_SECS));
+    let crypto = f.p.crypto();
+    [
+        escrow_release_allowed(f.account, &lists, stops, f.hash(&user), since, now, crypto),
+        tenant_escrow_release_allowed(
+            f.account,
+            &lists,
+            stops,
+            f.hash(&tenant),
+            since,
+            now,
+            None,
+            crypto,
+        ),
+    ]
+}
+
+fn stop_by(f: &Setup, proposal: &SignedRoster, by: &Device) -> PendingVetoMessage {
+    PendingVetoMessage {
+        proposal: proposal.clone(),
+        veto: PendingVeto::sign(f.hash(proposal), by).unwrap(),
+    }
+}
+
+/// Lists that look like a device's change beside the recovery, and are not one.
+fn junk_lists(f: &Setup) -> Vec<SignedRoster> {
+    let rival = device_successor(f);
+    let resign = |change: &dyn Fn(&mut DeviceRoster), by: &Device| {
+        let mut r = rival.roster.clone();
+        change(&mut r);
+        r.sign(by.signer(), SignerKind::Device).unwrap()
+    };
+    let mut unsigned = rival.clone();
+    unsigned.signature = vec![0; 64];
+    // Over a size limit. The decoder refuses these, so only a caller's mistake brings them here.
+    let mut long_key = rival.clone();
+    long_key.signer_key.push(0);
+    let mut long_signature = rival.clone();
+    long_signature.signature.push(0);
+    let mut too_many = rival.clone();
+    too_many.roster.devices = vec![entry(&f.a); 33];
+    vec![
+        unsigned,
+        long_key,
+        long_signature,
+        too_many,
+        resign(&|_| {}, &f.outsider),
+        resign(&|r| r.version += 1, &f.a),
+        resign(&|r| r.prev = [9; 32], &f.a),
+        resign(&|r| r.account = AccountId([9; 32]), &f.a),
+        // Drops a device without a removal seal.
+        resign(&|r| r.devices.truncate(1), &f.a),
+        // The first version, once more.
+        f.g.clone(),
+    ]
+}
+
+/// Messages that look like a Stop of a recovery, and are not one.
+fn junk_stops(f: &Setup) -> Vec<PendingVetoMessage> {
+    let recovery = f.code_signed();
+    let good = stop_by(f, &recovery, &f.a);
+    let mut unsigned = good.clone();
+    unsigned.veto.sig = [0; 64];
+    let mut wrong_device = good.clone();
+    wrong_device.veto.signer_device = f.b.id;
+    let mut other_hash = good.clone();
+    other_hash.veto.proposal_hash = [9; 32];
+    let mut forged_proposal = recovery.clone();
+    forged_proposal.signature = vec![0; 64];
+    let mut long_key = good.clone();
+    long_key.proposal.signer_key.push(0);
+    let mut other_parent = recovery.roster.clone();
+    other_parent.prev = [9; 32];
+    let other_parent = other_parent
+        .sign(f.user.signer(), SignerKind::Recovery)
+        .unwrap();
+    vec![
+        unsigned,
+        wrong_device,
+        other_hash,
+        long_key,
+        stop_by(f, &forged_proposal, &f.a),
+        stop_by(f, &other_parent, &f.a),
+        stop_by(f, &recovery, &f.outsider),
+        // Stops a device's change, not a recovery.
+        stop_by(f, &device_successor(f), &f.a),
+    ]
+}
+
+/// Copies of `junk` up to `n`, each with other bytes.
+fn flood<J: Clone>(junk: &[J], n: usize, number: impl Fn(&mut J, u64)) -> Vec<J> {
+    (0..n)
+        .map(|i| {
+            let mut j = junk[i % junk.len()].clone();
+            number(&mut j, i as u64);
+            j
+        })
+        .collect()
+}
+
+fn many_stops(f: &Setup) -> Vec<PendingVetoMessage> {
+    flood(&junk_stops(f)[..1], FLOOD, |s, i| {
+        s.veto.sig[..8].copy_from_slice(&i.to_be_bytes());
+    })
+}
+
+fn many_lists(f: &Setup) -> Vec<SignedRoster> {
+    flood(&junk_lists(f)[..1], FLOOD, |r, i| {
+        r.signature[..8].copy_from_slice(&i.to_be_bytes());
+    })
+}
+
+#[test]
+fn junk_stops_do_not_block_a_recovery() {
+    let f = two_admins();
+    let lists = [f.g.clone()];
+    for stop in junk_stops(&f) {
+        assert_eq!(both(&f, &lists, &[stop]), [ReleaseDecision::Release; 2]);
+    }
+}
+
+#[test]
+fn junk_lists_do_not_block_a_recovery() {
+    let f = two_admins();
+    for junk in junk_lists(&f) {
+        let lists = [f.g.clone(), junk];
+        assert_eq!(both(&f, &lists, &[]), [ReleaseDecision::Release; 2]);
+    }
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow: run with --release")]
+fn no_amount_of_junk_blocks_a_recovery() {
+    let f = two_admins();
+    let path = [f.g.clone()];
+    let mut stops = many_stops(&f);
+    assert_eq!(both(&f, &path, &stops), [ReleaseDecision::Release; 2]);
+    // The real Stop counts behind all of them, for both recoveries (the F2 rule).
+    stops.push(stop_by(&f, &f.code_signed(), &f.a));
+    assert_eq!(both(&f, &path, &stops), [ReleaseDecision::Vetoed; 2]);
+
+    let mut lists = many_lists(&f);
+    // The same list over and over is no different.
+    lists.extend(vec![f.g.clone(); FLOOD]);
+    assert_eq!(both(&f, &lists, &[]), [ReleaseDecision::Release; 2]);
+    lists.push(device_successor(&f));
+    assert_eq!(both(&f, &lists, &[]), [ReleaseDecision::Cancelled; 2]);
+}
+
+/// Dropping a real change or Stop would release old messages to a thief. So it has to count at
+/// every place among the junk, whichever way round the server hands everything over.
+#[test]
+fn junk_never_hides_a_device_change_or_a_stop() {
+    let mut f = two_admins();
+    let mut path = vec![f.g.clone()];
+    for _ in 0..2 {
+        f.g = device_successor(&f);
+        path.push(f.g.clone());
+    }
+    let rival = device_successor(&f);
+    let stop = stop_by(&f, &f.tenant_signed(), &f.b);
+    let mut lists = junk_lists(&f);
+    lists.extend(path);
+    let stops = junk_stops(&f);
+    let turned = |n: usize, back: bool| {
+        let (mut l, mut s) = (lists.clone(), stops.clone());
+        let (a, b) = (n % l.len(), n % s.len());
+        l.rotate_left(a);
+        s.rotate_left(b);
+        if back {
+            l.reverse();
+            s.reverse();
+        }
+        (l, s)
+    };
+    for n in 0..lists.len() {
+        for back in [false, true] {
+            let (l, s) = turned(n, back);
+            assert_eq!(both(&f, &l, &s), [ReleaseDecision::Release; 2]);
+            let mut with_rival = l.clone();
+            with_rival.insert(n, rival.clone());
+            assert_eq!(both(&f, &with_rival, &s), [ReleaseDecision::Cancelled; 2]);
+            let mut with_stop = s.clone();
+            with_stop.insert(n % (s.len() + 1), stop.clone());
+            assert_eq!(both(&f, &l, &with_stop), [ReleaseDecision::Vetoed; 2]);
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow: run with --release")]
+fn junk_never_hides_a_device_change_or_a_stop_at_full_depth() {
+    let mut f = two_admins();
+    let mut path = vec![f.g.clone()];
+    for _ in 0..4095 {
+        f.g = device_successor(&f);
+        path.push(f.g.clone());
+    }
+    let rival = device_successor(&f);
+    let stop = stop_by(&f, &f.code_signed(), &f.a);
+    let mut lists = many_lists(&f);
+    lists.extend(junk_lists(&f));
+    lists.extend(path.into_iter().rev());
+    let mut stops = many_stops(&f);
+    stops.extend(junk_stops(&f));
+    assert_eq!(both(&f, &lists, &stops), [ReleaseDecision::Release; 2]);
+    for first in [false, true] {
+        let mut with_rival = lists.clone();
+        with_rival.insert(if first { 0 } else { lists.len() }, rival.clone());
+        assert_eq!(
+            both(&f, &with_rival, &stops),
+            [ReleaseDecision::Cancelled; 2]
+        );
+        let mut with_stop = stops.clone();
+        with_stop.insert(if first { 0 } else { stops.len() }, stop.clone());
+        assert_eq!(both(&f, &lists, &with_stop), [ReleaseDecision::Vetoed; 2]);
+    }
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow: run with --release")]
+fn junk_approvals_do_not_block_two_admins() {
+    let f = two_admins();
+    let r = f.tenant_signed();
+    let h = f.hash(&r);
+    let mut junk = f.approve(&f.adm1, h);
+    junk.signature = vec![0; 64];
+    let mut approvals = flood(&[junk], FLOOD, |a, i| {
+        a.signature[..8].copy_from_slice(&i.to_be_bytes());
+    });
+    let later = T + RECOVERY_DELAY_SECS;
+    assert_eq!(f.decide(&r, &[], &approvals, &f.set, T + 1), waiting());
+    assert_eq!(
+        f.decide(&r, &[], &approvals, &f.set, later),
+        ReleaseDecision::Release
+    );
+    approvals.extend([f.approve(&f.adm1, h), f.approve(&f.adm2, h)]);
+    assert_eq!(
+        f.decide(&r, &[], &approvals, &f.set, T + 1),
+        ReleaseDecision::Release
+    );
+}
+
+/// A forged Stop for the same change and device must not take the place of the real one.
+#[test]
+fn a_server_keeps_the_real_stop() {
+    let f = two_admins();
+    let r = f.code_signed();
+    let h = f.hash(&r);
+    let stop = stop_by(&f, &r, &f.a);
+    let mut forged = stop.clone();
+    forged.veto.sig = [0; 64];
+    let server = |messages: &[&PendingVetoMessage]| {
+        let mut s = HonestServer::default();
+        s.set_server_time(ServerTime(T));
+        for list in [&f.g, &r] {
+            s.publish_roster(f.account, list.tls_serialize_detached().unwrap())
+                .unwrap();
+        }
+        for m in messages {
+            let _ = s.post_veto(m);
+        }
+        s.set_server_time(ServerTime(T + RECOVERY_DELAY_SECS));
+        s
+    };
+    assert_eq!(
+        server(&[&forged]).escrow_decision(f.account, h),
+        ReleaseDecision::Release
+    );
+    for order in [[&stop, &forged], [&forged, &stop]] {
+        let mut s = server(&order);
+        assert_eq!(s.escrow_decision(f.account, h), ReleaseDecision::Vetoed);
+        let wire = stop.tls_serialize_detached().unwrap();
+        // Nor does anything else posted under the key it has.
+        let keys = s.list_blobs(b"pending-veto/");
+        for key in &keys {
+            s.put_blob(key.clone(), vec![0; 7]);
+        }
+        assert!(keys.iter().any(|k| s.get_blob(k) == Some(wire.clone())));
+        assert_eq!(s.escrow_decision(f.account, h), ReleaseDecision::Vetoed);
     }
 }
 
@@ -849,6 +1200,629 @@ fn a_tenant_recovery_that_lost_gets_no_old_messages() {
     );
 }
 
+// --- A recovery built on a version that lost (spec/02, Late changes) ---
+
+const WAIT: u64 = RECOVERY_DELAY_SECS;
+
+/// The next version after `parent`, with one more device.
+fn add_device(f: &Setup, parent: &SignedRoster, by: &Device) -> SignedRoster {
+    let mut n = child(f, parent);
+    n.devices
+        .push(entry(&Device::generate(&f.p, f.account).unwrap()));
+    n.sign(by.signer(), SignerKind::Device).unwrap()
+}
+
+fn child(f: &Setup, parent: &SignedRoster) -> DeviceRoster {
+    let mut n = parent.roster.clone();
+    n.version += 1;
+    n.prev = f.hash(parent);
+    n.removals.clear();
+    n
+}
+
+/// The laptop removes the phone. No other established device is left, so this waits.
+fn remove_phone(f: &Setup) -> SignedRoster {
+    let mut n = child(f, &f.g);
+    n.removals = removal_fixture::empty_index_drops(&n, |e| e.device == f.b.id, f.p.crypto());
+    n.devices.retain(|d| d.device != f.b.id);
+    waits(f, n.sign(f.a.signer(), SignerKind::Device).unwrap())
+}
+
+/// `change` is valid on the first version and has to wait.
+fn waits(f: &Setup, change: SignedRoster) -> SignedRoster {
+    let mut view = RosterView::genesis(f.g.clone(), f.p.crypto()).unwrap();
+    assert_eq!(
+        view.apply(change.clone(), sample(INSTALL), f.p.crypto()),
+        Ok(RosterChange::PendingRecovery {
+            effective_at: INSTALL + WAIT
+        })
+    );
+    change
+}
+
+/// The phone's own change. It swaps a seal key, so it has to wait too.
+fn phone_change(f: &Setup) -> SignedRoster {
+    let mut n = child(f, &f.g);
+    n.recovery_seal_key = vec![9; 1216];
+    waits(f, n.sign(f.b.signer(), SignerKind::Device).unwrap())
+}
+
+/// Recoveries on `parent` with the printed code and with the tenant's key.
+fn recoveries_on(f: &Setup, parent: &SignedRoster) -> [SignedRoster; 2] {
+    [&f.user, &f.tenant].map(|signer| {
+        let mut n = child(f, parent);
+        n.devices = vec![entry(&f.fresh)];
+        n.removals = parent
+            .roster
+            .devices
+            .iter()
+            .filter(|d| d.device != f.fresh.id)
+            .map(RemovalSeal::unsealed)
+            .collect();
+        n.removals.sort_by_key(|s| s.device);
+        n.sign(signer.signer(), SignerKind::Recovery).unwrap()
+    })
+}
+
+fn publish(
+    f: &Setup,
+    s: &mut HonestServer,
+    r: &SignedRoster,
+    at: u64,
+) -> Result<(), PublishRefusal> {
+    s.set_server_time(ServerTime(at));
+    s.publish_roster(f.account, r.tls_serialize_detached().unwrap())
+}
+
+/// A server with the account's first version and both shares.
+fn server_with_shares(f: &Setup) -> HonestServer {
+    let mut s = HonestServer::default();
+    publish(f, &mut s, &f.g, T).unwrap();
+    s.escrow_upload(f.account, 5, vec![3; 32]);
+    s.tenant_escrow_upload(f.account, 5, vec![4; 32]);
+    s
+}
+
+/// The decision for each recovery at `at`, the user's share first, then the tenant's.
+fn decisions(
+    f: &Setup,
+    s: &mut HonestServer,
+    [user, tenant]: &[SignedRoster; 2],
+    at: u64,
+) -> [ReleaseDecision; 2] {
+    s.set_server_time(ServerTime(at));
+    let (user, tenant) = (f.hash(user), f.hash(tenant));
+    let decisions = [
+        s.escrow_decision(f.account, user),
+        s.tenant_escrow_decision(f.account, tenant),
+    ];
+    let released = [
+        s.escrow_release(f.account, 5, user).is_some(),
+        s.tenant_escrow_release(f.account, tenant).is_some(),
+    ];
+    assert_eq!(released, decisions.map(|d| d == ReleaseDecision::Release));
+    decisions
+}
+
+const CANCELLED: [ReleaseDecision; 2] = [ReleaseDecision::Cancelled; 2];
+const RELEASED: [ReleaseDecision; 2] = [ReleaseDecision::Release; 2];
+
+fn delayed() -> Setup {
+    Setup::new(
+        TenantAccountAccess::Delayed,
+        TenantHistoryRelease::TwoAdminsImmediate,
+    )
+}
+
+/// While the removal of the phone waits, the phone publishes its own change, and more on top of
+/// that. The removal wins. A recovery on the phone's branch must get nothing, however many
+/// steps it is away, however long the branch in effect is, and after a server restart.
+#[test]
+fn a_recovery_on_a_branch_that_lost_gets_no_old_messages() {
+    let f = delayed();
+    for steps in 0..3 {
+        for (later_versions, restarts) in [(0, false), (0, true), (5, false), (5, true)] {
+            let mut s = server_with_shares(&f);
+            let removal = remove_phone(&f);
+            publish(&f, &mut s, &removal, INSTALL).unwrap();
+            let mut branch = phone_change(&f);
+            publish(&f, &mut s, &branch, INSTALL + 1).unwrap();
+            for _ in 0..steps {
+                branch = add_device(&f, &branch, &f.b);
+                publish(&f, &mut s, &branch, INSTALL + 1).unwrap();
+            }
+            let theft = recoveries_on(&f, &branch);
+            for r in &theft {
+                publish(&f, &mut s, r, INSTALL + 2).unwrap();
+            }
+            // Nothing has lost yet.
+            for d in decisions(&f, &mut s, &theft, INSTALL + WAIT - 1) {
+                assert!(matches!(d, ReleaseDecision::NotYet { .. }));
+            }
+            if restarts {
+                s.restart();
+            }
+            assert_eq!(
+                decisions(&f, &mut s, &theft, INSTALL + WAIT),
+                CANCELLED,
+                "{steps} steps"
+            );
+            let mut tip = removal;
+            for _ in 0..later_versions {
+                tip = add_device(&f, &tip, &f.a);
+                publish(&f, &mut s, &tip, INSTALL + WAIT + 1).unwrap();
+            }
+            if restarts {
+                s.restart();
+            }
+            // Not even two admins release it.
+            s.set_tenant_admin_set(f.set.clone());
+            for admin in [&f.adm1, &f.adm2] {
+                s.put_admin_approval(f.approve(admin, f.hash(&theft[1])));
+            }
+            for at in [INSTALL + WAIT + 2, INSTALL + 3 * WAIT] {
+                assert_eq!(
+                    decisions(&f, &mut s, &theft, at),
+                    CANCELLED,
+                    "{steps} steps"
+                );
+            }
+        }
+    }
+}
+
+/// A recovery that is published only after its branch lost gets nothing either.
+#[test]
+fn a_recovery_published_after_its_branch_lost_gets_no_old_messages() {
+    let f = delayed();
+    let mut s = server_with_shares(&f);
+    publish(&f, &mut s, &remove_phone(&f), INSTALL).unwrap();
+    let branch = phone_change(&f);
+    publish(&f, &mut s, &branch, INSTALL + 1).unwrap();
+    let theft = recoveries_on(&f, &branch);
+    for r in &theft {
+        publish(&f, &mut s, r, INSTALL + WAIT + 1).unwrap();
+    }
+    let at = INSTALL + 2 * WAIT + 1;
+    assert_eq!(decisions(&f, &mut s, &theft, at), CANCELLED);
+}
+
+/// A thief has only the printed code. The person stops the thief's recovery, so the thief builds
+/// a second one on top, with a code of their own. No device ever shows that one, because its
+/// parent was never in effect. The same holds for a change by a stolen phone.
+#[test]
+fn a_recovery_on_a_stopped_version_gets_no_old_messages() {
+    let f = delayed();
+    let thief_code = Device::generate(&f.p, f.account).unwrap();
+    let recovery = |added_at| {
+        let mut n = recoveries_on(&f, &f.g)[0].roster.clone();
+        n.devices[0].added_at += added_at;
+        n.recovery_signers[0].signature_key = thief_code.public_key().to_vec();
+        n.sign(f.user.signer(), SignerKind::Recovery).unwrap()
+    };
+    let (stopped, other) = (recovery(0), recovery(1));
+    let change = phone_change(&f);
+    // A Stop of one recovery stops every recovery under the same version.
+    for (named, parent, code) in [
+        (&stopped, &stopped, &thief_code),
+        (&stopped, &other, &thief_code),
+        (&change, &change, &f.user),
+    ] {
+        for restarts in [false, true] {
+            let mut s = server_with_shares(&f);
+            publish(&f, &mut s, named, INSTALL).unwrap();
+            s.post_veto(&stop(&f, named, &f.a)).unwrap();
+            publish(&f, &mut s, parent, INSTALL + 1).unwrap();
+            let mut theft = recoveries_on(&f, parent);
+            theft[0] = theft[0]
+                .roster
+                .clone()
+                .sign(code.signer(), SignerKind::Recovery)
+                .unwrap();
+            for r in &theft {
+                publish(&f, &mut s, r, INSTALL + 2).unwrap();
+            }
+            if restarts {
+                s.restart();
+            }
+            s.set_tenant_admin_set(f.set.clone());
+            for admin in [&f.adm1, &f.adm2] {
+                s.put_admin_approval(f.approve(admin, f.hash(&theft[1])));
+            }
+            for at in [INSTALL + 2, INSTALL + 2 + WAIT, INSTALL + 3 * WAIT] {
+                assert_eq!(decisions(&f, &mut s, &theft, at), CANCELLED);
+            }
+        }
+    }
+}
+
+/// Devices can be ahead of the server: they already applied a change that still waits there, then
+/// an admin recovery, and the person said "no" to the old messages. Once the server catches up,
+/// the admin recovery takes effect there too, so the person's next recovery works.
+#[test]
+fn a_no_stored_while_the_version_below_waits_does_not_block_the_next_recovery() {
+    let f = two_admins();
+    let removal = remove_phone(&f);
+    let admin = recoveries_on(&f, &removal)[1].clone();
+    let no = stop(&f, &admin, &f.a);
+    for no_first in [true, false] {
+        for restarts in [false, true] {
+            let mut s = server_with_shares(&f);
+            publish(&f, &mut s, &removal, INSTALL).unwrap();
+            if no_first {
+                s.post_veto(&no).unwrap();
+            }
+            publish(&f, &mut s, &admin, INSTALL).unwrap();
+            if !no_first {
+                s.post_veto(&no).unwrap();
+            }
+            if restarts {
+                s.restart();
+            }
+            let caught_up = INSTALL + WAIT;
+            let next = recoveries_on(&f, &admin);
+            publish(&f, &mut s, &next[0], caught_up + 1).unwrap();
+            if restarts {
+                s.restart();
+            }
+            let release_at = ServerTime(caught_up + 1 + WAIT);
+            assert_eq!(
+                decisions(&f, &mut s, &next, release_at.0 - 1)[0],
+                ReleaseDecision::NotYet { release_at },
+                "no first: {no_first}, restarts: {restarts}"
+            );
+            assert_eq!(
+                decisions(&f, &mut s, &next, release_at.0)[0],
+                ReleaseDecision::Release
+            );
+            // The "no" still counts for the recovery that it names, also with two admins.
+            s.set_tenant_admin_set(f.set.clone());
+            for by in [&f.adm1, &f.adm2] {
+                s.put_admin_approval(f.approve(by, f.hash(&admin)));
+            }
+            assert_eq!(
+                s.tenant_escrow_decision(f.account, f.hash(&admin)),
+                ReleaseDecision::Vetoed
+            );
+            assert_eq!(s.tenant_escrow_release(f.account, f.hash(&admin)), None);
+        }
+    }
+}
+
+/// The same with an admin recovery that has to wait: there the veto is a real Stop, and the
+/// server never installs it by itself.
+#[test]
+fn a_stop_stored_while_the_version_below_waits_still_counts() {
+    let f = two_admins();
+    let removal = remove_phone(&f);
+    let mut slow = recoveries_on(&f, &removal)[1].roster.clone();
+    slow.recovery_seal_key = vec![9; 1216];
+    let slow = slow.sign(f.tenant.signer(), SignerKind::Recovery).unwrap();
+    for restarts in [false, true] {
+        let mut s = server_with_shares(&f);
+        publish(&f, &mut s, &removal, INSTALL).unwrap();
+        publish(&f, &mut s, &slow, INSTALL).unwrap();
+        s.post_veto(&stop(&f, &slow, &f.a)).unwrap();
+        let next = recoveries_on(&f, &slow);
+        publish(&f, &mut s, &next[0], INSTALL + WAIT).unwrap();
+        if restarts {
+            s.restart();
+        }
+        for at in [INSTALL + WAIT, INSTALL + 2 * WAIT, INSTALL + 4 * WAIT] {
+            assert_eq!(
+                decisions(&f, &mut s, &next, at)[0],
+                ReleaseDecision::Cancelled
+            );
+        }
+    }
+}
+
+/// An admin recovery that also changes a seal key has to wait, even where others apply at once.
+/// So a veto of it is a real Stop.
+#[test]
+fn a_recovery_on_a_stopped_slow_admin_recovery_gets_no_old_messages() {
+    let f = two_admins();
+    let mut s = server_with_shares(&f);
+    let mut slow = recoveries_on(&f, &f.g)[1].roster.clone();
+    slow.recovery_seal_key = vec![9; 1216];
+    let slow = waits(
+        &f,
+        slow.sign(f.tenant.signer(), SignerKind::Recovery).unwrap(),
+    );
+    publish(&f, &mut s, &slow, INSTALL).unwrap();
+    s.post_veto(&stop(&f, &slow, &f.a)).unwrap();
+    let theft = recoveries_on(&f, &slow);
+    for r in &theft {
+        publish(&f, &mut s, r, INSTALL + 1).unwrap();
+    }
+    for at in [INSTALL + 1, INSTALL + 1 + WAIT] {
+        assert_eq!(decisions(&f, &mut s, &theft, at), CANCELLED);
+    }
+}
+
+/// Two admins can release the tenant's share at once, but not while the version that the
+/// recovery builds on still waits, because that version can still be stopped.
+#[test]
+fn a_recovery_on_a_waiting_version_gets_the_old_messages_once_that_is_in_effect() {
+    let f = delayed();
+    let mut s = server_with_shares(&f);
+    let removal = remove_phone(&f);
+    publish(&f, &mut s, &removal, INSTALL).unwrap();
+    let both = recoveries_on(&f, &removal);
+    publish(&f, &mut s, &both[1], INSTALL + 1).unwrap();
+    s.set_tenant_admin_set(f.set.clone());
+    for admin in [&f.adm1, &f.adm2] {
+        s.put_admin_approval(f.approve(admin, f.hash(&both[1])));
+    }
+    let release_at = ServerTime(INSTALL + WAIT);
+    for at in [INSTALL + 1, INSTALL + WAIT - 1] {
+        assert_eq!(
+            decisions(&f, &mut s, &both, at)[1],
+            ReleaseDecision::NotYet { release_at }
+        );
+    }
+    assert_eq!(
+        decisions(&f, &mut s, &both, INSTALL + WAIT)[1],
+        ReleaseDecision::Release
+    );
+
+    // Two waits in a row: the second version waits only once the first is in effect. Devices
+    // show the recovery only after that, so its 72 hours start then.
+    let mut s = server_with_shares(&f);
+    publish(&f, &mut s, &removal, INSTALL).unwrap();
+    let mut second = child(&f, &removal);
+    second.recovery_seal_key = vec![8; 1216];
+    let second = second.sign(f.a.signer(), SignerKind::Device).unwrap();
+    publish(&f, &mut s, &second, INSTALL).unwrap();
+    let both = recoveries_on(&f, &second);
+    for r in &both {
+        publish(&f, &mut s, r, INSTALL).unwrap();
+    }
+    let release_at = ServerTime(INSTALL + 2 * WAIT);
+    assert_eq!(
+        decisions(&f, &mut s, &both, INSTALL + WAIT),
+        [ReleaseDecision::NotYet { release_at }; 2]
+    );
+    let release_at = ServerTime(INSTALL + 3 * WAIT);
+    for at in [INSTALL + 2 * WAIT, INSTALL + 3 * WAIT - 1] {
+        s.restart();
+        assert_eq!(
+            decisions(&f, &mut s, &both, at),
+            [ReleaseDecision::NotYet { release_at }; 2]
+        );
+    }
+    let mut view = RosterView::genesis(f.g.clone(), f.p.crypto()).unwrap();
+    for (r, at) in [
+        (&removal, INSTALL),
+        (&second, INSTALL + WAIT),
+        (&both[0], INSTALL + 2 * WAIT),
+    ] {
+        assert_eq!(
+            view.apply(r.clone(), sample(at), f.p.crypto()),
+            Ok(RosterChange::PendingRecovery {
+                effective_at: at + WAIT
+            })
+        );
+    }
+    // The recovery with the code was stored first, so it wins and the tenant's has lost.
+    assert_eq!(
+        decisions(&f, &mut s, &both, INSTALL + 3 * WAIT),
+        [ReleaseDecision::Release, ReleaseDecision::Cancelled]
+    );
+}
+
+/// A thief stores the recovery first and publishes the version under it three days later. Devices
+/// can show the recovery only then, so the 72 hours start then.
+#[test]
+fn a_recovery_stored_before_its_parent_still_waits_72_hours() {
+    let f = delayed();
+    let mut s = server_with_shares(&f);
+    let parent = add_device(&f, &f.g, &f.b);
+    let theft = recoveries_on(&f, &parent);
+    publish(&f, &mut s, &theft[0], INSTALL).unwrap();
+    let late = INSTALL + WAIT;
+    assert_eq!(
+        decisions(&f, &mut s, &theft, late)[0],
+        ReleaseDecision::Unverified
+    );
+    publish(&f, &mut s, &parent, late).unwrap();
+    for at in [late, late + WAIT - 1] {
+        assert_eq!(
+            decisions(&f, &mut s, &theft, at)[0],
+            ReleaseDecision::NotYet {
+                release_at: ServerTime(late + WAIT)
+            }
+        );
+    }
+}
+
+/// A person's early "no" to the old messages of an immediate admin recovery stops no recovery,
+/// so a version built on a waiting recovery with the code hasn't lost.
+#[test]
+fn an_early_no_does_not_cancel_what_builds_on_a_code_recovery() {
+    let f = two_admins();
+    let mut s = server_with_shares(&f);
+    let code = f.code_signed();
+    publish(&f, &mut s, &code, INSTALL).unwrap();
+    s.post_veto(&history_no(&f, &without_phone(&f, &f.fresh), &f.b))
+        .unwrap();
+    let next = recoveries_on(&f, &code)[1].clone();
+    publish(&f, &mut s, &next, INSTALL).unwrap();
+    s.set_server_time(ServerTime(INSTALL + WAIT - 1));
+    assert_ne!(
+        s.tenant_escrow_decision(f.account, f.hash(&next)),
+        ReleaseDecision::Cancelled
+    );
+}
+
+/// The first version isn't signed by anyone else, so a thief with the code and no device of the
+/// account can write another one and build on that. The account's own first version is in effect.
+#[test]
+fn a_recovery_on_a_forged_first_version_gets_no_old_messages() {
+    let f = delayed();
+    for restarts in [false, true] {
+        let mut s = server_with_shares(&f);
+        let mut forged = f.g.roster.clone();
+        forged.devices = vec![entry(&f.outsider)];
+        let forged = forged
+            .sign(f.outsider.signer(), SignerKind::Device)
+            .unwrap();
+        publish(&f, &mut s, &forged, INSTALL).unwrap();
+        let theft = recoveries_on(&f, &forged);
+        for r in &theft {
+            publish(&f, &mut s, r, INSTALL).unwrap();
+        }
+        if restarts {
+            s.restart();
+        }
+        for at in [INSTALL, INSTALL + WAIT] {
+            assert_eq!(decisions(&f, &mut s, &theft, at), CANCELLED);
+        }
+    }
+}
+
+/// Publish one recovery on `tip` and check that its share is released after 72 hours, also when
+/// later versions follow and after a restart. `user` picks the code or the tenant's key.
+fn assert_released(f: &Setup, s: &mut HonestServer, tip: &SignedRoster, at: u64, user: bool) {
+    let both = recoveries_on(f, tip);
+    let mine = usize::from(!user);
+    publish(f, s, &both[mine], at).unwrap();
+    assert!(matches!(
+        decisions(f, s, &both, at + WAIT - 1)[mine],
+        ReleaseDecision::NotYet { .. }
+    ));
+    s.restart();
+    assert_eq!(decisions(f, s, &both, at + WAIT)[mine], RELEASED[mine]);
+    let next = add_device(f, &both[mine], &f.fresh);
+    publish(f, s, &next, at + WAIT + 1).unwrap();
+    s.restart();
+    assert_eq!(decisions(f, s, &both, at + 2 * WAIT)[mine], RELEASED[mine]);
+}
+
+#[test]
+fn a_recovery_on_the_version_in_effect_still_gets_the_old_messages() {
+    let f = delayed();
+    for user in [true, false] {
+        for later_versions in [0, 3] {
+            let mut s = server_with_shares(&f);
+            let mut tip = remove_phone(&f);
+            publish(&f, &mut s, &tip, INSTALL).unwrap();
+            // The phone's losing change stays stored next to it.
+            publish(&f, &mut s, &phone_change(&f), INSTALL + 1).unwrap();
+            s.set_server_time(ServerTime(INSTALL + WAIT));
+            for _ in 0..later_versions {
+                tip = add_device(&f, &tip, &f.a);
+                publish(&f, &mut s, &tip, INSTALL + WAIT).unwrap();
+            }
+            assert_released(&f, &mut s, &tip, INSTALL + WAIT + 1, user);
+        }
+    }
+}
+
+#[test]
+fn a_recovery_after_a_stopped_attempt_still_gets_the_old_messages() {
+    let f = delayed();
+    for user in [true, false] {
+        // The person stopped a change by the phone: a recovery under the same version works.
+        let mut s = server_with_shares(&f);
+        let change = phone_change(&f);
+        publish(&f, &mut s, &change, INSTALL).unwrap();
+        s.set_server_time(ServerTime(INSTALL + 1));
+        s.post_veto(&stop(&f, &change, &f.a)).unwrap();
+        // The stopped change is a device-signed sibling, which cancels as before. So the
+        // person's device moves on first.
+        let tip = add_device(&f, &f.g, &f.a);
+        publish(&f, &mut s, &tip, INSTALL + 2).unwrap();
+        assert_released(&f, &mut s, &tip, INSTALL + 3, user);
+
+        // The person stopped a thief's recovery, and a device moved the account on.
+        let mut s = server_with_shares(&f);
+        let theft = recoveries_on(&f, &f.g);
+        publish(&f, &mut s, &theft[0], INSTALL).unwrap();
+        s.set_server_time(ServerTime(INSTALL + 1));
+        s.post_veto(&stop(&f, &theft[0], &f.a)).unwrap();
+        publish(&f, &mut s, &tip, INSTALL + 2).unwrap();
+        assert_released(&f, &mut s, &tip, INSTALL + 3, user);
+        assert_ne!(
+            decisions(&f, &mut s, &theft, INSTALL + 3 * WAIT)[0],
+            ReleaseDecision::Release
+        );
+    }
+}
+
+/// Two attempts are beside each other: the person's own change waits, and a thief's recovery was
+/// stopped. A recovery built on the person's change hasn't lost.
+#[test]
+fn a_stopped_recovery_does_not_cancel_what_builds_on_a_waiting_change() {
+    let f = delayed();
+    let mut s = server_with_shares(&f);
+    let removal = remove_phone(&f);
+    publish(&f, &mut s, &removal, INSTALL).unwrap();
+    let theft = recoveries_on(&f, &f.g);
+    publish(&f, &mut s, &theft[0], INSTALL).unwrap();
+    s.post_veto(&stop(&f, &theft[0], &f.a)).unwrap();
+    let both = recoveries_on(&f, &removal);
+    publish(&f, &mut s, &both[0], INSTALL).unwrap();
+    for (at, expected) in [
+        (INSTALL + WAIT - 1, INSTALL + WAIT),
+        (INSTALL + WAIT, INSTALL + 2 * WAIT),
+    ] {
+        assert_eq!(
+            decisions(&f, &mut s, &both, at)[0],
+            ReleaseDecision::NotYet {
+                release_at: ServerTime(expected)
+            }
+        );
+    }
+    assert_eq!(
+        decisions(&f, &mut s, &both, INSTALL + 2 * WAIT)[0],
+        RELEASED[0]
+    );
+
+    // The other way round: a stopped change beside a waiting recovery.
+    let mut s = server_with_shares(&f);
+    let change = phone_change(&f);
+    let code = &recoveries_on(&f, &f.g)[0];
+    publish(&f, &mut s, code, INSTALL).unwrap();
+    publish(&f, &mut s, &change, INSTALL).unwrap();
+    s.post_veto(&stop(&f, &change, &f.a)).unwrap();
+    let both = recoveries_on(&f, code);
+    publish(&f, &mut s, &both[1], INSTALL).unwrap();
+    assert!(matches!(
+        decisions(&f, &mut s, &both, INSTALL + 1)[1],
+        ReleaseDecision::NotYet { .. }
+    ));
+}
+
+/// The person's device may not know the newest version. If that version is in effect, the server
+/// says so at once. If it still waits, the recovery is cancelled, as before. Either way a
+/// recovery on the newest version works.
+#[test]
+fn a_person_who_missed_the_newest_version_can_still_recover() {
+    let f = delayed();
+    for user in [true, false] {
+        for newest_in_effect in [true, false] {
+            let mut s = server_with_shares(&f);
+            let newest = remove_phone(&f);
+            publish(&f, &mut s, &newest, INSTALL).unwrap();
+            let at = INSTALL + if newest_in_effect { WAIT } else { 1 };
+            let outdated = recoveries_on(&f, &f.g);
+            for r in &outdated {
+                let answer = publish(&f, &mut s, r, at);
+                if newest_in_effect {
+                    assert_eq!(answer, Err(PublishRefusal::AlreadyTookEffect));
+                } else {
+                    assert_eq!(answer, Ok(()));
+                }
+            }
+            if !newest_in_effect {
+                assert_eq!(decisions(&f, &mut s, &outdated, at), CANCELLED);
+            }
+            assert_released(&f, &mut s, &newest, INSTALL + WAIT + 1, user);
+        }
+    }
+}
+
 /// The one exception to "already took effect": the person's "no" to the release of old messages
 /// is always sent after the immediate admin recovery took effect.
 #[test]
@@ -1047,6 +2021,174 @@ fn an_early_no_to_old_messages_does_not_stop_the_admin_recovery() {
                     Err(CoreError::PendingVetoed)
                 );
             }
+        }
+    }
+}
+
+/// An honest "no" is no attack, so it raises no alarm, whichever arrives first, also when it is
+/// delivered again. The device ends in the same saved state each time.
+#[test]
+fn a_no_to_old_messages_raises_no_alarm_in_either_order() {
+    let f = two_admins();
+    let r = without_phone(&f, &f.fresh);
+    let next = add_device(&f, &r, &f.a);
+    let h = f.hash(&r);
+    let good = [f.approve(&f.adm1, h), f.approve(&f.adm2, h)];
+    for sender in [&f.a, &f.b] {
+        let no = history_no(&f, &r, sender);
+        let mut saved = Vec::new();
+        for (no_first, later) in [(true, false), (false, false), (true, true), (false, true)] {
+            for restarts in [false, true] {
+                let mut view = offline(&f);
+                let sink = &mut VecSink::default();
+                let no_arrives = |view: &mut RosterView, sink: &mut VecSink| {
+                    view.apply_pending_veto(&no, sample(INSTALL), f.p.crypto(), sink)
+                };
+                if no_first {
+                    assert_eq!(no_arrives(&mut view, sink), Ok(()));
+                }
+                if restarts {
+                    view = restart(&f, &view);
+                }
+                assert_eq!(
+                    view.apply_with_events(r.clone(), sample(INSTALL), f.p.crypto(), sink),
+                    Ok(RosterChange::Applied)
+                );
+                if later {
+                    view.apply_with_events(next.clone(), sample(INSTALL), f.p.crypto(), sink)
+                        .unwrap();
+                }
+                if restarts {
+                    view = restart(&f, &view);
+                }
+                // The second delivery is what a sync does when it checks the vetoes again.
+                for _ in 0..2 {
+                    assert_eq!(no_arrives(&mut view, sink), Ok(()));
+                }
+                let alarm = |e: &SecurityEvent| matches!(e, SecurityEvent::ForkDetected { .. });
+                assert!(!sink.0.iter().any(alarm));
+                assert_eq!(view.pending_vetoes().count(), 0);
+                if !later {
+                    saved.push(view.encode_state().unwrap());
+                }
+                for at in [INSTALL, INSTALL + 2 * WAIT] {
+                    assert_eq!(
+                        gate(&f, &mut view, &r, sample(at), &good, &f.set),
+                        Err(CoreError::PendingVetoed)
+                    );
+                }
+            }
+        }
+        assert!(saved.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+}
+
+/// After a second admin recovery, a "no" to the first one raises no alarm and leaves the second
+/// one alone.
+#[test]
+fn a_late_no_to_an_older_admin_recovery_leaves_the_newer_one_open() {
+    let f = two_admins();
+    let first = without_phone(&f, &f.fresh);
+    let second = recoveries_on(&f, &first)[1].clone();
+    let mut view = installed_view(&f, &first);
+    assert_eq!(
+        view.apply(second.clone(), sample(INSTALL), f.p.crypto()),
+        Ok(RosterChange::Applied)
+    );
+    let sink = &mut VecSink::default();
+    let no = history_no(&f, &first, &f.b);
+    assert_eq!(
+        view.apply_pending_veto(&no, sample(INSTALL), f.p.crypto(), sink),
+        Ok(())
+    );
+    assert!(sink.0.is_empty());
+    let ready = sample(INSTALL + WAIT);
+    assert_eq!(gate(&f, &mut view, &second, ready, &[], &f.set), Ok(()));
+    assert!(gate(&f, &mut view, &first, ready, &[], &f.set).is_err());
+}
+
+/// After a second admin recovery, a "no" to the first one does not undo a "no" to the second.
+#[test]
+fn a_late_no_to_an_older_admin_recovery_keeps_the_no_to_the_newer_one() {
+    let f = two_admins();
+    let first = without_phone(&f, &f.fresh);
+    let second = recoveries_on(&f, &first)[1].clone();
+    let mut view = installed_view(&f, &first);
+    assert_eq!(
+        view.apply(second.clone(), sample(INSTALL), f.p.crypto()),
+        Ok(RosterChange::Applied)
+    );
+    // A device of the first recovery's list says "no" to the second one.
+    let by = &f.fresh;
+    let sink = &mut VecSink::default();
+    for no in [stop(&f, &second, by), history_no(&f, &first, &f.b)] {
+        assert_eq!(
+            view.apply_pending_veto(&no, sample(INSTALL), f.p.crypto(), sink),
+            Ok(())
+        );
+    }
+    assert!(sink.0.is_empty());
+    assert_eq!(
+        gate(&f, &mut view, &second, sample(INSTALL + WAIT), &[], &f.set),
+        Err(CoreError::PendingVetoed)
+    );
+}
+
+/// A "no" with a bad signature closes nothing.
+#[test]
+fn a_late_no_must_be_signed() {
+    let f = two_admins();
+    let r = without_phone(&f, &f.fresh);
+    let mut no = history_no(&f, &r, &f.a);
+    no.veto = history_no(&f, &f.tenant_signed(), &f.a).veto;
+    no.veto.proposal_hash = f.hash(&r);
+    let mut view = installed_view(&f, &r);
+    let sink = &mut VecSink::default();
+    assert_eq!(
+        view.apply_pending_veto(&no, sample(INSTALL), f.p.crypto(), sink),
+        Err(CoreError::RosterBadSignature)
+    );
+    assert_eq!(
+        gate(&f, &mut view, &r, sample(INSTALL + WAIT), &[], &f.set),
+        Ok(())
+    );
+}
+
+/// A Stop of a recovery that had to wait, and that this device has installed, still means that
+/// devices disagree. It raises the alarm once, as before.
+#[test]
+fn a_late_stop_of_a_recovery_that_waited_still_raises_the_alarm() {
+    let f = two_admins();
+    let [code, tenant] = recoveries_on(&f, &f.g);
+    let mut slow = tenant.roster;
+    slow.recovery_seal_key = vec![9; 1216];
+    let slow = slow.sign(f.tenant.signer(), SignerKind::Recovery).unwrap();
+    for recovery in [code, slow] {
+        let recovery = waits(&f, recovery);
+        let late = stop(&f, &recovery, &f.a);
+        for restarts in [false, true] {
+            let mut view = offline(&f);
+            let done = sample(INSTALL + WAIT);
+            view.apply(recovery.clone(), sample(INSTALL), f.p.crypto())
+                .unwrap();
+            assert_eq!(view.effective(done), &recovery.roster);
+            if restarts {
+                view = restart(&f, &view);
+            }
+            let sink = &mut VecSink::default();
+            for _ in 0..2 {
+                assert_eq!(
+                    view.apply_pending_veto(&late, done, f.p.crypto(), sink),
+                    Err(CoreError::RosterFork)
+                );
+            }
+            assert_eq!(
+                sink.0,
+                [SecurityEvent::ForkDetected {
+                    account: f.account,
+                    version: 1
+                }]
+            );
         }
     }
 }

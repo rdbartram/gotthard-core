@@ -186,6 +186,26 @@ impl Space {
         Ok(())
     }
 
+    /// An account group is never upgraded into a space. Refuse a space that
+    /// names one held here as an ancestor, at any depth. The stored group
+    /// decides: only a space carries a rule.
+    fn check_no_account_ancestor(
+        next: &Extensions<GroupContext>,
+        p: &impl OpenMlsProvider,
+    ) -> Result<(), CoreError> {
+        let mut bytes = next.unknown(LINEAGE).map(|e| e.0.as_slice());
+        while let Some(body) = bytes {
+            let claim = crate::history::bridge::Lineage::decode_exact(body)?;
+            let old = GroupId::from_slice(&claim.fields.old_space.0);
+            let held = MlsGroup::load(p.storage(), &old).map_err(mls)?;
+            if held.is_some_and(|g| g.extensions().unknown(RULE).is_none()) {
+                return Err(CoreError::SuccessorForkDetected);
+            }
+            bytes = claim.prev_lineage;
+        }
+        Ok(())
+    }
+
     fn register_admission(
         group: &MlsGroup,
         device: &Device,
@@ -726,6 +746,7 @@ impl Space {
         if !account_present {
             return Err(denied);
         }
+        Self::check_no_account_ancestor(gi.group_context().extensions(), p)?;
 
         let config = MlsGroupJoinConfig::builder()
             .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
@@ -736,6 +757,8 @@ impl Space {
             .build();
         let (group, bundle) = MlsGroup::external_commit_builder()
             .with_config(config)
+            // As in `wire::stage_welcome`: a silent member's expired package blocks nobody.
+            .skip_lifetime_validation()
             .build_group(p, gi, device.credential_with_key())
             .map_err(mls)?
             .leaf_node_parameters(params)
@@ -800,6 +823,7 @@ impl Space {
             for (account, ids) in devices {
                 check_cover(account, &ids, dir, now)?;
             }
+            Self::check_no_account_ancestor(staged.group_context().extensions(), p)?;
             let group = staged.into_group(p).map_err(mls)?;
             Ok((id, rule, group))
         })();
@@ -1219,7 +1243,8 @@ impl Space {
         {
             return Err(mls(()));
         }
-        let processed = trial.process_message(&scratch.0, message).map_err(mls)?;
+        let processed =
+            crate::wire::process_message(&mut trial, &scratch.0, message).map_err(mls)?;
         let sender = match *processed.sender() {
             Sender::Member(index) => {
                 let member = self.group.member_at(index).ok_or(CoreError::NotInRoster)?;

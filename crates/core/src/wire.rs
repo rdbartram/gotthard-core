@@ -1,9 +1,10 @@
 //! Canonical decoding.
 
 use crate::{check_suite, limits, CoreError};
-use openmls::prelude::*;
-use openmls_traits::storage::StorageProvider;
-use tls_codec::{Deserialize, Error as TlsError, Size, TlsVarInt};
+use openmls::{prelude::*, treesync::LeafNodeSource};
+use openmls_traits::storage::{StorageProvider, CURRENT_VERSION};
+use tls_codec::{Deserialize, Error as TlsError, Serialize, Size, TlsVarInt, VLByteSlice};
+use zeroize::Zeroizing;
 
 // InvalidVectorLength also represents non-minimal varints in tls_codec.
 // Tag only an explicit bound failure across the TLS Deserialize boundary.
@@ -195,13 +196,16 @@ pub(crate) fn stage_welcome<'a, P: OpenMlsProvider>(
     // `ProcessedWelcome::new_from_welcome` before decryption or admission.
     // Snapshot the same first matching bundle so any failure restores it.
     let mut saved = None;
-    for egs in w.secrets() {
+    let mut used = None;
+    for (recipient, egs) in w.secrets().iter().enumerate() {
         let hash_ref = egs.new_member();
         if let Some(bundle) = p
             .storage()
             .key_package::<KeyPackageRef, KeyPackageBundle>(&hash_ref)
             .map_err(failed)?
         {
+            let leaf = bundle.key_package().leaf_node().clone();
+            used = Some((leaf, has_path_secret(p.crypto(), &bundle, bytes, recipient)));
             if !bundle.key_package().last_resort() {
                 let stored_ref = bundle.key_package().hash_ref(p.crypto()).map_err(failed)?;
                 saved = Some((stored_ref, bundle));
@@ -215,16 +219,31 @@ pub(crate) fn stage_welcome<'a, P: OpenMlsProvider>(
         .use_ratchet_tree_extension(true)
         .build();
     let result = (|| {
-        let processed = ProcessedWelcome::new_from_welcome(p, &config, w).map_err(failed)?;
+        // Only the sender must check that a package it adds is current (RFC 9420, section 7.3).
+        // A member that never came online keeps its expired package in the tree. That must not
+        // keep others out. The roster decides whose keys are valid.
+        let builder = StagedWelcome::build_from_welcome(p, &config, w)
+            .map_err(failed)?
+            .skip_lifetime_validation();
         // This tree was encrypted. Check it before tree verification and group construction.
-        let tree = processed
+        let tree = builder
+            .processed_welcome()
             .unverified_group_info()
             .extensions()
             .ratchet_tree()
             .ok_or(CoreError::Codec)?
             .ratchet_tree();
         check_ratchet_tree(tree, max, "Welcome leaves")?;
-        processed.into_staged_welcome(p, None).map_err(failed)
+        let (leaf, path_secret) = used.ok_or_else(|| failed(()))?;
+        let (tree, path_secret) = (tree.clone(), path_secret?);
+        let staged = builder.build().map_err(failed)?;
+        if !has_all_keys(&staged, &tree, &leaf, path_secret)? {
+            return Err(CoreError::WelcomeDamaged);
+        }
+        if let LeafNodeSource::KeyPackage(lifetime) = leaf.leaf_node_source() {
+            lifetime.validate().map_err(failed)?;
+        }
+        Ok(staged)
     })();
     match result {
         Ok(staged) => Ok((staged, guard)),
@@ -233,6 +252,105 @@ pub(crate) fn stage_welcome<'a, P: OpenMlsProvider>(
             Err(err)
         }
     }
+}
+
+/// Authenticate a received message without checking the lifetimes of added key packages.
+/// Every member must decide the same about a commit, whenever it receives it. Its own clock
+/// cannot tell when the commit was made. The sender checks the lifetime before it adds a
+/// package (RFC 9420, section 7.3).
+pub(crate) fn process_message<P: OpenMlsProvider>(
+    group: &mut MlsGroup,
+    p: &P,
+    message: ProtocolMessage,
+) -> Result<
+    ProcessedMessage,
+    ProcessMessageError<<P::StorageProvider as StorageProvider<CURRENT_VERSION>>::Error>,
+> {
+    group.process_message_with_lifetime_policy(p, message, LeafNodeLifetimePolicy::Skip)
+}
+
+/// Whether the Welcome gives this recipient a path secret. Every member knows the joiner
+/// secret, so any of them can repackage this part and leave the path secret out. The signed
+/// GroupInfo still fits and OpenMLS does not report it.
+fn has_path_secret(
+    crypto: &impl OpenMlsCrypto,
+    bundle: &KeyPackageBundle,
+    welcome: &[u8],
+    recipient: usize,
+) -> Result<bool, CoreError> {
+    // Version, wire format and suite were checked by `decode_welcome`.
+    let mut rest = welcome.get(6..).ok_or(CoreError::Codec)?;
+    let mut secrets = vector(&mut rest)?;
+    let group_info = vector(&mut rest)?;
+    for _ in 0..recipient * 3 {
+        vector(&mut secrets)?;
+    }
+    vector(&mut secrets)?; // key package reference
+    let sealed = HpkeCiphertext {
+        kem_output: vector(&mut secrets)?.into(),
+        ciphertext: vector(&mut secrets)?.into(),
+    };
+    let context = (VLByteSlice(b"MLS 1.0 Welcome"), VLByteSlice(group_info))
+        .tls_serialize_detached()
+        .map_err(|_| CoreError::Codec)?;
+    let suite = crate::GOTTHARD_SUITE.hpke_config();
+    let opened = crypto
+        .hpke_open(suite, &sealed, bundle.init_private_key(), &context, &[])
+        .map_err(|_| CoreError::Mls("Welcome processing failed"))?;
+    let opened = Zeroizing::new(opened);
+    let mut rest = opened.as_slice();
+    vector(&mut rest)?; // joiner secret
+    Ok(rest.first() == Some(&1))
+}
+
+/// Whether the device gets the private key of every node on its way to the root that other
+/// members expect it to have. They encrypt to these keys, so one missing key locks it out.
+///
+/// - Its leaf: the tree must hold exactly the leaf of the key package that opened the Welcome
+///   (RFC 9420, section 12.4.3.1). OpenMLS compares only the signature key.
+/// - Each node above that has a key: only a node that lists the leaf as unmerged may be
+///   unknown to the device (section 4.2). The path secret gives the keys from the lowest
+///   common ancestor with the signer of the GroupInfo upwards (section 12.4.3.1). OpenMLS
+///   checks that these keys fit the tree, but not that they are enough. Any member can sign.
+fn has_all_keys(
+    staged: &StagedWelcome,
+    tree: &RatchetTreeIn,
+    package: &LeafNode,
+    path_secret: bool,
+) -> Result<bool, CoreError> {
+    if staged.own_leaf_node() != Some(package) {
+        return Ok(false);
+    }
+    let own = staged.own_leaf_index();
+    let signer = staged.welcome_sender_index();
+    let encoded = tree
+        .tls_serialize_detached()
+        .map_err(|_| CoreError::Codec)?;
+    let mut slots = vector(&mut encoded.as_slice())?;
+    let mut nodes = tree.nodes();
+    let mut index = 0usize;
+    while let Some((present, rest)) = slots.split_first() {
+        slots = rest;
+        if *present == 1 {
+            let len = nodes.next().ok_or(CoreError::Codec)?.tls_serialized_len();
+            let (node, rest) = slots.split_at_checked(len).ok_or(CoreError::Codec)?;
+            slots = rest;
+            // Odd slots hold parents. One at level k covers 2^k - 1 slots on both sides.
+            let covers =
+                |leaf: LeafNodeIndex| index.abs_diff(2 * leaf.usize()) < 1 << index.trailing_ones();
+            if index % 2 == 1 && covers(own) && !(path_secret && covers(signer)) {
+                let mut parent = node.get(1..).ok_or(CoreError::Codec)?;
+                vector(&mut parent)?; // encryption key
+                vector(&mut parent)?; // parent hash
+                let (unmerged, _) = vector(&mut parent)?.as_chunks::<4>();
+                if !unmerged.contains(&own.u32().to_be_bytes()) {
+                    return Ok(false);
+                }
+            }
+        }
+        index += 1;
+    }
+    Ok(true)
 }
 
 /// RUSTSEC-2026-0331: verify a ratchet-tree parent node's hybrid encryption key

@@ -14,8 +14,8 @@ use crate::{AccountId, DeviceId, SpaceId};
 pub enum SecurityEvent {
     /// Authenticated migration claims differ from this member’s local inventory.
     LineageMismatch { space: SpaceId, epoch: u64 },
-    /// Draft for Ryan (GOT-41): one account signed history wraps with two different keys for the
-    /// edge `from_epoch -> from_epoch + 1`. No honest device does this, so one of the account's
+    /// Draft for Ryan (GOT-41): one account signed two different keys for `from_epoch`, in history
+    /// wraps for the edge `from_epoch -> from_epoch + 1` or in account archive entries. No honest device does this, so one of the account's
     /// devices is faulty or not under its owner's control. The walk follows its keys last, while
     /// branches are free. Different accounts that disagree do
     /// not raise an event, because a reader cannot tell which of them is wrong.
