@@ -326,7 +326,7 @@ impl InEffect {
 
     /// A device stopped `change`, and another change waits under the same version instead. The
     /// Stop alone isn't enough: a person can still accept the change on their device
-    /// ([`RosterView::accept_denied_change`]), and the server never hears about that. This
+    /// (`Account::accept_denied_change`), and the server never hears about that. This
     /// differs from `lost`, which decides about old messages: there a Stop alone counts,
     /// because releasing them can't be undone.
     /// Nothing stops an immediate admin recovery: a veto of it is only a "no" to old messages.

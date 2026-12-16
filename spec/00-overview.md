@@ -328,6 +328,7 @@ Rules:
 | `KtRollback` | **Draft for Ryan (S0b T6b):** a checkpoint has a smaller tree size than `KtState`'s trusted checkpoint, or a lower `akd_epoch` than `KtState`'s highest observed epoch. **Draft for Ryan (S0b T5):** or an account or tenant entry may not follow the one before it ([08](08-key-transparency.md#allowed-steps)). |
 | `KtAnchorInvalid` | **Draft for Ryan (S0b T5):** a seal anchor isn't signed by the device it names, or that device isn't in the current list ([08](08-key-transparency.md#seal-anchors)). |
 | `KtStale` | **Draft for Ryan (S0b T6b):** local KT view is unchecked after a restart (until first successful audit), exceeds `KT_MAX_STALENESS_SECS` (24 h, O13) for device admission / admin counting, or exceeds `KT_BLOCK_SECS` (48 h, O12) for `ApproveDevice` or `WidenRoster`. |
+| `AcceptThroughAccount` | **Draft for Ryan:** a stopped change that does more than remove devices was accepted on a bare device list, or the person's own list was passed to the call for contacts. Use `Account::accept_denied_change` for the own account and `Account::accept_denied_contact_change` for a contact ([08](08-key-transparency.md)). |
 
 ## Open questions
 

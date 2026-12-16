@@ -163,6 +163,11 @@ pub enum CoreError {
     KtAnchorInvalid,
     #[error("key transparency view is stale")]
     KtStale,
+    /// A bare device list, or the call for contacts, can't install this stopped change. See
+    /// [`crate::account::Account::accept_denied_change`] for the person's own account and
+    /// [`crate::account::Account::accept_denied_contact_change`] for a contact.
+    #[error("accept this stopped change through the account instead")]
+    AcceptThroughAccount,
     /// The Welcome doesn't give this device every private key that the others expect it to
     /// have, so it could not read all later commits. Nothing was stored and the key package is
     /// kept, so the original Welcome still works.
