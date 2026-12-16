@@ -50,6 +50,23 @@ impl AuthoredIndex {
         Ok(())
     }
 
+    pub(crate) fn record_wrap(
+        &mut self,
+        author: Author,
+        hash: ObjectHash,
+        wrap: &crate::history::WrappedHistoryKey,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<(), CoreError> {
+        self.record(author, hash, crypto)?;
+        self.scoped.record(
+            wrap.space,
+            wrap.from_epoch..=wrap.to_epoch,
+            hash,
+            crate::history::lineage_index::Observation::Accepted,
+        );
+        Ok(())
+    }
+
     pub(crate) fn frontier(&self, author: Author) -> FrontierAccumulator {
         self.logs
             .get(&author)

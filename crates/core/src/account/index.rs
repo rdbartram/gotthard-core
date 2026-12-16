@@ -1,7 +1,7 @@
 //! Authenticated authored-index archives and post-release removal proposals.
 use super::*;
 use crate::{
-    authored_index::{rebuild, AuthoredIndexArchive, SignedDelta},
+    authored_index::{rebuild, Author, AuthoredIndexArchive, ObjectHash, SignedDelta},
     authorship::{ciphertext_hash, verify_object_or_hold, AuthorVerification, SignedKind},
     frontier::{FrontierAccumulator, RemovalManifest},
     history::{archive_info_and_aad, decrypt_archive_payload, seal_archive_payload},
@@ -16,7 +16,7 @@ const INDEX_SPACE: SpaceId = SpaceId([0; 32]);
 #[derive(Default)]
 pub struct IndexArchiveCursor {
     state: FrontierAccumulator,
-    owner: Option<(crate::authored_index::Author, Vec<u8>)>,
+    owner: Option<(Author, Vec<u8>)>,
 }
 
 /// Authority to rebuild roots for exactly the recovery whose history tier opened.
@@ -60,6 +60,16 @@ impl Account {
         wrap: &WrappedHistoryKey,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<(), CoreError> {
+        let (owner, hash) = self.check_published_wrap(wrap, crypto)?;
+        let mut index = self.index.lock().map_err(mls)?;
+        Arc::make_mut(&mut *index).record_wrap(owner, hash, wrap, crypto)
+    }
+
+    pub(super) fn check_published_wrap(
+        &self,
+        wrap: &WrappedHistoryKey,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<(Author, ObjectHash), CoreError> {
         use crate::authorship::{encode_author_sig_input, AuthorRef};
         let own = self.checked_author_ref()?;
         if wrap.author.account != own.account
@@ -104,12 +114,10 @@ impl Account {
         {
             return Err(CoreError::HistoryWrapInvalid);
         }
-        self.record_output(
-            author,
+        Ok((
+            self.index_author(author.account, author.device, author.roster_version),
             hash,
-            Some((wrap.space, wrap.from_epoch..=wrap.to_epoch)),
-            crypto,
-        )
+        ))
     }
 
     pub fn next_index_archive(

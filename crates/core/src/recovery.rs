@@ -12,6 +12,7 @@ use crate::{
         DeviceRoster, RecoverySigner, RecoverySignerKind, RosterChange, RosterEntry, RosterView,
         SignedRoster, SignerKind,
     },
+    trial::{AccountReceiveStorage, ReceiveProvider},
     AccountId, AdmissionReason, CoreError, DeviceId, RecoveryCode, SpaceId, TimeSample,
     GOTTHARD_SUITE, PROTOCOL_VERSION,
 };
@@ -772,8 +773,8 @@ pub fn observe_recovery(
 /// (spec/07) right after completion so the recovered `RosterView` and cool-off timers are
 /// durably protected against rollback.
 #[allow(clippy::too_many_arguments)]
-pub fn complete_recovery(
-    p: &impl OpenMlsProvider,
+pub fn complete_recovery<P: OpenMlsProvider>(
+    p: &P,
     new_device: &Device,
     view: &mut RosterView,
     updates: &[SignedRoster],
@@ -781,7 +782,10 @@ pub fn complete_recovery(
     expected_group: SpaceId,
     expected_epoch: u64,
     now: TimeSample,
-) -> Result<(Account, Vec<Vec<u8>>), CoreError> {
+) -> Result<(Account, Vec<Vec<u8>>), CoreError>
+where
+    P::StorageProvider: AccountReceiveStorage<P>,
+{
     complete_recovery_with_events(
         p,
         new_device,
@@ -811,8 +815,8 @@ pub fn complete_recovery(
 /// [`crate::store::StateStore`] (spec/07) right after completion so the recovered `RosterView`,
 /// two-clock state, and new-device cool-off baseline survive restarts without cold replay.
 #[allow(clippy::too_many_arguments)]
-pub fn complete_recovery_with_events(
-    p: &impl OpenMlsProvider,
+pub fn complete_recovery_with_events<P: OpenMlsProvider>(
+    p: &P,
     new_device: &Device,
     view: &mut RosterView,
     updates: &[SignedRoster],
@@ -821,7 +825,10 @@ pub fn complete_recovery_with_events(
     expected_epoch: u64,
     now: TimeSample,
     sink: &mut dyn SecurityEventSink,
-) -> Result<(Account, Vec<Vec<u8>>), CoreError> {
+) -> Result<(Account, Vec<Vec<u8>>), CoreError>
+where
+    P::StorageProvider: AccountReceiveStorage<P>,
+{
     limits::wire(account_group_info.len())?;
     limits::history_walk(updates.len())?;
 
@@ -921,52 +928,60 @@ pub fn complete_recovery_with_events(
         .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
         .use_ratchet_tree_extension(true)
         .build();
-    let (mut group, bundle) = MlsGroup::external_commit_builder()
-        .with_config(config)
-        .build_group(p, gi, new_device.credential_with_key())
-        .map_err(mls)?
-        .leaf_node_parameters(
-            LeafNodeParameters::builder()
-                .with_capabilities(crate::space::capabilities())
-                .build(),
-        )
-        .load_psks(p.storage())
-        .map_err(mls)?
-        .build(p.rand(), p.crypto(), new_device.signer(), |_| true)
-        .map_err(mls)?
-        .finalize(p)
-        .map_err(mls)?;
-
-    let id = SpaceId::from_group_id(group.group_id())?;
-    let mut commits = vec![encode(bundle.commit())?];
-    let mut history = HistoryChain::new();
-    let h_ext = HistoryKey::current(&group, id, p.crypto())?;
-    history.insert(h_ext);
-
-    let own_index = group.own_leaf_index();
-    let mut to_remove = Vec::new();
-    for m in group.members() {
-        if m.index == own_index {
-            continue;
-        }
-        let keep = entry_for(&m.credential, &m.signature_key, &effective).is_ok();
-        if !keep {
-            to_remove.push(m.index);
-        }
-    }
-    if !to_remove.is_empty() {
-        limits::devices(to_remove.len())?;
-        let (remove_commit, _, _) = group
-            .remove_members(p, new_device.signer(), &to_remove)
+    // An error leaves nothing stored, so the caller can try again.
+    let (group, id, history, commits) = p.storage().with_account_transaction(p, |storage| {
+        let p = &ReceiveProvider {
+            provider: p,
+            storage,
+        };
+        let (mut group, bundle) = MlsGroup::external_commit_builder()
+            .with_config(config)
+            .build_group(p, gi, new_device.credential_with_key())
+            .map_err(mls)?
+            .leaf_node_parameters(
+                LeafNodeParameters::builder()
+                    .with_capabilities(crate::space::capabilities())
+                    .build(),
+            )
+            .load_psks(p.storage())
+            .map_err(mls)?
+            .build(p.rand(), p.crypto(), new_device.signer(), |_| true)
+            .map_err(mls)?
+            .finalize(p)
             .map_err(mls)?;
-        let remove_bytes = encode(&remove_commit)?;
-        group.merge_pending_commit(p).map_err(mls)?;
-        let h_after = HistoryKey::current(&group, id, p.crypto())?;
-        history.insert(h_after);
-        commits.push(remove_bytes);
-    }
 
-    check_members(group.members(), &effective)?;
+        let id = SpaceId::from_group_id(group.group_id())?;
+        let mut commits = vec![encode(bundle.commit())?];
+        let mut history = HistoryChain::new();
+        let h_ext = HistoryKey::current(&group, id, p.crypto())?;
+        history.insert(h_ext);
+
+        let own_index = group.own_leaf_index();
+        let mut to_remove = Vec::new();
+        for m in group.members() {
+            if m.index == own_index {
+                continue;
+            }
+            let keep = entry_for(&m.credential, &m.signature_key, &effective).is_ok();
+            if !keep {
+                to_remove.push(m.index);
+            }
+        }
+        if !to_remove.is_empty() {
+            limits::devices(to_remove.len())?;
+            let (remove_commit, _, _) = group
+                .remove_members(p, new_device.signer(), &to_remove)
+                .map_err(mls)?;
+            let remove_bytes = encode(&remove_commit)?;
+            group.merge_pending_commit(p).map_err(mls)?;
+            let h_after = HistoryKey::current(&group, id, p.crypto())?;
+            history.insert(h_after);
+            commits.push(remove_bytes);
+        }
+
+        check_members(group.members(), &effective)?;
+        Ok((group, id, history, commits))
+    })?;
     let account = Account::from_recovered(group, id, view.clone(), new_device, history, now);
     Ok((account, commits))
 }
