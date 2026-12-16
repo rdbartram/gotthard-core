@@ -517,8 +517,17 @@ impl HonestServer {
                 state.replay(p.crypto());
             }
         }
-        self.store_blob(key, wire);
+        self.keep_veto(key, wire);
         Ok(())
+    }
+
+    /// Anyone can post under any key, so nothing on the veto channel replaces what is there. A
+    /// forged veto would otherwise erase the real one of the same device.
+    fn keep_veto(&mut self, mut key: Vec<u8>, bytes: Vec<u8>) {
+        while self.blobs.get(&key).is_some_and(|held| *held != bytes) {
+            key.push(b'+');
+        }
+        self.store_blob(key, bytes);
     }
 
     /// Store a roster whatever is in effect. Only the dishonest server calls it directly.
@@ -642,10 +651,11 @@ impl DeliveryServer for HonestServer {
 
     fn put_blob(&mut self, key: Vec<u8>, bytes: Vec<u8>) {
         if key.starts_with(b"pending-veto/") {
-            if let Ok(message) = decode_exact::<PendingVetoMessage>(&bytes) {
-                let _ = self.accept_veto(key, bytes, &message);
-                return;
+            match decode_exact::<PendingVetoMessage>(&bytes) {
+                Ok(message) => drop(self.accept_veto(key, bytes, &message)),
+                Err(_) => self.keep_veto(key, bytes),
             }
+            return;
         }
         self.store_blob(key, bytes);
     }
