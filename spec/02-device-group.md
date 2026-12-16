@@ -297,7 +297,7 @@ A wait starts when each device first sees the request and needs both [clocks](#t
 - It is stopped by a **co-signed veto**: a `PendingVeto` by any device of version `n`, followed by a `CoSignature` of the code or the tenant over the veto's signed input.
 - Under `immediate`, a tenant recovery replaces a removal that was co-signed by the code. This widens what that recovery may replace ([S2](#tenant-signed-rosters-got-42-g4)), so Ryan must confirm it.
 - A second, different co-signed removal by **another** device that would also have to wait stops both. Each counts as vetoed. The result is the same in either order of delivery.
-- After a veto or a withdrawal, the same removal under the same parent has the same bytes and stays vetoed. To ask again, the device first makes an ordinary change.
+- A veto or a withdrawal stops exactly one request, identified by its hash. A newly signed request with other bytes, for example with a newer seal root, is a new request and starts a new wait. Identical bytes under the same parent stay vetoed; the device then first makes an ordinary change. Blocking every further request under the parent would gain nothing, because one ordinary change lifts that block, and it would also stop the honest person's own request.
 
 `PendingVetoMessage` carries one more field, `optional<CoSignature>`, only if its proposal is a co-signed removal. Other veto messages keep their bytes. The existing veto store and snapshot section 5 hold these messages, so a veto survives a restart ([07](07-state-store.md#pending-vetoes-and-group-maintenance)).
 
@@ -333,6 +333,7 @@ After the removal takes effect it can still read new messages in a space until a
 **Draft for Ryan. What it costs.**
 
 - **A person without the code and without an admin can't get a stolen phone out**, however many devices they have, because the phone can veto every time. Today they can if they are faster. It also works the other way: the thief can't get their devices out.
+- **What the old device writes while it waits is lost later.** The removal seal is fixed when the person asks. After the removal, readers refuse what the old laptop wrote since then and the asking device hadn't accepted. That is so today for the last other device, and would now apply to every removal by a device alone. The app should say: stop using the old device first.
 - **Replacing a device takes longer.** The old laptop stays listed for up to 72 hours. Apps should add the new device first: while the removal waits, the asking device can't make other roster changes, and a change by another device cancels the removal.
 
 ### Undoing a removal (draft for Ryan)
@@ -371,7 +372,7 @@ The closest safe thing is the rule above: object **before** the removal takes ef
 **Draft for Ryan.**
 
 - **The thief has the phone and the only copy of the code, and no admin can help.** The thief wins after 24 hours. Today the person could still veto if the laptop is their last other device. People should keep a second copy of the code.
-- **Both sides have a device and the code.** Each can stop the other. Only an admin can end it.
+- **Both sides have a device and the code.** Each can stop the other, and each can ask again at once. One veto therefore doesn't end it: the person must stop **every** request within its 24 hours, and the first side that misses one is out. In a personal account that is final. An admin can end it under `immediate`. Without one, the way out is for the person to get their own removal through first; a new code takes 72 hours, and the thief can veto it.
 - **A deceived admin.** The second signature proves that *a* device asked, not which one is stolen. A thief can call the helpdesk and have the honest laptop removed at once. The admin must check with the person another way, not through the device that asked.
 - **A bad admin who holds one of the person's devices** can remove the others: at once under `immediate`, where they could take over the account alone anyway, and after 24 hours under `delayed` with the proposal above. Stopping that takes another device and the code.
 - **The server.** If it withholds a request or a veto for the whole wait from some devices, it decides who wins there. With two removals that apply at once, it decides by delivering one first. Key transparency makes this visible; it doesn't prevent it.

@@ -6,12 +6,12 @@
 
 1. If your phone is stolen, your laptop and your recovery code together remove it after 24 hours, and once the request is in, the phone alone can't stop it.
 2. During those 24 hours the thief can still read and write as you on that phone, but can't change your devices or your code.
-3. With an admin's help the phone is out at once; we suggest 24 hours here too if the company chose *delayed* recovery, and you haven't approved that yet.
+3. With an admin's help the phone is out at once, or after 24 hours if the company chose *delayed* recovery (our suggestion, not yet approved by you), but a thief can ask an admin too and have your laptop removed, so the admin must check with you another way first.
 4. Example: Anna asks on Monday at noon, the phone is out on Tuesday at noon, and until Thursday at noon her laptop offers "Undo" in case she finds it, which brings the phone back as a new device with the messages others sent meanwhile.
 5. The removed phone can't undo it itself, not even with the code, because a thief with both would get back in that way.
-6. If a thief has your phone and your code and asks to remove your laptop, you have 24 hours to stop it with your laptop and your own copy of the code; after that you can't undo it in a personal account.
+6. If a thief has your phone and your code, they can ask again and again to remove your laptop, and you must stop each request within 24 hours with your laptop and your own copy of the code; miss one, and a personal account is lost.
 7. **To decide:** should one device alone always need 72 hours to remove another, with any device able to stop it, because today a thief with your phone can throw out your laptop at once if you also have a tablet?
-8. The price is that without the code or an admin you can't get a stolen phone out, because it can stop you every time, and that replacing an old laptop takes three days, or one day with the code.
+8. The price is that without the code or an admin you can't get a stolen phone out, because it can stop you every time, and that replacing an old laptop takes three days, or one day with the code, during which you shouldn't write on it any more because that would be lost.
 9. **To decide:** if the company must approve leaving, should every change to the company's entry need its signature, because a thief could otherwise make the company's recovery useless without leaving?
 10. **To decide:** should a thief's veto of a recovery with your code no longer block the admin's recovery, and should an admin with your code be able to stop a thief's change only by recovering the account, not with a separate cancel that a bad admin could misuse?
 
@@ -28,8 +28,8 @@
 | Every change to the tenant entry needs the tenant's signature under `company_approves` | Open (sentence 9) |
 | A veto of a user recovery doesn't block the tenant recovery | Open (sentence 10) |
 | No separate cancel with admin and code | Open (sentence 10) |
-| An immediate tenant recovery replaces a waiting removal that the code co-signed | Our proposal |
-| Under `company_approves` and `immediate`, a tenant recovery replaces a pending device change without the code | Our proposal; narrows S2 |
+| An immediate tenant recovery replaces a waiting removal that the code co-signed | **Open**, not in the ten sentences. It widens what Ryan allowed on 2026-12-15 (S2). |
+| Under `company_approves` and `immediate`, a tenant recovery replaces a pending device change without the code | **Open**, not in the ten sentences. It narrows the protection he decided on 2026-12-15 (S2). |
 
 ## Format changes
 
@@ -83,7 +83,7 @@ Not modelled, as in the files today: real time, delivery races, and which device
 - `stolen_device_alone_cannot_veto`, `stolen_device_cannot_change_the_roster_while_removal_waits`
 - `code_alone_cannot_replace_waiting_removal`, `asking_device_withdraws_alone`
 - `device_and_code_veto_stops_removal`, `co_signed_veto_survives_restore`, `late_co_signed_veto_reports_fork`
-- `two_co_signed_removals_stop_each_other_in_either_order`
+- `two_co_signed_removals_stop_each_other_in_either_order`, `veto_stops_one_request_only`, `repeated_requests_need_repeated_vetoes_is_a_stated_residual`
 - `removal_replaces_pending_change_and_ignores_earlier_veto`
 - `immediate_tenant_recovery_replaces_waiting_code_removal`
 - `co_signed_removal_cannot_change_anything_else`: every other field changed in turn
