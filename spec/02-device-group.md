@@ -284,6 +284,7 @@ Persist the successor versions promoted by the local delay timer with the authen
 
 Before that, the app says "the server reports that this already took effect", never that it did. It shows which devices the change adds and which it removes, and then asks whether that is right. The device can't check the server's report, and a dishonest server could use it to talk the person out of a Stop.
 
+- **Draft for Ryan (S0b T5).** A change whose Stop is in the key log is accepted later only if the log shows it as installed **after** that Stop. This can happen only with a removal that no longer has to wait, also one that adds a device. For every other change the log refuses it, so the person signs a new one ([08](08-key-transparency.md#allowed-steps)). Once devices read the log, it also decides whether a removal still has to wait, not the device's own clock. Until then the core can't check this: the device's own clock decides, and a removal needs no key log.
 - It takes only a change whose veto the device holds under its current version. Anything else gives `NoPendingProposal` and changes nothing.
 - It verifies the change again and installs it like one whose wait has ended. The MLS Remove may arrive later, and newly listed devices start their 24-hour cool-off at that moment. Another waiting change is dropped and reported as cancelled. Vetoes of the old version are cleared, and the same veto again gives `RosterFork` and changes nothing.
 - It is local. Nothing is signed or sent.

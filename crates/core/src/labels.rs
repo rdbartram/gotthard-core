@@ -28,6 +28,12 @@ pub const KT_EPOCH_ROOT: &str = "gotthard/v1/kt-epoch-root";
 
 /// Tenant recovery policy signed by the tenant; version 2 only (spec/03, S0b T3).
 pub const TENANT_POLICY: &str = "gotthard/v1/tenant-policy";
+/// A device's note in the key log of what it sealed; version 2 only (spec/08, S0b T5).
+pub const SEAL_ANCHOR: &str = "gotthard/v1/seal-anchor";
+/// A tenant's key log entry, signed by the key in the one before; version 2 only (spec/08).
+pub const KT_TENANT_PUBLISH: &str = "gotthard/v1/kt-tenant-publish";
+/// Retires a key log label and names its successor; version 2 only (spec/08).
+pub const KT_RETIRE: &str = "gotthard/v1/kt-retire";
 
 /// Every label, for uniqueness and prefix checks.
 pub const ALL: &[&str] = &[
@@ -51,4 +57,7 @@ pub const ALL: &[&str] = &[
     ADMIN_APPROVAL,
     TENANT_POLICY,
     KT_EPOCH_ROOT,
+    SEAL_ANCHOR,
+    KT_TENANT_PUBLISH,
+    KT_RETIRE,
 ];

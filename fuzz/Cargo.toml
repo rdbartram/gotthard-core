@@ -115,6 +115,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "kt_entry"
+path = "fuzz_targets/kt_entry.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "lineage"
 path = "fuzz_targets/lineage.rs"
 test = false

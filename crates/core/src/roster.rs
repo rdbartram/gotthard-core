@@ -2,6 +2,7 @@
 mod admin;
 mod decode;
 mod escrow;
+mod logged;
 mod state;
 mod tenant_directory;
 pub use state::HistoricalAuthorKey;
@@ -192,19 +193,19 @@ pub struct SignedRoster {
     pub signature: Vec<u8>,
 }
 
-fn append(out: &mut Vec<u8>, field: &impl Serialize) -> Result<(), CoreError> {
+pub(crate) fn append(out: &mut Vec<u8>, field: &impl Serialize) -> Result<(), CoreError> {
     field.tls_serialize(out).map_err(|_| CoreError::Codec)?;
     Ok(())
 }
 
-fn domain(label: &str) -> Result<Vec<u8>, CoreError> {
+pub(crate) fn domain(label: &str) -> Result<Vec<u8>, CoreError> {
     let mut bytes = Vec::new();
     append(&mut bytes, &tls_codec::VLByteSlice(label.as_bytes()))?;
     append(&mut bytes, &PROTOCOL_VERSION)?;
     Ok(bytes)
 }
 
-const SEAL_LEN: usize = crate::account::HYBRID_LEN;
+pub(crate) const SEAL_LEN: usize = crate::account::HYBRID_LEN;
 
 impl DeviceRoster {
     fn check_sizes(&self) -> Result<(), CoreError> {
@@ -381,7 +382,7 @@ impl DeviceRoster {
 }
 
 impl SignedRoster {
-    fn check_sizes(&self) -> Result<(), CoreError> {
+    pub(crate) fn check_sizes(&self) -> Result<(), CoreError> {
         self.roster.check_sizes()?;
         limits::check(self.signer_key.len(), 32, "signer key")?;
         limits::check(self.signature.len(), 64, "signature")
@@ -437,7 +438,7 @@ impl SignedRoster {
             .map_err(|_| CoreError::RosterBadSignature)
     }
 
-    fn verify_child<'a>(
+    pub(crate) fn verify_child<'a>(
         &self,
         parent: &'a Self,
         ancestors: impl DoubleEndedIterator<Item = &'a Self> + Clone,

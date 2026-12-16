@@ -52,6 +52,10 @@ pub const KT_MAX_STALENESS_SECS: u64 = 86_400;
 /// Draft for Ryan (S0b T6b): maximum retained pending-recovery attested-time anchor entries in
 /// `KtState` (T6b/T9).
 pub const MAX_KT_PENDING: usize = 8;
+/// Seal anchors in one account entry: the devices of the current list and the one before.
+pub const MAX_KT_ANCHORS: usize = 2 * MAX_DEVICES_PER_ACCOUNT;
+/// How often a key log label can be renewed. A reader has to follow every renewal.
+pub const MAX_KT_LABEL_EPOCH: u32 = 16;
 /// Draft for Ryan (S0b T6b): expiry window after which an unreferenced pending anchor entry is
 /// dropped (30 days).
 pub const KT_PENDING_EXPIRY_SECS: u64 = 30 * 86_400;

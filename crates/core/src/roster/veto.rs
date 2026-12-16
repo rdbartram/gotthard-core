@@ -55,7 +55,7 @@ impl PendingVetoMessage {
     /// and verify the veto signature against the signer's key in `parent`.
     /// Returns `Some(target)` when `proposal` is an expiry, or `None` for recovery
     /// and sensitive device-change proposals.
-    pub(super) fn verify<'a>(
+    pub(crate) fn verify<'a>(
         &self,
         parent: &'a SignedRoster,
         ancestors: impl DoubleEndedIterator<Item = &'a SignedRoster> + Clone,
