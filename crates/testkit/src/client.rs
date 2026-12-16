@@ -2130,11 +2130,8 @@ impl TestClient {
         check_server_format(s)?;
         let p = provider()?;
         let device = Device::generate(&p, account)?;
-        let initial_chain = s
-            .rosters(account)
-            .iter()
-            .map(|r| decode_exact(r))
-            .collect::<Result<Vec<SignedRoster>, _>>()?;
+        let initial_chain =
+            RosterView::settled_chain(&published_rosters(s, account), account, p.crypto())?;
 
         let (proposal, new_code) = start_recovery(&p, code, &initial_chain, &device, start)?;
         // R1 immediate tier: the printed code alone recovers the account GroupInfo (no history key).
@@ -2169,11 +2166,7 @@ impl TestClient {
             }
         }
 
-        let updates = s
-            .rosters(account)
-            .iter()
-            .map(|r| decode_exact(r))
-            .collect::<Result<Vec<SignedRoster>, _>>()?;
+        let updates = published_rosters(s, account);
         let (mut account_grp, commits) = complete_recovery(
             &p,
             &device,
@@ -2488,6 +2481,12 @@ fn group_info_accounts(
         accounts.insert(account);
     }
     Ok(accounts)
+}
+
+/// The published log without the entries that don't decode.
+fn published_rosters(s: &mut dyn DeliveryServer, account: AccountId) -> Vec<SignedRoster> {
+    let log = s.rosters(account);
+    log.iter().filter_map(|r| decode_exact(r).ok()).collect()
 }
 
 /// Reconstruct the hash-linked chain ending at the latest entry when an append-only

@@ -1,0 +1,768 @@
+//! Recovery reads a published device-list log that anyone may have written to. An invalid
+//! entry must not stop it, and a valid one that matters must never be skipped (spec/02).
+
+use gotthard_core::{
+    account::Account,
+    device::Device,
+    recovery::{complete_recovery, observe_recovery, open_immediate_seal, start_recovery},
+    roster::{
+        escrow_release_allowed, DeviceRoster, PendingVeto, PendingVetoMessage, ReleaseDecision,
+        RosterEntry, RosterView, ServerTime, SignedRoster, SignerKind, NEW_DEVICE_COOL_OFF_SECS,
+        RECOVERY_DELAY_SECS,
+    },
+    AccountId, CoreError, RecoveryCode, TimeSample, VecSink,
+};
+use gotthard_testkit::{
+    recovery_seal_blob_key, sample, Attack, DeliveryServer, HonestServer, MaliciousServer,
+    PublishRefusal, TestClient,
+};
+use openmls::prelude::{GroupId, MlsGroup};
+use openmls_libcrux_crypto::Provider;
+use openmls_traits::OpenMlsProvider;
+use tls_codec::Serialize;
+
+#[allow(dead_code)]
+#[path = "support/counting_crypto.rs"]
+mod counting_crypto;
+use counting_crypto::CountingCrypto;
+
+/// The laptop removed the phone. The watch is still listed. All lists are in the log.
+struct Fixture {
+    server: HonestServer,
+    laptop: TestClient,
+    watch: TestClient,
+    phone: TestClient,
+    code: RecoveryCode,
+    account: AccountId,
+    now: TimeSample,
+    chain: Vec<SignedRoster>,
+}
+
+fn fixture() -> Fixture {
+    let mut server = HonestServer::default();
+    let s = &mut server;
+    let (mut laptop, code) = TestClient::first_device(s, sample(10));
+    let phone = laptop.add_own_device(s, sample(20));
+    let watch = laptop.add_own_device(s, sample(30));
+    let now = sample(100 + 2 * NEW_DEVICE_COOL_OFF_SECS);
+    // Otherwise the removal would still wait by the server's clock.
+    s.set_server_time(ServerTime(now.wall_secs));
+    laptop.revoke_device(s, phone.device.id, now).unwrap();
+    // The watch commits the matching MLS Remove.
+    let id = laptop.account.id();
+    let mut group = MlsGroup::load(watch.p.storage(), &GroupId::from_slice(&id.0))
+        .unwrap()
+        .unwrap();
+    let leaf = group
+        .members()
+        .find(|m| m.signature_key == phone.device.public_key())
+        .unwrap()
+        .index;
+    let (remove, _, _) = group
+        .remove_members(&watch.p, watch.device.signer(), &[leaf])
+        .unwrap();
+    s.post(id.0, wire(&remove));
+    laptop.sync(s, now).unwrap();
+    let chain: Vec<_> = laptop.account.roster().history().cloned().collect();
+    assert_eq!(chain.len(), 4);
+    assert!(!lists(chain.last().unwrap(), &phone.device));
+    Fixture {
+        account: laptop.device.account,
+        server,
+        laptop,
+        watch,
+        phone,
+        code,
+        now,
+        chain,
+    }
+}
+
+fn wire(value: &impl Serialize) -> Vec<u8> {
+    value.tls_serialize_detached().unwrap()
+}
+
+fn lists(list: &SignedRoster, device: &Device) -> bool {
+    list.roster.devices.iter().any(|d| d.device == device.id)
+}
+
+fn sign(list: DeviceRoster, by: &Device) -> SignedRoster {
+    list.sign(by.signer(), SignerKind::Device).unwrap()
+}
+
+impl Fixture {
+    /// The content of a next version after list `parent`, with another recovery seal key.
+    fn child(&self, parent: &SignedRoster) -> DeviceRoster {
+        let mut next = parent.roster.clone();
+        next.version += 1;
+        next.prev = parent.hash(self.laptop.p.crypto()).unwrap();
+        next.removals.clear();
+        next.recovery_seal_key[0] ^= 1;
+        next
+    }
+
+    fn tip(&self) -> &SignedRoster {
+        self.chain.last().unwrap()
+    }
+
+    fn done(&self) -> TimeSample {
+        sample(self.now.wall_secs + RECOVERY_DELAY_SECS)
+    }
+
+    fn recover(&mut self) -> Result<TestClient, CoreError> {
+        let done = self.done();
+        TestClient::recover(&mut self.server, &self.code, self.account, self.now, done)
+            .map(|(client, _)| client)
+    }
+
+    /// Start on the good log. `before` and `after` are then in the log around the proposal, and
+    /// `vetoes` in the veto channel.
+    fn recover_with_updates(
+        &mut self,
+        before: &[SignedRoster],
+        after: &[SignedRoster],
+        vetoes: &[PendingVetoMessage],
+    ) -> Result<Account, CoreError> {
+        let p = Provider::new().unwrap();
+        let device = Device::generate(&p, self.account).unwrap();
+        let (proposal, _) = start_recovery(&p, &self.code, &self.chain, &device, self.now).unwrap();
+        let raw = self
+            .server
+            .get_blob(&recovery_seal_blob_key(self.account))
+            .unwrap();
+        let seal = gotthard_core::decode_exact(&raw).unwrap();
+        let open = open_immediate_seal(&self.code, &seal, self.account, p.crypto()).unwrap();
+        let mut view = observe_recovery(
+            &self.chain,
+            proposal.clone(),
+            self.now,
+            p.crypto(),
+            &mut VecSink::default(),
+        )
+        .unwrap();
+        for veto in vetoes {
+            // An app skips invalid ones. They still move the clock.
+            let result =
+                view.apply_pending_veto(veto, self.done(), p.crypto(), &mut VecSink::default());
+            assert!(result.is_err());
+        }
+        // Nobody but the new device may sign a successor of the proposal.
+        let under_proposal = [&self.laptop.device, &self.phone.device]
+            .map(|by| sign(self.child(&proposal), by))
+            .to_vec();
+        let updates = [&under_proposal, before, &[proposal], &under_proposal, after].concat();
+        complete_recovery(
+            &p,
+            &device,
+            &mut view,
+            &updates,
+            &open.group_info,
+            open.account_group,
+            open.account_epoch,
+            self.done(),
+        )
+        .map(|(account, _)| account)
+    }
+
+    /// Put entries at the end of the log without asking the server, as a dishonest one could.
+    fn put(&mut self, lists: &[Vec<u8>]) {
+        let mut log = self.server.rosters(self.account);
+        log.extend_from_slice(lists);
+        self.server.replace_rosters(self.account, log);
+    }
+
+    fn junk(&self) -> SignedRoster {
+        self.invalid_lists().swap_remove(0).1
+    }
+
+    fn junk_veto(&self) -> PendingVetoMessage {
+        let proposal = self.junk();
+        let hash = proposal.hash(self.laptop.p.crypto()).unwrap();
+        let veto = PendingVeto::sign(hash, &self.phone.device).unwrap();
+        PendingVetoMessage { proposal, veto }
+    }
+
+    /// A valid change by the laptop that doesn't wait.
+    fn ordinary(&self) -> SignedRoster {
+        let mut next = self.child(self.tip());
+        next.recovery_seal_key = self.tip().roster.recovery_seal_key.clone();
+        sign(next, &self.laptop.device)
+    }
+
+    /// A list in a format this core doesn't know, under version `parent`.
+    fn newer_format(&self, parent: usize, version: u64, by: &Device) -> SignedRoster {
+        let mut list = self.child(&self.chain[parent]);
+        list.version = version;
+        list.version_tag += 1;
+        sign(list, by)
+    }
+
+    /// Lists that nobody may accept and that prove nothing.
+    fn invalid_lists(&self) -> Vec<(&'static str, SignedRoster)> {
+        let stranger = Device::generate(&self.laptop.p, self.account).unwrap();
+        let (watch, phone) = (&self.watch.device, &self.phone.device);
+        let next = self.child(self.tip());
+        let mut cases = Vec::new();
+
+        let mut bad = sign(next.clone(), watch);
+        bad.signature[0] ^= 1;
+        cases.push(("bad signature", bad));
+        let mut bad = sign(self.child(&self.chain[1]), watch);
+        bad.signature[0] ^= 1;
+        cases.push(("bad signature under an old list", bad));
+        cases.push(("signed by the removed phone", sign(next.clone(), phone)));
+        cases.push(("signed by a stranger", sign(next.clone(), &stranger)));
+
+        for (name, by) in [
+            ("unknown parent, removed phone", phone),
+            ("unknown parent, stranger", &stranger),
+        ] {
+            let mut orphan = next.clone();
+            orphan.prev = [9; 32];
+            cases.push((name, sign(orphan.clone(), by)));
+            orphan.version += 5;
+            cases.push((name, sign(orphan, by)));
+        }
+        let mut orphan = next.clone();
+        orphan.prev = [9; 32];
+        let mut orphan = sign(orphan, watch);
+        orphan.signature[0] ^= 1;
+        cases.push(("unknown parent, bad signature", orphan));
+
+        let mut reused = next.clone();
+        reused.devices.push(RosterEntry {
+            device: phone.id,
+            signature_key: phone.public_key().to_vec(),
+            added_at: self.now.wall_secs,
+        });
+        cases.push(("reused device ID", sign(reused, watch)));
+        let mut twice = next.clone();
+        twice.devices.push(twice.devices[0].clone());
+        cases.push(("device listed twice", sign(twice, watch)));
+        let mut skip = next.clone();
+        skip.version += 1;
+        cases.push(("known parent, wrong version", sign(skip, watch)));
+        let mut other = next.clone();
+        other.account.0[0] ^= 1;
+        cases.push(("another account", sign(other, watch)));
+
+        let mut genesis = self.chain[0].roster.clone();
+        genesis.devices[0].signature_key = stranger.public_key().to_vec();
+        cases.push(("another first list", sign(genesis, &stranger)));
+        let mut unsupported = next;
+        unsupported.version_tag += 1;
+        cases.push(("newer format, removed phone", sign(unsupported, phone)));
+        // Version 2 still listed the phone, so this signature is good.
+        for version in [3, 99] {
+            let list = self.newer_format(2, version, phone);
+            cases.push(("newer format under a list with the removed phone", list));
+        }
+        cases
+    }
+
+    /// Lists that a listed device really signed, so that something is wrong or missing.
+    fn telling_lists(&self) -> Vec<(&'static str, SignedRoster, CoreError)> {
+        let (watch, phone) = (&self.watch.device, &self.phone.device);
+        let next = self.child(self.tip());
+        let mut orphan = next.clone();
+        orphan.prev = [9; 32];
+        let mut gap = orphan.clone();
+        gap.version += 1;
+        let mut newer_format = next.clone();
+        newer_format.version_tag += 1;
+        let tag = newer_format.version_tag;
+        // The phone was listed in version 2, so this is a second valid version 3.
+        let fork = sign(self.child(&self.chain[2]), phone);
+        vec![
+            (
+                "two valid lists under one parent",
+                fork,
+                CoreError::RosterFork,
+            ),
+            (
+                "a listed device knows another history",
+                sign(orphan, watch),
+                CoreError::RosterFork,
+            ),
+            (
+                "a listed device signed after a list we miss",
+                sign(gap, watch),
+                CoreError::RosterChainMissing,
+            ),
+            (
+                "a listed device signed in a newer format",
+                sign(newer_format, watch),
+                CoreError::UnsupportedVersion(tag),
+            ),
+        ]
+    }
+}
+
+fn kind(result: Result<(), CoreError>) -> String {
+    format!("{result:?}")
+}
+
+#[test]
+fn invalid_published_lists_do_not_stop_recovery() {
+    let count = fixture().invalid_lists().len();
+    let mut failed = Vec::new();
+    for i in 0..count {
+        for first in [false, true] {
+            let mut f = fixture();
+            let (name, bad) = f.invalid_lists().swap_remove(i);
+            if first {
+                // The server decides about the order of the log.
+                let mut log = f.server.rosters(f.account);
+                log.insert(1, wire(&bad));
+                f.server.replace_rosters(f.account, log);
+            } else {
+                f.put(&[wire(&bad)]);
+            }
+            match f.recover() {
+                Ok(mut client) => {
+                    let done = f.done();
+                    let list = client.account.roster().effective(done).clone();
+                    assert_eq!(list.version, f.tip().roster.version + 1, "{name}");
+                    assert_eq!(list.devices.len(), 1, "{name}");
+                    assert_eq!(list.devices[0].device, client.device.id, "{name}");
+                }
+                Err(err) => failed.push((name, first, err)),
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[test]
+fn unreadable_published_lists_do_not_stop_recovery() {
+    let good = wire(fixture().tip());
+    let mut extra = good.clone();
+    extra.push(0);
+    for raw in [
+        vec![],
+        vec![0xff; 40],
+        good[..good.len() - 1].to_vec(),
+        extra,
+    ] {
+        let mut f = fixture();
+        f.put(&[raw]);
+        f.recover().unwrap();
+    }
+}
+
+/// An honest server may refuse lists that it can't read, but a dishonest one delivers them.
+#[test]
+fn recovery_copes_with_lists_that_only_a_malicious_server_delivers() {
+    for listed in [false, true] {
+        let mut s = MaliciousServer::default();
+        let (mut laptop, code) = TestClient::first_device(&mut s, sample(10));
+        let account = laptop.device.account;
+        s.attack(Attack::DeliverLateObjects { account });
+        let stranger = Device::generate(&laptop.p, account).unwrap();
+        let tip = laptop.account.roster().history().last().unwrap().clone();
+        let mut list = tip.roster.clone();
+        list.version += 1;
+        list.prev = tip.hash(laptop.p.crypto()).unwrap();
+        list.version_tag += 1;
+        let tag = list.version_tag;
+        let by = if listed { &laptop.device } else { &stranger };
+        let before = s.rosters(account).len();
+        for raw in [vec![], vec![0xff; 40], wire(&sign(list, by))] {
+            s.publish_roster(account, raw).unwrap();
+        }
+        assert_eq!(s.rosters(account).len(), before + 3);
+        let (start, done) = (sample(20), sample(20 + RECOVERY_DELAY_SECS));
+        let got = TestClient::recover(&mut s, &code, account, start, done).map(|_| ());
+        // Only the list of a device that still has a say stops recovery.
+        let expected = if listed {
+            Err(CoreError::UnsupportedVersion(tag))
+        } else {
+            Ok(())
+        };
+        assert_eq!(kind(got), kind(expected), "{listed}");
+    }
+}
+
+#[test]
+fn invalid_updates_during_the_wait_do_not_stop_recovery() {
+    let mut f = fixture();
+    let bad: Vec<_> = f.invalid_lists().into_iter().map(|(_, l)| l).collect();
+    for vetoes in [vec![], vec![f.junk_veto()]] {
+        f.recover_with_updates(&bad, &[], &vetoes).unwrap();
+        f.recover_with_updates(&[], &bad, &vetoes).unwrap();
+    }
+}
+
+#[test]
+fn telling_published_lists_still_stop_recovery() {
+    for i in 0..fixture().telling_lists().len() {
+        let mut f = fixture();
+        let (name, list, expected) = f.telling_lists().swap_remove(i);
+        // Invalid entries around it must not hide it.
+        let bad = f.junk();
+        // An honest server refuses the second of two valid lists, so this log is put in place.
+        f.put(&[&bad, &list, &bad].map(wire));
+        let got = kind(f.recover().map(|_| ()));
+        assert_eq!(got, kind(Err(expected)), "{name}");
+    }
+}
+
+#[test]
+fn telling_updates_during_the_wait_still_stop_recovery() {
+    let mut f = fixture();
+    let mut lists: Vec<_> = f
+        .telling_lists()
+        .into_iter()
+        .map(|(n, l, _)| (n, l))
+        .collect();
+    // A second version 3 is older than the list that recovery started from. Only the start
+    // looks at those.
+    let (_, old_fork) = lists.remove(0);
+    lists.push(("a change that applies at once", f.ordinary()));
+    let waiting = sign(f.child(f.tip()), &f.watch.device);
+    lists.push(("another change that waits", waiting));
+    for (name, list) in lists {
+        for vetoes in [vec![], vec![f.junk_veto()]] {
+            for log in [vec![list.clone()], vec![f.junk(), list.clone(), f.junk()]] {
+                for before in [true, false] {
+                    let (a, b) = if before {
+                        (&log[..], &[][..])
+                    } else {
+                        (&[][..], &log[..])
+                    };
+                    let got = kind(f.recover_with_updates(a, b, &vetoes).map(|_| ()));
+                    assert_eq!(got, kind(Err(CoreError::RosterFork)), "{name}, {before}");
+                }
+            }
+        }
+    }
+    f.recover_with_updates(&[], &[old_fork], &[]).unwrap();
+}
+
+#[test]
+fn a_newer_format_by_a_listed_device_stops_recovery_whatever_its_parent() {
+    let newer_format = kind(Err(CoreError::UnsupportedVersion(
+        fixture().tip().roster.version_tag + 1,
+    )));
+    for parent in 1..=3 {
+        for version in [parent as u64 + 1, 99] {
+            let mut f = fixture();
+            // Version 1 doesn't list the watch yet.
+            let by = if parent == 1 {
+                &f.laptop.device
+            } else {
+                &f.watch.device
+            };
+            let list = f.newer_format(parent, version, by);
+            f.put(&[wire(&list)]);
+            assert_eq!(kind(f.recover().map(|_| ())), newer_format, "{parent}");
+            // During the wait, versions up to the one that recovery started from are old.
+            let got = kind(f.recover_with_updates(&[], &[list], &[]).map(|_| ()));
+            let expected = match version {
+                99 => Err(CoreError::RosterChainMissing),
+                4 => Err(CoreError::RosterFork),
+                _ => Ok(()),
+            };
+            assert_eq!(got, kind(expected), "{parent}, {version}");
+        }
+    }
+}
+
+#[test]
+fn a_newer_format_by_a_device_that_the_last_recovery_replaced_stops_recovery() {
+    // The log can't show whether that recovery already took effect. While it waits, the laptop
+    // can still cancel it.
+    let f = fixture();
+    let p = &f.laptop.p;
+    let device = Device::generate(p, f.account).unwrap();
+    let (proposal, _) = start_recovery(p, &f.code, &f.chain, &device, f.now).unwrap();
+    let read = |list: SignedRoster| {
+        let log = [&f.chain[..], &[proposal.clone(), list]].concat();
+        RosterView::settled_chain(&log, f.account, p.crypto()).map(|_| ())
+    };
+    let list = f.newer_format(3, 4, &f.laptop.device);
+    let tag = list.roster.version_tag;
+    assert_eq!(read(list), Err(CoreError::UnsupportedVersion(tag)));
+    assert_eq!(read(f.newer_format(2, 3, &f.phone.device)), Ok(()));
+}
+
+#[test]
+fn a_valid_veto_behind_junk_still_stops_recovery() {
+    let f = fixture();
+    let p = Provider::new().unwrap();
+    let device = Device::generate(&p, f.account).unwrap();
+    let (proposal, _) = start_recovery(&p, &f.code, &f.chain, &device, f.now).unwrap();
+    let hash = proposal.hash(p.crypto()).unwrap();
+    let good = PendingVetoMessage {
+        proposal: proposal.clone(),
+        veto: PendingVeto::sign(hash, &f.laptop.device).unwrap(),
+    };
+    let mut sink = VecSink::default();
+    let mut view =
+        observe_recovery(&f.chain, proposal.clone(), f.now, p.crypto(), &mut sink).unwrap();
+    assert!(view
+        .apply_pending_veto(&f.junk_veto(), f.now, p.crypto(), &mut sink)
+        .is_err());
+    view.apply_pending_veto(&good, f.now, p.crypto(), &mut sink)
+        .unwrap();
+    let behind_junk = [f.flood(), vec![proposal.clone()]].concat();
+    for updates in [vec![proposal], behind_junk] {
+        let got = complete_recovery(
+            &p,
+            &device,
+            &mut view.clone(),
+            &updates,
+            &[],
+            f.laptop.account.id(),
+            0,
+            f.done(),
+        );
+        assert_eq!(kind(got.map(|_| ())), kind(Err(CoreError::PendingVetoed)));
+    }
+}
+
+#[test]
+fn a_valid_newer_list_is_the_start_of_recovery() {
+    let mut f = fixture();
+    let newer = f.ordinary();
+    for list in [&f.junk(), &newer, &f.junk()] {
+        f.server.publish_roster(f.account, wire(list)).unwrap();
+    }
+    let mut client = f.recover().unwrap();
+    let list = client.account.roster().effective(f.done()).clone();
+    assert_eq!(list.version, newer.roster.version + 1);
+}
+
+/// The laptop answers only after the recovery took effect. An honest server refuses both its
+/// list and its veto, so the next recovery isn't blocked.
+#[test]
+fn a_late_rival_and_a_late_veto_do_not_block_the_next_recovery() {
+    let mut f = fixture();
+    let (start, done) = (f.now, f.done());
+    let (mut first, code) =
+        TestClient::recover(&mut f.server, &f.code, f.account, start, done).unwrap();
+    let proposal = first.account.roster().history().last().unwrap().clone();
+    assert_eq!(proposal.signer_kind, SignerKind::Recovery);
+
+    let late = Err(PublishRefusal::AlreadyTookEffect);
+    assert_eq!(
+        f.server.publish_roster(f.account, wire(&f.ordinary())),
+        late
+    );
+    let hash = proposal.hash(f.laptop.p.crypto()).unwrap();
+    let veto = PendingVeto::sign(hash, &f.laptop.device).unwrap();
+    assert_eq!(
+        f.server.post_veto(&PendingVetoMessage { proposal, veto }),
+        late
+    );
+
+    // The recovered phone published a change of its own. The server counts the next 72 hours only
+    // once that one is in effect.
+    let again = sample(done.wall_secs + RECOVERY_DELAY_SECS + 1);
+    let end = sample(again.wall_secs + RECOVERY_DELAY_SECS);
+    let (mut next, _) = TestClient::recover(&mut f.server, &code, f.account, again, end).unwrap();
+    let list = next.account.roster().effective(end).clone();
+    assert_eq!(list.version, f.tip().roster.version + 3);
+    assert_eq!(list.devices.len(), 1);
+    assert_eq!(list.devices[0].device, next.device.id);
+}
+
+#[test]
+fn a_flood_of_invalid_lists_does_not_stop_recovery() {
+    let mut f = fixture();
+    let bad: Vec<_> = f.invalid_lists().into_iter().map(|(_, l)| l).collect();
+    let flood: Vec<_> = bad.iter().cycle().take(6_000).cloned().collect();
+    f.recover_with_updates(&flood, &[], &[]).unwrap();
+    let crypto = f.laptop.p.crypto();
+    let log = [&f.chain[..1], &flood, &f.chain[1..]].concat();
+    let read = |log: &[SignedRoster]| RosterView::settled_chain(log, f.account, crypto);
+    assert_eq!(read(&log).as_ref(), Ok(&f.chain));
+}
+
+/// More than the 16,384 entries that once were the limit.
+const FLOOD: usize = 20_000;
+
+impl Fixture {
+    /// Distinct invalid lists under `parent` that the still listed watch really signed. Each one
+    /// adds a device with a new ID, so its check walks the whole chain. Only then does it fail,
+    /// because it gives the laptop another key.
+    fn signed_junk(&self, parent: &SignedRoster, count: usize) -> Vec<SignedRoster> {
+        let mut list = self.child(parent);
+        let laptop = self.laptop.device.id;
+        let swapped = list.devices.iter_mut().find(|d| d.device == laptop);
+        swapped.unwrap().signature_key[0] ^= 1;
+        let mut new = list.devices[0].clone();
+        new.signature_key[1] ^= 1;
+        list.devices.push(new);
+        let next = |i: usize| {
+            let id = &mut list.devices.last_mut().unwrap().device.0;
+            id[..8].copy_from_slice(&i.to_be_bytes());
+            sign(list.clone(), &self.watch.device)
+        };
+        (0..count).map(next).collect()
+    }
+
+    /// Anyone can post most of these. A stolen phone that is still listed signed the rest.
+    fn flood(&self) -> Vec<SignedRoster> {
+        let stranger = Device::generate(&self.laptop.p, self.account).unwrap();
+        let mut junk = self.signed_junk(self.tip(), 100);
+        junk.resize(FLOOD, sign(self.child(self.tip()), &stranger));
+        junk
+    }
+}
+
+/// Anyone who can post, and a stolen phone that is still listed, may fill the log. Recovery
+/// works anyway, and the server's check before releasing the old history agrees.
+#[test]
+fn a_full_log_does_not_block_recovery() {
+    let mut f = fixture();
+    let flood = f.flood();
+    f.recover_with_updates(&flood, &[], &[]).unwrap();
+    f.recover_with_updates(&[], &flood, &[]).unwrap();
+
+    let p = Provider::new().unwrap();
+    let device = Device::generate(&p, f.account).unwrap();
+    let (proposal, _) = start_recovery(&p, &f.code, &f.chain, &device, f.now).unwrap();
+    let hash = proposal.hash(p.crypto()).unwrap();
+    let log = [&f.chain[..], &flood, &[proposal]].concat();
+    let (since, now) = (ServerTime(0), ServerTime(RECOVERY_DELAY_SECS));
+    assert_eq!(
+        escrow_release_allowed(f.account, &log, &[], hash, since, now, p.crypto()),
+        ReleaseDecision::Release
+    );
+
+    f.put(&flood.iter().map(wire).collect::<Vec<_>>());
+    f.recover().unwrap();
+}
+
+#[test]
+fn what_matters_is_found_behind_a_full_log() {
+    let mut f = fixture();
+    let flood = f.flood();
+    let read = |log: &[SignedRoster]| {
+        RosterView::settled_chain(log, f.account, f.laptop.p.crypto()).map(|_| ())
+    };
+    for (name, list, expected) in f.telling_lists() {
+        for log in [
+            [&f.chain[..], &flood, std::slice::from_ref(&list)].concat(),
+            [&[list], &flood[..], &f.chain[..]].concat(),
+        ] {
+            assert_eq!(read(&log), Err(expected.clone()), "{name}");
+        }
+    }
+    let newer_format = f.newer_format(3, 4, &f.watch.device);
+    for list in [f.ordinary(), newer_format] {
+        let updates = [&flood[..], &[list]].concat();
+        let got = f.recover_with_updates(&[], &updates, &[]).map(|_| ());
+        assert_eq!(kind(got), kind(Err(CoreError::RosterFork)));
+    }
+}
+
+/// The server decides about the order. Each entry costs a few signature checks at most, in any
+/// order: one for a first list, one or two as a next list, and the same again for a conflict.
+#[test]
+fn the_order_of_a_full_log_does_not_matter() {
+    let f = fixture();
+    let crypto = CountingCrypto::new(f.laptop.p.crypto());
+    let junk = f.signed_junk(f.tip(), 200);
+    let ordered = [&f.chain[..], &junk].concat();
+    let junk_first = [&junk[..], &f.chain].concat();
+    let between: Vec<_> = f
+        .chain
+        .iter()
+        .flat_map(|l| [&junk[..], std::slice::from_ref(l)].concat())
+        .collect();
+    for mut log in [ordered, junk_first, between] {
+        for _ in 0..2 {
+            crypto.reset();
+            let read = RosterView::settled_chain(&log, f.account, &crypto);
+            assert_eq!(read.as_ref(), Ok(&f.chain));
+            assert!(
+                crypto.verify_sigs() <= 5 * log.len(),
+                "{}",
+                crypto.verify_sigs()
+            );
+            log.reverse();
+        }
+    }
+}
+
+/// Prints the time for up to 100,000 of the dearest invalid entries, after a chain of any length
+/// and in the worst order, and for the same entries during the wait.
+#[test]
+#[ignore = "measurement: run with --release -- --ignored --nocapture"]
+fn time_to_read_a_full_log() {
+    let f = fixture();
+    let p = &f.laptop.p;
+    let mut long = f.chain.clone();
+    while long.len() < gotthard_core::MAX_HISTORY_WALK {
+        let next = sign(f.child(long.last().unwrap()), &f.watch.device);
+        long.push(next);
+    }
+    for chain in [&f.chain, &long] {
+        let device = Device::generate(p, f.account).unwrap();
+        let (proposal, _) = start_recovery(p, &f.code, chain, &device, f.now).unwrap();
+        let sink = &mut VecSink::default();
+        let start = observe_recovery(chain, proposal, f.now, p.crypto(), sink).unwrap();
+        let mut reversed = chain.clone();
+        reversed.reverse();
+        for count in [0, 25_000, 50_000, 100_000] {
+            let what = format!("{} versions, {count} invalid entries", chain.len());
+            let junk = f.signed_junk(chain.last().unwrap(), count);
+            for (order, log) in [
+                ("in order", [&chain[..], &junk].concat()),
+                ("reversed", [&junk[..], &reversed].concat()),
+            ] {
+                let clock = std::time::Instant::now();
+                let read = RosterView::settled_chain(&log, f.account, p.crypto());
+                let time = clock.elapsed();
+                assert_eq!(read.as_ref(), Ok(chain));
+                println!("{what}, {order}: {time:.2?}");
+            }
+            let (view, id) = (&mut start.clone(), f.laptop.account.id());
+            let clock = std::time::Instant::now();
+            // Too early, so this only reads the updates.
+            let got = complete_recovery(p, &device, view, &junk, &[], id, 0, f.now).map(|_| ());
+            let time = clock.elapsed();
+            assert!(matches!(
+                got,
+                Err(CoreError::RecoveryNotYetEffective { .. })
+            ));
+            println!("{what}, during the wait: {time:.2?}");
+        }
+    }
+}
+
+#[test]
+fn an_older_log_is_still_detected() {
+    use gotthard_core::AdmissionReason::KeyNotInRoster;
+    // The server cuts the log short. The account group and the seals show it.
+    for (keep, expected) in [
+        (1, CoreError::AdmissionDenied(KeyNotInRoster)),
+        (2, CoreError::AdmissionDenied(KeyNotInRoster)),
+        (3, CoreError::RemovalSealNotEscrowed),
+    ] {
+        let mut f = fixture();
+        let mut log: Vec<_> = f.chain[..keep].iter().map(wire).collect();
+        log.push(wire(&f.junk()));
+        f.server.replace_rosters(f.account, log);
+        let got = kind(f.recover().map(|_| ()));
+        assert_eq!(got, kind(Err(expected)), "{keep} of 4");
+    }
+}
+
+#[test]
+fn a_log_without_a_valid_start_is_refused() {
+    let f = fixture();
+    let crypto = f.laptop.p.crypto();
+    let read = |log: &[SignedRoster], account| RosterView::settled_chain(log, account, crypto);
+    assert_eq!(read(&f.chain, f.account).as_ref(), Ok(&f.chain));
+    let mut twice = f.chain.clone();
+    twice.extend(f.chain.clone());
+    twice.reverse();
+    assert_eq!(read(&twice, f.account).as_ref(), Ok(&f.chain));
+    let missing = Err(CoreError::RosterChainMissing);
+    assert_eq!(read(&[], f.account), missing);
+    assert_eq!(read(&f.chain, AccountId([9; 32])), missing);
+    assert_eq!(read(&f.chain[1..], f.account), missing);
+}

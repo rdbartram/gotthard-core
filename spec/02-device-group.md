@@ -210,6 +210,37 @@ A timer of duration `D` matures only when **both** `wall_secs.saturating_sub(fir
 
 A forward wall jump alone cannot shorten a delay. An attacker controlling wall time and forcing reboots can gain at most six hours per observed reboot. Honest gaps longer than the cap can extend a delay. The A7 event sink reports `RecoveryPending` immediately on accepting a new pending recovery so the owner can act during the delay.
 
+### Reading a published log
+
+**Draft for Ryan.** A server, or a device that was removed, can put anything into the published log of device lists. Recovery reads that log without any earlier state, so it must not stop at junk, and it must not hide what matters. The core does this for every app (`RosterView::settled_chain` at the start, `complete_recovery` for what arrives during the 72 hours).
+
+**Skip, and carry on:**
+
+- an entry that doesn't decode, or belongs to another account;
+- an entry whose parent is known and that is invalid under it, for example a bad signature, a key its parent doesn't list, or `DeviceIdReused`;
+- an entry whose parent is unknown and that isn't signed by a key on the current list. Nobody can check it, and it proves nothing.
+
+**Stop, and report:**
+
+| Found | Error |
+|---|---|
+| At the start: two valid lists under one parent | `RosterFork` |
+| During the wait: any valid list that competes with the recovery, wherever it stands in the log | `RecoveryCancelled`, or `RosterFork` if the recovery takes effect in the same call |
+| A list with an unknown parent, signed by a key on the current list. That device saw a list that is missing here | `RosterFork` up to the next version, `RosterChainMissing` beyond it |
+| A list in a newer format, signed by a key on the current list, or on the list a recovery just replaced | `UnsupportedVersion` |
+
+If the recovery takes effect in the same call, the middle two rows give `RosterFork`, or `RosterChainMissing` for a version further ahead.
+
+Nobody can check a list in a newer format. Under any other signer it is therefore skipped, even if an older list names that signer. Otherwise a removed device could block every recovery with one such list.
+
+- Sort out invalid entries **before** applying anything. Even a refused entry moves the clock. The recovery then takes effect, and a genuine cancellation behind the junk would look too late.
+- **Admin recovery** follows the same rules, also when it applies at once. If the log holds a valid rival under the same parent before the new device has finished, it stops with `RosterFork`, because the new device can't tell which list came first. Only the server's late-veto rule (below) keeps a stolen device from blocking an immediate recovery this way.
+- **The number of entries has no limit.** Anyone who can post, or a stolen device that is still listed, could use it up and block recovery for good. An entry that a limit leaves out could also be the one that matters. Only the valid chain has a limit, `MAX_HISTORY_WALK` versions after the first. Beyond the log itself, the core's memory grows only with that chain.
+- The time grows at most with the number of entries times the length of the chain, whatever order the server chooses. So the server limits who can post and how much it stores, but it must never drop a valid list to do so.
+- An app reads the log in parts, and drops an entry that is far too large before decoding it. It must not stop after some number of entries and treat the rest as missing.
+- A failed download or a storage error is not an invalid entry. The app must report it and try again, never treat it as an empty or shorter log.
+- **Limits.** A removed device can still sign a valid second list under an old version that listed it. That is a real conflict, so recovery stops. The protection is the server's late-veto rule, which refuses a list for a version that already took effect. That rule can't read a list in a newer format, so such a list must not count here. During the wait, a conflict under such an old version isn't looked at, because the new device already holds a chain. If the app loses that state and starts again, the same list does stop it. A device that the last recovery replaced can still stop the next one with a list in a newer format, until another change follows that recovery: the log doesn't show whether the recovery already took effect. A device that is still listed can also stop a recovery with a list whose parent it invented, or by signing more valid versions than `MAX_HISTORY_WALK`. The server must prevent both (see "Lists that don't verify" and the limit under "What the server may refuse"). A dishonest server can ignore the late-veto rule or refuse to serve the log, and so block a recovery. A flood of junk only makes it slower. It can't make a wrong list count. A log that is merely cut short looks valid here; the account group and the recovery seals show it later.
+
 ### Key refresh and expiry
 
 Each device schedules a self-update in each account group and space after `SELF_UPDATE_SECS` (604 800 seconds, seven days). Start at local creation or Welcome acceptance. Use the two-clock rule above. Reset the timer on a successful merge that refreshes this device's MLS leaf. This includes its own Commit with an UpdatePath and a peer Commit covering its authenticated Update. A peer refreshing only its own leaf leaves the timer running. Sending a proposal, clearing a staged commit and processing an application message do not refresh the leaf. Leaf Updates must preserve the roster identity and signing key. The usual membership, history-wrap and space policy checks apply. For ordered delivery supply the local merge time to `merge_pending_commit_at`. Legacy operations without a time argument use the most recent local observation, which can schedule the next refresh early.

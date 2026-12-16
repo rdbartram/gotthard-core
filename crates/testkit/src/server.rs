@@ -657,6 +657,13 @@ impl HonestServer {
         (chain, vetoes)
     }
 
+    /// Serve exactly `log` for `account`, as a server that drops or reorders entries would.
+    /// What was in effect belongs to the old log, so it is forgotten.
+    pub fn replace_rosters(&mut self, account: AccountId, log: Vec<Vec<u8>>) {
+        self.in_effect.remove(&account);
+        self.rosters.insert(account, log);
+    }
+
     /// Read-only snapshot of stored roster bytes for `account`.
     pub(crate) fn rosters_snapshot(&self, account: AccountId) -> Vec<Vec<u8>> {
         self.rosters.get(&account).cloned().unwrap_or_default()

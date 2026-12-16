@@ -381,6 +381,23 @@ impl DeviceRoster {
     }
 }
 
+/// Errors that mean a list itself is bad. Anything else, such as a failing crypto provider, is a
+/// local problem and must reach the caller.
+fn is_invalid(err: &CoreError) -> bool {
+    matches!(
+        err,
+        CoreError::Codec
+            | CoreError::DeviceIdReused
+            | CoreError::LimitExceeded { .. }
+            | CoreError::UnsupportedVersion(_)
+            | CoreError::UnsupportedSuite
+            | CoreError::RosterChainMissing
+            | CoreError::RosterFork
+            | CoreError::RosterUnauthorisedSigner
+            | CoreError::RosterBadSignature
+    )
+}
+
 impl SignedRoster {
     pub(crate) fn check_sizes(&self) -> Result<(), CoreError> {
         self.roster.check_sizes()?;
@@ -415,14 +432,31 @@ impl SignedRoster {
     ) -> Result<(), CoreError> {
         self.check_sizes()?;
         self.roster.validate()?;
-        let permitted = match self.signer_kind {
+        self.verify_signer(authority, crypto)
+    }
+
+    /// Signed by a key that `authority` lists, whatever the content.
+    fn signed_under(&self, authority: &DeviceRoster, crypto: &impl OpenMlsCrypto) -> bool {
+        self.verify_signer(authority, crypto).is_ok()
+    }
+
+    /// The signer key is one that `authority` lists. This checks no signature.
+    fn signer_listed(&self, authority: &DeviceRoster) -> bool {
+        match self.signer_kind {
             SignerKind::Device => authority.has_key(&self.signer_key),
             SignerKind::Recovery => authority
                 .recovery_signers
                 .iter()
                 .any(|r| r.signature_key == self.signer_key),
-        };
-        if !permitted {
+        }
+    }
+
+    fn verify_signer(
+        &self,
+        authority: &DeviceRoster,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<(), CoreError> {
+        if !self.signer_listed(authority) {
             return Err(CoreError::RosterUnauthorisedSigner);
         }
         if self.signature.len() != 64 {
@@ -925,6 +959,162 @@ impl RosterView {
         }
         view.effective(now);
         Ok(view)
+    }
+
+    /// **Draft for Ryan.** Pick the settled chain of `account` out of a published log that anyone
+    /// may have written to (spec/02, "Reading a published log"). Invalid entries are skipped.
+    ///
+    /// Never skipped: two valid lists under one parent, and a list that a currently listed key
+    /// signed under a parent missing here or in a newer format. Those return an error, because
+    /// the log is forked or incomplete. A log that is merely cut short can't be noticed here.
+    ///
+    /// The chain can end with a change that still waits, such as an earlier recovery attempt: the
+    /// log holds no times. It starts at the first valid first version in the log, which the
+    /// caller must authenticate. With a false one, recovery fails later.
+    ///
+    /// The log has no size limit: junk could use it up, and an entry left out could be the one
+    /// that matters. Beyond `published`, memory grows only with the valid chain. The time grows
+    /// with the number of entries times the length of the chain, in any order. The caller limits
+    /// how much it fetches.
+    pub fn settled_chain(
+        published: &[SignedRoster],
+        account: AccountId,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<Vec<SignedRoster>, CoreError> {
+        let own = || published.iter().filter(|r| r.roster.account == account);
+        let mut failed = CoreError::RosterChainMissing;
+        let mut start = None;
+        let mut total = 0usize;
+        for (at, entry) in own().enumerate() {
+            total = at + 1;
+            if start.is_none() {
+                match Self::genesis(entry.clone(), crypto) {
+                    Ok(view) => start = Some((at, view)),
+                    Err(err) if is_invalid(&err) => failed = err,
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        let (at, mut view) = start.ok_or(failed)?;
+        let mut tip = view.current.hash(crypto)?;
+        let mut index = BTreeMap::from([(tip, 0)]);
+        // Go round the log until one whole round brings no next version. A log in order takes
+        // two rounds. Each entry names one parent, so its signature is checked here only once.
+        let mut unseen = total;
+        for entry in own().cycle().skip(at + 1) {
+            if unseen == 0 {
+                break;
+            }
+            unseen -= 1;
+            if entry.roster.prev != tip || !entry.signed_under(&view.current.roster, crypto) {
+                continue;
+            }
+            match entry.verify_child(&view.current, view.history.iter(), crypto) {
+                Ok(()) => {}
+                Err(err) if is_invalid(&err) => continue,
+                Err(err) => return Err(err),
+            }
+            limits::history_walk(index.len())?;
+            tip = entry.hash(crypto)?;
+            index.insert(tip, index.len());
+            view.history
+                .push(std::mem::replace(&mut view.current, entry.clone()));
+            unseen = total;
+        }
+        for entry in own() {
+            if let Some(err) = view.off_chain(entry, &index, crypto)? {
+                return Err(err);
+            }
+        }
+        view.history.push(view.current);
+        Ok(view.history)
+    }
+
+    /// What an entry that this view did not take says about the log. `None`: it is invalid, or
+    /// already in the chain, and says nothing. `index` maps the hash of each version to it.
+    fn off_chain(
+        &self,
+        entry: &SignedRoster,
+        index: &BTreeMap<[u8; 32], usize>,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<Option<CoreError>, CoreError> {
+        if entry.check_sizes().is_err() || entry.roster.account != self.current.roster.account {
+            return Ok(None);
+        }
+        let parent = index.get(&entry.roster.prev).copied();
+        let authority = parent
+            .and_then(|i| self.history.get(i))
+            .unwrap_or(&self.current);
+        // Cheapest first: junk from a key without any say ends here, after a byte comparison.
+        if !entry.signed_under(&authority.roster, crypto)
+            || index.contains_key(&entry.hash(crypto)?)
+        {
+            return Ok(None);
+        }
+        if let Err(newer_format) = check_version(entry.roster.version_tag) {
+            // Nobody can check the list itself, so it counts only if its signer still has a say:
+            // on the current list, or on the one that a recovery just replaced. A device removed
+            // earlier could otherwise block every recovery.
+            let replaced = self
+                .history
+                .last()
+                .filter(|_| self.current.signer_kind == SignerKind::Recovery);
+            let matters = std::iter::once(&self.current)
+                .chain(replaced)
+                .any(|list| entry.signer_listed(&list.roster));
+            return Ok(matters.then_some(newer_format));
+        }
+        let Some(parent) = parent else {
+            // A listed key must have seen that parent, so something is missing here.
+            let next = self.current.roster.version.saturating_add(1);
+            return Ok(Some(if entry.roster.version > next {
+                CoreError::RosterChainMissing
+            } else {
+                CoreError::RosterFork
+            }));
+        };
+        match entry.verify_child(authority, self.history.iter().take(parent), crypto) {
+            Ok(()) => Ok(Some(CoreError::RosterFork)),
+            Err(err) if is_invalid(&err) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Whether `entry` from a published log is invalid and says nothing about the log (spec/02,
+    /// "Reading a published log"). Ask before [`Self::apply`], which moves the clock even when it
+    /// refuses. `index` is a cache for repeated calls.
+    pub(crate) fn may_skip(
+        &self,
+        entry: &SignedRoster,
+        index: &mut BTreeMap<[u8; 32], usize>,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<bool, CoreError> {
+        // The chain only grows, so its length shows whether the cache is current.
+        if index.len() != self.history.len() + 1 {
+            index.clear();
+            for (i, list) in self.history().enumerate() {
+                index.insert(list.hash(crypto)?, i);
+            }
+        }
+        // A successor of the waiting version can be checked fully only once that one took effect.
+        if let Some(pending) = &self.pending {
+            if entry.roster.prev == pending.signed.hash(crypto)? {
+                return Ok(entry.check_sizes().is_err()
+                    || !entry.signed_under(&pending.signed.roster, crypto));
+            }
+        }
+        if self.off_chain(entry, index, crypto)?.is_some() {
+            return Ok(false);
+        }
+        // A recovery that just took effect lists only the new device. The devices it replaced
+        // could still know a list that is missing here.
+        let replaced = self.history.last().filter(|_| {
+            self.current.signer_kind == SignerKind::Recovery
+                && entry.check_sizes().is_ok()
+                && entry.roster.account == self.current.roster.account
+                && !index.contains_key(&entry.roster.prev)
+        });
+        Ok(!replaced.is_some_and(|list| entry.signed_under(&list.roster, crypto)))
     }
 
     /// [`Self::from_history`], reporting every device of the accepted chain as
@@ -1536,6 +1726,24 @@ impl RosterView {
         } else {
             RosterChange::Applied
         })
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+
+    #[test]
+    fn local_errors_are_not_taken_for_an_invalid_list() {
+        assert!(is_invalid(&CoreError::RosterBadSignature));
+        for local in [
+            CoreError::Mls("roster hash failed"),
+            CoreError::PendingVetoed,
+            CoreError::RecoveryRateLimited,
+            CoreError::RecoveryNotYetEffective { at: 1 },
+        ] {
+            assert!(!is_invalid(&local), "{local:?}");
+        }
     }
 }
 
