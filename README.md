@@ -39,7 +39,7 @@ openmls = { version = "=0.10.0-rc.2", features = ["js"] }
 
 Random numbers then come from the browser's `crypto.getRandomValues`, and the current time from the browser's clock. The feature adds one package that this repository's `Cargo.lock` does not have: `web-time`.
 
-Without the feature the build must fail, so a forgotten setting can't turn into a weak random source. `scripts/check-wasm-no-random-source.sh` checks that. Never set `--cfg getrandom_backend=...` for a browser build: it replaces the browser's source even when the feature is on.
+Without the feature the build must fail, so a forgotten setting can't turn into a weak random source. `scripts/check-wasm-no-random-source.sh` checks that. Never set `--cfg getrandom_backend=...` for a browser build: it replaces the browser's source even when the feature is on. With `custom`, a faulty random source can produce predictable keys without reporting an error.
 
 Only compiling has been tested. Nothing has been run in a browser yet.
 
