@@ -167,6 +167,21 @@ fn dropped_id_cannot_return_to_keep_its_list_back() {
     assert!(update.omitted.is_empty());
     let listed: BTreeSet<_> = update.manifests.iter().map(|(id, _)| *id).collect();
     assert_eq!(listed, BTreeSet::from([a.id, b.id]));
+
+    // Once that list settles, the same release has nothing left to publish.
+    f.settle();
+    let tip = f.account.roster.tip().clone();
+    assert_eq!(
+        f.propose(&release, &mut Default::default()),
+        Err(CoreError::BackfillAllOmitted {
+            omitted: BTreeMap::from([
+                (a.id, BackfillOmission::AlreadySealed),
+                (b.id, BackfillOmission::AlreadySealed),
+            ]),
+        })
+    );
+    assert_eq!(f.account.roster.tip(), &tip);
+    assert!(f.account.roster.pending().is_none());
 }
 
 #[test]

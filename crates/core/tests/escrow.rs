@@ -1,6 +1,6 @@
 //! GOT-42 T9: R1 escrow release policy, client gate and escrow state (spec/02 R1, spec/07).
 use gotthard_core::{
-    account::Account,
+    account::{Account, BackfillOmission},
     decode_exact,
     device::Device,
     recovery::{
@@ -1002,9 +1002,12 @@ fn check_late_backfill(mut f: IndexRelease) {
         &tip.roster
     );
     assert_eq!(f.acct.roster().effective(mature), &update.roster.roster);
-    assert!(matches!(
+    assert_eq!(
         f.acct
-            .propose_released_removals(&f.released, &f.entries, &[], mature, c, &mut sink),
-        Err(CoreError::RemovalSealNotEscrowed)
-    ));
+            .propose_released_removals(&f.released, &f.entries, &[], mature, c, &mut sink)
+            .err(),
+        Some(CoreError::BackfillAllOmitted {
+            omitted: [(id, BackfillOmission::AlreadySealed)].into(),
+        })
+    );
 }

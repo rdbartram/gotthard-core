@@ -1,5 +1,7 @@
 //! Error type. Variants never carry key material.
 
+use crate::{account::BackfillOmission, DeviceId};
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// Why a device admission was refused.
@@ -53,6 +55,11 @@ pub enum CoreError {
     AuthoredIndexMismatch,
     #[error("removal seal is outside the committed pre-loss index")]
     RemovalSealNotEscrowed,
+    /// Every dropped device was excluded. Show each device and its reason.
+    #[error("all dropped devices were omitted from the recovery backfill")]
+    BackfillAllOmitted {
+        omitted: BTreeMap<DeviceId, BackfillOmission>,
+    },
     #[error("persisted state awaits counter commit: reopen it before sealing")]
     StatePendingCommit,
     #[error("lineage restore requires an authenticated MLS inventory")]
