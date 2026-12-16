@@ -111,6 +111,9 @@ pub enum CoreError {
     RecoveryCodeChecksum,
     #[error("signing seed and public key do not match")]
     SigningKeyMismatch,
+    /// A removed device comes back only under a new ID (spec/02).
+    #[error("device ID was already used by another device of this account")]
+    DeviceIdReused,
     #[error("recovery key mismatch")]
     RecoveryKeyMismatch,
     /// During removal backfill, another pending roster change can delay
