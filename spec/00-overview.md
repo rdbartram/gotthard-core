@@ -148,6 +148,7 @@ Limits are inclusive. Reject excess input with `LimitExceeded` before allocating
 | `MAX_SEEN_BOOTS` | 64 | Recent boot IDs including the current boot (spec/02). Evict the oldest first. |
 | `KT_MAX_NOTE_BYTES` | 131,072 | **Draft for Ryan (S0b T6a):** maximum bytes in one C2SP signed checkpoint note, checked before decoding ([08](08-key-transparency.md#checkpoints)). Excess gives `Codec`. |
 | `KT_MAX_NOTE_SIGNATURES` | 32 | **Draft for Ryan (S0b T6a):** maximum signature lines in one C2SP signed checkpoint note, checked before decoding ([08](08-key-transparency.md#checkpoints)). Excess gives `Codec`. |
+| `KT_MAX_KEY_NAME_BYTES` | 255 | **Draft for Ryan (S0b T6a):** maximum UTF-8 byte length of a C2SP log origin or witness key name (matches C2SP's 1-byte name length limit; [08](08-key-transparency.md#checkpoints)). Excess gives `Codec` on wire notes or `KtPolicyInvalid` in `QuorumPolicy`. |
 | `KT_MAX_EXTERNALS` | 7 | **Draft for Ryan (S0b T6a):** maximum configured external witnesses in one `QuorumPolicy` ([08](08-key-transparency.md#checkpoints)). Excess gives `KtPolicyInvalid`. |
 | `KT_MAX_FUTURE_SECS` | 300 | **Draft for Ryan (S0b T6a):** maximum seconds a directory-log `EpochRoot.logged_at` may lie ahead of `VerifiedCheckpoint::external_time()` ([08](08-key-transparency.md#checkpoints)). Excess gives `KtLoggedAtInvalid`. |
 

@@ -36,6 +36,7 @@ pub const MAX_ROLE_NAME_BYTES: usize = 64;
 pub const MAX_CONTENT_KIND_BYTES: usize = 64;
 pub const KT_MAX_NOTE_BYTES: usize = 131_072;
 pub const KT_MAX_NOTE_SIGNATURES: usize = 32;
+pub const KT_MAX_KEY_NAME_BYTES: usize = 255;
 pub const KT_MAX_EXTERNALS: usize = 7;
 pub const KT_MAX_FUTURE_SECS: u64 = 300;
 

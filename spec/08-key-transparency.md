@@ -36,7 +36,7 @@ Checkpoints are carried as C2SP signed notes (`tlog-checkpoint` + `tlog-cosignat
 - **Signed text (`text`):** `text` includes the newline (`\n`) after the third line, and does **not** include the empty line that separates the body from the signature block.
 - **Signature lines:** after the empty line, one or more lines of the form `— <name> <base64(key_id[4] || signature)>`, where `—` is U+2014 (EM DASH) followed by a single space.
   - `key_id = SHA-256(name || 0x0A || key_type || public_key)[..4]`.
-  - Valid key names are non-empty and contain no whitespace, control characters, or `+`.
+  - Valid key names are non-empty, at most `KT_MAX_KEY_NAME_BYTES` (255) UTF-8 bytes (matching C2SP's one-byte name length limit), and contain no whitespace, control characters, or `+`.
   - Two signature lines with the same `(name, key_id)` are rejected with `CoreError::Codec`.
   - Every signature payload after the 4-byte `key_id` must be non-empty.
 - **Strict Base64:** standard alphabet with padding (RFC 4648 §4). Whitespace, URL-safe alphabet, missing or extra padding, invalid lengths, and non-zero trailing unused bits are rejected with `CoreError::Codec`, so every byte string has a single canonical encoding.
@@ -61,7 +61,7 @@ Checkpoints are carried as C2SP signed notes (`tlog-checkpoint` + `tlog-cosignat
 - any witness name (own or external) is invalid or duplicated;
 - any Ed25519 key (own or external) is malformed, weak, or duplicated across own and external entries.
 
-`verify_checkpoint` requires the expected `origin`, a valid `0x01` log signature, a valid non-zero cosignature from `own`, and valid non-zero cosignatures from at least `external_needed` distinct external witnesses. On success it returns `VerifiedCheckpoint` (private fields), exposing:
+`verify_checkpoint` requires the expected `origin`, a valid `0x01` log signature, a valid non-zero cosignature from `own`, and valid non-zero cosignatures from at least `external_needed` distinct external witnesses. It refuses with `CoreError::KtPolicyInvalid` if `log_key` matches `policy.own` or any configured external witness key (C2SP forbids reusing one key across signature types). On success it returns `VerifiedCheckpoint` (private fields), exposing:
 
 - `cosig_time(witness) -> Option<u64>`: the verified non-zero timestamp for `own` or any external witness that cosigned the note;
 - `external_time() -> u64`: the `time_externals_needed`-th latest external witness timestamp (used for `logged_at` checks and downstream freshness).
@@ -73,13 +73,13 @@ Checkpoints are carried as C2SP signed notes (`tlog-checkpoint` + `tlog-cosignat
 1. If `checkpoint.size == 0`, return `CoreError::KtInclusion` (checked before subtracting `1`).
 2. Verify an RFC 6962 inclusion proof for `leaf.leaf_hash()` at index **`size - 1`** under `checkpoint.root`. A valid inclusion proof for any earlier leaf (`index < size - 1`) is rejected with `CoreError::KtInclusion`.
 3. Require `leaf.logged_at <= checkpoint.external_time().saturating_add(KT_MAX_FUTURE_SECS)` (300 s); otherwise return `CoreError::KtLoggedAtInvalid`.
-4. Return `VerifiedEpochRoot` (private fields, carrying its `VerifiedCheckpoint` and `EpochRoot`).
+4. Return `VerifiedEpochRoot` (private fields, carrying its `VerifiedCheckpoint`, `EpochRoot`, and `origin()` accessor). Directory callers (T7) must check that `VerifiedEpochRoot::origin()` matches the expected directory-log origin rather than another log (such as the web-bundle log).
 
 **What `logged_at` proves (stated limit):** `logged_at` is only what the log operator claimed when logging the epoch. An operator writing a false future `logged_at` can pass a lagged device's local check, but the false timestamp remains permanently in the public log where external auditors can detect it.
 
 ### Consistency proofs (`verify_consistency`)
 
-`verify_consistency(old, new, proof, crypto) -> Result<(), CoreError>` verifies an RFC 6962 (RFC 9162 §2.1.4.2) consistency proof from `old` to `new`:
+`verify_consistency(old, new, proof, crypto) -> Result<(), CoreError>` verifies an RFC 6962 (RFC 9162 §2.1.4.2) consistency proof from `old` to `new`. Callers **must** pass only checkpoints already verified by `verify_checkpoint` (or restored from a sealed local snapshot of a prior `VerifiedCheckpoint`); `verify_consistency` checks Merkle tree consistency only and does not re-verify checkpoint signatures:
 
 - Mismatched `origin`, `new.size < old.size`, or proof length exceeding 64 hashes returns `CoreError::KtInclusion`.
 - `old.size == 0` requires `old.root == SHA-256("")`, an empty proof, and (when `new.size == 0`) `new.root == SHA-256("")`.
