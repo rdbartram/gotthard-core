@@ -57,6 +57,8 @@ impl Account {
             .lock()
             .map_err(|_| CoreError::MigrationRejected)?;
         table.observe_content_group(&self.group)?;
+        // Held like a space, so that another group's claim cannot close it.
+        table.observe_local_space(self.id);
         let context = table.content_context(group)?;
         if context.is_none() && (group != self.id || !self.group.is_active()) {
             return Err(CoreError::MigrationRejected);
