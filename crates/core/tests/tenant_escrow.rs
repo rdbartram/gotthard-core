@@ -1677,6 +1677,174 @@ fn an_early_no_to_old_messages_does_not_stop_the_admin_recovery() {
     }
 }
 
+/// An honest "no" is no attack, so it raises no alarm, whichever arrives first, also when it is
+/// delivered again. The device ends in the same saved state each time.
+#[test]
+fn a_no_to_old_messages_raises_no_alarm_in_either_order() {
+    let f = two_admins();
+    let r = without_phone(&f, &f.fresh);
+    let next = add_device(&f, &r, &f.a);
+    let h = f.hash(&r);
+    let good = [f.approve(&f.adm1, h), f.approve(&f.adm2, h)];
+    for sender in [&f.a, &f.b] {
+        let no = history_no(&f, &r, sender);
+        let mut saved = Vec::new();
+        for (no_first, later) in [(true, false), (false, false), (true, true), (false, true)] {
+            for restarts in [false, true] {
+                let mut view = offline(&f);
+                let sink = &mut VecSink::default();
+                let no_arrives = |view: &mut RosterView, sink: &mut VecSink| {
+                    view.apply_pending_veto(&no, sample(INSTALL), f.p.crypto(), sink)
+                };
+                if no_first {
+                    assert_eq!(no_arrives(&mut view, sink), Ok(()));
+                }
+                if restarts {
+                    view = restart(&f, &view);
+                }
+                assert_eq!(
+                    view.apply_with_events(r.clone(), sample(INSTALL), f.p.crypto(), sink),
+                    Ok(RosterChange::Applied)
+                );
+                if later {
+                    view.apply_with_events(next.clone(), sample(INSTALL), f.p.crypto(), sink)
+                        .unwrap();
+                }
+                if restarts {
+                    view = restart(&f, &view);
+                }
+                // The second delivery is what a sync does when it checks the vetoes again.
+                for _ in 0..2 {
+                    assert_eq!(no_arrives(&mut view, sink), Ok(()));
+                }
+                let alarm = |e: &SecurityEvent| matches!(e, SecurityEvent::ForkDetected { .. });
+                assert!(!sink.0.iter().any(alarm));
+                assert_eq!(view.pending_vetoes().count(), 0);
+                if !later {
+                    saved.push(view.encode_state().unwrap());
+                }
+                for at in [INSTALL, INSTALL + 2 * WAIT] {
+                    assert_eq!(
+                        gate(&f, &mut view, &r, sample(at), &good, &f.set),
+                        Err(CoreError::PendingVetoed)
+                    );
+                }
+            }
+        }
+        assert!(saved.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+}
+
+/// After a second admin recovery, a "no" to the first one raises no alarm and leaves the second
+/// one alone.
+#[test]
+fn a_late_no_to_an_older_admin_recovery_leaves_the_newer_one_open() {
+    let f = two_admins();
+    let first = without_phone(&f, &f.fresh);
+    let second = recoveries_on(&f, &first)[1].clone();
+    let mut view = installed_view(&f, &first);
+    assert_eq!(
+        view.apply(second.clone(), sample(INSTALL), f.p.crypto()),
+        Ok(RosterChange::Applied)
+    );
+    let sink = &mut VecSink::default();
+    let no = history_no(&f, &first, &f.b);
+    assert_eq!(
+        view.apply_pending_veto(&no, sample(INSTALL), f.p.crypto(), sink),
+        Ok(())
+    );
+    assert!(sink.0.is_empty());
+    let ready = sample(INSTALL + WAIT);
+    assert_eq!(gate(&f, &mut view, &second, ready, &[], &f.set), Ok(()));
+    assert!(gate(&f, &mut view, &first, ready, &[], &f.set).is_err());
+}
+
+/// After a second admin recovery, a "no" to the first one does not undo a "no" to the second.
+#[test]
+fn a_late_no_to_an_older_admin_recovery_keeps_the_no_to_the_newer_one() {
+    let f = two_admins();
+    let first = without_phone(&f, &f.fresh);
+    let second = recoveries_on(&f, &first)[1].clone();
+    let mut view = installed_view(&f, &first);
+    assert_eq!(
+        view.apply(second.clone(), sample(INSTALL), f.p.crypto()),
+        Ok(RosterChange::Applied)
+    );
+    // A device of the first recovery's list says "no" to the second one.
+    let by = &f.fresh;
+    let sink = &mut VecSink::default();
+    for no in [stop(&f, &second, by), history_no(&f, &first, &f.b)] {
+        assert_eq!(
+            view.apply_pending_veto(&no, sample(INSTALL), f.p.crypto(), sink),
+            Ok(())
+        );
+    }
+    assert!(sink.0.is_empty());
+    assert_eq!(
+        gate(&f, &mut view, &second, sample(INSTALL + WAIT), &[], &f.set),
+        Err(CoreError::PendingVetoed)
+    );
+}
+
+/// A "no" with a bad signature closes nothing.
+#[test]
+fn a_late_no_must_be_signed() {
+    let f = two_admins();
+    let r = without_phone(&f, &f.fresh);
+    let mut no = history_no(&f, &r, &f.a);
+    no.veto = history_no(&f, &f.tenant_signed(), &f.a).veto;
+    no.veto.proposal_hash = f.hash(&r);
+    let mut view = installed_view(&f, &r);
+    let sink = &mut VecSink::default();
+    assert_eq!(
+        view.apply_pending_veto(&no, sample(INSTALL), f.p.crypto(), sink),
+        Err(CoreError::RosterBadSignature)
+    );
+    assert_eq!(
+        gate(&f, &mut view, &r, sample(INSTALL + WAIT), &[], &f.set),
+        Ok(())
+    );
+}
+
+/// A Stop of a recovery that had to wait, and that this device has installed, still means that
+/// devices disagree. It raises the alarm once, as before.
+#[test]
+fn a_late_stop_of_a_recovery_that_waited_still_raises_the_alarm() {
+    let f = two_admins();
+    let [code, tenant] = recoveries_on(&f, &f.g);
+    let mut slow = tenant.roster;
+    slow.recovery_seal_key = vec![9; 1216];
+    let slow = slow.sign(f.tenant.signer(), SignerKind::Recovery).unwrap();
+    for recovery in [code, slow] {
+        let recovery = waits(&f, recovery);
+        let late = stop(&f, &recovery, &f.a);
+        for restarts in [false, true] {
+            let mut view = offline(&f);
+            let done = sample(INSTALL + WAIT);
+            view.apply(recovery.clone(), sample(INSTALL), f.p.crypto())
+                .unwrap();
+            assert_eq!(view.effective(done), &recovery.roster);
+            if restarts {
+                view = restart(&f, &view);
+            }
+            let sink = &mut VecSink::default();
+            for _ in 0..2 {
+                assert_eq!(
+                    view.apply_pending_veto(&late, done, f.p.crypto(), sink),
+                    Err(CoreError::RosterFork)
+                );
+            }
+            assert_eq!(
+                sink.0,
+                [SecurityEvent::ForkDetected {
+                    account: f.account,
+                    version: 1
+                }]
+            );
+        }
+    }
+}
+
 /// The "no" counts only for the roster it names.
 #[test]
 fn an_early_no_to_another_admin_recovery_closes_nothing() {

@@ -324,6 +324,14 @@ impl RosterView {
         let account = parent.roster.account;
         if let Some(installed) = self.effective_version(version) {
             if installed == &message.proposal {
+                if installed.is_tenant_immediate(&parent.roster) {
+                    // It never waited, so this is not a Stop that came too late, but the "no"
+                    // to the release of old messages.
+                    if let Some(install) = &mut self.tenant_install {
+                        install.denied |= install.version == version;
+                    }
+                    return Ok(());
+                }
                 if sink.wants_events() && self.remember_fork(message.veto.proposal_hash) {
                     sink.emit(SecurityEvent::ForkDetected { account, version });
                 }
