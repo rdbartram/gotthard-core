@@ -69,12 +69,11 @@ enum { device(1), recovery(2), (255) } SignerKind;
 struct {
     RosterTBS tbs;
     /* ChangeReason: Revoke uses zero bytes; Expiry uses uint8 3. */
-    /* Draft for Ryan: JointRemoval uses uint8 4, TenantExit uint8 5. */
+    /* Draft for Ryan: CoSigned uses uint8 4. */
     SignerKind signer_kind;
     opaque signer_key<V>;         /* must be listed in version n-1 */
     opaque signature<V>;
-    /* Draft for Ryan: JointRemoval appends a JointCoSignature, TenantExit a LeaveApproval (03).
-       No other roster changes its encoding. */
+    /* Draft for Ryan: CoSigned appends one CoSignature. No other roster changes its encoding. */
 } SignedRoster;
 ```
 
@@ -146,8 +145,7 @@ A device update is **sensitive** if it changes recovery signers, changes either 
 | Recovery | Ordinary update (with changed roster content) by any current device | Discard the pending proposal, append the signed update immediately and return `RecoveryCancelled`. Use a `PendingVeto` to deny without advancing the tip. |
 | Sensitive device change | Ordinary update (with changed roster content) by a different current device | Discard the pending proposal, append the signed update immediately and return `RecoveryCancelled`. Use a `PendingVeto` to deny without advancing the tip. |
 | Any pending proposal | Semantic no-op successor (same set of `(device, signature_key)` pairs, recovery signers, and seal keys as parent, ignoring entry order and `added_at` metadata) by any current device | Return `PendingVetoRequired` (checked before the same-signer fork rule, so an unchanged roster never raises `ForkDetected`). Keep the pending proposal intact; denials must use `PendingVeto`. |
-| None or any (**draft for Ryan**) | Valid joint removal by a current device and a listed recovery signer | Discard any pending proposal (reported as cancelled), install at once and return `Applied`. Vetoes under this parent don't block it ([below](#removing-a-stolen-device-with-two-factors-draft-for-ryan)). |
-| Sensitive device change (**draft for Ryan**) | Valid `JointCancel` | Drop the pending proposal, leave the tip unchanged and refuse every delayed device-signed change under this parent with `DelayedChangeBlocked` ([03](03-admin-assisted-recovery.md#leaving-a-tenant-draft-for-ryan)). |
+| Any (**draft for Ryan**) | A co-signed roster (`ChangeReason::CoSigned`) | See [Rosters with a second signature](#rosters-with-a-second-signature-draft-for-ryan). |
 | Any delayed change (Expiry, Recovery, or sensitive) | Valid `PendingVeto` by any current device (on the veto channel) | Retain the veto under the effective parent. Drop the matching pending proposal. A recovery veto also drops a different pending recovery under that parent. Emit the cancellation event once when a pending proposal is dropped. |
 
 On `RosterFork`, alert the user. Never store the competing proposal, demote the tip, or accept a successor through a rejected branch. To deny a pending delayed change without advancing the tip (and without risking a concurrent-Deny fork when multiple surviving devices deny at once), broadcast a signed `PendingVeto` as specified below. To make a sensitive change while another proposal is pending, first deny or supersede the pending proposal, then sign a new successor.
@@ -242,49 +240,143 @@ Allow one pending authenticated recovery proposal per effective roster parent, a
 
 Persist the successor versions promoted by the local delay timer with the authenticated roster view. Section 2 may end after its existing fork-hash list (no recorded promotions), or append a nonzero uint16 count followed by that many strictly increasing uint16 successor versions in the saved chain. Older snapshots with no such evidence cannot grant a retained-leaf exception.
 
-### Removing a stolen device with two factors (draft for Ryan)
+### Rosters with a second signature (draft for Ryan)
 
-**Draft for Ryan. Why.** With two devices and one stolen, the honest device can't win today. Removing the last other device waits 72 hours, and the stolen device can veto it every time. Ryan approved the direction on 2026-12-15: the remaining device together with the recovery key, or together with an admin, removes the stolen device at once. Everything below that goes beyond this direction is this draft's proposal.
+**Draft for Ryan.** Ryan decided on 2026-12-16 that a removal with the recovery code waits 24 to 48 hours (24 is drafted here), and that he wants a removal to be reversible for about 72 hours. He had approved earlier that a removal with an admin applies at once. Everything else in this section is a proposal. It assumes PR #47.
 
-**Draft for Ryan. Format.** A joint removal is a device-signed `SignedRoster` with `ChangeReason::JointRemoval` (TLS uint8 value 4 before `signer_kind`, encoded like `Expiry`). One co-signature follows the roster signature. Both the device signature and `RosterHash` cover the reason, and `RosterHash` also covers the co-signature. A server that strips the co-signature therefore leaves an invalid object (`Codec`), not an ordinary removal. All other rosters keep their encoding.
+**Draft for Ryan. Format.** There is one second signature for three uses. The roster has `ChangeReason::CoSigned` (TLS uint8 value 4 before `signer_kind`, encoded like `Expiry`), and one `CoSignature` follows the roster signature:
 
 ```
 struct {
     RecoverySignerKind kind;       /* user_recovery or tenant_recovery */
     opaque signer_key<V>;          /* that signer's key in version n */
     opaque signature<V>;
-} JointCoSignature;                /* Draft for Ryan */
+} CoSignature;                     /* Draft for Ryan */
 
 struct {
-    opaque label<V> = "gotthard/v1/joint-removal";
+    opaque label<V> = "gotthard/v1/co-signature";
     uint16 version = PROTOCOL_VERSION;
     opaque account_id[32];
     RecoverySignerKind kind;
-    opaque roster_input_hash[32];  /* SHA-256 of the bytes the device signed */
-} JointRemovalTBS;                 /* Draft for Ryan */
+    opaque signed_input_hash[32];  /* SHA-256 of the exact bytes the first signer signed */
+} CoSignatureTBS;                  /* Draft for Ryan */
 ```
 
-**Draft for Ryan. Acceptance.** Every receiver reaches the same answer from signed data alone, without a clock. All of these must hold, else `JointRemovalInvalid` with state unchanged:
+The first signature covers the reason, and `RosterHash` covers both signatures. A server that strips the second signature leaves an invalid object (`Codec`), not an ordinary change. The signed input holds the account and the parent hash, so a second signature works for one change under one parent only.
 
-- the signer is a device of version `n` and stays in `n+1`;
-- `n+1` removes at least one device, adds none, and keeps the other entries, `recovery_signers` (with the tenant policy) and both seal keys as they are;
-- `removals` has a sealed root for every removed device, as for any device-signed removal;
-- the co-signature verifies under the `user_recovery` or `tenant_recovery` key listed in version `n`. "An admin" means a holder of the tenant recovery key, for either value of `account_access`. A personal account has only the recovery key.
+**Draft for Ryan. The three uses.** Signed data alone decides which one applies. Anything else gives `CoSignatureInvalid` and changes nothing.
 
-**Draft for Ryan. Effect.** The roster applies at once. It discards any pending proposal under `n` and reports it as cancelled. An earlier veto under `n` doesn't block it. The other devices are told, and the remaining device then commits the MLS Removes as after any removal. It is not a recovery: it releases no history share, and it doesn't use up the parent's one recovery.
+| Use | First signer | Second signer | The roster may only | When it applies |
+|---|---|---|---|---|
+| **Removal** | A device that stays | Recovery code or tenant | Remove devices | [Below](#removing-a-stolen-device-draft-for-ryan) |
+| **Tenant change** under `company_approves` | A device or the recovery code | Tenant | Change or remove the tenant signer entry and `tenant_seal_key` | After 72 hours; any device can veto ([03](03-admin-assisted-recovery.md#leaving-a-tenant-draft-for-ryan)) |
+| **Rescue** under `account_access = immediate` | Tenant | Recovery code | Change devices, as any immediate tenant recovery | At once, despite a pending change or an earlier veto ([03](03-admin-assisted-recovery.md#rescue-with-admin-and-code-draft-for-ryan)) |
 
-**Draft for Ryan. Who may veto.** Nobody. A `PendingVeto` that names a joint removal gives `PendingVetoInvalid`. If the removed device could veto, the standoff would be back. Any other change keeps today's veto rule.
+### Removing a stolen device (draft for Ryan)
 
-**Draft for Ryan. Devices the stolen device added.** Adding a device has no 72-hour wait, so a thief can add a third device that outlives the stolen one. The core follows `signer_key` through the roster chain and returns every device that a given device added, directly or through others. The function that builds a joint removal refuses with `AddedDevicesNotCovered` unless each of those is either removed too or named by the caller as one to keep. This is a check on the person's own device, not a rule for receivers, because only the person knows which devices are theirs. The app decides how to show it.
+**Draft for Ryan. Why time is needed.** A thief with the phone **and** the code sends exactly the same proof as the honest person with the laptop and the code. No rule can let one win at once and refuse the other. Only time, or a third person, can tell them apart.
 
-**Draft for Ryan. Misuse.** These follow from the rule and can't be removed without bringing the standoff back:
+**Draft for Ryan. When a removal of another device applies.**
 
-- A thief with one device **and** the recovery code can remove the honest device at once. Today that ends in a standoff. In a company whose policy is `immediate`, an admin can still recover the account. In a personal account it is lost to the person.
-- A rogue admin who also holds one of the person's devices can remove the others at once, even under `delayed`. Under `immediate` an admin can already take the account over alone.
-- A thief with a device but neither second factor gains nothing.
-- After a joint removal with the recovery code, the client recommends a new code. That is a sensitive change and takes 72 hours.
+| Signed by | `account_access` | Wait | Who can stop it |
+|---|---|---|---|
+| One device alone | Any, or no tenant | 72 hours, **always** ([why](#a-device-alone-never-removes-another-at-once-draft-for-ryan)) | Any device alone, as today |
+| Device and recovery code | Any, or no tenant | 24 hours (`CO_SIGNED_REMOVAL_DELAY_SECS` = 86 400 seconds) | A device with a second signature |
+| Device and tenant | `immediate` | None | Nobody |
+| Device and tenant | `delayed` | 24 hours. **Our proposal; Ryan has not approved it.** He approved "at once". Without the wait, one bad admin who also holds one of the person's devices, such as a managed laptop, can remove all the others at once. `delayed` exists to prevent that. | A device with a second signature |
 
-**Draft for Ryan. Limits.** A thief can still race: an ordinary update from the stolen device that reaches the server first advances the chain, and the joint removal must be signed again for the new parent, by both keys. A server that withholds the joint removal delays it, as with every change here.
+A wait starts when each device first sees the request and needs both [clocks](#two-clocks). A device that removes only itself does so at once, as today. A co-signed removal isn't a recovery: it releases no history share and doesn't count as the parent's one recovery.
+
+**Draft for Ryan. On arrival.** An earlier veto under `n` doesn't block a co-signed removal. A valid one discards a pending device-signed change or recovery, which is reported as cancelled. A tenant-signed removal that applies at once also discards a waiting co-signed one.
+
+**Draft for Ryan. While a co-signed removal waits.**
+
+- All of the person's devices are told who asked and which device is meant.
+- Every other roster change signed by a device or by the code is refused with `RosterFork`, and the waiting removal stays. Otherwise the stolen phone could add a device and make the request void.
+- A `PendingVeto` by one device alone gives `PendingVetoInvalid`. One exception: the device that asked can withdraw its own request alone.
+- It is stopped by a **co-signed veto**: a `PendingVeto` by any device of version `n`, followed by a `CoSignature` of the code or the tenant over the veto's signed input.
+- Under `immediate`, a tenant recovery replaces a removal that was co-signed by the code. This widens what that recovery may replace ([S2](#tenant-signed-rosters-got-42-g4)), so Ryan must confirm it.
+- A second, different co-signed removal by **another** device that would also have to wait stops both. Each counts as vetoed. The result is the same in either order of delivery.
+- After a veto or a withdrawal, the same removal under the same parent has the same bytes and stays vetoed. To ask again, the device first makes an ordinary change.
+
+`PendingVetoMessage` carries one more field, `optional<CoSignature>`, only if its proposal is a co-signed removal. Other veto messages keep their bytes. The existing veto store and snapshot section 5 hold these messages, so a veto survives a restart ([07](07-state-store.md#pending-vetoes-and-group-maintenance)).
+
+A veto that arrives after the removal took effect follows today's rule for late vetoes: the chain stays, the device reports `ForkDetected` and returns `RosterFork`.
+
+**Draft for Ryan. What the stolen phone can still do during the 24 hours.**
+
+| It can | It can't |
+|---|---|
+| Read everything it already holds and the archived history it can reach as a device | Add, remove or replace a device |
+| Read new messages in every space | Change the recovery code or the tenant entry |
+| Send messages and change spaces as the person, with the person's rights there | Stop the removal alone |
+
+After the removal takes effect it can still read new messages in a space until a member commits the MLS Remove there, as after any removal. It keeps what it has already read. The removal seal is signed when the person asks. Readers therefore refuse, once the removal applies, whatever the phone wrote that the asking device hadn't accepted by then.
+
+**Draft for Ryan. Devices the stolen phone added.** They would outlive it. The core follows `signer_key` through the chain and lists every device that a given device added, directly or through others. Building a removal fails with `AddedDevicesNotCovered { devices }` until each listed device is removed too or the person says that they added it themselves. The asking device itself always counts as kept, even if the phone once added it. S0b T8 needs the same list, so there is one function for both. Receivers can't check this, because only the person knows.
+
+### A device alone never removes another at once (draft for Ryan)
+
+**Draft for Ryan. The problem.** Today one established device removes another at once while a third established device stays listed. A thief with the phone can throw out the laptop at once if there is also a tablet, with no second factor. An honest person with the code would wait 24 hours. That doesn't fit together.
+
+| | (a) As today | (b) Always 24 h, any device can veto | (c) Always 72 h, any device can veto. **Recommended** |
+|---|---|---|---|
+| Thief with one of three devices | Removes the laptop at once, then needs 72 h for the tablet | Must wait 24 h; any honest device stops it | Must wait 72 h; any honest device stops it |
+| Thief adds a device and waits out its cool-off | Removes the last honest device at once after 24 h | Waits another 24 h, can be stopped | Waits another 72 h, can be stopped |
+| Two devices, thief has one | 72 h | 24 h, **weaker than today** | 72 h, as today |
+| Person replaces an old laptop | At once if a third device stays, else 72 h | 24 h | 72 h, or 24 h with the code, or at once with an admin under `immediate` |
+| Person with three devices, phone stolen | At once, if faster than the thief | Needs the code or an admin, because the phone can veto | The same as (b) |
+| Do all devices agree whether a change waits? | No, it depends on each device's own clock | Yes, from signed data alone | The same as (b) |
+
+**Draft for Ryan. Recommendation: (c).** A device-signed update that removes any device other than the signer is sensitive, whichever devices remain. It gives one simple ladder: admin at once, code 24 hours, device alone 72 hours. It keeps the protection that the last device has today, and it replaces the cool-off rule of PR #47, which is needed until then. The case where devices classify the same removal differently (`AppliedDespiteVeto`) also disappears.
+
+**Draft for Ryan. What it costs.**
+
+- **A person without the code and without an admin can't get a stolen phone out**, however many devices they have, because the phone can veto every time. Today they can if they are faster. It also works the other way: the thief can't get their devices out.
+- **Replacing a device takes longer.** The old laptop stays listed for up to 72 hours. Apps should add the new device first: while the removal waits, the asking device can't make other roster changes, and a change by another device cancels the removal.
+
+### Undoing a removal (draft for Ryan)
+
+**Draft for Ryan. The rule.** The undo period ends 72 hours after the request.
+
+| When | Who can undo | How |
+|---|---|---|
+| While a co-signed removal waits | The device that asked, alone. Or any device together with the code or an admin. | Withdrawal or co-signed veto. The phone was never out, so nothing has to come back. |
+| After it took effect, until hour 72 | A device that is **still in the account**. The removed device can't, alone or with the code. | The app offers "Undo" and adds the phone back with the ordinary [pairing](#ordinary-device-addition-q212). Both devices must be present. |
+| The same, in a company with `immediate` | An admin | An ordinary tenant recovery that adds the device back |
+
+A removal by one device alone needs no undo period: any device can stop it during its 72 hours.
+
+**Draft for Ryan. What comes back after it took effect.**
+
+- **Membership:** in the account group at once, and in each space when a device that may do so adds it.
+- **Keys:** a new device ID and a new signing key. The old pair is retired by the removal seal and is never used again.
+- **Messages from others, sent meanwhile:** readable, through the account's history, like on any newly added device.
+- **What the phone itself wrote after the request** and the asking device hadn't accepted: not recovered. The text has to be sent again.
+- **Cool-off:** the phone counts as a new device for 24 hours.
+
+**Draft for Ryan. The 72 hours are a convenience, not a protection.** A device in the account can add a device at any time, so this gives nobody a new power and needs no new format. The app stops offering "Undo" after 72 hours. The app on a removed phone locks its data and deletes it at that point. A thief who controls the phone can prevent both.
+
+**Draft for Ryan. Why the removed device can't undo with the code.** It would be the more helpful rule, and it **can't be made safe**:
+
+- The thief with the phone and the code holds the same proof as an honest person whose laptop was removed. An undo that works for one works for the other.
+- The thief would get back in after the person believes the phone is gone.
+- Each side could then remove and restore in turn, for ever.
+- Allowing it once per removal doesn't help, because the thief would use that one time.
+
+The closest safe thing is the rule above: object **before** the removal takes effect, with a device and the code; afterwards only someone still inside, or an admin, can restore. **The cost:** a person whose laptop was removed by a thief with the code, and who didn't react within 24 hours, can't undo it in a personal account.
+
+### What two factors can't solve (draft for Ryan)
+
+**Draft for Ryan.**
+
+- **The thief has the phone and the only copy of the code, and no admin can help.** The thief wins after 24 hours. Today the person could still veto if the laptop is their last other device. People should keep a second copy of the code.
+- **Both sides have a device and the code.** Each can stop the other. Only an admin can end it.
+- **A deceived admin.** The second signature proves that *a* device asked, not which one is stolen. A thief can call the helpdesk and have the honest laptop removed at once. The admin must check with the person another way, not through the device that asked.
+- **A bad admin who holds one of the person's devices** can remove the others: at once under `immediate`, where they could take over the account alone anyway, and after 24 hours under `delayed` with the proposal above. Stopping that takes another device and the code.
+- **The server.** If it withholds a request or a veto for the whole wait from some devices, it decides who wins there. With two removals that apply at once, it decides by delivering one first. Key transparency makes this visible; it doesn't prevent it.
+- **A race before the request arrives.** Any change by the stolen phone that is accepted first makes the request void, and both must sign again. A server should limit how often one device can change the roster.
+- **The code may be known to the thief.** After the removal the app should offer a new code. That change waits 72 hours, and the removed phone can't veto it.
 
 ### Ordinary device addition (Q2.12)
 

@@ -102,9 +102,8 @@ Every GOT-42 wire and snapshot change exists **only at `PROTOCOL_VERSION = 2`**.
 **Draft for Ryan.** If Ryan approves them, version 2 also gains the changes below. They alter version-2 bytes that are already on main, so he must decide whether they still belong to version 2 or need a new version.
 
 - the `leave` byte in `TenantRecoveryPolicy`, which changes every roster with a tenant signer ([03](03-admin-assisted-recovery.md#leaving-a-tenant-draft-for-ryan));
-- `ChangeReason` values 4 (`JointRemoval`) and 5 (`TenantExit`), with their evidence after the roster signature ([02](02-device-group.md#removing-a-stolen-device-with-two-factors-draft-for-ryan), [03](03-admin-assisted-recovery.md#leaving-a-tenant-draft-for-ryan));
-- `JointCancel`, and its optional record in snapshot section 5 ([07](07-state-store.md#pending-vetoes-and-group-maintenance));
-- the labels `joint-removal`, `leave-approval` and `joint-cancel`.
+- `ChangeReason` value 4 (`CoSigned`) with one `CoSignature` after the roster signature, and an optional `CoSignature` in veto messages for a co-signed removal ([02](02-device-group.md#rosters-with-a-second-signature-draft-for-ryan));
+- the label `gotthard/v1/co-signature`.
 
 **Migration.** Version-1 encodings, signatures and KATs stay frozen, and a version-2 client rejects them (`UnsupportedVersion`); there is no dual-version reader. No persistent version-1 data exists, because the openmls 0.10 code-point change already forces a flag day (design-got41 C1). Groups, rosters and snapshots are therefore created afresh at version 2, and a version-1 snapshot is refused rather than upgraded.
 
@@ -212,9 +211,7 @@ Every implemented label is a constant in `crates/core/src/labels.rs`. This regis
 | `gotthard/v1/item-sig` | Author signatures on items |
 | `gotthard/v1/admin-approval` | Business admin approvals of a tenant recovery ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
 | `gotthard/v1/space-authority` | **Draft for Ryan (space permissions, Q-P2):** tenant-anchor-signed `Appointment` (`tag = 1`) and `TenantAnchorRotation` (`tag = 2`) ([03](03-admin-assisted-recovery.md#space-admin-appointment-p3-draft-for-ryan)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
-| `gotthard/v1/joint-removal` | **Draft for Ryan:** co-signature of a recovery signer on a joint device removal ([02](02-device-group.md#removing-a-stolen-device-with-two-factors-draft-for-ryan)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
-| `gotthard/v1/leave-approval` | **Draft for Ryan:** the tenant's approval of leaving or of a tenant key rotation ([03](03-admin-assisted-recovery.md#leaving-a-tenant-draft-for-ryan)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
-| `gotthard/v1/joint-cancel` | **Draft for Ryan:** tenant and recovery-code signatures that cancel a pending device-signed change ([03](03-admin-assisted-recovery.md#leaving-a-tenant-draft-for-ryan)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
+| `gotthard/v1/co-signature` | **Draft for Ryan:** second signature on a roster or a veto, by the recovery code or the tenant ([02](02-device-group.md#rosters-with-a-second-signature-draft-for-ryan)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
 
 G0 (2026-12-12, see spec/README.md, G0 decisions 4) adopted two labels, `gotthard/v1/index-manifest` (manifest signatures, 04 Q4.2) and `gotthard/v1/item-sig` (author signatures on items, 01 Q1.7), bringing the G0 registry to 12 labels. The local state store adds `gotthard/v1/state`. D-024 adds the two chunked-sealing labels (`gotthard/v1/item-chunk` for the chunk root and `gotthard/v1/item-chunk-key` for the per-object chunk key) under `PROTOCOL_VERSION = 1` (see [06](06-chunked-sealing.md) Q6.3: stays v1 pre-G0; registry frozen at G0; any later change bumps the version).
 
@@ -291,20 +288,16 @@ Rules:
 | `AgentExpiryRequired` | An `agent_device(2)` assignment omits `expires_at`. |
 | `OwnerRemovalRecordInvalid` | Removal commit's `SpaceCommitAad.owner_removals` is missing, spurious, out-of-order, or malformed pre-merge. A missing or invalid sealed record discovered post-merge is surfaced as a client warning (the MLS merge cannot be rolled back). |
 
-### Leaving and joint removal: errors and events (draft for Ryan)
+### Rosters with a second signature: errors and events (draft for Ryan)
 
 **Draft for Ryan.** New errors:
 
 | Error | When |
 |---|---|
-| `JointRemovalInvalid` | A joint removal does anything but remove devices, or its co-signature doesn't verify. |
-| `AddedDevicesNotCovered { devices }` | Local check only: the stolen device added these, and the caller neither removes nor keeps them. |
-| `LeaveApprovalRequired` | Under `company_approves`, a change removes or replaces the tenant keys without a valid approval. |
-| `LeavePolicyChangeRefused` | The `leave` value changes with the wrong signer. |
-| `JointCancelInvalid` | A joint cancel has a wrong parent or proposal, or lacks a required signature. |
-| `DelayedChangeBlocked` | A delayed device-signed change arrives under a parent with a joint cancel. |
+| `CoSignatureInvalid` | A required second signature is missing or doesn't verify, or the roster does something its use doesn't allow ([02](02-device-group.md#rosters-with-a-second-signature-draft-for-ryan)). |
+| `AddedDevicesNotCovered { devices }` | Local check only: the device to be removed added these, and the caller neither removes nor keeps them. |
 
-**Draft for Ryan.** New events: `DevicesRemovedJointly { account, devices, kind }` when a joint removal applies, and `PendingChangeCancelledJointly { account, proposal_hash }` when a joint cancel drops a proposal. Starting to leave uses the existing events for pending changes.
+**Draft for Ryan.** No new events. The events for a pending, cancelled or applied change gain an optional field that names the second signer's role.
 
 ## Open questions
 
