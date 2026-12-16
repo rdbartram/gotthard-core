@@ -21,6 +21,7 @@ pub const MAX_LINEAGE_BYTES: usize = 4096;
 /// Total work budget for one streamed held manifest, measured in object hashes.
 pub const MAX_HELD_MANIFEST_HASHES: usize = 65_536;
 pub const MAX_HISTORY_WALK: usize = 4096;
+/// Distinct history keys followed per epoch, and bridge candidates read per migration.
 pub const MAX_WRAP_CANDIDATES_PER_EDGE: usize = 16;
 pub const MAX_WRAP_SLICE_PER_CALL: usize = MAX_HISTORY_WALK * MAX_WRAP_CANDIDATES_PER_EDGE;
 pub const CHUNK_BYTES: usize = 65_536;
@@ -34,6 +35,11 @@ pub const MAX_ROLES: usize = 32;
 pub const MAX_CONTENT_RULES_PER_ROLE: usize = 32;
 pub const MAX_ROLE_NAME_BYTES: usize = 64;
 pub const MAX_CONTENT_KIND_BYTES: usize = 64;
+pub const KT_MAX_NOTE_BYTES: usize = 131_072;
+pub const KT_MAX_NOTE_SIGNATURES: usize = 32;
+pub const KT_MAX_KEY_NAME_BYTES: usize = 255;
+pub const KT_MAX_EXTERNALS: usize = 7;
+pub const KT_MAX_FUTURE_SECS: u64 = 300;
 
 pub(crate) fn check(n: usize, max: usize, what: &'static str) -> Result<(), CoreError> {
     if n > max {

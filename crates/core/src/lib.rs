@@ -16,6 +16,7 @@ pub mod frontier;
 pub mod history;
 pub mod ids;
 pub mod item;
+pub mod kt;
 pub mod labels;
 pub mod limits;
 mod maintenance;
@@ -34,9 +35,10 @@ pub mod wire;
 pub use clock::{TimeSample, REBOOT_CREDIT_CAP_SECS};
 pub use error::{AdmissionReason, CoreError, PermissionReason};
 pub use events::{SecurityEvent, SecurityEventSink, VecSink};
-pub use ids::{AccountId, DeviceId, ItemId, SpaceId};
+pub use ids::{AccountId, DeviceId, ItemId, SpaceId, TenantId};
 pub use limits::{
-    CHUNK_BYTES, DEVICE_EXPIRY_SECS, FRESHNESS_WARN_SECS, MAX_CONTENT_KIND_BYTES,
+    CHUNK_BYTES, DEVICE_EXPIRY_SECS, FRESHNESS_WARN_SECS, KT_MAX_EXTERNALS, KT_MAX_FUTURE_SECS,
+    KT_MAX_KEY_NAME_BYTES, KT_MAX_NOTE_BYTES, KT_MAX_NOTE_SIGNATURES, MAX_CONTENT_KIND_BYTES,
     MAX_CONTENT_RULES_PER_ROLE, MAX_DEVICES_PER_ACCOUNT, MAX_FORK_EVENTS_RETAINED,
     MAX_GROUP_LEAVES, MAX_HISTORY_WALK, MAX_ITEM_BYTES, MAX_PENDING_VETOES, MAX_RECOVERY_SIGNERS,
     MAX_ROLES, MAX_ROLE_NAME_BYTES, MAX_SEEN_BOOTS, MAX_SINGLE_ITEM_BYTES, MAX_SNAPSHOT_BYTES,

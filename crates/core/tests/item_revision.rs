@@ -42,7 +42,7 @@ fn shared_author() -> &'static SharedAuthor {
         let (code, rec_pk) = generate_recovery_key(&p).unwrap();
         let rec_seal_pk = code.seal_keypair(account_id, p.crypto()).unwrap().public;
         let (mut account, _) =
-            Account::create(&p, &device, rec_pk, rec_seal_pk, None, sample(1_000)).unwrap();
+            Account::create(&p, &device, rec_pk, rec_seal_pk, sample(1_000)).unwrap();
         let roster = account.roster().clone();
         SharedAuthor { device, roster }
     })

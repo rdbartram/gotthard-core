@@ -725,35 +725,20 @@ fn history_walk_over_limit_in_one_call_rejected() {
         Some(CoreError::HistoryGap { epoch: max as u64 })
     );
 
-    // MAX_WRAP_CANDIDATES_PER_EDGE (16) candidates on one edge is accepted; 17 is rejected with LimitExceeded.
+    // The per-edge limit counts distinct keys, so repeated wraps do not use it up.
     let h0 = HistoryKey::from_bytes(space, 0, [0x10; 32]);
     let h1 = HistoryKey::from_bytes(space, 1, [0x20; 32]);
     let w = wrap(&h0, &h1, &p, device.signer(), genesis_author(&device)).unwrap();
-    let at_cap = vec![w.clone(); gotthard_core::MAX_WRAP_CANDIDATES_PER_EDGE];
+    let repeated = vec![w; gotthard_core::MAX_WRAP_CANDIDATES_PER_EDGE + 1];
     let ok = unwrap_chain(
         &h1,
-        &at_cap,
+        &repeated,
         0,
         p.crypto(),
         &mut WrapFixture::new(&device, h1.space).verification(),
     )
     .unwrap();
     assert_eq!(ok.len(), 2);
-
-    let over_cap = vec![w; gotthard_core::MAX_WRAP_CANDIDATES_PER_EDGE + 1];
-    assert_eq!(
-        unwrap_chain(
-            &h1,
-            &over_cap,
-            0,
-            p.crypto(),
-            &mut WrapFixture::new(&device, h1.space).verification()
-        )
-        .err(),
-        Some(CoreError::LimitExceeded {
-            what: "wrap candidates"
-        })
-    );
 }
 
 #[derive(TlsSerialize, TlsSize)]
@@ -1336,7 +1321,7 @@ fn history_walker_custom_page_size_and_deny_break_resume() {
         assert!(got.as_bytes() == keys[ep as usize].as_bytes());
     }
 
-    // Tampered wrap on an edge still fails even if chain already holds the target epoch key.
+    // A tampered wrap never yields a key, and cannot stop a walk that already holds the true one.
     let mut bad_wrap = wrap(
         &keys[0],
         &keys[1],
@@ -1352,6 +1337,16 @@ fn history_walker_custom_page_size_and_deny_break_resume() {
     prefilled.insert(keys[0].clone());
     assert_eq!(
         bad_walker.next_page_into(&mut prefilled, p.crypto(), &mut fixture.verification()),
+        Ok(WalkStep::Done)
+    );
+    assert!(prefilled.get(space, 0).unwrap().as_bytes() == keys[0].as_bytes());
+    let mut bad_walker = HistoryWalker::new(keys[1].clone(), &bad_wraps, 0).unwrap();
+    assert_eq!(
+        bad_walker.next_page_into(
+            &mut HistoryChain::new(),
+            p.crypto(),
+            &mut fixture.verification()
+        ),
         Err(CoreError::AuthorSignatureInvalid)
     );
 }
