@@ -40,7 +40,6 @@ fn cases(v: &mut Vectors) {
         &device,
         unhex(RECOVERY_PUBLIC),
         id.code.seal_keypair(account, p.crypto()).unwrap().public,
-        None,
         now,
         Lifetime::init(t, t + 86400),
     )
@@ -129,7 +128,6 @@ fn archive_cases(v: &mut Vectors) {
             .seal_keypair(id, setup.crypto())
             .unwrap()
             .public,
-        None,
         now,
     )
     .unwrap();

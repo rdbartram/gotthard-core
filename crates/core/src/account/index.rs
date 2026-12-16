@@ -41,10 +41,9 @@ impl ReleasedIndex {
     }
 }
 
-/// First settled change that made a dropped device ineligible for backfill.
+/// Why a dropped device is left out of a backfill.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackfillOmission {
-    Returned,
     AlreadySealed,
 }
 
@@ -214,14 +213,14 @@ impl Account {
                 return Err(CoreError::RemovalSealNotEscrowed);
             }
         }
-        let key = released
+        let open = |key: &HistoryKey| decrypt_archive_payload(crypto, &info, &aad, key, entry);
+        let pt = match released
             .map(|(release, _)| &release.key)
             .filter(|k| k.epoch == entry.account_epoch)
-            .or_else(|| self.history.get(self.id, entry.account_epoch))
-            .ok_or(CoreError::HistoryGap {
-                epoch: entry.account_epoch,
-            })?;
-        let pt = decrypt_archive_payload(crypto, &info, &aad, key, entry)?;
+        {
+            Some(key) => open(key)?,
+            None => self.history.open_with(self.id, entry.account_epoch, open)?,
+        };
         let delta: AuthoredIndexArchive = crate::decode_exact(&pt)?;
         if delta.after.count() != entry.space_epoch
             || !delta.valid_transition(account, verified.device, crypto)?
@@ -315,7 +314,7 @@ impl Account {
             return Err(CoreError::RemovalSealNotEscrowed);
         }
         // Only settled, verified versions can connect the opened tier to our tip.
-        // Never carry a drop across a new device lifetime or publish it twice.
+        // Never publish a drop twice. A dropped device ID can't return (spec/02).
         let mut omitted = BTreeMap::new();
         let (recovery, dropped) = {
             let mut chain = self.roster.history();
@@ -332,11 +331,6 @@ impl Account {
                 return Err(CoreError::RemovalSealNotEscrowed);
             }
             for row in chain {
-                for device in &row.roster.devices {
-                    if dropped.remove(&device.device) {
-                        omitted.insert(device.device, BackfillOmission::Returned);
-                    }
-                }
                 for seal in &row.roster.removals {
                     if dropped.remove(&seal.device) {
                         omitted.insert(seal.device, BackfillOmission::AlreadySealed);
@@ -530,7 +524,6 @@ mod tests {
             &device,
             public,
             code.seal_keypair(account, p.crypto()).unwrap().public,
-            None,
             now,
         )
         .unwrap();
@@ -603,7 +596,6 @@ mod tests {
             &device,
             public,
             code.seal_keypair(id, p.crypto()).unwrap().public,
-            None,
             now,
         )
         .unwrap();

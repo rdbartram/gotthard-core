@@ -5,7 +5,7 @@ use crate::{
     limits::{MAX_BRIDGE_DEPTH, MAX_LINEAGE_BYTES},
     CoreError, SpaceId, MAX_SNAPSHOT_BYTES, PROTOCOL_VERSION,
 };
-use openmls::prelude::{Ciphersuite, MlsGroup, SignatureScheme};
+use openmls::prelude::{Ciphersuite, GroupId, MlsGroup, OpenMlsProvider, SignatureScheme};
 use std::collections::{BTreeMap, BTreeSet};
 use tls_codec::VLByteSlice;
 
@@ -83,8 +83,17 @@ fn registered(version: u16, suite: u16) -> Result<Ciphersuite, CoreError> {
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LineageTable {
     entries: BTreeMap<SpaceId, Entry>,
-    // Deny-only hints reconstructed from the authenticated MLS group inventory.
-    observed_predecessors: BTreeSet<SpaceId>,
+    // Rebuilt from this device's authenticated inventory. An unrelated group's
+    // ancestry cannot retire a locally held space, even with matching evidence.
+    local_spaces: BTreeSet<SpaceId>,
+    // Last epoch held in each space this device was removed from. Rebuilt from
+    // the inactive MLS group after a restart, so section 8 does not carry it.
+    left_spaces: BTreeMap<SpaceId, u64>,
+    // The key is the authenticated group making the claim. Embedded ancestors
+    // never enter the local transition map. Only checked hops confer history.
+    // One entry per group joined. It goes on removal, retirement or restart.
+    claims: BTreeMap<SpaceId, Vec<u8>>,
+    pub(crate) opened: BTreeMap<SpaceId, u8>,
     // A successor observed from its first content epoch starts a complete
     // local inventory. After restart the authenticated live checkpoint supplies it.
     pub(crate) fresh_scopes: BTreeSet<SpaceId>,
@@ -180,12 +189,9 @@ impl LineageTable {
             }
             if let Some(body) = &entry.lineage {
                 let parent = Lineage::decode_for(body, Some(id))?.fields.old_space;
-                // A newly verified bridge can stop above an older, unopened
-                // bridge. Embedded bytes alone confer no lookup for that parent.
-                if match table.entries.get(&parent) {
-                    Some(p) => p.successor != Some(id),
-                    None => entry.successor.is_none() || inventory.contains(&parent),
-                } {
+                // Only the terminal row requires an incoming local edge. A
+                // retired group's own extension may contain unrelated ancestry.
+                if entry.successor.is_none() && table.successor(parent) != Some(id) {
                     return Err(CoreError::Codec);
                 }
             }
@@ -225,6 +231,10 @@ impl LineageTable {
         if let Some(bytes) = body {
             Lineage::decode_for(bytes, Some(id))?;
         }
+        let mut cursor = body;
+        for _ in 0..self.opened.get(&id).copied().unwrap_or_default() {
+            cursor = Lineage::decode_exact(cursor.ok_or(CoreError::Codec)?)?.prev_lineage;
+        }
         if self.entries.get(&id).is_some_and(|e| {
             e.successor.is_some()
                 || e.suite != u16::from(group.ciphersuite())
@@ -239,15 +249,28 @@ impl LineageTable {
     pub(crate) fn record_successor(&mut self, group: &MlsGroup) -> Result<(), CoreError> {
         let id = SpaceId::from_group_id(group.group_id())?;
         let first = !self.entries.contains_key(&id);
-        self.record_edge(group)?;
+        self.install_edge(group)?;
         if first {
             self.fresh_scopes.insert(id);
         }
         Ok(())
     }
 
-    /// Called after native adoption or a successful signed bridge opening.
+    /// A bridge opens history through its own group and nothing else. It never
+    /// retires a space, including one waiting for its upgrade's Welcome.
     pub(crate) fn record_edge(&mut self, group: &MlsGroup) -> Result<(), CoreError> {
+        let id = SpaceId::from_group_id(group.group_id())?;
+        let body = group
+            .extensions()
+            .unknown(crate::space::LINEAGE)
+            .ok_or(CoreError::MigrationRejected)?;
+        Lineage::decode_for(&body.0, Some(id))?;
+        self.observe_content_group(group)?;
+        self.opened.entry(id).or_insert(1);
+        Ok(())
+    }
+
+    fn install_edge(&mut self, group: &MlsGroup) -> Result<(), CoreError> {
         let id = SpaceId::from_group_id(group.group_id())?;
         crate::check_suite(group.ciphersuite())?;
         let body = group
@@ -277,13 +300,6 @@ impl LineageTable {
             {
                 return Err(CoreError::SuccessorForkDetected);
             }
-        } else if lineage
-            .prev_lineage
-            .map(Lineage::decode_exact)
-            .transpose()?
-            .is_some_and(|previous| self.entries.contains_key(&previous.fields.old_space))
-        {
-            return Err(CoreError::SuccessorForkDetected);
         }
         if self
             .entries
@@ -293,13 +309,15 @@ impl LineageTable {
             return Err(CoreError::SuccessorForkDetected);
         }
         self.observe_content_group(group)?;
+        self.forget_local_space(parent);
+        self.local_spaces.insert(id);
         self.entries.insert(parent, old);
         self.entries.insert(id, new);
         Ok(())
     }
 
     pub(super) fn needs_inventory(&self) -> bool {
-        !self.entries.is_empty()
+        !self.entries.is_empty() || !self.opened.is_empty()
     }
 
     pub(super) fn continues(&self, previous: &Self) -> Result<(), CoreError> {
@@ -330,19 +348,103 @@ impl LineageTable {
         self.entries.get(&id).and_then(|e| e.successor)
     }
 
-    pub(crate) fn observe_content_group(&mut self, group: &MlsGroup) -> Result<(), CoreError> {
-        let Some(body) = group.extensions().unknown(crate::space::LINEAGE) else {
-            return Ok(());
-        };
-        let mut lineage =
-            Lineage::decode_for(&body.0, Some(SpaceId::from_group_id(group.group_id())?))?;
-        loop {
-            self.observed_predecessors.insert(lineage.fields.old_space);
-            let Some(prev) = lineage.prev_lineage else {
-                return Ok(());
-            };
-            lineage = Lineage::decode_exact(prev)?;
+    /// Record local membership independently of inventory order. Stale handles
+    /// cannot undo a retirement that has already been accepted.
+    pub(crate) fn observe_local_space(&mut self, id: SpaceId) {
+        if self.successor(id).is_none() {
+            self.local_spaces.insert(id);
         }
+    }
+
+    pub(crate) fn forget_local_space(&mut self, id: SpaceId) {
+        self.local_spaces.remove(&id);
+        self.claims.remove(&id);
+        self.opened.remove(&id);
+    }
+
+    /// Membership ended by removal. `last_epoch` is the last one held here.
+    pub(crate) fn leave_local_space(&mut self, id: SpaceId, last_epoch: u64) {
+        self.forget_local_space(id);
+        self.left_spaces.insert(id, last_epoch);
+    }
+
+    /// Recover removals from before a restart for the spaces `group` claims.
+    /// The device's own MLS storage decides. The claim only names what to look up.
+    pub(crate) fn recall_left_spaces(
+        &mut self,
+        group: &MlsGroup,
+        p: &impl OpenMlsProvider,
+    ) -> Result<(), CoreError> {
+        let mut bytes = group
+            .extensions()
+            .unknown(crate::space::LINEAGE)
+            .map(|e| e.0.as_slice());
+        while let Some(body) = bytes {
+            let claim = Lineage::decode_exact(body)?;
+            bytes = claim.prev_lineage;
+            let id = claim.fields.old_space;
+            if self.local_spaces.contains(&id)
+                || self.left_spaces.contains_key(&id)
+                || self.successor(id).is_some()
+            {
+                continue;
+            }
+            // An unreadable group leaves the claim's read gate in place.
+            let stored = MlsGroup::load(p.storage(), &GroupId::from_slice(&id.0));
+            if let Ok(Some(old)) = stored {
+                if let (false, Some(last)) = (old.is_active(), old.epoch().as_u64().checked_sub(1))
+                {
+                    self.left_spaces.insert(id, last);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds(&self, id: SpaceId) -> bool {
+        self.local_spaces.contains(&id)
+    }
+
+    pub(crate) fn observe_content_group(&mut self, group: &MlsGroup) -> Result<(), CoreError> {
+        let id = SpaceId::from_group_id(group.group_id())?;
+        if self.successor(id).is_some() {
+            return Ok(());
+        }
+        if let Some(body) = group.extensions().unknown(crate::space::LINEAGE) {
+            Lineage::decode_for(&body.0, Some(id))?;
+            if self.claims.get(&id).is_some_and(|old| old != &body.0) {
+                self.opened.remove(&id);
+            }
+            self.claims.insert(id, body.0.clone());
+        } else {
+            self.claims.remove(&id);
+            self.opened.remove(&id);
+        }
+        Ok(())
+    }
+
+    /// Traverse only the authenticated bytes under this particular live anchor.
+    pub(crate) fn context_via(
+        &self,
+        anchor: SpaceId,
+        id: SpaceId,
+    ) -> Result<HistoricalContext, CoreError> {
+        let mut bytes = self.claims.get(&anchor).map(Vec::as_slice);
+        for _ in 0..self.opened.get(&anchor).copied().unwrap_or_default() {
+            let body = bytes.ok_or(CoreError::MigrationRejected)?;
+            let edge = Lineage::decode_exact(body)?;
+            if edge.fields.old_space == id {
+                return Ok(HistoricalContext {
+                    space: id,
+                    retirement: body.to_vec(),
+                    version: edge.fields.old_protocol_version,
+                    suite: registered(edge.fields.old_protocol_version, edge.fields.old_suite)?,
+                });
+            }
+            bytes = edge.prev_lineage;
+        }
+        Err(CoreError::MigrationRejected)
     }
 
     pub(crate) fn content_context(
@@ -352,10 +454,38 @@ impl LineageTable {
         if self.successor(id).is_some() {
             return self.historical_context(id).map(Some);
         }
-        if self.observed_predecessors.contains(&id) {
-            return Err(CoreError::MigrationRejected);
+        if !self.local_spaces.contains(&id) {
+            // A recovering reader may use independently archived history
+            // before rejoining. An unheld ancestor needs an explicit path,
+            // even before its bridge arrives. This never changes membership.
+            for body in self.claims.values() {
+                let mut bytes = Some(body.as_slice());
+                while let Some(b) = bytes {
+                    let edge = Lineage::decode_exact(b)?;
+                    if edge.fields.old_space == id {
+                        return Err(CoreError::MigrationRejected);
+                    }
+                    bytes = edge.prev_lineage;
+                }
+            }
         }
         Ok(None)
+    }
+
+    /// The read gate for one object of `id`, sealed in `epoch`. A claim cannot
+    /// gate epochs the device held before its removal. Later epochs can only
+    /// have come through a bridge, so they need that bridge's path.
+    pub(crate) fn content_context_at(
+        &self,
+        id: SpaceId,
+        epoch: u64,
+    ) -> Result<Option<HistoricalContext>, CoreError> {
+        if self.successor(id).is_none()
+            && self.left_spaces.get(&id).is_some_and(|last| epoch <= *last)
+        {
+            return Ok(None);
+        }
+        self.content_context(id)
     }
 
     pub(crate) fn historical_context(&self, id: SpaceId) -> Result<HistoricalContext, CoreError> {

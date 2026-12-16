@@ -72,7 +72,8 @@ fn already_sealed(proof: Proof) {
             &mut VecSink::default(),
         )
         .unwrap();
-    s.publish_roster(id, bytes(&update.roster).unwrap());
+    s.publish_roster(id, bytes(&update.roster).unwrap())
+        .unwrap();
     let published = s.rosters(id);
     let settled = sample(done.wall_secs + RECOVERY_DELAY_SECS);
     let omissions = BTreeMap::from([(old.device.id, BackfillOmission::AlreadySealed)]);
@@ -200,5 +201,6 @@ fn restart(client: TestClient, now: TimeSample) -> TestClient {
         last_sync_error_events: Default::default(),
         last_displaced_sync_error: None,
         last_security_events: Default::default(),
+        already_took_effect: Default::default(),
     }
 }

@@ -26,6 +26,7 @@ Every harness checks three properties under `-rss_limit_mb=2048 -malloc_limit_mb
 - `removal_manifest`: `decode_exact` and canonical re-encoding for `RemovalManifestPage` and `AccumulatorProof`, then `verify_pages` and `verify` on the decoded values.
 - `lineage`: `Lineage::decode_exact` and canonical re-encoding.
 - `space_policy`: `decode_exact::<SpacePolicy>` and `SpacePolicy::decode`, canonical re-encoding, and `SpacePolicy::hash`.
+- `tenant_directory`: `decode_exact` and canonical re-encoding for `SignedTenantPolicy` and `SignedTenantAdminSet`, their hashes, and `verify` returning `Err` under a key that signed neither.
 
 ## Deferred targets
 

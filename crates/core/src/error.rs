@@ -55,7 +55,7 @@ pub enum CoreError {
     AuthoredIndexMismatch,
     #[error("removal seal is outside the committed pre-loss index")]
     RemovalSealNotEscrowed,
-    /// Every dropped device was excluded. Show each device and its first reason.
+    /// Every dropped device was excluded. Show each device and its reason.
     #[error("all dropped devices were omitted from the recovery backfill")]
     BackfillAllOmitted {
         omitted: BTreeMap<DeviceId, BackfillOmission>,
@@ -118,6 +118,9 @@ pub enum CoreError {
     RecoveryCodeChecksum,
     #[error("signing seed and public key do not match")]
     SigningKeyMismatch,
+    /// A removed device comes back only under a new ID (spec/02).
+    #[error("device ID was already used by another device of this account")]
+    DeviceIdReused,
     #[error("recovery key mismatch")]
     RecoveryKeyMismatch,
     /// During removal backfill, another pending roster change can delay
@@ -134,8 +137,30 @@ pub enum CoreError {
     NoPendingProposal,
     #[error("no-op roster successor cannot cancel a pending proposal; use deny_pending")]
     PendingVetoRequired,
+    #[error("tenant policy or admin set not signed by the enrolled tenant")]
+    TenantSignatureInvalid,
+    #[error("admin set is not the one the tenant policy names")]
+    AdminSetMismatch,
+    #[error("admin set is older than the effective one")]
+    AdminSetRollback,
+    #[error("account already belongs to a tenant")]
+    TenantAlreadyEnrolled,
     #[error("recovery cancelled")]
     RecoveryCancelled,
+    #[error("key transparency checkpoint quorum not met")]
+    KtQuorum,
+    #[error("key transparency log inclusion or consistency proof invalid")]
+    KtInclusion,
+    #[error("key transparency quorum policy invalid")]
+    KtPolicyInvalid,
+    #[error("key transparency leaf logged_at timestamp invalid")]
+    KtLoggedAtInvalid,
+    #[error("key transparency conflicting checkpoints or roots detected (split view)")]
+    KtSplitView,
+    #[error("key transparency log size or akd epoch rollback refused")]
+    KtRollback,
+    #[error("key transparency view is stale")]
+    KtStale,
     /// Only a fixed operation description is retained for Debug diagnostics.
     #[error("MLS operation failed")]
     Mls(&'static str),
