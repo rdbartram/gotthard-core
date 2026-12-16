@@ -539,9 +539,9 @@ where
             let local = staged
                 .reinit_proposal()
                 .ok_or(CoreError::MigrationRejected)?;
-            history
-                .confirmed(&g, local)?
-                .ok_or(CoreError::MigrationRejected)?;
+            // A space must hold the matching frozen inventory. An account group has
+            // none, so its own pending ReInit simply loses to the winning commit.
+            history.confirmed(&g, local)?;
             g.clear_pending_commit(tx.storage()).map_err(mls)?;
         }
         // MLS authenticates the committer before the authority lookup. A denial
