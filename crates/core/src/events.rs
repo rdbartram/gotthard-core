@@ -139,6 +139,12 @@ pub enum SecurityEvent {
         role_id: u16,
         by: Subject,
     },
+    /// Conflicting quorum-verified checkpoints at the same tree size or conflicting
+    /// directory roots at the same `akd_epoch` (S0b T6b, spec/08).
+    KtSplitView { size: u64, akd_epoch: u64 },
+    /// Local KT view has not completed a fresh audit at the latest root since `since`
+    /// (S0b T6b, spec/08). Repeats on every poll until an audit at the latest root succeeds.
+    KtStaleWarning { since: u64 },
 }
 
 /// Receives security events. Implementations must not block.

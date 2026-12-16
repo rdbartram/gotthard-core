@@ -867,7 +867,7 @@ fn swapped_key_cannot_join_by_external_commit() {
     assert_eq!(
         (swap, x.process(&a.p, &msg, &mut dir, now).map(|_| ())),
         (
-            Err(gotthard_core::CoreError::Codec),
+            Err(gotthard_core::CoreError::DeviceIdReused),
             Err(AdmissionDenied(ExternalJoinNotAllowed))
         )
     );
@@ -908,7 +908,7 @@ fn commit_cannot_replace_a_device_with_a_swapped_key() {
     assert_eq!(
         (swap, x.process(&a.p, &msg, &mut dir, now).map(|_| ())),
         (
-            Err(gotthard_core::CoreError::Codec),
+            Err(gotthard_core::CoreError::DeviceIdReused),
             Err(AdmissionDenied(KeyNotInRoster))
         )
     );

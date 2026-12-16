@@ -220,6 +220,7 @@ pub(crate) fn vector<'a>(input: &mut &'a [u8], max: usize) -> Result<&'a [u8], C
 
 /// Plaintext sections. Never log or persist these bytes outside the envelope.
 pub struct DeviceSnapshot {
+    pub(crate) opened: BTreeMap<SpaceId, u8>,
     pub(crate) frozen: BTreeMap<SpaceId, crate::migration::FrozenLineage>,
     pub(crate) index: Arc<AuthoredIndex>,
     pub sections: Vec<(u16, Vec<u8>)>,
@@ -260,6 +261,7 @@ impl DeviceSnapshot {
     pub fn from_sections(sections: Vec<(u16, Vec<u8>)>) -> Self {
         Self {
             sections,
+            opened: BTreeMap::new(),
             frozen: BTreeMap::new(),
             index: Arc::default(),
         }
@@ -295,6 +297,7 @@ impl DeviceSnapshot {
         bound(pending.len(), MAX_DEVICES_PER_ACCOUNT)?;
         bound(freshness.len(), MAX_SNAPSHOT_BYTES)?;
         let mut result = Self {
+            opened: BTreeMap::new(),
             frozen: BTreeMap::new(),
             index: Arc::default(),
             sections: vec![(MLS_STORAGE, std::mem::take(&mut *mls))],
@@ -600,6 +603,9 @@ pub(crate) fn seal_state(
             &sections.freshness,
             &sections.lineage,
         )?;
+    }
+    if sections.lineage.opened != snapshot.opened {
+        return Err(CoreError::MigrationRejected);
     }
     sections.evidence.check_capture(&snapshot.frozen)?;
     if was_frozen || sections.requires_inventory() {
