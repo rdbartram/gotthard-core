@@ -725,6 +725,10 @@ impl DeliveryServer for MaliciousServer {
         self.inner.publish_key_package(device, kp)
     }
 
+    fn withdraw_key_packages(&mut self, device: DeviceId, kps: &[Vec<u8>]) {
+        self.inner.withdraw_key_packages(device, kps)
+    }
+
     fn claim_key_package(&mut self, device: DeviceId) -> Option<Vec<u8>> {
         self.inner.claim_key_package(device)
     }
