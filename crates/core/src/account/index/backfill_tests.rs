@@ -97,16 +97,21 @@ impl Fixture {
         released: &ReleasedIndex,
         events: &mut crate::VecSink,
     ) -> Result<SignedRoster, CoreError> {
-        self.account
-            .propose_released_removals(
-                released,
-                std::iter::empty::<ArchiveEntry>(),
-                &[],
-                self.now,
-                self.p.crypto(),
-                events,
-            )
-            .map(|u| u.roster)
+        self.publish(released, events).map(|u| u.roster)
+    }
+    fn publish(
+        &mut self,
+        released: &ReleasedIndex,
+        events: &mut crate::VecSink,
+    ) -> Result<RecoveryManifests, CoreError> {
+        self.account.propose_released_removals(
+            released,
+            std::iter::empty::<ArchiveEntry>(),
+            &[],
+            self.now,
+            self.p.crypto(),
+            events,
+        )
     }
 }
 
@@ -146,13 +151,54 @@ fn returned_id_only_excludes_its_own_drop() {
     f.add(&b);
     let release = f.recover(&[a.id, b.id]);
     f.add(&a);
-    let proposal = f.propose(&release, &mut Default::default()).unwrap();
-    assert_eq!(proposal.roster.removals.len(), 1);
-    assert_eq!(proposal.roster.removals[0].device, b.id);
+    let update = f.publish(&release, &mut Default::default()).unwrap();
     assert_eq!(
-        f.propose(&release, &mut Default::default()).unwrap(),
-        proposal
+        update.omitted,
+        BTreeMap::from([(a.id, BackfillOmission::Returned)])
     );
+    assert_eq!(update.manifests.len(), 1);
+    assert_eq!(update.manifests[0].0, b.id);
+    assert_eq!(update.roster.roster.removals.len(), 1);
+    assert_eq!(update.roster.roster.removals[0].device, b.id);
+    let retry = f.publish(&release, &mut Default::default()).unwrap();
+    assert_eq!(retry.roster, update.roster);
+    assert_eq!(retry.omitted, update.omitted);
+}
+
+#[test]
+fn already_sealed_device_is_omitted_without_blocking_the_other_drop() {
+    let mut f = Fixture::new();
+    let a = Device::generate(&f.p, f.owner.account).unwrap();
+    let b = Device::generate(&f.p, f.owner.account).unwrap();
+    f.add(&a);
+    f.add(&b);
+    let entry = f
+        .account
+        .roster
+        .tip()
+        .roster
+        .devices
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(entry.device, b.id);
+    let release = f.recover(&[a.id, b.id]);
+    let mut partial = f.next();
+    partial
+        .removals
+        .push(RemovalSeal::from_index(&entry, &Default::default(), f.p.crypto()).unwrap());
+    let sealed = partial.sign(f.owner.signer(), SignerKind::Device).unwrap();
+    f.account.roster.apply(sealed, f.now, f.p.crypto()).unwrap();
+    f.settle();
+    let update = f.publish(&release, &mut Default::default()).unwrap();
+    assert_eq!(
+        update.omitted,
+        BTreeMap::from([(b.id, BackfillOmission::AlreadySealed)])
+    );
+    assert_eq!(update.manifests.len(), 1);
+    assert_eq!(update.manifests[0].0, a.id);
+    assert_eq!(update.roster.roster.removals.len(), 1);
+    assert_eq!(update.roster.roster.removals[0].device, a.id);
 }
 
 #[test]

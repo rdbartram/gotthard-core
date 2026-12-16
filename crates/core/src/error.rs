@@ -113,7 +113,9 @@ pub enum CoreError {
     SigningKeyMismatch,
     #[error("recovery key mismatch")]
     RecoveryKeyMismatch,
-    #[error("recovery not yet effective until {at}")]
+    /// During removal backfill, another pending roster change can delay
+    /// publication even after recovery is effective. Retry once it settles.
+    #[error("roster change not yet effective until {at}")]
     RecoveryNotYetEffective { at: u64 },
     #[error("recovery vetoed under the current roster parent")]
     RecoveryRateLimited,
