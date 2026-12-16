@@ -210,6 +210,7 @@ Every implemented label is a constant in `crates/core/src/labels.rs`. This regis
 | `gotthard/v1/index-manifest` | Manifest signatures (search index) |
 | `gotthard/v1/item-sig` | Author signatures on items |
 | `gotthard/v1/admin-approval` | Business admin approvals of a tenant recovery ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)); version 2 only. Ryan approved this addition to the registry frozen at G0 on 2026-12-15. |
+| `gotthard/v1/tenant-policy` | **Draft for Ryan (S0b T3):** tenant-signed recovery policy ([03](03-admin-assisted-recovery.md#delivering-the-policy-and-the-admin-set-draft-for-ryan)); version 2 only. The registry was frozen at G0, so the label needs his approval. |
 | `gotthard/v1/space-authority` | **Draft for Ryan (space permissions, Q-P2):** tenant-anchor-signed `Appointment` (`tag = 1`) and `TenantAnchorRotation` (`tag = 2`) ([03](03-admin-assisted-recovery.md#space-admin-appointment-p3-draft-for-ryan)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
 | `gotthard/v1/kt-epoch-root` | **Draft for Ryan (S0b T6a):** fixed 25-byte ASCII prefix of the 73-byte directory-log `EpochRoot` leaf ([08](08-key-transparency.md#checkpoints)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
 
@@ -287,6 +288,17 @@ Rules:
 | `TakeoverNotMatured` | Local two-clock `matured(first_seen, RECOVERY_DELAY_SECS)` has not elapsed on this receiver at activation. |
 | `AgentExpiryRequired` | An `agent_device(2)` assignment omits `expires_at`. |
 | `OwnerRemovalRecordInvalid` | Removal commit's `SpaceCommitAad.owner_removals` is missing, spurious, out-of-order, or malformed pre-merge. A missing or invalid sealed record discovered post-merge is surfaced as a client warning (the MLS merge cannot be rolled back). |
+
+### Tenant enrolment errors (draft for Ryan)
+
+**Draft for Ryan (S0b T3).** A tenant is identified by `TenantId`, 32 random bytes. These errors come from the two calls in [03](03-admin-assisted-recovery.md#delivering-the-policy-and-the-admin-set-draft-for-ryan).
+
+| Error | Returned when |
+|---|---|
+| `TenantSignatureInvalid` | The policy is for another tenant, the policy or the admin set does not verify under the anchor's key, or the anchor's keys are not the enrolled ones. |
+| `AdminSetMismatch` | The admin set is not the one the policy names, or it is missing. |
+| `AdminSetRollback` | An update names an older admin set, or another set with the same version. |
+| `TenantAlreadyEnrolled` | The account already has a `tenant_recovery` signer. |
 
 ### Key-transparency errors (draft for Ryan)
 

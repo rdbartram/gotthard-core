@@ -149,6 +149,45 @@ fn space_policy_seed() -> SpacePolicy {
     policy
 }
 
+/// Both objects of a company, signed by its throwaway key.
+fn tenant_directory_seeds() -> [(&'static str, Vec<u8>); 2] {
+    use gotthard_core::roster::*;
+    let p = Provider::default();
+    let device = Device::generate(&p, AccountId([0x41; 32])).unwrap();
+    let admin = |n: u8| TenantAdmin {
+        account: AccountId([n; 32]),
+        device: DeviceId([n; 16]),
+        signature_key: vec![n; 32],
+    };
+    let set = TenantAdminSet {
+        version: 1,
+        admins: vec![admin(1), admin(2)],
+    };
+    let policy = TenantRecoveryPolicy {
+        account_access: TenantAccountAccess::Delayed,
+        history: TenantHistoryRelease::TwoAdminsImmediate,
+        admin_set_version: 1,
+        admin_set_hash: set.hash(p.crypto()).unwrap(),
+    };
+    let tenant = gotthard_core::TenantId([0x77; 32]);
+    let policy = SignedTenantPolicy::sign(tenant, 1, policy, device.signer()).unwrap();
+    let set = SignedTenantAdminSet::sign(set, device.signer()).unwrap();
+    [
+        ("valid_policy.bin", policy.tls_serialize_detached().unwrap()),
+        ("valid_admin_set.bin", set.tls_serialize_detached().unwrap()),
+    ]
+}
+
+#[test]
+#[ignore = "run explicitly to regenerate the tenant_directory fuzz seeds"]
+fn generate_tenant_directory_seeds() {
+    let dir = seeds_dir().join("tenant_directory");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, bytes) in tenant_directory_seeds() {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+}
+
 #[test]
 #[ignore = "run explicitly to regenerate the kt_checkpoint fuzz seed"]
 fn generate_kt_checkpoint_seed() {
@@ -652,6 +691,17 @@ fn committed_fuzz_seeds_are_valid() {
         policy_wire
     );
     assert_eq!(decoded_policy, space_policy_seed());
+
+    // tenant_directory
+    let read = |name: &str| std::fs::read(base.join("tenant_directory").join(name)).unwrap();
+    let policy: gotthard_core::roster::SignedTenantPolicy =
+        gotthard_core::decode_exact(&read("valid_policy.bin")).unwrap();
+    let set: gotthard_core::roster::SignedTenantAdminSet =
+        gotthard_core::decode_exact(&read("valid_admin_set.bin")).unwrap();
+    assert_eq!(
+        policy.policy.admin_set_hash,
+        set.set.hash(Provider::default().crypto()).unwrap()
+    );
 
     // kt_checkpoint (seed matches RFC 8032 test keys 1–3 in fuzz/fuzz_targets/kt_checkpoint.rs
     // so libFuzzer reaches and exercises full Ed25519 signature verification)

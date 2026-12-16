@@ -108,6 +108,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "tenant_directory"
+path = "fuzz_targets/tenant_directory.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "lineage"
 path = "fuzz_targets/lineage.rs"
 test = false

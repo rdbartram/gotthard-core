@@ -46,8 +46,9 @@ fn versions_other_than_two_rejected() {
 fn labels_are_unique_and_prefixed() {
     let set: std::collections::HashSet<_> = labels::ALL.iter().collect();
     assert_eq!(set.len(), labels::ALL.len());
-    // 16 + HISTORY_BRIDGE (GOT-41 C3) + ADMIN_APPROVAL (GOT-42 T11) + KT_EPOCH_ROOT (S0b T6a).
-    assert_eq!(labels::ALL.len(), 19);
+    // 16 + HISTORY_BRIDGE (GOT-41 C3) + ADMIN_APPROVAL (GOT-42 T11) + TENANT_POLICY (S0b T3)
+    // + KT_EPOCH_ROOT (S0b T6a).
+    assert_eq!(labels::ALL.len(), 20);
     assert!(set.contains(&labels::ADMIN_APPROVAL));
     assert!(set.contains(&labels::HISTORY_BRIDGE));
     assert!(set.contains(&labels::KT_EPOCH_ROOT));
