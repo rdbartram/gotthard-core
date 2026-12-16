@@ -47,7 +47,7 @@ fn labels_are_unique_and_prefixed() {
     let set: std::collections::HashSet<_> = labels::ALL.iter().collect();
     assert_eq!(set.len(), labels::ALL.len());
     // 16 + HISTORY_BRIDGE (GOT-41 C3) + ADMIN_APPROVAL (GOT-42 T11).
-    assert_eq!(labels::ALL.len(), 18);
+    assert_eq!(labels::ALL.len(), 19);
     assert!(set.contains(&labels::ADMIN_APPROVAL));
     assert!(set.contains(&labels::HISTORY_BRIDGE));
     assert!(set.contains(&labels::PENDING_VETO));

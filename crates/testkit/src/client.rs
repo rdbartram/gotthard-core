@@ -392,7 +392,7 @@ impl TestClient {
         let device = Device::generate(&p, id)?;
         let (code, public) = generate_recovery_key(&p)?;
         let seal = code.seal_keypair(id, p.crypto())?.public;
-        let (account, first) = Account::create(&p, &device, public, seal, None, now)?;
+        let (account, first) = Account::create(&p, &device, public, seal, now)?;
         s.publish_roster(id, bytes(&first)?);
         s.publish_key_package(device.id, bytes(&device.key_package(&p)?)?);
         let mut client = Self {

@@ -1495,8 +1495,11 @@ fn admin_approval_cases(v: &mut Vectors) {
     v.bytes(case, "signature", &signed_set.signature);
     // The value a device-signed roster's tenant policy names (T11b r1, I1).
     v.bytes(case, "set_hash", &set.hash(p.crypto()).unwrap());
+    let frozen_set: SignedTenantAdminSet =
+        decode_exact(&v.sealed(case, &wire(&signed_set))).unwrap();
+    assert_eq!(frozen_set, signed_set);
     assert_eq!(
-        signed_set.verify(&unhex(RECOVERY_PUBLIC), p.crypto()),
+        frozen_set.verify(&unhex(RECOVERY_PUBLIC), p.crypto()),
         Ok(&set)
     );
     let mut forged = signed_set.clone();
@@ -1505,6 +1508,13 @@ fn admin_approval_cases(v: &mut Vectors) {
         "admin_set_edited",
         forged.verify(&unhex(RECOVERY_PUBLIC), p.crypto()),
         CoreError::RosterBadSignature,
+    );
+    let mut twice = signed_set.clone();
+    twice.set.admins[1] = twice.set.admins[0].clone();
+    v.error(
+        "admin_listed_twice",
+        decode_exact::<SignedTenantAdminSet>(&wire(&twice)),
+        CoreError::Codec,
     );
 
     let approval =
@@ -1561,6 +1571,69 @@ fn admin_approval_cases(v: &mut Vectors) {
         "wrong_signer",
         swapped.verify(account, roster_hash, &set, p.crypto()),
         CoreError::RosterBadSignature,
+    );
+}
+
+/// S0b T3: tenant-signed recovery policy (spec/03, `gotthard/v1/tenant-policy`).
+fn tenant_policy_cases(v: &mut Vectors) {
+    use gotthard_core::{
+        roster::{
+            SignedTenantPolicy, TenantAccountAccess, TenantHistoryRelease, TenantRecoveryPolicy,
+        },
+        TenantId,
+    };
+
+    let p = SeededProvider::new("tenant_policy");
+    let id = Identity::new();
+    let key = unhex(RECOVERY_PUBLIC);
+    let tenant_key = id.code.bind(&key, p.crypto()).unwrap();
+    let tenant = TenantId(p.draw());
+    let policy = TenantRecoveryPolicy {
+        account_access: TenantAccountAccess::Immediate,
+        history: TenantHistoryRelease::TwoAdminsImmediate,
+        admin_set_version: 7,
+        admin_set_hash: p.draw(),
+    };
+    let signed = SignedTenantPolicy::sign(tenant, 1, policy, &tenant_key).unwrap();
+    let mut signed_input = Vec::new();
+    tls_codec::VLByteSlice(labels::TENANT_POLICY.as_bytes())
+        .tls_serialize(&mut signed_input)
+        .unwrap();
+    signed_input.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+    signed_input.extend_from_slice(&tenant.0);
+    signed_input.extend_from_slice(&1u64.to_be_bytes());
+    policy.tls_serialize(&mut signed_input).unwrap();
+    let case = "policy";
+    v.text(case, "expect", "ok");
+    v.bytes(case, "tenant_public_key", &key);
+    v.bytes(case, "tenant_id", &tenant.0);
+    v.text(case, "policy_version", "1");
+    v.bytes(case, "signed_input", &signed_input);
+    v.bytes(case, "signature", &signed.signature);
+    v.bytes(case, "policy_hash", &signed.hash(p.crypto()).unwrap());
+    let frozen: SignedTenantPolicy = decode_exact(&v.sealed(case, &wire(&signed))).unwrap();
+    assert_eq!(frozen.verify(&key, p.crypto()), Ok(&policy));
+
+    let mut newer = frozen.clone();
+    newer.policy_version = 2;
+    v.error(
+        "version_edited",
+        newer.verify(&key, p.crypto()),
+        CoreError::RosterBadSignature,
+    );
+    let mut other = frozen.clone();
+    other.tenant = TenantId([0; 32]);
+    v.error(
+        "other_tenant",
+        other.verify(&key, p.crypto()),
+        CoreError::RosterBadSignature,
+    );
+    let mut zero = wire(&signed);
+    zero[32..40].fill(0);
+    v.error(
+        "version_zero",
+        decode_exact::<SignedTenantPolicy>(&zero),
+        CoreError::Codec,
     );
 }
 
@@ -1805,6 +1878,7 @@ fixtures! {
     history_bridge => history_bridge_cases, removal_manifest => removal_manifest_cases, roster_sign => roster_cases, pending_veto => pending_veto_cases, labels => label_cases,
     chunked_item => chunked::cases, heartbeat => heartbeat_frame::cases,
     author_sig => author_cases, admin_approval => admin_approval_cases,
+    tenant_policy => tenant_policy_cases,
     space_policy => space_policy_cases
 }
 

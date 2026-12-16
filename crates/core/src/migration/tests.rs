@@ -72,7 +72,7 @@ impl Pair {
         let b = Actor::new(account);
         let (code, pk) = crate::generate_recovery_key(&a.p).unwrap();
         let seal = code.seal_keypair(account, a.p.crypto()).unwrap().public;
-        let (mut acct, genesis) = Account::create(&a.p, &a.device, pk, seal, None, NOW).unwrap();
+        let (mut acct, genesis) = Account::create(&a.p, &a.device, pk, seal, NOW).unwrap();
         let offer = acct.start_pairing(&a.p).unwrap();
         let kp = b.device.key_package(&b.p).unwrap();
         let sealed = seal_key_package(&b.p, &offer, &kp).unwrap();
@@ -457,7 +457,7 @@ fn solo_committer_advances_without_a_welcome() {
         .seal_keypair(a.device.account, a.p.crypto())
         .unwrap()
         .public;
-    let (mut account, _) = Account::create(&a.p, &a.device, pk, seal, None, NOW).unwrap();
+    let (mut account, _) = Account::create(&a.p, &a.device, pk, seal, NOW).unwrap();
     let ext = lineage_extensions(&old, &a.p);
     stage(
         &a.p,
@@ -1433,8 +1433,7 @@ fn late_joiner_bridge_roundtrip(nested: bool) {
         .seal_keypair(late.device.account, late.p.crypto())
         .unwrap()
         .public;
-    let (mut late_account, _) =
-        Account::create(&late.p, &late.device, pk, seal, None, NOW).unwrap();
+    let (mut late_account, _) = Account::create(&late.p, &late.device, pk, seal, NOW).unwrap();
     let (_, welcome, _) = alice
         .add_members(
             &pair.a.p,

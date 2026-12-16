@@ -137,6 +137,14 @@ pub enum CoreError {
     NoPendingProposal,
     #[error("no-op roster successor cannot cancel a pending proposal; use deny_pending")]
     PendingVetoRequired,
+    #[error("tenant policy or admin set not signed by the enrolled tenant")]
+    TenantSignatureInvalid,
+    #[error("admin set is not the one the tenant policy names")]
+    AdminSetMismatch,
+    #[error("admin set is older than the effective one")]
+    AdminSetRollback,
+    #[error("account already belongs to a tenant")]
+    TenantAlreadyEnrolled,
     #[error("recovery cancelled")]
     RecoveryCancelled,
     /// Only a fixed operation description is retained for Debug diagnostics.

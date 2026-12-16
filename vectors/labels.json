@@ -115,6 +115,12 @@
       "label": "676f7474686172642f76312f7374617465",
       "okm": "9ccebf9284dded461d3e4ef3eefba789"
     },
+    "gotthard/v1/tenant-policy": {
+      "expect": "ok",
+      "info": "19676f7474686172642f76312f74656e616e742d706f6c696379000204ec4bf141e8defc332991392fabc599",
+      "label": "676f7474686172642f76312f74656e616e742d706f6c696379",
+      "okm": "eaa772679dffe0b166540492e9ccdb77"
+    },
     "inputs": {
       "context": "04ec4bf141e8defc332991392fabc599",
       "prk": "48a2ddf4c0a2aab5c1e8a69111f842b85d911cf2a97aca6d0198ea5cf1f2e892"

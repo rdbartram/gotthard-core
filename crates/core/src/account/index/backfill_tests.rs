@@ -27,7 +27,6 @@ impl Fixture {
             &owner,
             public,
             code.seal_keypair(id, p.crypto()).unwrap().public,
-            None,
             now,
         )
         .unwrap();

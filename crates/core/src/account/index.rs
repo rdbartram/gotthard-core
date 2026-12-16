@@ -523,7 +523,6 @@ mod tests {
             &device,
             public,
             code.seal_keypair(account, p.crypto()).unwrap().public,
-            None,
             now,
         )
         .unwrap();
@@ -596,7 +595,6 @@ mod tests {
             &device,
             public,
             code.seal_keypair(id, p.crypto()).unwrap().public,
-            None,
             now,
         )
         .unwrap();
