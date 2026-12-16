@@ -4,6 +4,9 @@ use crate::CoreError;
 pub const FRESHNESS_WARN_SECS: u64 = 604_800;
 pub const SELF_UPDATE_SECS: u64 = 604_800;
 pub const DEVICE_EXPIRY_SECS: u64 = 7_776_000;
+/// Draft for Ryan: grace period after a key package's `not_after` before deleting its unused
+/// private keys (`Device::prune_expired_key_packages`).
+pub const KEY_PACKAGE_DELETE_GRACE_SECS: u64 = 86_400;
 
 pub const MAX_DEVICES_PER_ACCOUNT: usize = 32;
 /// Fail-closed per-parent resource bound on retained pending-veto guards (spec/00 §4).

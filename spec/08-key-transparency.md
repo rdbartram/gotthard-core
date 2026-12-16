@@ -233,7 +233,7 @@ It needs the newest entry, the entry named by `installed.kt_seq`, and, if `from_
 - whether the state came from a restored account without saved snapshot section 10 (`unchecked_after_restore`);
 - the local two-clock tracker (`ElapsedClock`) and initial observation `first_seen`;
 - the trusted directory-log `Checkpoint` and `highest: EpochRoot`;
-- `last_audit_ok: Option<AuditMark>` recording `{ akd_epoch, evidence_time, observed }` of the most recent completed own-entry audit;
+- `last_audit_ok: Option<AuditMark>` recording `{ akd_epoch, evidence_time, observed, at }` of the most recent completed own-entry audit (`at` is the raw local time sample);
 - `pending_anchors`: map from `(pending_roster_hash, set_seq)` to `{ first_seen, witness_times: BTreeMap<witness_name, earliest_time> }` (for T9 attested time), bounded by `MAX_KT_PENDING = 8` entries and `KT_MAX_EXTERNALS = 7` witnesses per entry. Existing entries are never evicted (a 9th distinct entry fails with `CoreError::LimitExceeded`, delaying rather than shortening any wait). Entries are dropped when an audit or lookup at the latest root no longer shows that pending entry, or after `KT_PENDING_EXPIRY_SECS` (30 days) on both clocks.
 
 ### Advancing trusted state (`advance`)
@@ -285,6 +285,16 @@ Whenever unchecked after restore or `age >= KT_WARN_SECS`, `SecurityEvent::KtSta
 | `ApproveDevice`, `WidenRoster` | `Err(KtStale)` | `Allow` | `Allow` | `Err(KtStale)` |
 | `BulkExport` | `StepUp` | `Allow` | `StepUp` | `StepUp` |
 | `RemoveDevice`, `Veto`, `Cancel`, `DenyTenantHistory` | `Allow` | `Allow` | `Allow` | `Allow` |
+
+**Draft for Ryan:** `Account::accept_denied_change` ([spec/02, Late changes](02-device-group.md#late-changes)) asks for `WidenRoster` before it installs a stopped change to the person's own account, unless the change only removes devices. For this one call, the last audit with the outcome `Refreshed` must also be newer than the Stop:
+
+- An audit from before the Stop isn't enough, and neither is a new device that never audited, although `WidenRoster` allows both for 48 hours.
+- The device compares its own uptime at both moments, so a changed wall clock doesn't matter. The same second doesn't count.
+- `AlreadyCounted` doesn't count. If the log has no new entry since the last audit, the person waits for the next one, at most about 6 hours with an honest directory. A restart ends this wait early: the device has then forgotten its last audit, so a new audit of the same entry counts, if the entry is still fresh enough.
+- The moment of the Stop isn't saved. After a restart every audit is forgotten too, so the next one is newer. Section 10 will save the audit, so it must then save the moment of the Stop as well, or ask for a new audit after each restart.
+- **An audit proves only a recent view of the log.** It doesn't show that the log holds the stopped change. The log entry itself can also be older than the Stop. This holds until T7 compares the roster version in the log.
+
+`RosterView::accept_denied_change` can't ask, so on the view of the person's own account it refuses the same changes with `KtStale`, also after a fresh check. The key log doesn't cover a contact's change yet. The app must ask the contact another way.
 
 ### What a restart means before snapshot section 10 lands (**Draft for Ryan**)
 

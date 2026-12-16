@@ -393,3 +393,54 @@ fn a_saved_successor_row_needs_its_local_link() {
         Some(CoreError::Codec)
     );
 }
+
+/// Run `work`, which waits for the storage lock that `held` keeps. It must not
+/// hold the table meanwhile. A failure cannot hang: this thread waits for nothing.
+fn table_stays_free<G>(
+    table: &std::sync::Mutex<crate::store::lineage::LineageTable>,
+    held: G,
+    work: impl FnOnce() + Send,
+) {
+    std::thread::scope(|s| {
+        let work = s.spawn(work);
+        let free = (0..100).all(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            table.try_lock().is_ok()
+        });
+        let waited = !work.is_finished();
+        drop(held);
+        work.join().unwrap();
+        assert!(waited, "the work never needed the lock");
+        assert!(free, "the table was held while waiting for storage");
+    });
+}
+
+#[test]
+fn removal_takes_the_table_after_storage() {
+    let mut pair = Pair::new(true);
+    let (l, mut la) = late();
+    let mut dir = rosters(&mut pair, &l, &mut la);
+    let mut s = add_member(&mut pair, &l, &mut la, &mut dir);
+    let version = pair.account.author_ref().roster_version;
+    let removal = pair
+        .sender_space
+        .remove_person(&pair.a.p, &pair.a.device, version, l.device.account)
+        .unwrap();
+    // Reads still work, so the space stops at its first write: the merge.
+    let held = l.p.storage().values.read().unwrap();
+    table_stays_free(&la.lineage, held, || {
+        s.process(&l.p, &removal.commit, &mut dir, NOW).unwrap();
+    });
+    assert!(!la.lineage.lock().unwrap().holds(s.id()));
+}
+
+#[test]
+fn admission_takes_the_table_after_storage() {
+    let mut pair = Pair::new(true);
+    let mut dir = BTreeMap::from([(pair.a.device.account, pair.account.roster().clone())]);
+    let (_, s) = hostile(&pair.alice, &pair.a, &pair.b, 177, &mut dir);
+    let held = pair.b.p.storage().values.write().unwrap();
+    table_stays_free(&pair.receiver_account.lineage, held, || {
+        Space::register_admission(s.mls_group(), &pair.b.device, &pair.b.p).unwrap();
+    });
+}

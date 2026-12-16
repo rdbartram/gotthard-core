@@ -163,6 +163,11 @@ pub enum CoreError {
     KtAnchorInvalid,
     #[error("key transparency view is stale")]
     KtStale,
+    /// The Welcome doesn't give this device every private key that the others expect it to
+    /// have, so it could not read all later commits. Nothing was stored and the key package is
+    /// kept, so the original Welcome still works.
+    #[error("invitation is damaged: fetch it again or ask for a new one")]
+    WelcomeDamaged,
     /// Only a fixed operation description is retained for Debug diagnostics.
     #[error("MLS operation failed")]
     Mls(&'static str),

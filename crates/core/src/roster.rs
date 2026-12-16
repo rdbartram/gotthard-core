@@ -343,6 +343,22 @@ impl DeviceRoster {
                 .all(|signer| other.recovery_signers.contains(signer))
     }
 
+    /// Whether this successor does more than remove devices: it lists a new device or key, or
+    /// changes the recovery signers (the tenant policy is part of them), a seal key or the
+    /// recovery mode.
+    fn widens(&self, parent: &Self) -> bool {
+        self.recovery_signers != parent.recovery_signers
+            || self.recovery_seal_key != parent.recovery_seal_key
+            || self.tenant_seal_key != parent.tenant_seal_key
+            || self.recovery_mode != parent.recovery_mode
+            || self.devices.iter().any(|new| {
+                !parent
+                    .devices
+                    .iter()
+                    .any(|old| old.device == new.device && old.signature_key == new.signature_key)
+            })
+    }
+
     fn same_content(&self, other: &Self) -> bool {
         if self.devices.len() != other.devices.len()
             || !self.same_recovery_signers(other)
@@ -662,6 +678,9 @@ struct Pending {
 #[derive(Clone, Default)]
 struct PendingVetoState {
     denied: BTreeMap<[u8; 32], PendingVetoMessage>,
+    /// Boot and uptime of each Stop recorded since this view was created or restored. Not saved:
+    /// a restart also forgets every key log check, so a later check is newer than a restored Stop.
+    stopped_at: BTreeMap<[u8; 32], Option<([u8; 16], u64)>>,
     /// In-memory latch recording a current effective version installed via `AppliedDespiteVeto`
     /// so `Account::process` surfaces `AccountEvent::AppliedDespiteVeto(version)` when merging
     /// the next MLS commit while that version is current. Never persisted in section 5.
@@ -1004,6 +1023,7 @@ impl RosterView {
             .push(std::mem::replace(&mut self.current, next));
         self.vetoes.applied_despite_veto_version = despite_veto.then_some(version);
         self.vetoes.denied.clear();
+        self.vetoes.stopped_at.clear();
         self.vetoes.seen.retain(|id, _| {
             self.current.roster.devices.iter().any(|d| {
                 d.device == *id

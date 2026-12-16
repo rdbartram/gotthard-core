@@ -10,14 +10,18 @@ use gotthard_core::{
         EpochRoot, KtAction, KtGate, KtState, QuorumPolicy, VerifiedEpochRoot, WitnessKey,
         KT_DIRECTORY_ORIGIN,
     },
+    roster::*,
     store::StateStore,
-    AccountId, CoreError, SecurityEvent, TimeSample, VecSink, GOTTHARD_SUITE, KT_BLOCK_SECS,
-    KT_MAX_FUTURE_SECS, KT_MAX_STALENESS_SECS, KT_PENDING_EXPIRY_SECS, KT_WARN_SECS,
+    AccountId, CoreError, DeviceId, SecurityEvent, TimeSample, VecSink, GOTTHARD_SUITE,
+    KT_BLOCK_SECS, KT_MAX_FUTURE_SECS, KT_MAX_STALENESS_SECS, KT_PENDING_EXPIRY_SECS, KT_WARN_SECS,
     MAX_KT_PENDING,
 };
 use gotthard_testkit::InMemoryKeyStore;
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::{crypto::OpenMlsCrypto, signatures::Signer, OpenMlsProvider};
+
+#[path = "support/removals.rs"]
+mod removal_fixture;
 
 const ORIGIN: &str = KT_DIRECTORY_ORIGIN;
 const OWN_WITNESS: &str = "witness.gotthard.ch";
@@ -2253,4 +2257,540 @@ fn record_audit_emits_split_view_on_conflicting_root() {
             akd_epoch: 1,
         }]
     );
+}
+
+// --- Accepting a change that was stopped (spec/02, Late changes) ---
+
+/// The person's laptop `a`, with the phone `b`, the tablet `c` and the tenant's key on its
+/// roster. `code` signs like the printed recovery code. Nothing was ever audited, so ten days
+/// later the view of the key log is too old.
+struct Stopped {
+    p: Provider,
+    keys: TestKeys,
+    account: Account,
+    a: Device,
+    b: Device,
+    c: Device,
+    code: Device,
+    log: Vec<EpochRoot>,
+    /// How many log entries the laptop has checked since it started.
+    checked_size: usize,
+}
+
+const LATER: u64 = 10 * DAY;
+
+fn listed(d: &Device) -> RosterEntry {
+    RosterEntry {
+        device: d.id,
+        signature_key: d.public_key().to_vec(),
+        added_at: BASE_TIME,
+    }
+}
+
+impl Stopped {
+    fn new() -> Self {
+        let p = Provider::new().unwrap();
+        let id = AccountId([0x77; 32]);
+        let make = || Device::generate(&p, id).unwrap();
+        let (a, b, c, code, tenant) = (make(), make(), make(), make(), make());
+        let code_key = code.public_key().to_vec();
+        let (mut account, _) = Account::create(&p, &a, code_key, vec![1; 1216], sample(0)).unwrap();
+        for device in [&b, &c] {
+            let mut next = successor(&p, &mut account);
+            next.devices.push(listed(device));
+            let next = next.sign(a.signer(), SignerKind::Device).unwrap();
+            let done = account.roster().apply(next, sample(0), p.crypto());
+            assert_eq!(done, Ok(RosterChange::Applied));
+        }
+        let mut next = successor(&p, &mut account);
+        next.recovery_signers.push(RecoverySigner {
+            kind: RecoverySignerKind::TenantRecovery,
+            signature_key: tenant.public_key().to_vec(),
+            threshold: 1,
+            tenant_policy: Some(TenantRecoveryPolicy {
+                account_access: TenantAccountAccess::Delayed,
+                history: TenantHistoryRelease::AfterDelay,
+                admin_set_version: 0,
+                admin_set_hash: [0; 32],
+            }),
+        });
+        next.tenant_seal_key = Some(vec![2; 1216]);
+        let next = next.sign(a.signer(), SignerKind::Device).unwrap();
+        account
+            .roster()
+            .apply(next, sample(2 * DAY), p.crypto())
+            .unwrap();
+        assert_eq!(account.roster().effective(sample(LATER)).version, 3);
+        Self {
+            keys: TestKeys::generate(&p),
+            p,
+            account,
+            a,
+            b,
+            c,
+            code,
+            log: Vec::new(),
+            checked_size: 0,
+        }
+    }
+
+    fn without(&mut self, gone: &[DeviceId]) -> DeviceRoster {
+        let mut next = successor(&self.p, &mut self.account);
+        next.removals = removal_fixture::empty_index_drops(
+            &next,
+            |e| gone.contains(&e.device),
+            self.p.crypto(),
+        );
+        next.devices.retain(|e| !gone.contains(&e.device));
+        next
+    }
+
+    /// The printed code lists `new` in place of the phone.
+    fn recovery(&mut self, new: RosterEntry) -> SignedRoster {
+        let mut next = self.without(&[self.b.id]);
+        next.removals = vec![RemovalSeal::unsealed(&listed(&self.b))];
+        next.devices.push(new);
+        next.sign(self.code.signer(), SignerKind::Recovery).unwrap()
+    }
+
+    fn new_device(&self) -> RosterEntry {
+        listed(&Device::generate(&self.p, self.a.account).unwrap())
+    }
+
+    /// The changes that need a fresh view of the key log. Each does one thing beyond removing.
+    fn widening(&mut self) -> Vec<(&'static str, SignedRoster)> {
+        let entry = self.new_device();
+        let mut all = vec![("recovery adds a device", self.recovery(entry))];
+        let phone = |next: DeviceRoster, b: &Device| next.sign(b.signer(), SignerKind::Device);
+
+        let mut next = self.without(&[self.c.id]);
+        next.devices.push(self.new_device());
+        all.push(("removal adds a device", phone(next, &self.b).unwrap()));
+
+        let mut next = self.without(&[self.b.id, self.c.id]);
+        let mut rotated = listed(&self.b);
+        rotated.signature_key = self.new_device().signature_key;
+        next.devices.push(rotated);
+        all.push(("a device's key", phone(next, &self.b).unwrap()));
+
+        let mut next = self.without(&[]);
+        next.recovery_signers[0].signature_key = self.new_device().signature_key;
+        all.push(("recovery signer", phone(next, &self.b).unwrap()));
+
+        let mut next = self.without(&[]);
+        let policy = next.recovery_signers[1].tenant_policy.as_mut().unwrap();
+        policy.account_access = TenantAccountAccess::Immediate;
+        all.push(("tenant policy", phone(next, &self.b).unwrap()));
+
+        let mut next = self.without(&[]);
+        next.recovery_seal_key = vec![3; 1216];
+        all.push(("recovery seal key", phone(next, &self.b).unwrap()));
+
+        let mut next = self.without(&[]);
+        next.tenant_seal_key = Some(vec![4; 1216]);
+        all.push(("tenant seal key", phone(next, &self.b).unwrap()));
+
+        // The removed tablet comes back with the same key and a new ID.
+        let mut next = self.without(&[self.c.id]);
+        next.devices.push(RosterEntry {
+            device: self.new_device().device,
+            ..listed(&self.c)
+        });
+        all.push(("a removed key, new ID", phone(next, &self.b).unwrap()));
+        all
+    }
+
+    fn removals_only(&mut self) -> Vec<(&'static str, SignedRoster)> {
+        let by_phone = self.without(&[self.c.id]);
+        let mut by_code = self.without(&[self.b.id]);
+        by_code.removals = vec![RemovalSeal::unsealed(&listed(&self.b))];
+        vec![
+            (
+                "by a device",
+                by_phone.sign(self.b.signer(), SignerKind::Device).unwrap(),
+            ),
+            (
+                "by the code",
+                by_code
+                    .sign(self.code.signer(), SignerKind::Recovery)
+                    .unwrap(),
+            ),
+        ]
+    }
+
+    fn hash(&self, change: &SignedRoster) -> [u8; 32] {
+        change.hash(self.p.crypto()).unwrap()
+    }
+
+    /// The person pressed Stop on the laptop.
+    fn stop(&mut self, change: &SignedRoster, at: u64) -> Result<(), CoreError> {
+        let message = PendingVetoMessage {
+            veto: PendingVeto::sign(self.hash(change), &self.a).unwrap(),
+            proposal: change.clone(),
+        };
+        self.account.roster().apply_pending_veto(
+            &message,
+            sample(at),
+            self.p.crypto(),
+            &mut VecSink::default(),
+        )
+    }
+
+    fn accept(&mut self, change: &SignedRoster, at: u64) -> Result<RosterChange, CoreError> {
+        let (hash, crypto) = (self.hash(change), self.p.crypto());
+        self.account
+            .accept_denied_change(hash, sample(at), crypto, &mut VecSink::default())
+    }
+
+    /// `KtStale`, with no event, and the same state as before: the Stop is still held.
+    fn assert_refused(&mut self, name: &str, change: &SignedRoster, at: u64) {
+        self.account.roster().effective(sample(at));
+        let before = self.account.roster().encode_state().unwrap();
+        let (hash, crypto) = (self.hash(change), self.p.crypto());
+        let mut sink = VecSink::default();
+        let result = self
+            .account
+            .accept_denied_change(hash, sample(at), crypto, &mut sink);
+        assert_eq!(result, Err(CoreError::KtStale), "{name}");
+        assert_eq!(sink.0, [], "{name}");
+        let view = self.account.roster();
+        assert_eq!(view.encode_state().unwrap(), before, "{name}");
+        assert!(view.pending_vetoes().any(|v| &v.proposal == change));
+    }
+
+    /// The log gets a new entry at `at`, and the laptop checks it successfully.
+    fn audit(&mut self, at: u64) {
+        self.log.push(EpochRoot {
+            akd_epoch: self.log.len() as u64 + 1,
+            root: [0x31; 32],
+            logged_at: BASE_TIME + at,
+        });
+        assert_eq!(self.check(at), AuditOutcome::Refreshed);
+    }
+
+    /// The laptop checks the log as it is.
+    fn check(&mut self, at: u64) -> AuditOutcome {
+        let root = self.keys.make_verified_root(
+            &self.p,
+            &self.log,
+            &self.keys.policy(1, 1),
+            BASE_TIME + at,
+            &[(EXT_A, &self.keys.ext_a, BASE_TIME + at)],
+        );
+        let proof = match self.checked_size {
+            old if old == 0 || old == self.log.len() => Vec::new(),
+            old => consistency_proof(&self.p, &leaf_hashes(&self.p, &self.log), old),
+        };
+        self.checked_size = self.log.len();
+        let sink = &mut VecSink::default();
+        let kt = self.account.kt_state_mut(sample(at));
+        kt.advance(&root, &proof, self.p.crypto(), sink).unwrap();
+        kt.record_audit_for_test(&root, sample(at), sink).unwrap()
+    }
+
+    fn restart(&mut self) {
+        let mut keys = InMemoryKeyStore::new().unwrap();
+        let mut store = StateStore::new(&mut keys, self.a.id);
+        let snapshot = self.account.snapshot(Vec::new()).unwrap();
+        let wire = store.seal(None, &snapshot, &self.p).unwrap();
+        let state = store
+            .open(&wire, self.p.crypto(), &mut VecSink::default())
+            .unwrap();
+        self.account = Account::from_restored(&self.p, &self.a, self.account.id(), state).unwrap();
+        self.checked_size = 0;
+    }
+}
+
+fn successor(p: &Provider, account: &mut Account) -> DeviceRoster {
+    let tip = account.roster().history().last().unwrap().clone();
+    DeviceRoster {
+        version: tip.roster.version + 1,
+        prev: tip.hash(p.crypto()).unwrap(),
+        removals: Vec::new(),
+        ..tip.roster
+    }
+}
+
+#[test]
+fn accepting_a_widening_change_needs_a_fresh_key_log() {
+    let mut f = Stopped::new();
+    for (name, change) in f.widening() {
+        f.stop(&change, LATER).unwrap();
+        f.assert_refused(name, &change, LATER);
+    }
+}
+
+#[test]
+fn accepting_a_widening_change_works_after_a_check() {
+    for i in 0..Stopped::new().widening().len() {
+        let mut f = Stopped::new();
+        let (name, change) = f.widening().remove(i);
+        f.stop(&change, LATER).unwrap();
+        f.assert_refused(name, &change, LATER);
+        let checked = LATER + 1;
+        f.audit(checked);
+        // The check counts for 48 hours, as for any other change that widens the roster.
+        f.assert_refused(name, &change, checked + KT_BLOCK_SECS);
+        let at = checked + KT_BLOCK_SECS - 1;
+        assert_eq!(f.accept(&change, at), Ok(RosterChange::Applied), "{name}");
+        assert_eq!(f.account.roster().effective(sample(at)), &change.roster);
+        assert_eq!(f.account.roster().pending_vetoes().count(), 0);
+    }
+}
+
+#[test]
+fn accepting_a_widening_change_waits_for_a_check_after_a_restart() {
+    let mut f = Stopped::new();
+    let (name, change) = f.widening().remove(0);
+    f.audit(LATER);
+    f.stop(&change, LATER).unwrap();
+    // The last check is fresh, but a restart forgets it.
+    f.restart();
+    f.assert_refused(name, &change, LATER + 1);
+    f.restart();
+    f.assert_refused(name, &change, LATER + 2);
+    f.audit(LATER + 3);
+    assert_eq!(f.accept(&change, LATER + 3), Ok(RosterChange::Applied));
+}
+
+/// A check from before the Stop, or from the same second, is fresh enough for everything else
+/// but says nothing about the stopped change.
+#[test]
+fn a_check_from_before_the_stop_does_not_count() {
+    let stopped = LATER + 100;
+    for checked in [LATER, stopped] {
+        let mut f = Stopped::new();
+        let (name, change) = f.widening().remove(0);
+        f.audit(checked);
+        f.stop(&change, stopped).unwrap();
+        let widen = f.account.kt_gate(KtAction::WidenRoster, sample(stopped));
+        assert_eq!(widen, Ok(KtGate::Allow));
+        f.assert_refused(name, &change, stopped);
+        // The log has nothing new yet, so checking it again changes nothing.
+        assert_eq!(f.check(stopped + 1), AuditOutcome::AlreadyCounted);
+        f.assert_refused(name, &change, stopped + 1);
+        f.audit(stopped + 2);
+        let at = stopped + 2;
+        // The same Stop again, perhaps replayed by the server, doesn't ask for another check.
+        f.stop(&change, at + 1).unwrap();
+        assert_eq!(f.accept(&change, at + 1), Ok(RosterChange::Applied));
+    }
+}
+
+/// Each Stop counts on its own: a later one doesn't undo the check for an earlier one.
+#[test]
+fn a_check_counts_for_the_stops_before_it() {
+    let mut f = Stopped::new();
+    let mut changes = f.widening();
+    let (name, second) = changes.remove(1);
+    let (_, first) = changes.remove(0);
+    f.stop(&first, LATER).unwrap();
+    f.audit(LATER + 1);
+    f.stop(&second, LATER + 2).unwrap();
+    f.assert_refused(name, &second, LATER + 2);
+    assert_eq!(f.accept(&first, LATER + 2), Ok(RosterChange::Applied));
+}
+
+/// The person presses Stop on the laptop itself while the change waits there.
+#[test]
+fn a_stop_pressed_here_needs_a_newer_check_too() {
+    let mut f = Stopped::new();
+    let (name, change) = f.widening().remove(0);
+    f.audit(LATER);
+    let view = f.account.roster();
+    let waits = view.apply(change.clone(), sample(LATER + 1), f.p.crypto());
+    assert!(matches!(waits, Ok(RosterChange::PendingRecovery { .. })));
+    let hash = change.hash(f.p.crypto()).unwrap();
+    let (signer, sink) = (f.a.signer(), &mut VecSink::default());
+    view.deny_pending(hash, signer, sample(LATER + 2), f.p.crypto(), sink)
+        .unwrap();
+    f.assert_refused(name, &change, LATER + 2);
+    f.audit(LATER + 3);
+    assert_eq!(f.accept(&change, LATER + 3), Ok(RosterChange::Applied));
+}
+
+/// A new laptop that never checked the key log may add devices for 48 hours, but it can't
+/// accept a stopped change before its first check.
+#[test]
+fn a_new_device_that_never_checked_cannot_accept() {
+    let mut f = Stopped::new();
+    let make = || Device::generate(&f.p, f.a.account).unwrap();
+    let (b, new) = (make(), make());
+    let code_key = f.code.public_key().to_vec();
+    let (mut account, _) = Account::create(&f.p, &f.a, code_key, vec![1; 1216], sample(0)).unwrap();
+    let mut next = successor(&f.p, &mut account);
+    next.devices.push(listed(&b));
+    let next = next.sign(f.a.signer(), SignerKind::Device).unwrap();
+    let added = account.roster().apply(next, sample(0), f.p.crypto());
+    assert_eq!(added, Ok(RosterChange::Applied));
+    (f.account, f.b) = (account, b);
+    let change = f.recovery(listed(&new));
+    f.stop(&change, DAY).unwrap();
+    let widen = f.account.kt_gate(KtAction::WidenRoster, sample(DAY));
+    assert_eq!(widen, Ok(KtGate::Allow));
+    f.assert_refused("never checked", &change, DAY);
+    f.audit(DAY + 1);
+    assert_eq!(f.accept(&change, DAY + 1), Ok(RosterChange::Applied));
+}
+
+/// Uptimes of two boots can't be compared, so the answer is no until a restart.
+#[test]
+fn a_check_in_another_boot_does_not_count() {
+    let mut f = Stopped::new();
+    let (name, change) = f.widening().remove(0);
+    let message = PendingVetoMessage {
+        veto: PendingVeto::sign(f.hash(&change), &f.a).unwrap(),
+        proposal: change.clone(),
+    };
+    let now = TimeSample {
+        boot_id: [9; 16],
+        mono_secs: 5,
+        ..sample(LATER)
+    };
+    let (crypto, sink) = (f.p.crypto(), &mut VecSink::default());
+    let view = f.account.roster();
+    view.apply_pending_veto(&message, now, crypto, sink)
+        .unwrap();
+    f.audit(LATER + 1);
+    f.assert_refused(name, &change, LATER + 1);
+    f.restart();
+    f.audit(LATER + 2);
+    assert_eq!(f.accept(&change, LATER + 2), Ok(RosterChange::Applied));
+}
+
+/// The older rule (spec/02, Key refresh and expiry): if the change arrives again and doesn't
+/// have to wait here, it is installed, whatever the key log says.
+#[test]
+fn a_change_that_need_not_wait_is_installed_when_it_arrives_again() {
+    let mut f = Stopped::new();
+    let mut changes = f.widening();
+    let (name, at_once) = changes.remove(1);
+    let (_, waits) = changes.remove(0);
+    f.stop(&waits, LATER).unwrap();
+    f.stop(&at_once, LATER).unwrap();
+    f.assert_refused(name, &at_once, LATER);
+    for (change, expected) in [
+        (waits, Err(CoreError::PendingVetoed)),
+        (at_once, Ok(RosterChange::AppliedDespiteVeto)),
+    ] {
+        let again = f
+            .account
+            .roster()
+            .apply(change, sample(LATER), f.p.crypto());
+        assert_eq!(again, expected);
+    }
+}
+
+/// Turning the wall clock back or forward between the check and the Stop changes nothing.
+#[test]
+fn the_wall_clock_does_not_decide_which_came_first() {
+    for wall_secs in [0, BASE_TIME + LATER - DAY, BASE_TIME + LATER + DAY] {
+        let mut f = Stopped::new();
+        let (_, change) = f.widening().remove(0);
+        f.audit(LATER);
+        let message = PendingVetoMessage {
+            veto: PendingVeto::sign(f.hash(&change), &f.a).unwrap(),
+            proposal: change.clone(),
+        };
+        let now = TimeSample {
+            wall_secs,
+            ..sample(LATER + 1)
+        };
+        let (crypto, sink) = (f.p.crypto(), &mut VecSink::default());
+        let view = f.account.roster();
+        view.apply_pending_veto(&message, now, crypto, sink)
+            .unwrap();
+        f.assert_refused("wall clock", &change, LATER + 1);
+        f.audit(LATER + 2);
+        assert_eq!(f.accept(&change, LATER + 2), Ok(RosterChange::Applied));
+    }
+}
+
+#[test]
+fn accepting_a_pure_removal_never_needs_the_key_log() {
+    for restarted in [false, true] {
+        for i in 0..2 {
+            let mut f = Stopped::new();
+            let (name, change) = f.removals_only().remove(i);
+            f.stop(&change, LATER).unwrap();
+            if restarted {
+                f.restart();
+            }
+            assert_eq!(
+                f.account.kt_gate(KtAction::WidenRoster, sample(LATER)),
+                Err(CoreError::KtStale)
+            );
+            assert_eq!(
+                f.accept(&change, LATER),
+                Ok(RosterChange::Applied),
+                "{name}"
+            );
+            assert_eq!(f.account.roster().effective(sample(LATER)), &change.roster);
+        }
+    }
+}
+
+/// The own view can't ask the key log itself, so there it only takes pure removals.
+#[test]
+fn the_own_roster_view_is_no_way_round_the_key_log() {
+    for restarted in [false, true] {
+        let mut f = Stopped::new();
+        let widening = f.widening();
+        let (_, removal) = f.removals_only().remove(0);
+        for (_, change) in &widening {
+            f.stop(change, LATER).unwrap();
+        }
+        f.stop(&removal, LATER).unwrap();
+        if restarted {
+            f.restart();
+        }
+        f.account.roster().effective(sample(LATER));
+        let before = f.account.roster().encode_state().unwrap();
+        let direct = |f: &mut Stopped, change: &SignedRoster| {
+            let hash = f.hash(change);
+            f.account.roster().accept_denied_change(
+                hash,
+                sample(LATER),
+                f.p.crypto(),
+                &mut VecSink::default(),
+            )
+        };
+        for (name, change) in &widening {
+            assert_eq!(direct(&mut f, change), Err(CoreError::KtStale), "{name}");
+        }
+        assert_eq!(f.account.roster().encode_state().unwrap(), before);
+        assert_eq!(direct(&mut f, &removal), Ok(RosterChange::Applied));
+    }
+}
+
+/// Gap 3 on this path: the tablet was removed, and a stopped recovery lists its ID again. The
+/// Stop itself is refused, so there is nothing to accept, even with a fresh key log.
+#[test]
+fn a_removed_id_never_returns_through_an_accepted_change() {
+    let mut f = Stopped::new();
+    let gone = f.removals_only().remove(0).1;
+    let applied = f
+        .account
+        .roster()
+        .apply(gone.clone(), sample(LATER), f.p.crypto());
+    assert_eq!(applied, Ok(RosterChange::Applied));
+    f.audit(LATER);
+    for entry in [
+        listed(&f.c),
+        RosterEntry {
+            device: f.c.id,
+            ..f.new_device()
+        },
+    ] {
+        let change = f.recovery(entry);
+        assert_eq!(f.stop(&change, LATER), Err(CoreError::DeviceIdReused));
+        assert_eq!(f.accept(&change, LATER), Err(CoreError::NoPendingProposal));
+        assert_eq!(f.account.roster().effective(sample(LATER)), &gone.roster);
+    }
+    // The same recovery with a new ID is fine.
+    let entry = f.new_device();
+    let change = f.recovery(entry);
+    f.stop(&change, LATER).unwrap();
+    f.audit(LATER + 1);
+    assert_eq!(f.accept(&change, LATER + 1), Ok(RosterChange::Applied));
 }
