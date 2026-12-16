@@ -587,7 +587,7 @@ impl Account {
     }
 
     // The first key for an ID uses the original section-6 record. Once the
-    // account rotates or re-adds that ID, separate the new lifetime by its
+    // account rotates that ID's key, separate the new lifetime by its
     // first effective roster version. A late read still uses its signing version.
     fn index_author(
         &self,
