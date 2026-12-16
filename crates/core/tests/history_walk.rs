@@ -3,9 +3,10 @@ use gotthard_core::{
     authorship::{
         AuthorDirectory, AuthorRef, AuthorStatus, SpaceAuthorDirectory, SpaceMembershipInterval,
     },
+    chunked::{open_chunk_at, seal_object},
     device::Device,
     history::{
-        wrap, HistoryChain, HistoryKey, HistoryWalker, WalkStep, WrapVerification,
+        wrap, HistoryChain, HistoryKey, HistoryWalker, KeyOrigin, WalkStep, WrapVerification,
         WrappedHistoryKey,
     },
     item::{open_item_with_ref, seal_item, ContentType, SealedItem},
@@ -161,10 +162,7 @@ fn own_key_survives_a_walk_over_a_false_wrap_also_after_restart() {
     let mut fixture = wrap_fixture::WrapFixture::new(&w.mallory.device, w.space);
     // A restart rebuilds the chain from the platform's saved copy of the own keys.
     let mut chain = HistoryChain::new();
-    chain.extend(
-        own.iter()
-            .map(|k| HistoryKey::from_bytes(w.space, k.epoch, k.as_bytes().try_into().unwrap())),
-    );
+    chain.extend(own.iter().map(restarted));
     for _ in 0..2 {
         let mut walker = HistoryWalker::new(own[2].clone(), &bad, 0).unwrap();
         assert_eq!(
@@ -252,7 +250,7 @@ impl AuthorDirectory for Rosters<'_> {
 const SPACE: SpaceId = SpaceId([0x5A; 32]);
 
 fn key(epoch: u64, fill: u8) -> HistoryKey {
-    HistoryKey::from_bytes(SPACE, epoch, [fill; 32])
+    HistoryKey::restore(SPACE, epoch, KeyOrigin::Own, [fill; 32])
 }
 
 fn author(d: &Device) -> AuthorRef {
@@ -338,8 +336,58 @@ impl Crowd {
         }
     }
 
+    /// Walk from the device's own key `new` as a client does.
+    fn walk_held_from(
+        &mut self,
+        chain: &mut HistoryChain,
+        new: &HistoryKey,
+        wraps: &[WrappedHistoryKey],
+    ) {
+        chain.insert(new.clone());
+        self.walk_held(chain, new.epoch, wraps);
+    }
+
+    /// Walk from every key held for `from`, also below gaps, as a client does.
+    fn walk_held(&mut self, chain: &mut HistoryChain, from: u64, wraps: &[WrappedHistoryKey]) {
+        let mut walker = HistoryWalker::from_held(chain, SPACE, from, wraps, 0).unwrap();
+        let mut rosters = Rosters(&self.devices, &self.removed);
+        loop {
+            let mut verification = WrapVerification {
+                authors: SpaceAuthorDirectory {
+                    rosters: &mut rosters,
+                    membership: &self.membership,
+                }
+                .into_unmigrated_fixture(),
+                now: T,
+                sink: &mut self.sink,
+            };
+            let step = walker.next_page_into(chain, self.p.crypto(), &mut verification);
+            match step {
+                Ok(WalkStep::More) => {}
+                Ok(WalkStep::Done) => return,
+                Ok(WalkStep::Gap { .. }) | Err(_) => {
+                    let before = walker.cursor_epoch();
+                    if !walker.resume_below_gap(chain) {
+                        assert_eq!(walker.cursor_epoch(), before);
+                        return;
+                    }
+                    assert!(walker.cursor_epoch() < before);
+                }
+            }
+        }
+    }
+
     /// Seal an item under `key` as device `by`, then open it with the keys in `chain`.
     fn reads_item(&self, by: usize, key: &HistoryKey, chain: &HistoryChain) -> bool {
+        self.open_item(by, key, chain).0
+    }
+
+    fn open_item(
+        &self,
+        by: usize,
+        key: &HistoryKey,
+        chain: &HistoryChain,
+    ) -> (bool, Vec<SecurityEvent>) {
         let d = &self.devices[by];
         let id = ItemId([1; 16]);
         let (kind, text) = (ContentType::Mail, b"before");
@@ -351,7 +399,7 @@ impl Crowd {
         }
         .into_unmigrated_fixture();
         let sink = &mut VecSink::default();
-        open_item_with_ref(
+        let opened = open_item_with_ref(
             &item,
             &item.trusted_ref(),
             chain,
@@ -360,7 +408,8 @@ impl Crowd {
             self.p.crypto(),
             sink,
         )
-        .is_ok_and(|opened| opened.as_slice() == text)
+        .is_ok_and(|opened| opened.as_slice() == text);
+        (opened, std::mem::take(&mut sink.0))
     }
 
     /// Walk in both orders with several signature and edge budgets. Every run must give the same keys.
@@ -1062,9 +1111,11 @@ fn false_branch_continues_beside_the_true_one_and_names_its_signer() {
     let mut restarted = HistoryChain::new();
     restarted.extend(
         chain
-            .known_keys()
-            .map(|k| (k.epoch, k.known_bytes().unwrap().try_into().unwrap()))
-            .map(|(epoch, bytes)| HistoryKey::from_bytes(SPACE, epoch, bytes)),
+            .keys_to_save()
+            .map(|k| (k.epoch, k.to_save().unwrap()))
+            .map(|(epoch, (origin, bytes))| {
+                HistoryKey::restore(SPACE, epoch, origin, bytes.try_into().unwrap())
+            }),
     );
     assert_eq!(restarted.len(), 2);
     crowd
@@ -1085,9 +1136,9 @@ fn unconfirmed_keys_are_never_signed_or_archived() {
     assert!(walked.is_unconfirmed() && chain.known(SPACE, 0).is_none());
     // Saving and restoring its bytes would turn it into a known key.
     for k in chain.candidates(SPACE, 0) {
-        assert_eq!(k.known_bytes().err(), Some(CoreError::HistoryWrapInvalid));
+        assert!(k.to_save().is_none());
     }
-    assert!(new.known_bytes().unwrap() == new.as_bytes());
+    assert!(new.to_save() == Some((KeyOrigin::Own, new.as_bytes())));
     let d = &crowd.devices[0];
     assert_eq!(
         wrap(walked, &new, &crowd.p, d.signer(), author(d)).err(),
@@ -1267,8 +1318,11 @@ fn own_keys_restored_by_the_platform_survive_a_false_wrap_after_a_real_restart()
     let before = &w.alice.spaces[&w.space];
     let saved: Vec<(u64, [u8; 32])> = before
         .history()
-        .known_keys()
-        .map(|k| (k.epoch, k.known_bytes().unwrap().try_into().unwrap()))
+        .keys_to_save()
+        .map(|k| match k.to_save().unwrap() {
+            (KeyOrigin::Own, bytes) => (k.epoch, bytes.try_into().unwrap()),
+            other => panic!("{:?}", other.0),
+        })
         .collect();
     assert_eq!(saved.len(), 3);
 
@@ -1297,7 +1351,8 @@ fn own_keys_restored_by_the_platform_survive_a_false_wrap_after_a_real_restart()
     let space = spaces.get_mut(&w.space).unwrap();
     assert_eq!(space.history().len(), 1);
 
-    let own = |epoch: u64| HistoryKey::from_bytes(w.space, epoch, saved[epoch as usize].1);
+    let own =
+        |epoch: u64| HistoryKey::restore(w.space, epoch, KeyOrigin::Own, saved[epoch as usize].1);
     let bad = [false_wrap(&w.mallory, w.space, 2, 0xE1)];
     let mut fixture = wrap_fixture::WrapFixture::new(&w.mallory.device, w.space);
     let newest = space.current_history_key().unwrap().clone();
@@ -1336,4 +1391,324 @@ fn own_keys_restored_by_the_platform_survive_a_false_wrap_after_a_real_restart()
         assert!(space.history().known(w.space, *epoch).unwrap().as_bytes() == bytes);
     }
     assert!(sign(space.history().known(w.space, 1).unwrap(), &newest).is_ok());
+}
+
+/// A key from an account archive entry that `by` signed.
+fn archived(by: &Device, epoch: u64, fill: u8) -> HistoryKey {
+    HistoryKey::from_archive(SPACE, epoch, [fill; 32], author(by))
+}
+
+/// The only archive entry for epoch 1 is false. The wraps still lead through epoch 1 to 0.
+#[test]
+fn an_archive_key_does_not_end_a_branch_that_disagrees() {
+    let mut crowd = Crowd::new([1, 2]);
+    let (oldest, old, new) = (key(0, 0xAA), key(1, 0xBB), key(2, 0xCC));
+    let wraps = [crowd.wrap(1, &old, &new), crowd.wrap(1, &oldest, &old)];
+    for checks in [1, 1000] {
+        let mut chain = HistoryChain::new();
+        chain.insert(archived(&crowd.devices[0], 1, 0xE0));
+        crowd
+            .walk_into(&mut chain, new.clone(), &wraps, &[], checks)
+            .unwrap();
+        assert!(holds(&chain, &old) && holds(&chain, &oldest));
+        assert!(crowd.reads_item(1, &old, &chain) && crowd.reads_item(1, &oldest, &chain));
+    }
+    assert_eq!(crowd.sink.0, []);
+
+    // The device's own key still ends the branch.
+    let mut chain = HistoryChain::new();
+    chain.insert(key(1, 0xE0));
+    let walk = crowd.walk_into(&mut chain, new, &wraps, &[], 1);
+    assert_eq!(walk, Err(CoreError::HistoryWrapInvalid));
+    assert!(!holds(&chain, &old));
+}
+
+/// Dishonest members fill every branch with false keys. The archive key keeps its place, so
+/// what only it leads to stays readable, now and in a later walk that has no wraps above it.
+#[test]
+fn false_wraps_do_not_close_what_an_archive_key_leads_to() {
+    let others = 2..2 + MAX_WRAP_CANDIDATES_PER_EDGE as u8 + 2;
+    let current: Vec<_> = others.clone().map(|id| AccountId([id; 32])).collect();
+    let mut crowd = Crowd::new(std::iter::once(1).chain(others));
+    let (oldest, new) = (key(0, 0xAA), key(2, 0xCC));
+    let entry = archived(&crowd.devices[0], 1, 0xBB);
+    let down = crowd.wrap(0, &oldest, &entry);
+    let mut wraps: Vec<_> = (1..crowd.devices.len())
+        .map(|by| crowd.wrap(by, &key(1, by as u8), &new))
+        .collect();
+    wraps.push(down.clone());
+    let mut chain = HistoryChain::new();
+    chain.insert(entry.clone());
+    crowd
+        .walk_into(&mut chain, new, &wraps, &current, 1000)
+        .unwrap();
+    assert!(chain.known(SPACE, 1).is_none() && chain.known_keys().all(|k| k.epoch == 2));
+    assert!(holds(&chain, &entry) && holds(&chain, &oldest));
+
+    // Same doubt, but the older key isn't held yet and no wrap leads to epoch 1.
+    let mut later = HistoryChain::new();
+    later.extend(chain.candidates(SPACE, 1).iter().cloned());
+    let start = later.nearest_at_or_after(SPACE, 0).unwrap().clone();
+    assert!(start.as_bytes() == entry.as_bytes() && start.is_unconfirmed());
+    crowd
+        .walk_into(&mut later, start, &[down], &current, 1000)
+        .unwrap();
+    assert!(holds(&later, &oldest));
+}
+
+/// Opening under a key from the walk names the entry that says otherwise, every time.
+#[test]
+fn opening_under_another_key_than_the_archive_names_is_reported() {
+    let mut crowd = Crowd::new([1, 2]);
+    let (old, new) = (key(0, 0xBB), key(1, 0xCC));
+    let wraps = [crowd.wrap(1, &old, &new)];
+    let false_entry = archived(&crowd.devices[0], 0, 0xE0);
+    let true_entry = archived(&crowd.devices[0], 0, 0xBB);
+    let event = SecurityEvent::ArchiveKeyDisputed {
+        space: SPACE,
+        epoch: 0,
+        entry: author(&crowd.devices[0]),
+        wrap: author(&crowd.devices[1]),
+    };
+    for (entries, sealed_under, expected) in [
+        (vec![], &old, vec![]),
+        (vec![true_entry.clone()], &old, vec![]),
+        (vec![false_entry.clone()], &old, vec![event]),
+        // The account contradicts itself. That is `HistoryKeyConflict`, reported elsewhere.
+        (vec![false_entry.clone(), true_entry], &old, vec![]),
+        // It opens under the key from the archive, so nothing speaks against the entry.
+        (vec![false_entry.clone()], &false_entry, vec![]),
+    ] {
+        let mut chain = HistoryChain::new();
+        chain.extend(entries);
+        crowd
+            .walk_into(&mut chain, new.clone(), &wraps, &[], 1)
+            .unwrap();
+        for _ in 0..2 {
+            let (opened, events) = crowd.open_item(1, sealed_under, &chain);
+            assert!(opened);
+            assert_eq!(events, expected);
+        }
+    }
+    // An object that doesn't open says nothing.
+    let mut chain = HistoryChain::new();
+    chain.insert(false_entry);
+    crowd.walk_into(&mut chain, new, &wraps, &[], 1).unwrap();
+    let (opened, events) = crowd.open_item(1, &key(0, 0x77), &chain);
+    assert!(!opened && events.is_empty());
+}
+
+/// Two entries disagree, and only the second key leads further back. No wrap leads there from
+/// above, or only a spoiled one.
+#[test]
+fn a_walk_follows_every_archive_key_where_it_begins_or_resumes() {
+    let mut crowd = Crowd::new([1, 1, 2]);
+    let (oldest, newest) = (key(0, 0xAA), key(3, 0xDD));
+    let lie = archived(&crowd.devices[0], 1, 0xE0);
+    let truth = archived(&crowd.devices[1], 1, 0xBB);
+    let down = crowd.wrap(2, &oldest, &truth);
+    let spoiled = crowd.wrap(2, &key(2, 0x01), &key(3, 0x02));
+    for (from, wraps) in [
+        (1, vec![down.clone()]),
+        (3, vec![down.clone()]),
+        (3, vec![down, spoiled]),
+    ] {
+        let mut chain = HistoryChain::new();
+        chain.extend([newest.clone(), lie.clone(), truth.clone()]);
+        crowd.walk_held(&mut chain, from, &wraps);
+        assert!(holds(&chain, &oldest), "{from}");
+    }
+    // Nothing held at all is a gap, not a panic.
+    let empty = HistoryWalker::from_held(&HistoryChain::new(), SPACE, 1, &[], 0);
+    assert_eq!(empty.err(), Some(CoreError::HistoryGap { epoch: 1 }));
+}
+
+/// A stolen device fills every place with false entries. The other members' key still gets one.
+#[test]
+fn false_entries_from_one_device_do_not_fill_every_branch() {
+    let mut crowd = Crowd::new([1, 2]);
+    let (oldest, old, new) = (key(0, 0xAA), key(1, 0xBB), key(2, 0xCC));
+    let wraps = [crowd.wrap(1, &old, &new), crowd.wrap(1, &oldest, &old)];
+    let mut chain = HistoryChain::new();
+    for fill in 0..MAX_WRAP_CANDIDATES_PER_EDGE as u8 {
+        chain.insert(archived(&crowd.devices[0], 1, fill));
+    }
+    crowd.walk_into(&mut chain, new, &wraps, &[], 1).unwrap();
+    assert!(holds(&chain, &old) && holds(&chain, &oldest));
+    let held = chain.candidates(SPACE, 1);
+    assert_eq!(held.len(), MAX_WRAP_CANDIDATES_PER_EDGE);
+}
+
+/// Reading a single chunk reports a disputed entry as well.
+#[test]
+fn a_single_chunk_opened_under_another_key_is_reported() {
+    let mut crowd = Crowd::new([1, 2]);
+    let (old, new) = (key(0, 0xBB), key(1, 0xCC));
+    let wraps = [crowd.wrap(1, &old, &new)];
+    let mut chain = HistoryChain::new();
+    chain.insert(archived(&crowd.devices[0], 0, 0xE0));
+    crowd.walk_into(&mut chain, new, &wraps, &[], 1).unwrap();
+    let (d, kind) = (&crowd.devices[1], ContentType::Mail);
+    let (mut wire, text) = (Vec::new(), &b"chunk"[..]);
+    let item = ItemId([1; 16]);
+    let sealed = seal_object(
+        &old,
+        item,
+        1,
+        kind,
+        5,
+        text,
+        &mut wire,
+        d.signer(),
+        author(d),
+        &crowd.p,
+    )
+    .unwrap();
+    let mut rosters = Rosters(&crowd.devices, &[]);
+    let mut sink = VecSink::default();
+    let opened = open_chunk_at(
+        &sealed.commitment.descriptor.trusted_ref(kind),
+        0,
+        std::io::Cursor::new(wire),
+        &sealed.leaves.proof(0, crowd.p.crypto()).unwrap(),
+        &sealed.author,
+        &mut SpaceAuthorDirectory {
+            rosters: &mut rosters,
+            membership: &crowd.membership,
+        }
+        .into_unmigrated_fixture(),
+        T,
+        &mut sink,
+        &chain,
+        crowd.p.crypto(),
+    );
+    assert_eq!(opened.unwrap().as_slice(), text);
+    assert!(matches!(
+        sink.0[..],
+        [SecurityEvent::ArchiveKeyDisputed {
+            space: SPACE,
+            epoch: 0,
+            ..
+        }]
+    ));
+}
+
+/// The phone signed a false entry first and then the true one. No honest wrap covers the edge.
+/// One dishonest member signs another false wrap with each device. Both entries stay.
+#[test]
+fn one_member_cannot_push_out_an_archive_key() {
+    for false_first in [true, false] {
+        for devices in [0, 13, 14, 15, 16, 20] {
+            let mut crowd = Crowd::new(std::iter::once(1).chain(std::iter::repeat_n(2, devices)));
+            let new = key(2, 0xCC);
+            let truth = archived(&crowd.devices[0], 1, 0xBB);
+            let mut entries = [archived(&crowd.devices[0], 1, 0xE0), truth.clone()];
+            if !false_first {
+                entries.reverse();
+            }
+            let wraps: Vec<_> = (1..=devices)
+                .map(|by| crowd.wrap(by, &key(1, by as u8), &new))
+                .collect();
+            let mut chain = HistoryChain::new();
+            chain.extend(entries);
+            for _ in 0..3 {
+                crowd.walk_held_from(&mut chain, &new, &wraps);
+                assert!(holds(&chain, &truth), "{false_first} {devices}");
+                assert!(crowd.reads_item(0, &truth, &chain));
+                let expected = (devices + 2).min(MAX_WRAP_CANDIDATES_PER_EDGE);
+                assert_eq!(chain.candidates(SPACE, 1).len(), expected);
+            }
+        }
+    }
+}
+
+/// Entries and walked keys share the places evenly. The walk and a later entry agree on that.
+#[test]
+fn a_walk_shares_the_places_like_the_store_does() {
+    let limit = MAX_WRAP_CANDIDATES_PER_EDGE;
+    let mut crowd = Crowd::new(std::iter::once(1).chain(std::iter::repeat_n(2, limit)));
+    let new = key(2, 0xCC);
+    let wraps: Vec<_> = (1..=limit)
+        .map(|by| crowd.wrap(by, &key(1, by as u8), &new))
+        .collect();
+    let entries: Vec<_> = (0..limit as u8)
+        .map(|n| archived(&crowd.devices[0], 1, 0xE0 + n))
+        .collect();
+    let mut chain = HistoryChain::new();
+    chain.extend(entries.clone());
+    for _ in 0..2 {
+        crowd.walk_held_from(&mut chain, &new, &wraps);
+        let held = |chain: &HistoryChain| -> Vec<bool> {
+            let keys = entries.iter();
+            keys.map(|entry| holds(chain, entry)).collect()
+        };
+        // The entries that were read first stay.
+        let expected: Vec<_> = (0..limit).map(|n| n < limit / 2).collect();
+        assert_eq!(held(&chain), expected);
+        chain.extend(entries.clone());
+        assert_eq!(held(&chain), expected);
+        assert_eq!(chain.candidates(SPACE, 1).len(), limit);
+    }
+}
+
+/// The key after a restart, as an app saves and restores it.
+fn restarted(key: &HistoryKey) -> HistoryKey {
+    let (origin, bytes) = key.to_save().unwrap();
+    HistoryKey::restore(key.space, key.epoch, origin, bytes.try_into().unwrap())
+}
+
+/// A false archive key doesn't become the device's own after a restart, not even if an app
+/// saved it without its signer.
+#[test]
+fn a_saved_archive_key_can_still_be_put_in_doubt() {
+    let mut crowd = Crowd::new([1, 2]);
+    let (oldest, old, new) = (key(0, 0xAA), key(1, 0xBB), key(2, 0xCC));
+    let wraps = [crowd.wrap(1, &old, &new), crowd.wrap(1, &oldest, &old)];
+    let entry = archived(&crowd.devices[0], 1, 0xE0);
+    let unsigned = HistoryKey::from_bytes(SPACE, 1, [0xE0; 32]);
+    for (saved, reports) in [(entry.clone(), 1), (unsigned.clone(), 0)] {
+        let mut chain = HistoryChain::new();
+        chain.insert(saved);
+        // Twice: before the walk the key is undisputed, after it disputed.
+        for _ in 0..2 {
+            let mut next = HistoryChain::new();
+            next.extend(chain.keys_to_save().filter(|k| k.epoch == 1).map(restarted));
+            assert_eq!(next.len(), 1);
+            let walk = crowd.walk_into(&mut next, new.clone(), &wraps, &[], 1000);
+            assert_eq!(walk, Ok(()));
+            assert!(next.known(SPACE, 1).is_none() && holds(&next, &entry));
+            let (opened, events) = crowd.open_item(1, &old, &next);
+            // Without a signer there is nobody to name.
+            assert!(opened && events.len() == reports);
+            assert!(crowd.reads_item(1, &oldest, &next));
+            chain = next;
+        }
+        // The entry turns up again. Now the signer is known.
+        chain.insert(entry.clone());
+        assert_eq!(crowd.open_item(1, &old, &chain).1.len(), 1);
+    }
+}
+
+/// One walk covers every archive key of the space, wherever the question came from.
+#[test]
+fn the_full_walk_covers_every_archive_key() {
+    let device = &Crowd::new([1]).devices[0];
+    let range = |own: &[u64], entries: &[u64], epoch| {
+        let mut chain = HistoryChain::new();
+        chain.extend(own.iter().map(|epoch| key(*epoch, 1)));
+        chain.extend(entries.iter().map(|epoch| archived(device, *epoch, 2)));
+        chain.full_walk(SPACE, epoch)
+    };
+    for epoch in [3, 5, 7] {
+        assert_eq!(range(&[9, 10], &[3, 5, 7], epoch), Some((9, 3)));
+    }
+    assert_eq!(range(&[9], &[3, 5], 1), Some((9, 1)));
+    // The device was away between two stays.
+    assert_eq!(range(&[4, 9], &[2, 6], 6), Some((9, 2)));
+    assert_eq!(range(&[4, 9], &[2, 6], 2), Some((9, 2)));
+    // No archive key on the way, or no own key to begin at.
+    assert_eq!(range(&[4, 9], &[2, 6], 8), None);
+    assert_eq!(range(&[4, 9], &[6], 1), None);
+    assert_eq!(range(&[], &[2, 6], 2), None);
+    assert_eq!(range(&[4], &[2, 6], 6), None);
 }

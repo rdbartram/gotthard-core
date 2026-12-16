@@ -337,7 +337,7 @@ fn open_single_shot(
     if s.ct.len() < GOTTHARD_SUITE.aead_algorithm().tag_size() {
         return Err(CoreError::ItemOpenFailed);
     }
-    let plaintext = chain
+    let (plaintext, opened_under) = chain
         .open_with(s.header.space, s.header.epoch, |key| {
             if key.as_bytes().len() != HISTORY_KEY_LEN {
                 return Err(CoreError::ItemOpenFailed);
@@ -352,9 +352,10 @@ fn open_single_shot(
                     &aad,
                 )
                 .map_err(|_| CoreError::ItemOpenFailed)?;
-            unpad(Zeroizing::new(padded))
+            Ok((unpad(Zeroizing::new(padded))?, key))
         })
         .map_err(|_| CoreError::ItemOpenFailed)?;
+    chain.report_disputed(opened_under, sink);
     crate::history::lineage_index::observe(
         sink,
         s.header.space,

@@ -563,9 +563,10 @@ pub fn open_history_seal_with_keypair(
         payload.history_key.zeroize();
         return Err(e);
     }
-    let key = HistoryKey::from_bytes(
+    let key = HistoryKey::restore(
         seal.account_group,
         payload.account_epoch,
+        crate::history::KeyOrigin::Own,
         payload.history_key,
     );
     payload.history_key.zeroize();

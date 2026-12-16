@@ -102,6 +102,9 @@ pub struct HonestServer {
     /// Blobs fetched by exact name, to check that clients do bounded work.
     #[cfg(test)]
     pub(crate) blob_reads: usize,
+    /// Blobs that the server lists but doesn't hand over, for tests.
+    #[cfg(test)]
+    pub(crate) listed_only: Option<Vec<u8>>,
     messages: BTreeMap<[u8; 32], Vec<Vec<u8>>>,
     blobs: BTreeMap<Vec<u8>, Vec<u8>>,
     welcomes: BTreeMap<DeviceId, Vec<Vec<u8>>>,
@@ -868,6 +871,10 @@ impl DeliveryServer for HonestServer {
         #[cfg(test)]
         {
             self.blob_reads += 1;
+            let muted = self.listed_only.as_ref();
+            if muted.is_some_and(|prefix| key.starts_with(prefix)) {
+                return None;
+            }
         }
         self.blobs.get(key).cloned()
     }

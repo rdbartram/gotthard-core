@@ -199,6 +199,8 @@ fn restart(client: TestClient, now: TimeSample) -> TestClient {
         archive_watch: None,
         backfill_omissions: client.backfill_omissions,
         index_cursor: Default::default(),
+        full_walk: Default::default(),
+        full_walks: 0,
         spaces: Default::default(),
         historical_membership: client.historical_membership,
         archived_space_keys: client.archived_space_keys,
