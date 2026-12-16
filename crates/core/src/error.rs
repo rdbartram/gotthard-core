@@ -1,5 +1,7 @@
 //! Error type. Variants never carry key material.
 
+use crate::{account::BackfillOmission, DeviceId};
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// Why a device admission was refused.
@@ -53,6 +55,11 @@ pub enum CoreError {
     AuthoredIndexMismatch,
     #[error("removal seal is outside the committed pre-loss index")]
     RemovalSealNotEscrowed,
+    /// Every dropped device was excluded. Show each device and its reason.
+    #[error("all dropped devices were omitted from the recovery backfill")]
+    BackfillAllOmitted {
+        omitted: BTreeMap<DeviceId, BackfillOmission>,
+    },
     #[error("persisted state awaits counter commit: reopen it before sealing")]
     StatePendingCommit,
     #[error("lineage restore requires an authenticated MLS inventory")]
@@ -111,6 +118,9 @@ pub enum CoreError {
     RecoveryCodeChecksum,
     #[error("signing seed and public key do not match")]
     SigningKeyMismatch,
+    /// A removed device comes back only under a new ID (spec/02).
+    #[error("device ID was already used by another device of this account")]
+    DeviceIdReused,
     #[error("recovery key mismatch")]
     RecoveryKeyMismatch,
     /// During removal backfill, another pending roster change can delay

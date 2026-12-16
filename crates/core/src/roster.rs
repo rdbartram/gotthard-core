@@ -450,13 +450,29 @@ impl SignedRoster {
         crypto: &impl OpenMlsCrypto,
     ) -> Result<(), CoreError> {
         let next = &self.roster;
+        // A removed device returns only under a new ID, whoever signs (spec/02). The chain
+        // always starts at genesis, so no earlier use can be hidden.
+        let listed = |r: &DeviceRoster, id| r.devices.iter().any(|d| d.device == id);
+        let added: BTreeSet<_> = next
+            .devices
+            .iter()
+            .map(|d| d.device)
+            .filter(|id| !listed(&parent.roster, *id))
+            .collect();
+        if !added.is_empty()
+            && ancestors
+                .clone()
+                .any(|r| r.roster.devices.iter().any(|d| added.contains(&d.device)))
+        {
+            return Err(CoreError::DeviceIdReused);
+        }
         for old in &parent.roster.devices {
             if let Some(kept) = next.devices.iter().find(|d| d.device == old.device) {
                 // Only the retiring key may name its successor under the same device ID
                 // (spec/02, removal seals). Otherwise a stolen device, a recovery code or the
                 // tenant could take over a listed device without removing it.
                 if kept.signature_key != old.signature_key && self.signer_key != old.signature_key {
-                    return Err(CoreError::Codec);
+                    return Err(CoreError::DeviceIdReused);
                 }
                 continue;
             }

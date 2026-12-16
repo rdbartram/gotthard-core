@@ -1158,7 +1158,7 @@ fn old_key_rotation_coverage_requires_the_retiring_signer() {
                 .unwrap();
             assert_eq!(
                 base.clone().apply(other, sample(200_000), crypto),
-                Err(CoreError::Codec)
+                Err(CoreError::DeviceIdReused)
             );
         }
         let mut view = base.clone();
