@@ -6,9 +6,9 @@ use gotthard_core::{
     recovery::{complete_recovery, observe_tenant_recovery, start_tenant_recovery},
     recovery_code::generate_recovery_key,
     roster::{
-        RecoverySigner, RecoverySignerKind, RosterEntry, ServerTime, SignedRoster, SignerKind,
-        TenantAccountAccess, TenantHistoryRelease, TenantRecoveryPolicy, NEW_DEVICE_COOL_OFF_SECS,
-        RECOVERY_DELAY_SECS,
+        RecoverySigner, RecoverySignerKind, RosterChange, RosterEntry, ServerTime, SignedRoster,
+        SignerKind, TenantAccountAccess, TenantHistoryRelease, TenantRecoveryPolicy,
+        NEW_DEVICE_COOL_OFF_SECS, RECOVERY_DELAY_SECS,
     },
     store::StateStore,
     CoreError, SecurityEvent, TimeSample, VecSink, DEVICE_EXPIRY_SECS,
@@ -95,6 +95,16 @@ fn queued_expiry(l: &mut Late) -> (SignedRoster, u64) {
         &expiry.roster
     );
     post_remove(&mut l.server, &l.a, &l.b);
+    (expiry, first)
+}
+
+/// Like `queued_expiry`, with the server's clock set: the server stored the expiry on time, so
+/// it is in effect there when C comes back.
+fn expiry_in_effect_on_server(l: &mut Late) -> (SignedRoster, u64) {
+    l.server
+        .set_server_time(ServerTime(T + DEVICE_EXPIRY_SECS + 100));
+    let (expiry, first) = queued_expiry(l);
+    l.server.set_server_time(ServerTime(first));
     (expiry, first)
 }
 
@@ -447,6 +457,117 @@ fn own_denial_during_a_queued_wait_wins() {
         );
         assert_ne!(tip(&mut l.c), expiry);
     }
+}
+
+/// spec/02: the server refuses an objection to a change that is in effect there. It keeps
+/// nothing that could stop C, so C's wait goes on and ends as if nobody had objected.
+#[test]
+fn late_veto_during_a_queued_wait_is_refused_and_the_change_installs() {
+    let mut l = devices();
+    l.b.sync(&mut l.server, sample(T)).unwrap();
+    let (expiry, first) = expiry_in_effect_on_server(&mut l);
+    let hash = expiry.hash(l.c.p.crypto()).unwrap();
+    let ready = first + RECOVERY_DELAY_SECS;
+    let waiting = Err(CoreError::RecoveryNotYetEffective { at: ready });
+    assert_eq!(l.c.sync(&mut l.server, sample(first)), waiting);
+    restart(&mut l.c);
+
+    // B comes back and objects to its own expiry, but too late.
+    let late = first + 60;
+    l.server.set_server_time(ServerTime(late));
+    assert_eq!(
+        l.b.sync(&mut l.server, sample(late)),
+        Err(CoreError::PendingVetoed)
+    );
+    assert!(l.b.already_took_effect.contains(&hash));
+    assert_eq!(
+        l.b.last_sync_error_events,
+        ["PendingVeto", "AlreadyTookEffect"]
+    );
+    assert_eq!(l.b.account.roster().pending_vetoes().count(), 1);
+    assert!(l.server.list_blobs(b"pending-veto/").is_empty());
+
+    for at in [first + 120, ready - 1] {
+        l.server.set_server_time(ServerTime(at));
+        assert_eq!(l.c.sync(&mut l.server, sample(at)), waiting);
+        assert_eq!(l.c.account.roster().pending(), Some((&expiry, ready)));
+        assert_eq!(l.c.account.roster().pending_vetoes().count(), 0);
+    }
+    l.server.set_server_time(ServerTime(ready));
+    assert_eq!(
+        l.c.sync(&mut l.server, sample(ready)),
+        Ok(vec!["DeviceRemoved".to_owned()])
+    );
+    assert_eq!(
+        l.c.account.roster().effective(sample(ready)),
+        &expiry.roster
+    );
+    assert!(l.c.account.members_match_roster(sample(ready)));
+}
+
+/// spec/02: C objects to a change that is in effect on the server. C is told once and keeps its
+/// objection. Only the person settles it, and then the queued commit is applied.
+#[test]
+fn late_own_denial_during_a_queued_wait_is_settled_by_the_person() {
+    let mut l = devices();
+    let (expiry, first) = expiry_in_effect_on_server(&mut l);
+    let hash = expiry.hash(l.c.p.crypto()).unwrap();
+    let ready = first + RECOVERY_DELAY_SECS;
+    assert_eq!(
+        l.c.sync(&mut l.server, sample(first)),
+        Err(CoreError::RecoveryNotYetEffective { at: ready })
+    );
+    let sink = &mut VecSink::default();
+    l.c.account
+        .roster()
+        .deny_pending(
+            hash,
+            l.c.device.signer(),
+            sample(first + 60),
+            l.c.p.crypto(),
+            sink,
+        )
+        .unwrap();
+    restart(&mut l.c);
+
+    // The server's word installs nothing, not even after C's own 72 hours.
+    let epoch = l.c.account.epoch();
+    let mut told = 0;
+    let last = ready + 60;
+    for at in [first + 120, ready, last] {
+        l.server.set_server_time(ServerTime(at));
+        assert_eq!(
+            l.c.sync(&mut l.server, sample(at)),
+            Err(CoreError::PendingVetoed)
+        );
+        told +=
+            l.c.last_sync_error_events
+                .iter()
+                .filter(|e| *e == "AlreadyTookEffect")
+                .count();
+        assert_eq!(told, 1, "told at the first sync, then never again");
+        assert!(l.c.already_took_effect.contains(&hash));
+        assert_eq!(l.c.account.roster().pending_vetoes().count(), 1);
+        assert_ne!(tip(&mut l.c), expiry);
+        assert_eq!(l.c.account.epoch(), epoch);
+    }
+    assert!(l.server.list_blobs(b"pending-veto/").is_empty());
+
+    // The person says that the change is right.
+    assert_eq!(
+        l.c.account
+            .roster()
+            .accept_denied_change(hash, sample(last), l.c.p.crypto(), sink),
+        Ok(RosterChange::Applied)
+    );
+    restart(&mut l.c);
+    assert_eq!(
+        l.c.sync(&mut l.server, sample(last)),
+        Ok(vec!["DeviceRemoved".to_owned()])
+    );
+    assert_eq!(l.c.account.roster().effective(sample(last)), &expiry.roster);
+    assert_eq!(l.c.account.roster().pending_vetoes().count(), 0);
+    assert!(l.c.account.members_match_roster(sample(last)));
 }
 
 #[test]
