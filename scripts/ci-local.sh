@@ -19,6 +19,9 @@ step "Clippy";        cargo clippy --locked --all-targets -- -D warnings
 step "Default-feature consumer compile check"
 bash scripts/check-default-consumer.sh
 
+step "Browser target refused without a random source"
+bash scripts/check-wasm-no-random-source.sh
+
 step "KAT generator compile check"
 cargo check --locked -p gotthard-core --features kat-gen --tests
 
@@ -29,9 +32,9 @@ RUSTFLAGS="--cfg fuzzing" cargo check --manifest-path fuzz/Cargo.toml --locked -
 step "Test (PROPTEST_CASES=${PROPTEST_CASES:-1024})"
 PROPTEST_CASES="${PROPTEST_CASES:-1024}" cargo test --locked --workspace
 
-step "Release history tests"
+step "Release history and escrow tests"
 if [ -f crates/core/tests/history.rs ]; then
-  PROPTEST_CASES="${PROPTEST_CASES:-1024}" cargo test --locked --release -p gotthard-core --test history
+  PROPTEST_CASES="${PROPTEST_CASES:-1024}" cargo test --locked --release -p gotthard-core --test history --test tenant_escrow
 else
   echo "crates/core/tests/history.rs not present yet (added in Task 10); skipping --release history check"
 fi

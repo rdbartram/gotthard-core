@@ -1,7 +1,7 @@
 //! Canonical decoding.
 
 use crate::{check_suite, limits, CoreError};
-use openmls::prelude::*;
+use openmls::{prelude::*, treesync::LeafNodeSource};
 use openmls_traits::storage::StorageProvider;
 use tls_codec::{Deserialize, Error as TlsError, Size, TlsVarInt};
 
@@ -215,16 +215,27 @@ pub(crate) fn stage_welcome<'a, P: OpenMlsProvider>(
         .use_ratchet_tree_extension(true)
         .build();
     let result = (|| {
-        let processed = ProcessedWelcome::new_from_welcome(p, &config, w).map_err(failed)?;
+        // Only the sender must check that a package it adds is current (RFC 9420, section 7.3).
+        // A member that never came online keeps its expired package in the tree. That must not
+        // keep others out. The roster decides whose keys are valid.
+        let builder = StagedWelcome::build_from_welcome(p, &config, w)
+            .map_err(failed)?
+            .skip_lifetime_validation();
         // This tree was encrypted. Check it before tree verification and group construction.
-        let tree = processed
+        let tree = builder
+            .processed_welcome()
             .unverified_group_info()
             .extensions()
             .ratchet_tree()
             .ok_or(CoreError::Codec)?
             .ratchet_tree();
         check_ratchet_tree(tree, max, "Welcome leaves")?;
-        processed.into_staged_welcome(p, None).map_err(failed)
+        let staged = builder.build().map_err(failed)?;
+        let own = staged.own_leaf_node().ok_or(CoreError::Codec)?;
+        if let LeafNodeSource::KeyPackage(lifetime) = own.leaf_node_source() {
+            lifetime.validate().map_err(failed)?;
+        }
+        Ok(staged)
     })();
     match result {
         Ok(staged) => Ok((staged, guard)),

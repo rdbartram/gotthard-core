@@ -311,8 +311,8 @@ impl crate::authorship::AuthorDirectory for RosterView {
         if is_recovery_or_tenant {
             return AuthorStatus::Unknown;
         }
-        // Use the first drop after the signing version, even if the same ID
-        // (or key) was later re-added. Only a backfill for this drop can cover it.
+        // Use the first drop of this ID and key after the signing version: the key was
+        // rotated or the device removed. Only a backfill for this drop can cover it.
         let mut later = self.history().filter(|s| s.roster.version > roster_version);
         let matches = |seal: &&RemovalSeal| {
             seal.device == device && seal.signature_key == entry.signature_key
@@ -383,7 +383,7 @@ fn seal_ref(seal: &RemovalSeal) -> Option<crate::authorship::RemovalSealRef> {
 
 impl RosterView {
     /// Q2.16 allows intervening device changes before history release. Use the
-    /// first matching backfill in the settled chain, stopping at a new lifetime.
+    /// first matching backfill in the settled chain.
     /// The caller has already authenticated the unsealed recovery drop.
     fn recovery_backfill(
         &self,
@@ -392,14 +392,6 @@ impl RosterView {
         key: &[u8],
     ) -> Option<crate::authorship::RemovalSealRef> {
         for row in self.history().filter(|r| r.roster.version > drop_version) {
-            if row
-                .roster
-                .devices
-                .iter()
-                .any(|d| d.device == device && d.signature_key == key)
-            {
-                return None;
-            }
             if let Some(seal) = row
                 .roster
                 .removals
@@ -468,7 +460,7 @@ impl RosterView {
                 child.verify(&signed.roster, crypto)?;
                 if version >= author.roster_version {
                     // Walking newest first, the last drop seen is the first drop
-                    // after signing. A later re-addition starts a different lifetime.
+                    // after signing.
                     if let Some(old) = signed
                         .roster
                         .devices

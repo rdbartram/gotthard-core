@@ -26,8 +26,9 @@ pub struct IndexArchiveCursor {
 /// For restart, protect the pre-open escrow request, share and matching
 /// encrypted tiers. Keep the code used for this recovery separate from the
 /// share and tiers. The newly issued code cannot reopen them. Retry through
-/// the local release gate. Delete the saved share and tiers when the
-/// backfill becomes effective.
+/// the local release gate. Once the backfill takes effect or returns
+/// `BackfillAllOmitted`, stop publishing. Keep the request, share and tiers
+/// until the old history has also been restored.
 pub struct ReleasedIndex {
     pub(crate) recovery: [u8; 32],
     pub(crate) roots: Vec<IndexCommitment>,
@@ -40,10 +41,9 @@ impl ReleasedIndex {
     }
 }
 
-/// First settled change that made a dropped device ineligible for backfill.
+/// Why a dropped device is left out of a backfill.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackfillOmission {
-    Returned,
     AlreadySealed,
 }
 
@@ -213,14 +213,14 @@ impl Account {
                 return Err(CoreError::RemovalSealNotEscrowed);
             }
         }
-        let key = released
+        let open = |key: &HistoryKey| decrypt_archive_payload(crypto, &info, &aad, key, entry);
+        let pt = match released
             .map(|(release, _)| &release.key)
             .filter(|k| k.epoch == entry.account_epoch)
-            .or_else(|| self.history.get(self.id, entry.account_epoch))
-            .ok_or(CoreError::HistoryGap {
-                epoch: entry.account_epoch,
-            })?;
-        let pt = decrypt_archive_payload(crypto, &info, &aad, key, entry)?;
+        {
+            Some(key) => open(key)?,
+            None => self.history.open_with(self.id, entry.account_epoch, open)?,
+        };
         let delta: AuthoredIndexArchive = crate::decode_exact(&pt)?;
         if delta.after.count() != entry.space_epoch
             || !delta.valid_transition(account, verified.device, crypto)?
@@ -297,6 +297,8 @@ impl Account {
     }
 
     /// Publish only complete manifests bound to the opened tier and its recovery edge.
+    /// If every dropped device was excluded, [`CoreError::BackfillAllOmitted`]
+    /// carries the same reasons as [`RecoveryManifests::omitted`] on partial success.
     pub fn propose_released_removals<E: std::borrow::Borrow<ArchiveEntry>>(
         &mut self,
         released: &ReleasedIndex,
@@ -312,7 +314,7 @@ impl Account {
             return Err(CoreError::RemovalSealNotEscrowed);
         }
         // Only settled, verified versions can connect the opened tier to our tip.
-        // Never carry a drop across a new device lifetime or publish it twice.
+        // Never publish a drop twice. A dropped device ID can't return (spec/02).
         let mut omitted = BTreeMap::new();
         let (recovery, dropped) = {
             let mut chain = self.roster.history();
@@ -325,12 +327,10 @@ impl Account {
             };
             let mut dropped: BTreeSet<_> =
                 recovery.roster.removals.iter().map(|s| s.device).collect();
+            if dropped.is_empty() {
+                return Err(CoreError::RemovalSealNotEscrowed);
+            }
             for row in chain {
-                for device in &row.roster.devices {
-                    if dropped.remove(&device.device) {
-                        omitted.insert(device.device, BackfillOmission::Returned);
-                    }
-                }
                 for seal in &row.roster.removals {
                     if dropped.remove(&seal.device) {
                         omitted.insert(seal.device, BackfillOmission::AlreadySealed);
@@ -338,7 +338,7 @@ impl Account {
                 }
             }
             if dropped.is_empty() {
-                return Err(CoreError::RemovalSealNotEscrowed);
+                return Err(CoreError::BackfillAllOmitted { omitted });
             }
             (recovery, dropped)
         };
@@ -524,7 +524,6 @@ mod tests {
             &device,
             public,
             code.seal_keypair(account, p.crypto()).unwrap().public,
-            None,
             now,
         )
         .unwrap();
@@ -597,7 +596,6 @@ mod tests {
             &device,
             public,
             code.seal_keypair(id, p.crypto()).unwrap().public,
-            None,
             now,
         )
         .unwrap();
