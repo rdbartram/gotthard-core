@@ -163,6 +163,21 @@ fn returned_id_only_excludes_its_own_drop() {
     let retry = f.publish(&release, &mut Default::default()).unwrap();
     assert_eq!(retry.roster, update.roster);
     assert_eq!(retry.omitted, update.omitted);
+
+    // Once B's list settles, the same release has nothing left to publish.
+    f.settle();
+    let tip = f.account.roster.tip().clone();
+    assert_eq!(
+        f.propose(&release, &mut Default::default()),
+        Err(CoreError::BackfillAllOmitted {
+            omitted: BTreeMap::from([
+                (a.id, BackfillOmission::Returned),
+                (b.id, BackfillOmission::AlreadySealed),
+            ]),
+        })
+    );
+    assert_eq!(f.account.roster.tip(), &tip);
+    assert!(f.account.roster.pending().is_none());
 }
 
 #[test]

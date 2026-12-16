@@ -297,6 +297,8 @@ impl Account {
     }
 
     /// Publish only complete manifests bound to the opened tier and its recovery edge.
+    /// If every dropped device was excluded, [`CoreError::BackfillAllOmitted`]
+    /// carries the same reasons as [`RecoveryManifests::omitted`] on partial success.
     pub fn propose_released_removals<E: std::borrow::Borrow<ArchiveEntry>>(
         &mut self,
         released: &ReleasedIndex,
@@ -325,6 +327,9 @@ impl Account {
             };
             let mut dropped: BTreeSet<_> =
                 recovery.roster.removals.iter().map(|s| s.device).collect();
+            if dropped.is_empty() {
+                return Err(CoreError::RemovalSealNotEscrowed);
+            }
             for row in chain {
                 for device in &row.roster.devices {
                     if dropped.remove(&device.device) {
@@ -338,7 +343,7 @@ impl Account {
                 }
             }
             if dropped.is_empty() {
-                return Err(CoreError::RemovalSealNotEscrowed);
+                return Err(CoreError::BackfillAllOmitted { omitted });
             }
             (recovery, dropped)
         };
