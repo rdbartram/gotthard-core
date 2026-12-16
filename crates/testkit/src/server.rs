@@ -3,17 +3,26 @@ use gotthard_core::{
     decode_exact,
     roster::{
         escrow_release_allowed, tenant_escrow_release_allowed, AdminApproval, EscrowApprovals,
-        PendingVetoMessage, ReleaseDecision, ServerTime, SignedRoster, SignedTenantAdminSet,
-        SignerKind,
+        PendingVetoMessage, ReleaseDecision, RosterChange, RosterView, ServerTime, SignedRoster,
+        SignedTenantAdminSet, SignerKind,
     },
-    AccountId, DeviceId,
+    AccountId, DeviceId, TimeSample, VecSink,
 };
-use openmls::prelude::OpenMlsProvider;
-use std::collections::{BTreeMap, VecDeque};
+use openmls::prelude::{OpenMlsCrypto, OpenMlsProvider};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Why the server did not take a published object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublishRefusal {
+    /// "already took effect": by the server's clock, the version that the object opposes is in
+    /// effect. The sender must not take this as proof, because a dishonest server can claim it.
+    AlreadyTookEffect,
+}
 
 pub trait DeliveryServer {
     fn post(&mut self, group: [u8; 32], msg: Vec<u8>) -> u64;
     fn fetch(&mut self, group: [u8; 32], since: u64) -> Vec<(u64, Vec<u8>)>;
+    /// Store a blob. A late veto under `pending-veto/` is dropped, as [`Self::post_veto`] would.
     fn put_blob(&mut self, key: Vec<u8>, bytes: Vec<u8>);
     fn get_blob(&mut self, key: &[u8]) -> Option<Vec<u8>>;
     /// A recipient-aware read lets test servers model selective withholding of veto blobs.
@@ -27,7 +36,14 @@ pub trait DeliveryServer {
     }
     fn send_welcome(&mut self, device: DeviceId, bytes: Vec<u8>);
     fn take_welcomes(&mut self, device: DeviceId) -> Vec<Vec<u8>>;
-    fn publish_roster(&mut self, account: AccountId, r: Vec<u8>);
+    /// Publish a signed roster. The server refuses a valid rival of a version that is already
+    /// in effect by its own clock (spec/02, Late changes). Anything else is stored, also what
+    /// devices refuse themselves.
+    fn publish_roster(&mut self, account: AccountId, r: Vec<u8>) -> Result<(), PublishRefusal>;
+    /// Publish a veto on the account's veto channel. The server refuses a valid veto against a
+    /// version that is already in effect, except a person's history deny for a tenant recovery
+    /// that applied at once.
+    fn post_veto(&mut self, message: &PendingVetoMessage) -> Result<(), PublishRefusal>;
     fn rosters(&mut self, account: AccountId) -> Vec<Vec<u8>>;
     /// A recipient-aware read lets test servers model selective withholding.
     fn rosters_for(&mut self, account: AccountId, _recipient: DeviceId) -> Vec<Vec<u8>> {
@@ -78,7 +94,251 @@ pub struct HonestServer {
     // The tenant's admin set, signed by the tenant recovery key. Its transport is S0b.
     admin_set: Option<SignedTenantAdminSet>,
     admin_approvals: Vec<AdminApproval>,
+    // What is in effect for each account by this server's clock.
+    in_effect: BTreeMap<AccountId, InEffect>,
     now: ServerTime,
+}
+
+/// Which version of an account is in effect by the server's clock. The server uses it only to
+/// refuse late objects (spec/02, Late changes). Nothing else here decides what is stored.
+struct InEffect {
+    view: RosterView,
+    // The latest server time seen. A clock that goes back undoes nothing.
+    clock: u64,
+    // Tenant recoveries that applied at once.
+    immediate: BTreeSet<u64>,
+    // When each version took effect by `clock`.
+    since: BTreeMap<u64, u64>,
+    // Everything stored in time, decoded once.
+    rosters: Vec<SignedRoster>,
+    vetoes: Vec<PendingVetoMessage>,
+}
+
+/// The server has one uninterrupted boot, so both clocks read the server's time.
+const fn server_sample(secs: u64) -> TimeSample {
+    TimeSample {
+        wall_secs: secs,
+        mono_secs: secs,
+        boot_id: [0; 16],
+    }
+}
+
+impl InEffect {
+    fn tip(&self) -> u64 {
+        self.view.history().last().map_or(0, |r| r.roster.version)
+    }
+
+    fn version(&self, version: u64) -> Option<&SignedRoster> {
+        self.view.history().find(|r| r.roster.version == version)
+    }
+
+    /// For an object that opposes version `version`, already in effect: that version, and a
+    /// fresh view of its parent, where a valid object still applies.
+    fn opposed(
+        &self,
+        version: u64,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Option<(&SignedRoster, RosterView)> {
+        let installed = self.version(version)?;
+        let parents: Vec<_> = self
+            .view
+            .history()
+            .take_while(|r| r.roster.version < version)
+            .cloned()
+            .collect();
+        let parent = RosterView::from_history(&parents, server_sample(self.clock), crypto).ok()?;
+        Some((installed, parent))
+    }
+
+    /// A valid rival of a version that is in effect.
+    fn late_roster(&self, rival: &SignedRoster, crypto: &impl OpenMlsCrypto) -> bool {
+        self.opposed(rival.roster.version, crypto)
+            .is_some_and(|(installed, mut parent)| {
+                installed != rival
+                    && parent
+                        .apply(rival.clone(), server_sample(self.clock), crypto)
+                        .is_ok()
+            })
+    }
+
+    /// A valid veto that could stop a version that is in effect: one that names it, or one of
+    /// another recovery under the same parent, because a recovery veto stops them all. The
+    /// history deny of a tenant recovery that applied at once stops nothing and is never late.
+    fn late_veto(&self, message: &PendingVetoMessage, crypto: &impl OpenMlsCrypto) -> bool {
+        let version = message.proposal.roster.version;
+        let Some((installed, mut parent)) = self.opposed(version, crypto) else {
+            return false;
+        };
+        let names_it = installed == &message.proposal;
+        if names_it && self.immediate.contains(&version) {
+            return false;
+        }
+        let both_recoveries = installed.signer_kind == SignerKind::Recovery
+            && message.proposal.signer_kind == SignerKind::Recovery;
+        (names_it || both_recoveries)
+            && parent
+                .apply_pending_veto(
+                    message,
+                    server_sample(self.clock),
+                    crypto,
+                    &mut VecSink::default(),
+                )
+                .is_ok()
+    }
+
+    fn is_in_effect(&self, signed: &SignedRoster) -> bool {
+        self.version(signed.roster.version) == Some(signed)
+    }
+
+    /// Whether a held veto of `proposal`, the next version, stops it. The history deny of an
+    /// admin recovery that applies at once stops nothing (see `late_veto`).
+    fn is_stop(&self, proposal: &SignedRoster, crypto: &impl OpenMlsCrypto) -> bool {
+        let now = server_sample(self.clock);
+        let tip: Vec<_> = self.view.history().cloned().collect();
+        proposal.signer_kind != SignerKind::Recovery
+            || RosterView::from_history(&tip, now, crypto)
+                .and_then(|mut view| view.apply(proposal.clone(), now, crypto))
+                != Ok(RosterChange::Applied)
+    }
+
+    /// This version can't take effect any more: another one took its place, or a valid veto
+    /// stopped it. A veto of one recovery stops every recovery under the same parent.
+    fn lost(&self, signed: &SignedRoster, crypto: &impl OpenMlsCrypto) -> bool {
+        let replaced = self
+            .version(signed.roster.version)
+            .is_some_and(|winner| winner != signed);
+        let both_recoveries = |other: &SignedRoster| {
+            signed.signer_kind == SignerKind::Recovery
+                && other.signer_kind == SignerKind::Recovery
+                && other.roster.prev == signed.roster.prev
+        };
+        replaced
+            || self.view.pending_vetoes().any(|v| {
+                self.is_stop(&v.proposal, crypto)
+                    && (v.proposal == *signed || both_recoveries(&v.proposal))
+            })
+    }
+
+    fn stored(&self, hash: [u8; 32], crypto: &impl OpenMlsCrypto) -> Option<&SignedRoster> {
+        let is_named = |r: &&SignedRoster| r.hash(crypto).is_ok_and(|h| h == hash);
+        self.rosters.iter().find(is_named)
+    }
+
+    /// When the version that this recovery builds on took effect. Devices show the recovery
+    /// only from then on, so its wait can't start earlier.
+    fn parent_since(&self, recovery_hash: [u8; 32], crypto: &impl OpenMlsCrypto) -> Option<u64> {
+        let recovery = self.stored(recovery_hash, crypto)?;
+        let parent = self.stored(recovery.roster.prev, crypto)?;
+        let since = self.since.get(&parent.roster.version)?;
+        self.is_in_effect(parent).then_some(*since)
+    }
+
+    /// Limit an open release decision by what is in effect, which the core's rule can't know.
+    /// A recovery gets nothing if it lost or builds on a version that lost, and nothing yet
+    /// while the version it builds on still waits.
+    fn limit_release(
+        &self,
+        recovery_hash: [u8; 32],
+        decision: ReleaseDecision,
+        crypto: &impl OpenMlsCrypto,
+    ) -> ReleaseDecision {
+        // Walk up to a version in effect. Every step lowers the version, so this ends.
+        let mut next = self.stored(recovery_hash, crypto);
+        let mut below = u64::MAX;
+        while let Some(current) = next.filter(|r| r.roster.version < below) {
+            if self.is_in_effect(current) {
+                if decision != ReleaseDecision::Release
+                    || self.parent_since(recovery_hash, crypto).is_some()
+                {
+                    return decision;
+                }
+                let due = self.view.pending().map_or(0, |(_, at)| at);
+                return ReleaseDecision::NotYet {
+                    release_at: ServerTime(due.max(self.clock.saturating_add(1))),
+                };
+            }
+            if self.lost(current, crypto) {
+                return ReleaseDecision::Cancelled;
+            }
+            below = current.roster.version;
+            next = self.stored(current.roster.prev, crypto);
+        }
+        ReleaseDecision::Cancelled
+    }
+
+    fn apply(&mut self, roster: &SignedRoster, crypto: &impl OpenMlsCrypto) {
+        let now = server_sample(self.clock);
+        let applied = self.view.apply(roster.clone(), now, crypto);
+        if applied == Ok(RosterChange::Applied) && roster.signer_kind == SignerKind::Recovery {
+            self.immediate.insert(roster.roster.version);
+        }
+    }
+
+    /// Run the clock to `now`, stopping where each wait ends, so that a stored successor starts
+    /// its own wait at that moment.
+    fn advance(&mut self, now: ServerTime, crypto: &impl OpenMlsCrypto) {
+        loop {
+            let due = self.view.pending().map(|(_, at)| at);
+            let due = due.filter(|at| *at > self.clock && *at <= now.0);
+            self.clock = self.clock.max(due.unwrap_or(now.0));
+            self.view.effective(server_sample(self.clock));
+            self.replay(crypto);
+            if due.is_none() {
+                return;
+            }
+        }
+    }
+
+    /// Offer the stored objects for the next version again, because what came too early may
+    /// count now. A stored veto keeps counting: a vetoed change that would no longer have to
+    /// wait is installed only when it is published again, as on a device. Otherwise a thief's
+    /// vetoed removal would later make the person's own next change "late" by itself. A history
+    /// deny is no such veto: the admin recovery it names takes effect here as on a device.
+    fn replay(&mut self, crypto: &impl OpenMlsCrypto) {
+        self.offer_stored(crypto);
+        for version in 0..=self.tip() {
+            self.since.entry(version).or_insert(self.clock);
+        }
+    }
+
+    fn offer_stored(&mut self, crypto: &impl OpenMlsCrypto) {
+        let now = server_sample(self.clock);
+        loop {
+            let Some(next) = self.tip().checked_add(1) else {
+                return;
+            };
+            let held: BTreeSet<_> = self
+                .view
+                .pending_vetoes()
+                .map(|v| v.veto.proposal_hash)
+                .collect();
+            for veto in self.vetoes.iter().filter(|v| {
+                v.proposal.roster.version == next && !held.contains(&v.veto.proposal_hash)
+            }) {
+                let sink = &mut VecSink::default();
+                let _ = self.view.apply_pending_veto(veto, now, crypto, sink);
+            }
+            let stopped: BTreeSet<_> = self
+                .view
+                .pending_vetoes()
+                .filter(|v| self.is_stop(&v.proposal, crypto))
+                .map(|v| v.veto.proposal_hash)
+                .collect();
+            let waiting: Vec<_> = self
+                .rosters
+                .iter()
+                .filter(|r| r.roster.version == next)
+                .filter(|r| r.hash(crypto).is_ok_and(|hash| !stopped.contains(&hash)))
+                .cloned()
+                .collect();
+            for roster in &waiting {
+                self.apply(roster, crypto);
+            }
+            if self.tip() < next {
+                return;
+            }
+        }
+    }
 }
 
 impl HonestServer {
@@ -92,18 +352,50 @@ impl HonestServer {
     pub fn escrow_decision(&self, account: AccountId, recovery_hash: [u8; 32]) -> ReleaseDecision {
         let p = openmls_libcrux_crypto::Provider::default();
         let (chain, vetoes) = self.public_state(account);
-        let Some(since) = self.pending_since.get(&recovery_hash) else {
+        let Some(since) = self.wait_start(account, recovery_hash) else {
             return ReleaseDecision::Unverified;
         };
-        escrow_release_allowed(
+        let decision = escrow_release_allowed(
             account,
             &chain,
             &vetoes,
             recovery_hash,
-            *since,
+            since,
             self.now,
             p.crypto(),
-        )
+        );
+        self.limit_release(account, recovery_hash, decision)
+    }
+
+    /// When the 72 hours of this recovery start: when it was stored, or when the version that it
+    /// builds on took effect, whichever is later.
+    fn wait_start(&self, account: AccountId, recovery_hash: [u8; 32]) -> Option<ServerTime> {
+        let p = openmls_libcrux_crypto::Provider::default();
+        let stored = self.pending_since.get(&recovery_hash)?;
+        let parent = self
+            .in_effect
+            .get(&account)
+            .and_then(|state| state.parent_since(recovery_hash, p.crypto()));
+        Some(ServerTime(stored.0.max(parent.unwrap_or(0))))
+    }
+
+    /// The core's release rule sees vetoes and changes signed by a device, but not which version
+    /// is in effect. Only this server knows that, and by then a Stop may be late.
+    fn limit_release(
+        &self,
+        account: AccountId,
+        recovery_hash: [u8; 32],
+        decision: ReleaseDecision,
+    ) -> ReleaseDecision {
+        let open = matches!(
+            decision,
+            ReleaseDecision::Release | ReleaseDecision::NotYet { .. }
+        );
+        let p = openmls_libcrux_crypto::Provider::default();
+        match self.in_effect.get(&account) {
+            Some(state) if open => state.limit_release(recovery_hash, decision, p.crypto()),
+            _ => decision,
+        }
     }
 
     /// Replace the tenant's admin set. The release rule verifies its tenant signature, so a set
@@ -125,23 +417,24 @@ impl HonestServer {
     ) -> ReleaseDecision {
         let p = openmls_libcrux_crypto::Provider::default();
         let (chain, vetoes) = self.public_state(account);
-        let Some(since) = self.pending_since.get(&recovery_hash) else {
+        let Some(since) = self.wait_start(account, recovery_hash) else {
             return ReleaseDecision::Unverified;
         };
         let approvals = self.admin_set.as_ref().map(|admin_set| EscrowApprovals {
             admin_set,
             approvals: &self.admin_approvals,
         });
-        tenant_escrow_release_allowed(
+        let decision = tenant_escrow_release_allowed(
             account,
             &chain,
             &vetoes,
             recovery_hash,
-            *since,
+            since,
             self.now,
             approvals,
             p.crypto(),
-        )
+        );
+        self.limit_release(account, recovery_hash, decision)
     }
 
     /// Release the tenant share for the tenant-signed recovery `recovery_hash`.
@@ -161,6 +454,90 @@ impl HonestServer {
             .range((account, 0)..=(account, u64::MAX))
             .next_back()
             .map(|((_, epoch), share)| (*epoch, share.clone()))
+    }
+
+    /// The first valid genesis starts the account's view. Without one, nothing is late.
+    fn start_view(&mut self, account: AccountId, first: &SignedRoster, p: &impl OpenMlsProvider) {
+        if first.roster.account != account || self.in_effect.contains_key(&account) {
+            return;
+        }
+        let Ok(mut view) = RosterView::genesis(first.clone(), p.crypto()) else {
+            return;
+        };
+        view.effective(server_sample(self.now.0));
+        let (rosters, vetoes) = self.public_state(account);
+        let mut state = InEffect {
+            view,
+            clock: self.now.0,
+            immediate: BTreeSet::new(),
+            since: BTreeMap::new(),
+            rosters,
+            vetoes,
+        };
+        state.replay(p.crypto());
+        self.in_effect.insert(account, state);
+    }
+
+    /// Stop this server and start it again: it keeps only what it has saved. That includes which
+    /// versions are in effect, because their waits can't be worked out again from the lists.
+    pub fn restart(&mut self) {
+        let p = openmls_libcrux_crypto::Provider::default();
+        for (account, old) in std::mem::take(&mut self.in_effect) {
+            let saved = old.view.encode_state().expect("the view can be saved");
+            let (rosters, vetoes) = self.public_state(account);
+            let mut state = InEffect {
+                view: RosterView::decode_state(&saved, p.crypto()).expect("the view was saved"),
+                clock: old.clock,
+                immediate: old.immediate,
+                since: old.since,
+                rosters,
+                vetoes,
+            };
+            state.replay(p.crypto());
+            self.in_effect.insert(account, state);
+        }
+    }
+
+    /// Store a veto under `key`, unless it is late.
+    fn accept_veto(
+        &mut self,
+        key: Vec<u8>,
+        wire: Vec<u8>,
+        message: &PendingVetoMessage,
+    ) -> Result<(), PublishRefusal> {
+        // The same veto again, stored in time, is a retry.
+        let retry = self.blobs.get(&veto_key(message)) == Some(&wire);
+        let p = openmls_libcrux_crypto::Provider::default();
+        if let Some(state) = self.in_effect.get_mut(&message.proposal.roster.account) {
+            if !retry && !state.vetoes.contains(message) {
+                if state.late_veto(message, p.crypto()) {
+                    return Err(PublishRefusal::AlreadyTookEffect);
+                }
+                state.vetoes.push(message.clone());
+                state.replay(p.crypto());
+            }
+        }
+        self.keep_veto(key, wire);
+        Ok(())
+    }
+
+    /// Anyone can post under any key, so nothing on the veto channel replaces what is there. A
+    /// forged veto would otherwise erase the real one of the same device.
+    fn keep_veto(&mut self, mut key: Vec<u8>, bytes: Vec<u8>) {
+        while self.blobs.get(&key).is_some_and(|held| *held != bytes) {
+            key.push(b'+');
+        }
+        self.store_blob(key, bytes);
+    }
+
+    /// Store a roster whatever is in effect. Only the dishonest server calls it directly.
+    pub(crate) fn store_roster(&mut self, account: AccountId, r: Vec<u8>) {
+        self.rosters.entry(account).or_default().push(r);
+    }
+
+    /// Store a blob whatever is in effect. Only the dishonest server calls it directly.
+    pub(crate) fn store_blob(&mut self, key: Vec<u8>, bytes: Vec<u8>) {
+        self.blobs.insert(key, bytes);
     }
 
     fn public_state(&self, account: AccountId) -> (Vec<SignedRoster>, Vec<PendingVetoMessage>) {
@@ -243,6 +620,17 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Vetoes use a separate transport channel from the append-only roster log.
+pub(crate) fn veto_key(message: &PendingVetoMessage) -> Vec<u8> {
+    format!(
+        "pending-veto/{}/{}/{}",
+        hex(&message.proposal.roster.account.0),
+        hex(&message.veto.proposal_hash),
+        hex(&message.veto.signer_device.0)
+    )
+    .into_bytes()
+}
+
 impl DeliveryServer for HonestServer {
     fn post(&mut self, group: [u8; 32], msg: Vec<u8>) -> u64 {
         let log = self.messages.entry(group).or_default();
@@ -262,7 +650,14 @@ impl DeliveryServer for HonestServer {
     }
 
     fn put_blob(&mut self, key: Vec<u8>, bytes: Vec<u8>) {
-        self.blobs.insert(key, bytes);
+        if key.starts_with(b"pending-veto/") {
+            match decode_exact::<PendingVetoMessage>(&bytes) {
+                Ok(message) => drop(self.accept_veto(key, bytes, &message)),
+                Err(_) => self.keep_veto(key, bytes),
+            }
+            return;
+        }
+        self.store_blob(key, bytes);
     }
 
     fn get_blob(&mut self, key: &[u8]) -> Option<Vec<u8>> {
@@ -285,16 +680,46 @@ impl DeliveryServer for HonestServer {
         self.welcomes.remove(&device).unwrap_or_default()
     }
 
-    fn publish_roster(&mut self, account: AccountId, r: Vec<u8>) {
-        if let Ok(signed) = decode_exact::<SignedRoster>(&r) {
+    fn post_veto(&mut self, message: &PendingVetoMessage) -> Result<(), PublishRefusal> {
+        use openmls::prelude::tls_codec::Serialize;
+        match message.tls_serialize_detached() {
+            Ok(wire) => self.accept_veto(veto_key(message), wire, message),
+            Err(_) => Ok(()),
+        }
+    }
+
+    fn publish_roster(&mut self, account: AccountId, r: Vec<u8>) -> Result<(), PublishRefusal> {
+        let p = openmls_libcrux_crypto::Provider::default();
+        let signed = decode_exact::<SignedRoster>(&r).ok();
+        if self.rosters.get(&account).is_some_and(|l| l.contains(&r)) {
+            // Stored once, but offered again: devices install a vetoed change that no longer has
+            // to wait when they receive it again.
+            if let (Some(signed), Some(state)) = (&signed, self.in_effect.get_mut(&account)) {
+                state.apply(signed, p.crypto());
+                state.replay(p.crypto());
+            }
+            return Ok(());
+        }
+        if let (Some(signed), Some(state)) = (&signed, self.in_effect.get_mut(&account)) {
+            if state.late_roster(signed, p.crypto()) {
+                return Err(PublishRefusal::AlreadyTookEffect);
+            }
+            // On first delivery a veto stored earlier stops only a change that has to wait, as
+            // on a device.
+            state.apply(signed, p.crypto());
+            state.rosters.push(signed.clone());
+            state.replay(p.crypto());
+        }
+        self.store_roster(account, r);
+        if let Some(signed) = signed {
             if signed.signer_kind == SignerKind::Recovery {
-                let p = openmls_libcrux_crypto::Provider::default();
                 if let Ok(hash) = signed.hash(p.crypto()) {
                     self.pending_since.entry(hash).or_insert(self.now);
                 }
             }
+            self.start_view(account, &signed, &p);
         }
-        self.rosters.entry(account).or_default().push(r);
+        Ok(())
     }
 
     fn rosters(&mut self, account: AccountId) -> Vec<Vec<u8>> {
@@ -363,6 +788,10 @@ impl DeliveryServer for HonestServer {
 
     fn set_server_time(&mut self, now: ServerTime) {
         self.now = now;
+        let p = openmls_libcrux_crypto::Provider::default();
+        for state in self.in_effect.values_mut() {
+            state.advance(now, p.crypto());
+        }
     }
 }
 

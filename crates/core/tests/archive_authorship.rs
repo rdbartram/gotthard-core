@@ -686,7 +686,11 @@ fn archive_entry_removed_device_fails_closed_including_recovery() {
             .unwrap(),
         RosterChange::Applied
     );
-    server.publish_roster(account, v3.tls_serialize_detached().unwrap());
+    // By the server's clock too, alice2 is established, so the removal takes effect at once.
+    server.set_server_time(gotthard_core::roster::ServerTime(t_revoke.wall_secs));
+    server
+        .publish_roster(account, v3.tls_serialize_detached().unwrap())
+        .unwrap();
     let fresh_seals = alice2.account.seal_recovery(&alice2.p).unwrap();
     assert_eq!(fresh_seals.escrow.account_epoch, prior_account_epoch + 1);
     server.put_blob(

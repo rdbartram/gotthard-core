@@ -137,8 +137,8 @@ Limits are inclusive. Reject excess input with `LimitExceeded` before allocating
 | `MAX_BRIDGE_DEPTH` | 8 | Maximum migrations on a history path and Lineage records on one path (counting the outer record plus nested `prev_lineage` records; a ninth hop is rejected). Excess Lineage gives `Codec`. |
 | `MAX_LINEAGE_BYTES` | 4,096 | Complete encoded Lineage including nested values. Excess gives `Codec`. |
 | `MAX_HISTORY_WALK` | 4,096 | Edges per history open or roster replay or verification call. A genesis plus 4,096 successors fits one batch. Each roster message is bounded separately. An authenticated snapshot can persist at most 4,096 roster successors after genesis. |
-| `MAX_WRAP_CANDIDATES_PER_EDGE` | 16 | Wrap candidates fetched for one epoch transition. |
-| `MAX_WRAP_SLICE_PER_CALL` | 65,536 | Wraps passed to one `unwrap_chain` call (`MAX_HISTORY_WALK × MAX_WRAP_CANDIDATES_PER_EDGE`). Larger wrap sets page via `HistoryWalker`. |
+| `MAX_WRAP_CANDIDATES_PER_EDGE` | 16 | Distinct keys followed for one epoch (**Draft for Ryan**, [01](01-history-keys.md#disagreeing-wraps)), and bridge candidates read for one migration. Wraps with an invalid signature or author do not count. |
+| `MAX_WRAP_SLICE_PER_CALL` | 65,536 | Wraps passed to one `unwrap_chain` call (`MAX_HISTORY_WALK × MAX_WRAP_CANDIDATES_PER_EDGE`). Larger wrap sets page via `HistoryWalker`, which checks at most this many signatures per page (**Draft for Ryan**). **Draft for Ryan:** the walker does not limit the total. The caller decides how much to fetch, and the total work is linear in it: one signature check per distinct wrap. A fixed limit would make the caller drop wraps, and the true one could be among them. |
 | `CHUNK_BYTES` | 65,536 | Fixed chunk size (D-024, A10). |
 | `MAX_SINGLE_ITEM_BYTES` | 983,039 | Plaintext bytes in one single-shot sealed item (960 KiB − 1 B, spec/01). Larger payloads use chunked sealing (A10). |
 | `MAX_ITEM_BYTES` | 4,294,967,296 | 4 GiB, or 65,536 chunks (Task 11 and A10). |
@@ -146,6 +146,16 @@ Limits are inclusive. Reject excess input with `LimitExceeded` before allocating
 | `MAX_SNAPSHOT_BYTES` | 67,108,864 | Bytes in one complete [local sealed snapshot](07-state-store.md), including framing, wrapped key, nonce and tag. Section count limits still apply. |
 | `MAX_FORK_EVENTS_RETAINED` | 64 | Distinct conflicting or cancelled hashes retained per roster view. Evict the oldest first. |
 | `MAX_SEEN_BOOTS` | 64 | Recent boot IDs including the current boot (spec/02). Evict the oldest first. |
+| `KT_MAX_NOTE_BYTES` | 131,072 | **Draft for Ryan (S0b T6a):** maximum bytes in one C2SP signed checkpoint note, checked before decoding ([08](08-key-transparency.md#checkpoints)). Excess gives `Codec`. |
+| `KT_MAX_NOTE_SIGNATURES` | 32 | **Draft for Ryan (S0b T6a):** maximum signature lines in one C2SP signed checkpoint note, checked before decoding ([08](08-key-transparency.md#checkpoints)). Excess gives `Codec`. |
+| `KT_MAX_KEY_NAME_BYTES` | 255 | **Draft for Ryan (S0b T6a):** maximum UTF-8 byte length of a C2SP log origin or witness key name (matches C2SP's 1-byte name length limit; [08](08-key-transparency.md#checkpoints)). Excess gives `Codec` on wire notes or `KtPolicyInvalid` in `QuorumPolicy`. |
+| `KT_MAX_EXTERNALS` | 7 | **Draft for Ryan (S0b T6a):** maximum configured external witnesses in one `QuorumPolicy` ([08](08-key-transparency.md#checkpoints)). Excess gives `KtPolicyInvalid`. |
+| `KT_MAX_FUTURE_SECS` | 300 | **Draft for Ryan (S0b T6a):** maximum seconds a directory-log `EpochRoot.logged_at` may lie ahead of `VerifiedCheckpoint::external_time()` (and, in T6b, ahead of the device wall clock) ([08](08-key-transparency.md#checkpoints)). Excess gives `KtLoggedAtInvalid`. Also the threshold past which a cosignature is ignored for freshness. |
+| `KT_WARN_SECS` | 86,400 | **Draft for Ryan (S0b T6b, O12):** 24 h. Age on either wall clock (since `evidence_time`) or elapsed credit before `SecurityEvent::KtStaleWarning` repeats on every poll and `BulkExport` requires `StepUp` ([08](08-key-transparency.md#freshness)). |
+| `KT_BLOCK_SECS` | 172,800 | **Draft for Ryan (S0b T6b, O12):** 48 h. Age after which `KtState::gate` refuses `ApproveDevice` and `WidenRoster` with `KtStale` ([08](08-key-transparency.md#freshness)). Protective actions (`RemoveDevice`, `Veto`, `Cancel`, `DenyTenantHistory`) are never blocked. |
+| `KT_MAX_STALENESS_SECS` | 86,400 | **Draft for Ryan (S0b T6b, O13):** 24 h. Oldest audited KT view accepted when admitting a new device or counting an admin set ([08](08-key-transparency.md#freshness)). Excess gives `KtStale`. |
+| `MAX_KT_PENDING` | 8 | **Draft for Ryan (S0b T6b):** maximum retained `(pending_roster_hash, set_seq)` attested-time start entries in `KtState` ([08](08-key-transparency.md#freshness)). Never evicts; excess gives `LimitExceeded`. |
+| `KT_PENDING_EXPIRY_SECS` | 2,592,000 | **Draft for Ryan (S0b T6b):** 30 days. Two-clock maturity after which an unreferenced pending anchor entry is pruned ([08](08-key-transparency.md#freshness)). |
 
 ### Compensating control for RUSTSEC-2026-0331
 
@@ -205,7 +215,9 @@ Every implemented label is a constant in `crates/core/src/labels.rs`. This regis
 | `gotthard/v1/index-manifest` | Manifest signatures (search index) |
 | `gotthard/v1/item-sig` | Author signatures on items |
 | `gotthard/v1/admin-approval` | Business admin approvals of a tenant recovery ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)); version 2 only. Ryan approved this addition to the registry frozen at G0 on 2026-12-15. |
+| `gotthard/v1/tenant-policy` | **Draft for Ryan (S0b T3):** tenant-signed recovery policy ([03](03-admin-assisted-recovery.md#delivering-the-policy-and-the-admin-set-draft-for-ryan)); version 2 only. The registry was frozen at G0, so the label needs his approval. |
 | `gotthard/v1/space-authority` | **Draft for Ryan (space permissions, Q-P2):** tenant-anchor-signed `Appointment` (`tag = 1`) and `TenantAnchorRotation` (`tag = 2`) ([03](03-admin-assisted-recovery.md#space-admin-appointment-p3-draft-for-ryan)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
+| `gotthard/v1/kt-epoch-root` | **Draft for Ryan (S0b T6a):** fixed 25-byte ASCII prefix of the 73-byte directory-log `EpochRoot` leaf ([08](08-key-transparency.md#checkpoints)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
 
 G0 (2026-12-12, see spec/README.md, G0 decisions 4) adopted two labels, `gotthard/v1/index-manifest` (manifest signatures, 04 Q4.2) and `gotthard/v1/item-sig` (author signatures on items, 01 Q1.7), bringing the G0 registry to 12 labels. The local state store adds `gotthard/v1/state`. D-024 adds the two chunked-sealing labels (`gotthard/v1/item-chunk` for the chunk root and `gotthard/v1/item-chunk-key` for the per-object chunk key). They were added while `PROTOCOL_VERSION` was 1 ([06](06-chunked-sealing.md) Q6.3). Like every label, they are now used with `PROTOCOL_VERSION = 2`.
 
@@ -229,6 +241,7 @@ The core reports security-relevant outcomes as typed `SecurityEvent` values thro
 |---|---|
 | `SuccessorForkDetected` | **Draft for Ryan (GOT-41):** An authenticated ReInit or successor conflicts with the predecessor binding or verified migration parameters. Refuse adoption. Unauthenticated blobs do not raise a fork event. |
 | `LineageMismatch` | **Draft for Ryan (GOT-41):** Advisory. The member’s verified local history differs from the migrator’s authenticated claim. |
+| `HistoryKeyConflict { space, from_epoch, account }` | **Draft for Ryan (GOT-41 history walk):** One account signed history wraps with two different keys for the edge `from_epoch → from_epoch+1` ([01](01-history-keys.md#disagreeing-wraps)). No honest device does this, so one of the account's devices is faulty or not under its owner's control. Readers follow its keys last, while branches are free. Reported at most once per account and edge in one walk. Different accounts that disagree raise no event, because the reader cannot tell which of them is wrong. |
 | `StateRollbackRefused { device, found, expected }` | An authenticated local snapshot has a counter below the trusted value or more than one ahead. No snapshot is released. |
 | `RecoveryPending { account, effective_at, signer_kind }` | A recovery-signed roster is accepted as pending (spec/02). |
 | `DeviceChangePending { account, effective_at }` | A sensitive device-signed change is pending (Q2.4). |
@@ -239,7 +252,7 @@ The core reports security-relevant outcomes as typed `SecurityEvent` values thro
 | `EscrowReleased { account, account_epoch }` | **Draft for Ryan (GOT-42):** The device opened an R1 history tier with a released escrow share, after its own view showed the recovery roster as effective (spec/02). |
 | `TenantRecoveryApplied { account, admin_approvals }` | **Draft for Ryan (GOT-42):** A tenant-signed roster was applied at once under a `TenantRecoveryPolicy` with immediate account access (spec/03). |
 | `RemovalSealMissing { account, device }` | **Draft for Ryan (GOT-42):** Local and advisory: objects from a removed device are held until its removal seal is published after the history release (spec/02 Q2.16, decided). |
-| `ForkDetected { account, version }` | An **authenticated** conflicting roster is rejected as a fork: a competing version `n` signed by a signer that version `n-1` authorises, or a version `n+1` signed by a signer that version `n` authorises but that does not chain to it. A verified veto matching an already-installed successor also reports a fork and preserves the installed chain. |
+| `ForkDetected { account, version }` | An **authenticated** conflicting roster is rejected as a fork: a competing version `n` signed by a signer that version `n-1` authorises, or a version `n+1` signed by a signer that version `n` authorises but that does not chain to it. A verified veto matching an already-installed successor also reports a fork and preserves the installed chain. **Draft for Ryan. Exception:** a "no" to an admin recovery that applied at once reports none ([an early "no" to old messages](02-device-group.md#an-early-no-to-old-messages)). |
 | `AccountEvent::AppliedDespiteVeto(version)` | The first merged account commit while the version remains current reports that this receiver installed a vetoed proposal classified locally as ordinary. |
 | `DeviceAdded { account, device }` | A device enters the effective roster, including when a pending roster matures. |
 | `DeviceKeyChanged { account, device }` | A known device ID enters the effective roster with a different signature key. It is treated as a new device, with a fresh cool-off. |
@@ -253,6 +266,8 @@ The core reports security-relevant outcomes as typed `SecurityEvent` values thro
 | `TakeoverCancelled { space }` | **Draft for Ryan (space permissions, P3/P4):** an active `PendingTakeover` was cancelled by a returning manager or because its trigger ceased to hold. |
 | `TakeoverActivated { space, kind, target }` | **Draft for Ryan (space permissions, P3/P4):** a matured `PendingTakeover` activated and installed `target`'s role in `SpacePolicy`. |
 | `RoleChanged { space, subject, role_id, by }` | **Draft for Ryan (space permissions):** an authenticated space commit changed a subject's role assignment (`AccountId` or agent `DeviceId`) in `SpacePolicy`. |
+| `KtSplitView { size, akd_epoch }` | **Draft for Ryan (S0b T6b):** `KtState::advance` (or `record_audit`) detected two quorum-verified checkpoints at the same tree size with different roots, or two leaves at the same `akd_epoch` with different directory roots ([08](08-key-transparency.md#freshness)). |
+| `KtStaleWarning { since }` | **Draft for Ryan (S0b T6b):** `Account::check_kt_freshness` / `KtState::check_freshness` found the local KT view unchecked after a restart (`since = 0`) or older than `KT_WARN_SECS` on either wall age (since `evidence_time`) or elapsed credit ([08](08-key-transparency.md#freshness)). Repeats on every poll until an audit at the latest root succeeds; shown in the device's own UI. |
 
 The wall times `effective_at` and `until` are earliest bounds. Consult the local roster view for actual maturity under [Two clocks](02-device-group.md#two-clocks).
 
@@ -281,6 +296,31 @@ Rules:
 | `TakeoverNotMatured` | Local two-clock `matured(first_seen, RECOVERY_DELAY_SECS)` has not elapsed on this receiver at activation. |
 | `AgentExpiryRequired` | An `agent_device(2)` assignment omits `expires_at`. |
 | `OwnerRemovalRecordInvalid` | Removal commit's `SpaceCommitAad.owner_removals` is missing, spurious, out-of-order, or malformed pre-merge. A missing or invalid sealed record discovered post-merge is surfaced as a client warning (the MLS merge cannot be rolled back). |
+
+### Tenant enrolment errors (draft for Ryan)
+
+**Draft for Ryan (S0b T3).** A tenant is identified by `TenantId`, 32 random bytes. These errors come from the two calls in [03](03-admin-assisted-recovery.md#delivering-the-policy-and-the-admin-set-draft-for-ryan).
+
+| Error | Returned when |
+|---|---|
+| `TenantSignatureInvalid` | The policy is for another tenant, the policy or the admin set does not verify under the anchor's key, or the anchor's keys are not the enrolled ones. |
+| `AdminSetMismatch` | The admin set is not the one the policy names, or it is missing. |
+| `AdminSetRollback` | An update names an older admin set, or another set with the same version. |
+| `TenantAlreadyEnrolled` | The account already has a `tenant_recovery` signer. |
+
+### Key-transparency errors (draft for Ryan)
+
+> **Draft for Ryan (S0b T6a).** Typed `CoreError` variants for key-transparency checkpoint, quorum, latest-root, and consistency verification ([08](08-key-transparency.md#checkpoints)).
+
+| Error (`CoreError::...`) | Returned when |
+|---|---|
+| `KtQuorum` | Checkpoint note has a different origin, a missing or invalid log (`0x01`) signature, a malformed or invalid signature from a configured witness key, or fewer verified non-zero cosignatures than required (`own` AND `external_needed` distinct externals). |
+| `KtInclusion` | Directory-log size is `0`, latest-root inclusion proof at index `size - 1` fails, or an RFC 6962 consistency proof fails (including shrinking log `new.size < old.size`, mismatched origin, non-empty proof for equal sizes, or invalid empty-tree root). |
+| `KtPolicyInvalid` | `QuorumPolicy::new` receives duplicate witness names or keys (including `own` repeated as external), a malformed or weak Ed25519 key, invalid witness name, more than `KT_MAX_EXTERNALS` externals, `external_needed == 0` or `> external.len()`, or `time_externals_needed == 0` or `> external_needed`. |
+| `KtLoggedAtInvalid` | `EpochRoot.logged_at` exceeds `VerifiedCheckpoint::external_time() + KT_MAX_FUTURE_SECS` (300 s), or (**Draft for Ryan (S0b T6b):**) exceeds the device's local wall clock by more than `KT_MAX_FUTURE_SECS`. |
+| `KtSplitView` | **Draft for Ryan (S0b T6b):** two quorum-verified checkpoints have the same tree size and different roots, or two directory-log leaves have the same `akd_epoch` and different directory roots. |
+| `KtRollback` | **Draft for Ryan (S0b T6b):** a checkpoint has a smaller tree size than `KtState`'s trusted checkpoint, or a lower `akd_epoch` than `KtState`'s highest observed epoch. |
+| `KtStale` | **Draft for Ryan (S0b T6b):** local KT view is unchecked after a restart (until first successful audit), exceeds `KT_MAX_STALENESS_SECS` (24 h, O13) for device admission / admin counting, or exceeds `KT_BLOCK_SECS` (48 h, O12) for `ApproveDevice` or `WidenRoster`. |
 
 ## Open questions
 

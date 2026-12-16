@@ -137,25 +137,17 @@ fn recovery_or_tenant_key_rejected_as_author() {
     let tenant_signer = tenant_code.bind(&tenant_pk, crypto).unwrap();
     let tenant_seal_pk = tenant_code.seal_keypair(account_id, crypto).unwrap().public;
 
-    let (mut account, _) = Account::create(
+    let (mut account, _) =
+        Account::create(&p, &dev, rec_pk.clone(), rec_seal_pk.clone(), sample(1_000)).unwrap();
+    gotthard_testkit::enrol_tenant(
+        &mut account,
         &p,
-        &dev,
-        rec_pk.clone(),
-        rec_seal_pk.clone(),
-        Some((
-            RecoverySigner {
-                kind: RecoverySignerKind::TenantRecovery,
-                signature_key: tenant_pk.clone(),
-                threshold: 1,
-                tenant_policy: Some(gotthard_core::roster::TenantRecoveryPolicy {
-                    admin_set_version: 0,
-                    admin_set_hash: [0; 32],
-                    account_access: gotthard_core::roster::TenantAccountAccess::Delayed,
-                    history: gotthard_core::roster::TenantHistoryRelease::AfterDelay,
-                }),
-            },
-            tenant_seal_pk.clone(),
-        )),
+        &tenant_signer,
+        tenant_seal_pk.clone(),
+        (
+            gotthard_core::roster::TenantAccountAccess::Delayed,
+            gotthard_core::roster::TenantHistoryRelease::AfterDelay,
+        ),
         sample(1_000),
     )
     .unwrap();
@@ -1166,7 +1158,7 @@ fn old_key_rotation_coverage_requires_the_retiring_signer() {
                 .unwrap();
             assert_eq!(
                 base.clone().apply(other, sample(200_000), crypto),
-                Err(CoreError::Codec)
+                Err(CoreError::DeviceIdReused)
             );
         }
         let mut view = base.clone();

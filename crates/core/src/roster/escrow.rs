@@ -34,7 +34,10 @@ pub enum ReleaseDecision {
 /// `recovery_hash`.
 ///
 /// `chain` is every roster the server holds for the account, in any order (forks and sibling
-/// proposals included). `vetoes` are the pending-veto messages on the account's channel.
+/// proposals included). `vetoes` are the pending-veto messages on the account's channel. Hand
+/// over everything and select nothing: only the recovery's path to genesis and valid objects
+/// under its parent count, and neither list has a limit that junk could fill. The work grows
+/// with the number of objects, so the server limits what it stores.
 /// `pending_since` is when the server first saw the recovery roster, by its own clock.
 ///
 /// Release only if:
@@ -121,12 +124,12 @@ fn decide(
     approvals: Option<EscrowApprovals<'_>>,
     crypto: &impl OpenMlsCrypto,
 ) -> Result<ReleaseDecision, CoreError> {
-    limits::history_walk(chain.len())?;
-    limits::history_walk(vetoes.len())?;
     let mut by_hash: BTreeMap<[u8; 32], &SignedRoster> = BTreeMap::new();
     for roster in chain {
-        roster.check_sizes()?;
-        by_hash.insert(roster.hash(crypto)?, roster);
+        // A roster over a size limit never verifies, so it can't be part of the path or a cancel.
+        if roster.check_sizes().is_ok() {
+            by_hash.insert(roster.hash(crypto)?, roster);
+        }
     }
     let recovery = *by_hash
         .get(&recovery_hash)
@@ -145,7 +148,9 @@ fn decide(
     let mut path = vec![parent];
     let mut cur = parent;
     while cur.roster.version > 0 {
-        limits::history_walk(path.len())?;
+        // Each ancestor in the path accounts for one edge to the recovery,
+        // including the parent already present. Count the next one before adding it.
+        limits::history_walk(path.len() + 1)?;
         let up = *by_hash
             .get(&cur.roster.prev)
             .ok_or(CoreError::RosterChainMissing)?;
@@ -174,7 +179,7 @@ fn decide(
     }
 
     let parent_hash = recovery.roster.prev;
-    let cancelled = chain.iter().any(|c| {
+    let cancelled = by_hash.values().any(|c| {
         c.signer_kind == SignerKind::Device
             && c.roster.prev == parent_hash
             && c.roster.version == recovery.roster.version

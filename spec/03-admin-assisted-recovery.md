@@ -45,7 +45,7 @@ A person who has lost their devices and their recovery code can still get back i
 
    Use direction `1` from the new device to the approver (the admin here) and `2` from the approver to the new device. The receiver supplies the expected direction when opening the message. The admin accepts `pk_D'` only if `msg` opens with direction `1`. The server, which never sees `p`, cannot substitute its own key.
 4. **The admin signs.** The admin device builds roster `n+1` from the person's latest effective roster: it adds `pk_D'`, removes the lost devices, keeps `recovery_signers`, signs it with the tenant recovery key (`signer_kind = recovery`), and writes the signed roster (or its hash) to the tenant change log.
-5. **Immediate or pending for 72 h.** Under `account_access = immediate` (see [Business recovery policy](#business-recovery-policy-got-42-g4)), each of the person's devices installs the roster at once, unless one of them already vetoed a recovery under this parent or a device-signed proposal of theirs is pending (for example leaving the tenant or switching to `delayed`; only a pending user recovery is superseded, [02](02-device-group.md#tenant-signed-rosters-got-42-g4)), notifies the person and reports `TenantRecoveryApplied`. `D'` then continues with step 6 at once. Under `delayed`: every device of the person, and every other member deciding whether to add `D'` to a shared space, applies [02](02-device-group.md)'s rules: the update is pending until `RECOVERY_DELAY_SECS` after that device first saw it, the person's devices notify the person at once, and any current device can deny it with a signed `PendingVeto` (leaving the tip unchanged) or supersede it with an ordinary device-signed `n+1`.
+5. **Immediate or pending for 72 h.** Under `account_access = immediate` (see [Business recovery policy](#business-recovery-policy-got-42-g4)), each of the person's devices installs the roster at once, unless one of them already vetoed a recovery under this parent (**draft for Ryan:** a "no" to a recovery that applies at once doesn't count, [02](02-device-group.md#an-early-no-to-old-messages)) or a device-signed proposal of theirs is pending (for example leaving the tenant or switching to `delayed`; only a pending user recovery is superseded, [02](02-device-group.md#tenant-signed-rosters-got-42-g4)), notifies the person and reports `TenantRecoveryApplied`. `D'` then continues with step 6 at once. Under `delayed`: every device of the person, and every other member deciding whether to add `D'` to a shared space, applies [02](02-device-group.md)'s rules: the update is pending until `RECOVERY_DELAY_SECS` after that device first saw it, the person's devices notify the person at once, and any current device can deny it with a signed `PendingVeto` (leaving the tip unchanged) or supersede it with an ordinary device-signed `n+1`.
 6. **Finish.** Once the roster is effective, `D'` rejoins spaces as in [02](02-device-group.md). The person then prints a new recovery code (a device-signed roster update replacing the `user_recovery` signer).
 
 ### Business recovery policy (GOT-42, G4)
@@ -56,6 +56,7 @@ The tenant sets a `TenantRecoveryPolicy` ([02](02-device-group.md#tenant-signed-
 - **History.** The tenant seal has the R1 tiers ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)). The server releases the tenant history share:
   - immediately, if the policy is `two_admins_immediate` and it holds two `AdminApproval`s from **distinct admin accounts** in the tenant's current admin set;
   - otherwise after `RECOVERY_DELAY_SECS` with no device-signed cancel and no veto.
+  - **Draft for Ryan.** Both need the version that the recovery builds on to be in effect by the server's clock, also with two admins. The 72 hours start when the server stored the recovery or when that version took effect, whichever is later ([02](02-device-group.md#late-changes)).
 - **Release rule** (GOT-42 T11):
   - The user seal and the tenant seal each have their own escrow share. A roster signed by the parent's `user_recovery` signer can release only the user share; a roster signed by its `tenant_recovery` signer only the tenant share. Any other pairing is refused.
   - The policy and the tenant key are read from the **parent** roster, never from the proposal.
@@ -64,7 +65,7 @@ The tenant sets a `TenantRecoveryPolicy` ([02](02-device-group.md#tenant-signed-
   - The admin set must verify under the parent's `tenant_recovery` key, and its version and `SHA-256(tls(TenantAdminSetTBS))` must equal the `admin_set_version` and `admin_set_hash` in the parent's `TenantRecoveryPolicy`, before any approval is checked against it. Otherwise no approval counts and only the 72-hour rule applies. A set the tenant key signs alone, such as one listing a sock-puppet second admin, therefore counts nothing until the person's devices name it in a device-signed (sensitive, 72 h, vetoable) roster change (T11b r1, I1).
   - Count distinct admin **accounts**, not devices or approvals. An approval by a device whose key is the tenant recovery key never counts. A set that is empty, has more than 64 entries, lists a device twice, or lists one signature key twice (under one account or two) counts nothing.
   - The tenant release request names no epoch. The server releases its latest tenant share, so a first asker cannot bind the release to a wrong epoch.
-  - **History veto after an immediate install.** Under `account_access = immediate` the person's previous devices leave the roster at once, but each can still sign a `PendingVeto` for the installed tenant roster under the parent's key list. The veto does not undo account access. The server then refuses the tenant history share on both paths.
+  - **History veto after an immediate install.** Under `account_access = immediate` the person's previous devices leave the roster at once, but each can still sign a `PendingVeto` for the installed tenant roster under the parent's key list. The veto does not undo account access. **Draft for Ryan:** it raises no `ForkDetected` either ([02](02-device-group.md#an-early-no-to-old-messages)). The server then refuses the tenant history share on both paths.
 - **Client gate for the tenant history tier** (GOT-42 T11b). The tenant seal opener (an admin device holding the tenant seal key) opens the history tier with a released tenant share only once its own roster view allows it, so an early or wrong release by the server alone does not open it. In order:
   - a request whose `account_epoch` differs from the opened tenant immediate tier gives `RecoveryKeyMismatch`;
   - while the named roster is still pending in the view: `RecoveryNotYetEffective`;
@@ -111,7 +112,49 @@ The tenant sets a `TenantRecoveryPolicy` ([02](02-device-group.md#tenant-signed-
   ```
   - `signature = Sign(tenant_recovery_sk, tls(TenantAdminSetTBS))`.
   - The tag keeps the set and approval signatures apart under the one new label.
-  - Its transport, rotation and key-transparency entry belong to S0b. The set that counts is the one the effective device-signed roster names by version and hash ([02](02-device-group.md#tenant-signed-rosters-got-42-g4)), so neither the server nor a holder of the tenant key alone can present another, older or newer. Removing an admin therefore also takes a device-signed roster change. The client checks approvals against it at the tenant gate below, and stores none ([07](07-state-store.md)).
+  - Its transport is described [below](#delivering-the-policy-and-the-admin-set-draft-for-ryan). Its key-transparency entry belongs to a later S0b task. The set that counts is the one the effective device-signed roster names by version and hash ([02](02-device-group.md#tenant-signed-rosters-got-42-g4)), so the server cannot present another, older or newer. A holder of the tenant key alone can change it only with a tenant-signed roster, which is a delayed recovery: 72 hours, and any device can veto it ([02](02-device-group.md#tenant-signed-rosters-got-42-g4)). Removing an admin therefore also takes a roster change, signed by a device or by the tenant. The client checks approvals against it at the tenant gate below, and stores none ([07](07-state-store.md)).
+
+### Delivering the policy and the admin set (draft for Ryan)
+
+> **Draft for Ryan (S0b T3).** The server only carries these objects. It cannot change them, and a device copies them into its roster only through a device-signed change. The tenant itself can also change the policy, the set and its keys in a roster it signs, as a delayed recovery ([02](02-device-group.md#tenant-signed-rosters-got-42-g4)). The checks in this section do not run on that path.
+
+**The signed policy.** The tenant recovery key signs the `TenantRecoveryPolicy` under its own label:
+
+```
+struct {
+    opaque label<V> = "gotthard/v1/tenant-policy";
+    uint16 version = PROTOCOL_VERSION;
+    opaque tenant_id[32];
+    uint64 policy_version;             /* starts at 1; 0 is refused */
+    TenantRecoveryPolicy policy;       /* encoded as in the roster */
+} TenantPolicyTBS;
+```
+
+On the wire: the fields from `tenant_id` on, then `opaque signature<V>` of exactly 64 bytes. Decoding is exact. The policy hash is the SHA-256 of `TenantPolicyTBS`.
+
+**The signed admin set.** On the wire: `admin_set_version` and `admins<V>` as in `TenantAdminSetTBS`, then `opaque signature<V>` of exactly 64 bytes. Decoding is exact. It refuses an empty set, more than 64 entries, a key that is not 32 bytes, and a device or key listed twice.
+
+**The enrolment anchor.** The Setup code delivers `TenantEnrolmentAnchor { tenant, recovery_key, seal_key }`. `recovery_key` is the tenant signing key from above, and the same key that business spaces pin in their `TenantAnchor`. `seal_key` is a separate HPKE key. Every use of the signing key has its own label or tag, so a signature for one purpose never verifies for another.
+
+**Enrolment.** This is the only way into a tenant. A new account never belongs to one: a business account is created like any other and then enrolled. The price is that the company cannot recover a new account until the enrolment takes effect, 72 hours later. In this order:
+
+1. The account has no `tenant_recovery` signer yet, else `TenantAlreadyEnrolled`.
+2. The policy names the anchor's tenant, and the policy and the admin set verify under the anchor's `recovery_key`, else `TenantSignatureInvalid`.
+3. The set's version and hash are the ones the policy names, else `AdminSetMismatch`. Without a set, the policy must name version 0 and a zero hash. A real set never has version 0.
+4. The device signs a roster that adds the `tenant_recovery` signer with this policy, and the `tenant_seal_key`. That change is sensitive: 72 hours, and any device can veto it.
+
+**Updates.** A new policy or a new admin set always comes as a newly signed policy. The anchor's `recovery_key` and `seal_key` must be the enrolled ones, else `TenantSignatureInvalid`; an update never changes a key. Steps 2 and 3 then apply. An older admin set, or another one with the same version, gives `AdminSetRollback`. An update that changes nothing gives `Codec`. The result is a sensitive device-signed change like enrolment. Until it takes effect, only the old admin set counts.
+
+**One change at a time.** While another change is pending, enrolment and updates fail with `RecoveryNotYetEffective` and the time to try again. Nothing is signed and no fork is reported. Repeating the same call returns the same signed roster.
+
+**Highest version.** A set with the highest possible `admin_set_version` blocks every later set on that account, because no set can be newer. An admin who holds the tenant key could sign one before leaving. No update repairs this. The tenant has to sign a roster that names a lower version, as a delayed recovery, and that roster should also replace the tenant key, because the departed admin may still hold it.
+
+**Known gap.** The roster does not store `policy_version`, so a device cannot yet refuse an older policy. A server can replay one that the tenant really signed: at enrolment, or in an update if it names the same admin set. The tenant's key-transparency entry closes this in a later S0b task. Two effects matter:
+
+- It can lower the protection, for example from `delayed` back to `immediate`.
+- At enrolment, an old policy together with its old admin set makes a **removed admin** count again.
+
+Until then the 72-hour wait and the veto are the only protection, and people can only veto what they recognise. `DeviceChangePending` does not say that a company is involved. So before the wait ends, the app must read the pending roster and show the company, and the old and the new policy.
 
 ### Tenant history after account ReInit
 
@@ -186,7 +229,7 @@ Under delayed release the tenant waits 72 hours without a veto. Early release un
 ## Non-goals
 
 - **A malicious admin.** Under `account_access = immediate`, one admin takes over an account **at once**. The controls are the notice, the Change log, and the history wait: one admin gets history only after 72 h, and the person's remaining devices can veto. Two colluding admins under `two_admins_immediate` get history at once. One admin who holds the whole tenant key cannot stand in for the second: a new admin set it signs counts only once the person's devices name it in a device-signed roster (T11b r1, I1). Under `delayed`, the 72-hour cancel applies as before. If the person has no device left, nobody cancels.
-- **Verifying the tenant's signature on the policy at enrolment.** Devices copy the `TenantRecoveryPolicy` into the roster through a device-signed update, which is sensitive. Delivering the tenant-signed policy and checking its signature belongs to S0b, with the admin set.
+- **Refusing an older policy that the tenant really signed (draft for Ryan, S0b T3).** Devices check the tenant's signature at enrolment and on every update, but not yet whether the policy is the latest one. See the known gap [above](#delivering-the-policy-and-the-admin-set-draft-for-ryan).
 - **Notice against a withholding server.** As in [02](02-device-group.md) Q2.2, notice to every device needs key transparency (next S0 plan).
 - **Restoring data without the escrow release.** The tenant seal (G0 decision 2) restores data only through the R1 history tier, so a server that refuses release denies it. This is an availability limit.
 - **The implementation.** S0 specifies and models it; building it is out of scope for S0.

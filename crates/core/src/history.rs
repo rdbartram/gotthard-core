@@ -1,6 +1,7 @@
 //! Epoch history keys, backward wrap chains, and account archive entries (spec 01 and 02).
 
 pub mod author_table;
+mod branch_walk;
 pub mod bridge;
 pub mod lineage_index;
 pub use crate::authored_index::AuthoredIndexArchive;
@@ -12,6 +13,7 @@ use crate::{
     check_suite, check_version, decode_exact, labels, AccountId, CoreError, SpaceId,
     GOTTHARD_SUITE, PROTOCOL_VERSION,
 };
+pub use branch_walk::{unwrap_chain, HistoryWalker, WalkStep};
 use openmls::prelude::{MlsGroup, StagedCommit};
 use openmls_traits::{crypto::OpenMlsCrypto, random::OpenMlsRand, OpenMlsProvider};
 use std::collections::{BTreeMap, HashMap};
@@ -28,6 +30,19 @@ pub const HISTORY_KEY_LEN: usize = 32;
 /// pre-filters the slice once per walk rather than rescanning on every page.
 pub use crate::limits::MAX_WRAP_SLICE_PER_CALL;
 
+/// Verified signers on the path from a known key to an unconfirmed one.
+///
+/// They provided the key. This says nothing about who wrote or checked the content under it.
+/// If several wraps lead to the same key, the best ranked signer is named: current members
+/// first, then the lowest account ID. Delivery order does not matter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalkedFrom {
+    /// Signer of the first wrap after the last known key, where this branch began.
+    pub entry: AuthorRef,
+    /// Signer of the wrap that contained this key.
+    pub wrap: AuthorRef,
+}
+
 /// Per-epoch history key exported from an MLS group (`H(e)`).
 ///
 /// Intentionally does not implement `Debug` so key material cannot leak in logs or panic messages.
@@ -36,6 +51,8 @@ pub struct HistoryKey {
     pub space: SpaceId,
     pub epoch: u64,
     key: Zeroizing<Vec<u8>>,
+    /// Set for a key opened from a history wrap. Clones keep it, so it cannot be lost by copying.
+    walked: Option<WalkedFrom>,
 }
 
 impl HistoryKey {
@@ -59,6 +76,7 @@ impl HistoryKey {
             space,
             epoch: group.epoch().as_u64(),
             key: Zeroizing::new(exported.as_slice().to_vec()),
+            walked: None,
         })
     }
 
@@ -84,18 +102,60 @@ impl HistoryKey {
             space,
             epoch,
             key: Zeroizing::new(exported.as_slice().to_vec()),
+            walked: None,
         })
     }
 
-    /// Construct a `HistoryKey` from persisted or synthetic 32-byte key material.
+    /// Construct a known `HistoryKey` from persisted or synthetic 32-byte key material.
+    ///
+    /// Use this only for bytes from [`known_bytes`](Self::known_bytes). Walk again after a
+    /// restart to recover [unconfirmed](Self::is_unconfirmed) keys.
     pub fn from_bytes(space: SpaceId, epoch: u64, mut bytes: [u8; HISTORY_KEY_LEN]) -> Self {
         let key = Zeroizing::new(bytes.to_vec());
         bytes.zeroize();
-        Self { space, epoch, key }
+        Self {
+            space,
+            epoch,
+            key,
+            walked: None,
+        }
     }
 
-    /// Read the raw 32-byte history key. Treat the returned slice as secret key material.
+    /// `true` for a key recovered by walking history wraps.
+    ///
+    /// A wrap proves who signed it, not that its key is the true one. The mark is permanent:
+    /// whoever signed a false wrap can also seal an object that opens under the false key, so
+    /// opening one object does not show that a key is true for others. Such a key opens
+    /// content, but it never replaces a known key and cannot be wrapped or archived.
+    pub fn is_unconfirmed(&self) -> bool {
+        self.walked.is_some()
+    }
+
+    /// Who signed the wraps that led to an unconfirmed key. `None` for a known key.
+    pub fn walked_from(&self) -> Option<WalkedFrom> {
+        self.walked
+    }
+
+    /// The raw key, for saving it across a restart. Treat the returned slice as secret.
+    ///
+    /// Fails with [`CoreError::HistoryWrapInvalid`] for an
+    /// [unconfirmed](Self::is_unconfirmed) key. [`from_bytes`](Self::from_bytes) would turn it
+    /// into a known one, which wins over the walk and can be wrapped and archived.
+    pub fn known_bytes(&self) -> Result<&[u8], CoreError> {
+        if self.is_unconfirmed() {
+            return Err(CoreError::HistoryWrapInvalid);
+        }
+        Ok(&self.key)
+    }
+
+    /// Raw bytes of any key, also an unconfirmed one. Public in test builds only.
+    #[cfg(feature = "testkit")]
     pub fn as_bytes(&self) -> &[u8] {
+        &self.key
+    }
+
+    #[cfg(not(feature = "testkit"))]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.key
     }
 }
@@ -140,10 +200,14 @@ impl tls_codec::Deserialize for WrappedHistoryKey {
 
 /// Local in-memory store of recovered and exported history keys, keyed by `(SpaceId, epoch)`.
 ///
+/// Each epoch holds either one known key or up to [`crate::MAX_WRAP_CANDIDATES_PER_EDGE`]
+/// [unconfirmed](HistoryKey::is_unconfirmed) candidates from the history walk.
+///
 /// Intentionally does not implement `Debug`.
 #[derive(Default)]
 pub struct HistoryChain {
-    keys: BTreeMap<(SpaceId, u64), HistoryKey>,
+    /// Never an empty vector. A known key is always the only entry.
+    keys: BTreeMap<(SpaceId, u64), Vec<HistoryKey>>,
 }
 
 impl HistoryChain {
@@ -151,20 +215,82 @@ impl HistoryChain {
         Self::default()
     }
 
+    /// Store a key. A known key replaces whatever the epoch held. An unconfirmed key joins the
+    /// other candidates, dropping the oldest at the limit, and is ignored next to a known key.
     pub fn insert(&mut self, key: HistoryKey) {
-        self.keys.insert((key.space, key.epoch), key);
+        let slot = self.keys.entry((key.space, key.epoch)).or_default();
+        if !key.is_unconfirmed() {
+            slot.clear();
+        } else {
+            if slot.iter().any(|held| !held.is_unconfirmed()) {
+                return;
+            }
+            slot.retain(|held| held.as_bytes() != key.as_bytes());
+            if slot.len() == crate::MAX_WRAP_CANDIDATES_PER_EDGE {
+                slot.remove(0);
+            }
+        }
+        slot.push(key);
     }
 
+    /// The only key held for this epoch, or `None` if there is none or several branches remain.
+    /// Check [`HistoryKey::is_unconfirmed`] before relying on it for more than opening content.
     pub fn get(&self, space: SpaceId, epoch: u64) -> Option<&HistoryKey> {
-        self.keys.get(&(space, epoch))
+        match self.candidates(space, epoch) {
+            [key] => Some(key),
+            _ => None,
+        }
     }
 
-    /// Nearest locally held key from which a missing epoch can be reached by walking backward.
+    /// Every key that may be the true one for this epoch. Do not save these: use
+    /// [`known_keys`](Self::known_keys) for that.
+    pub fn candidates(&self, space: SpaceId, epoch: u64) -> &[HistoryKey] {
+        self.keys.get(&(space, epoch)).map_or(&[], Vec::as_slice)
+    }
+
+    /// The key this device or its account vouches for, never one from the history walk.
+    pub fn known(&self, space: SpaceId, epoch: u64) -> Option<&HistoryKey> {
+        self.get(space, epoch).filter(|key| !key.is_unconfirmed())
+    }
+
+    /// All known keys. These are the keys to save across a restart, with
+    /// [`HistoryKey::known_bytes`].
+    pub fn known_keys(&self) -> impl Iterator<Item = &HistoryKey> {
+        self.keys
+            .values()
+            .flatten()
+            .filter(|key| !key.is_unconfirmed())
+    }
+
+    /// Nearest known key from which a missing epoch can be reached by walking backward.
+    /// Starting from a known key lets a later walk find wraps that were missing before.
     pub fn nearest_at_or_after(&self, space: SpaceId, epoch: u64) -> Option<&HistoryKey> {
         self.keys
             .range((space, epoch)..=(space, u64::MAX))
-            .next()
-            .map(|(_, key)| key)
+            .flat_map(|(_, keys)| keys)
+            .find(|key| !key.is_unconfirmed())
+    }
+
+    /// Open one authenticated object under every candidate key for its epoch.
+    ///
+    /// AES-GCM does not commit to its key, so a dishonest author can build an object that opens
+    /// under two branches. Refuse it instead of letting the order of the branches decide.
+    pub(crate) fn open_with<T>(
+        &self,
+        space: SpaceId,
+        epoch: u64,
+        mut open: impl FnMut(&HistoryKey) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        let mut result = Err(CoreError::HistoryGap { epoch });
+        for key in self.candidates(space, epoch) {
+            match (open(key), &result) {
+                (Ok(_), Ok(_)) => return Err(CoreError::HistoryWrapInvalid),
+                (Ok(value), Err(_)) => result = Ok(value),
+                (Err(err), Err(_)) => result = Err(err),
+                (Err(_), Ok(_)) => {}
+            }
+        }
+        result
     }
 
     pub fn extend(&mut self, keys: impl IntoIterator<Item = HistoryKey>) {
@@ -173,6 +299,7 @@ impl HistoryChain {
         }
     }
 
+    /// Number of epochs with at least one key.
     pub fn len(&self) -> usize {
         self.keys.len()
     }
@@ -289,7 +416,8 @@ pub(crate) fn wrap_info_and_aad(
 
 /// Seal `older` (`H(e)`) under a wrap key derived from `newer` (`H(e+1)`).
 ///
-/// Requires `older.space == newer.space` and `newer.epoch == older.epoch + 1`.
+/// Requires `older.space == newer.space` and `newer.epoch == older.epoch + 1`, and refuses
+/// [unconfirmed](HistoryKey::is_unconfirmed) keys so that nobody repeats a false key in good faith.
 // TODO(m1): no wrap-repair path exists yet; any future Q1.2 wrap-repair helper must
 // refuse Deny break edges computed by receivers.
 pub fn wrap(
@@ -312,6 +440,8 @@ pub fn wrap_with_hash(
 ) -> Result<(WrappedHistoryKey, [u8; 32]), CoreError> {
     if older.space != newer.space
         || older.epoch.checked_add(1) != Some(newer.epoch)
+        || older.is_unconfirmed()
+        || newer.is_unconfirmed()
         || older.key.len() != HISTORY_KEY_LEN
         || newer.key.len() != HISTORY_KEY_LEN
     {
@@ -376,23 +506,24 @@ pub struct WrapVerification<'a, D> {
     pub sink: &'a mut dyn crate::SecurityEventSink,
 }
 
-fn unwrap_one(
-    newer: &HistoryKey,
+/// Check one wrap's shape, author and membership at `to_epoch`. Opens nothing.
+fn verify_wrap(
+    space: SpaceId,
+    to_epoch: u64,
     w: &WrappedHistoryKey,
     crypto: &impl OpenMlsCrypto,
     verification: &mut WrapVerification<'_, impl AuthorDirectory>,
-) -> Result<(HistoryKey, crate::authorship::AcceptedObject), CoreError> {
+) -> Result<crate::authorship::VerifiedAuthor, CoreError> {
     check_version(w.version_tag)?;
-    if w.space != newer.space
-        || w.to_epoch != newer.epoch
+    if w.space != space
+        || w.to_epoch != to_epoch
         || w.from_epoch.checked_add(1) != Some(w.to_epoch)
-        || newer.key.len() != HISTORY_KEY_LEN
         || w.ct.len() != HISTORY_KEY_LEN + GOTTHARD_SUITE.aead_algorithm().tag_size()
     {
         return Err(CoreError::HistoryWrapInvalid);
     }
 
-    let (info, aad) = wrap_info_and_aad(w.space, w.from_epoch, w.to_epoch)?;
+    let (_, aad) = wrap_info_and_aad(w.space, w.from_epoch, w.to_epoch)?;
     let status = verification.authors.classify(
         SignedKind::HistoryWrap,
         &aad,
@@ -415,7 +546,16 @@ fn unwrap_one(
             lineage_index::Observation::Held,
         )?;
     }
-    let verified = status.accepted_content()?;
+    status.accepted_content()
+}
+
+/// Open a wrap that [`verify_wrap`] accepted. The result is always unconfirmed.
+fn open_wrap(
+    newer: &HistoryKey,
+    w: &WrappedHistoryKey,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<HistoryKey, CoreError> {
+    let (info, aad) = wrap_info_and_aad(w.space, w.from_epoch, w.to_epoch)?;
     let k_wrap = crypto
         .hkdf_expand(
             GOTTHARD_SUITE.hash_algorithm(),
@@ -438,357 +578,20 @@ fn unwrap_one(
     if plaintext.len() != HISTORY_KEY_LEN {
         return Err(CoreError::HistoryWrapInvalid);
     }
-
-    Ok((
-        HistoryKey {
-            space: w.space,
-            epoch: w.from_epoch,
-            key: plaintext,
-        },
-        crate::authorship::AcceptedObject(verified),
-    ))
-}
-
-fn index_wraps<'a>(
-    space: SpaceId,
-    down_to: u64,
-    newest_epoch: u64,
-    wraps: &'a [WrappedHistoryKey],
-) -> Result<HashMap<u64, Vec<&'a WrappedHistoryKey>>, CoreError> {
-    let mut by_to_epoch: HashMap<u64, Vec<&'a WrappedHistoryKey>> = HashMap::new();
-    for w in wraps {
-        if w.space != space
-            || w.from_epoch.checked_add(1) != Some(w.to_epoch)
-            || w.to_epoch <= down_to
-            || w.to_epoch > newest_epoch
-        {
-            continue;
-        }
-        let bucket = by_to_epoch.entry(w.to_epoch).or_default();
-        crate::limits::wrap_candidates(bucket.len() + 1)?;
-        bucket.push(w);
-    }
-    Ok(by_to_epoch)
-}
-
-fn unwrap_edge(
-    cur: &HistoryKey,
-    candidates: &[&WrappedHistoryKey],
-    target_epoch: u64,
-    crypto: &impl OpenMlsCrypto,
-    verification: &mut WrapVerification<'_, impl AuthorDirectory>,
-    mut accepted: impl FnMut(crate::authorship::AcceptedObject),
-) -> Result<HistoryKey, CoreError> {
-    // Open every candidate on this edge: skip failed candidates (e.g. losing-branch wraps),
-    // and reject as a fork if two candidates both open to different keys.
-    let mut receipts = Vec::new();
-    let mut recovered: Option<HistoryKey> = None;
-    let mut last_err: Option<CoreError> = None;
-    for w in candidates {
-        match unwrap_one(cur, w, crypto, verification) {
-            Ok((candidate, receipt)) => {
-                receipts.push((*w, receipt));
-                if let Some(prev) = &recovered {
-                    if prev.as_bytes() != candidate.as_bytes() {
-                        return Err(CoreError::HistoryWrapInvalid);
-                    }
-                } else {
-                    recovered = Some(candidate);
-                }
-            }
-            Err(err) => {
-                last_err = Some(err);
-            }
-        }
-    }
-    match recovered {
-        Some(key) => {
-            for (wrap, receipt) in receipts {
-                lineage_index::observe(
-                    verification.sink,
-                    wrap.space,
-                    wrap.from_epoch..=wrap.to_epoch,
-                    receipt.0.object_hash,
-                    lineage_index::Observation::Accepted,
-                )?;
-                accepted(receipt);
-            }
-            Ok(key)
-        }
-        None => Err(last_err.unwrap_or(CoreError::HistoryGap {
-            epoch: target_epoch,
-        })),
-    }
-}
-
-/// Iteratively walk backward from `newest` down to `down_to` (inclusive) using `wraps`.
-///
-/// Returns `[H(newest.epoch), H(newest.epoch - 1), ..., H(down_to)]`.
-/// Filters `wraps` to `newest.space` and valid `(e, e+1)` edges within `(down_to, newest.epoch]`;
-/// foreign-space, malformed, or out-of-range wraps are ignored rather than failing the walk.
-/// Rejects `wraps.len() > MAX_WRAP_SLICE_PER_CALL` with [`CoreError::LimitExceeded`] so one
-/// call cannot be forced to scan an unbounded slice; callers paging across larger histories
-/// should use [`HistoryWalker`].
-/// On each visited edge, candidates that fail to open (for example from a losing concurrent
-/// commit branch) are skipped; if two candidates both open to different keys (a fork), returns
-/// [`CoreError::HistoryWrapInvalid`]. If an edge has matching candidates and none open, returns
-/// the last failure; if no candidate matches the edge, returns [`CoreError::HistoryGap`].
-/// Supply the reader's lineage authority and evidence for the exact retired wraps. Use
-/// [`Account::lineage_sink`](crate::account::Account::lineage_sink) to record live observations
-/// for the reader's next retirement checkpoint.
-pub fn unwrap_chain(
-    newest: &HistoryKey,
-    wraps: &[WrappedHistoryKey],
-    down_to: u64,
-    crypto: &impl OpenMlsCrypto,
-    verification: &mut WrapVerification<'_, impl AuthorDirectory>,
-) -> Result<Vec<HistoryKey>, CoreError> {
-    if newest.key.len() != HISTORY_KEY_LEN || down_to > newest.epoch {
-        return Err(CoreError::HistoryWrapInvalid);
-    }
-
-    // Enforce MAX_HISTORY_WALK and MAX_WRAP_SLICE_PER_CALL per call before scanning or
-    // allocating (spec/00 §4). Callers walking further use HistoryWalker.
-    let span = newest.epoch - down_to;
-    let span_usize = usize::try_from(span).map_err(|_| CoreError::LimitExceeded {
-        what: "history edges",
-    })?;
-    crate::limits::history_walk(span_usize)?;
-    crate::limits::wrap_slice(wraps.len())?;
-
-    let by_to_epoch = index_wraps(newest.space, down_to, newest.epoch, wraps)?;
-
-    // Bound pre-allocation by the number of relevant wraps so a large epoch span with
-    // missing wraps cannot trigger unbounded allocation.
-    let initial_cap = span_usize.min(by_to_epoch.len()).saturating_add(1);
-    let mut out = Vec::with_capacity(initial_cap);
-    out.push(newest.clone());
-
-    let mut cur_epoch = newest.epoch;
-    while cur_epoch > down_to {
-        let target_epoch = cur_epoch - 1;
-        let candidates = by_to_epoch.get(&cur_epoch).ok_or(CoreError::HistoryGap {
-            epoch: target_epoch,
-        })?;
-        let cur = out.last().ok_or(CoreError::HistoryWrapInvalid)?;
-        let next_key = unwrap_edge(cur, candidates, target_epoch, crypto, verification, |_| {})?;
-        cur_epoch = next_key.epoch;
-        out.push(next_key);
-    }
-
-    Ok(out)
-}
-
-/// Outcome of one bounded page step in [`HistoryWalker::next_page_into`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WalkStep {
-    /// Completed a full page and more epochs remain above `down_to`.
-    More,
-    /// Reached `down_to` cleanly.
-    Done,
-    /// Stopped at a missing wrap for `epoch` with no pre-populated archived key in `chain`.
-    /// All keys recovered before the gap have been inserted into `chain`, and calling
-    /// [`HistoryWalker::next_page_into`] again after supplying `epoch` in `chain` resumes from there.
-    Gap { epoch: u64 },
-}
-
-/// Bounded, resumable backward history walker that pre-filters `wraps` once per walk.
-///
-/// Each [`next_page`](Self::next_page) or [`next_page_into`](Self::next_page_into) call steps
-/// across at most `page_size` edges (default [`crate::MAX_HISTORY_WALK`]), avoiding repeated
-/// O(N) slice scans across pages and letting production clients share the same paging and
-/// Deny-break bridging logic.
-///
-/// Intentionally does not implement `Debug` so key material cannot leak in logs or panic messages.
-pub struct HistoryWalker<'a> {
-    cur: HistoryKey,
-    down_to: u64,
-    page_size: usize,
-    by_to_epoch: HashMap<u64, Vec<&'a WrappedHistoryKey>>,
-}
-
-impl<'a> HistoryWalker<'a> {
-    /// Create a walker from `newest` down to `down_to` (inclusive), indexing relevant wraps once.
-    pub fn new(
-        newest: HistoryKey,
-        wraps: &'a [WrappedHistoryKey],
-        down_to: u64,
-    ) -> Result<Self, CoreError> {
-        if newest.key.len() != HISTORY_KEY_LEN || down_to > newest.epoch {
-            return Err(CoreError::HistoryWrapInvalid);
-        }
-        let by_to_epoch = index_wraps(newest.space, down_to, newest.epoch, wraps)?;
-        Ok(Self {
-            cur: newest,
-            down_to,
-            page_size: crate::MAX_HISTORY_WALK,
-            by_to_epoch,
-        })
-    }
-
-    /// Override the maximum number of edges stepped per page (`1..=MAX_HISTORY_WALK`).
-    ///
-    /// Returns [`CoreError::LimitExceeded`] if `page_size` is `0` or exceeds
-    /// [`crate::MAX_HISTORY_WALK`].
-    pub fn with_page_size(mut self, page_size: usize) -> Result<Self, CoreError> {
-        if page_size == 0 {
-            return Err(CoreError::LimitExceeded {
-                what: "history page size",
-            });
-        }
-        crate::limits::history_walk(page_size)?;
-        self.page_size = page_size;
-        Ok(self)
-    }
-
-    /// Current epoch cursor; starts at `newest.epoch` and moves down toward `down_to`.
-    pub fn cursor_epoch(&self) -> u64 {
-        self.cur.epoch
-    }
-
-    /// Target lower-bound epoch (inclusive) for this walk.
-    pub fn down_to(&self) -> u64 {
-        self.down_to
-    }
-
-    /// Returns `true` once the cursor has reached `down_to`.
-    pub fn is_done(&self) -> bool {
-        self.cur.epoch == self.down_to
-    }
-
-    /// Advance backward by at most one bounded page, returning newly unwrapped keys in
-    /// descending epoch order `[H(cursor - 1), ..., H(next_cursor)]`, or `Ok(None)` when done.
-    ///
-    /// Fails with [`CoreError::HistoryGap`] on a missing wrap or [`CoreError::HistoryWrapInvalid`]
-    /// on tampered/forked wraps without advancing the cursor.
-    /// For retired wraps, supply each object’s coverage with
-    /// [`with_retired_objects`](crate::authorship::ContentAuthorDirectory::with_retired_objects).
-    /// Use [`Account::lineage_sink`](crate::account::Account::lineage_sink) to record live observations.
-    pub fn next_page(
-        &mut self,
-        crypto: &impl OpenMlsCrypto,
-        verification: &mut WrapVerification<'_, impl AuthorDirectory>,
-    ) -> Result<Option<Vec<HistoryKey>>, CoreError> {
-        self.next_page_observing(crypto, verification, |_| {})
-    }
-
-    /// The callback receives each accepted receipt. To retain it for retirement,
-    /// also attach [`Account::lineage_sink`](crate::account::Account::lineage_sink) to the verification context.
-    pub fn next_page_observing(
-        &mut self,
-        crypto: &impl OpenMlsCrypto,
-        verification: &mut WrapVerification<'_, impl AuthorDirectory>,
-        mut accepted: impl FnMut(crate::authorship::AcceptedObject),
-    ) -> Result<Option<Vec<HistoryKey>>, CoreError> {
-        if self.is_done() {
-            return Ok(None);
-        }
-        let target = self
-            .cur
-            .epoch
-            .saturating_sub(self.page_size as u64)
-            .max(self.down_to);
-        let steps =
-            usize::try_from(self.cur.epoch - target).map_err(|_| CoreError::LimitExceeded {
-                what: "history edges",
-            })?;
-        let mut out = Vec::with_capacity(steps.min(self.by_to_epoch.len()));
-        let mut cur = self.cur.clone();
-        while cur.epoch > target {
-            let target_epoch = cur.epoch - 1;
-            let candidates = self
-                .by_to_epoch
-                .get(&cur.epoch)
-                .ok_or(CoreError::HistoryGap {
-                    epoch: target_epoch,
-                })?;
-            let next_key = unwrap_edge(
-                &cur,
-                candidates,
-                target_epoch,
-                crypto,
-                verification,
-                &mut accepted,
-            )?;
-            cur = next_key.clone();
-            out.push(next_key);
-        }
-        self.cur = cur;
-        Ok(Some(out))
-    }
-
-    /// Advance backward by at most one bounded page, inserting recovered keys into `chain` and
-    /// bridging missing wrap edges (such as `Deny` breaks) whenever `chain` already holds an
-    /// authenticated archived key for the target epoch.
-    ///
-    /// Never fabricates wraps. Tampered or forked wraps still fail immediately with
-    /// [`CoreError::HistoryWrapInvalid`].
-    ///
-    /// Progress made before a mid-page [`WalkStep::Gap`] or error (for example a tampered or
-    /// forked wrap on a later edge in the page) is kept: keys recovered on earlier edges remain
-    /// in `chain` and [`cursor_epoch`](Self::cursor_epoch) stays at the last recovered epoch
-    /// (unlike [`next_page`](Self::next_page), which leaves the cursor unchanged on error).
-    /// For retired wraps, supply each object’s coverage with
-    /// [`with_retired_objects`](crate::authorship::ContentAuthorDirectory::with_retired_objects).
-    /// Use [`Account::lineage_sink`](crate::account::Account::lineage_sink) to record live observations.
-    pub fn next_page_into(
-        &mut self,
-        chain: &mut HistoryChain,
-        crypto: &impl OpenMlsCrypto,
-        verification: &mut WrapVerification<'_, impl AuthorDirectory>,
-    ) -> Result<WalkStep, CoreError> {
-        self.next_page_into_observing(chain, crypto, verification, |_| {})
-    }
-
-    /// For retired wraps, supply each object’s coverage with
-    /// [`with_retired_objects`](crate::authorship::ContentAuthorDirectory::with_retired_objects).
-    /// Use [`Account::lineage_sink`](crate::account::Account::lineage_sink) to record live observations.
-    pub fn next_page_into_observing(
-        &mut self,
-        chain: &mut HistoryChain,
-        crypto: &impl OpenMlsCrypto,
-        verification: &mut WrapVerification<'_, impl AuthorDirectory>,
-        mut accepted: impl FnMut(crate::authorship::AcceptedObject),
-    ) -> Result<WalkStep, CoreError> {
-        if chain.get(self.cur.space, self.cur.epoch).is_none() {
-            chain.insert(self.cur.clone());
-        }
-        if self.is_done() {
-            return Ok(WalkStep::Done);
-        }
-        for _ in 0..self.page_size {
-            if self.is_done() {
-                return Ok(WalkStep::Done);
-            }
-            let target_epoch = self.cur.epoch - 1;
-            if let Some(candidates) = self.by_to_epoch.get(&self.cur.epoch) {
-                let next_key = unwrap_edge(
-                    &self.cur,
-                    candidates,
-                    target_epoch,
-                    crypto,
-                    verification,
-                    &mut accepted,
-                )?;
-                chain.insert(next_key.clone());
-                self.cur = next_key;
-            } else if let Some(archived) = chain.get(self.cur.space, target_epoch).cloned() {
-                if archived.key.len() != HISTORY_KEY_LEN {
-                    return Err(CoreError::HistoryWrapInvalid);
-                }
-                self.cur = archived;
-            } else {
-                return Ok(WalkStep::Gap {
-                    epoch: target_epoch,
-                });
-            }
-        }
-        if self.is_done() {
-            Ok(WalkStep::Done)
-        } else {
-            Ok(WalkStep::More)
-        }
-    }
+    let wrap = AuthorRef {
+        account: w.author.account,
+        device: w.author.device,
+        roster_version: w.author.roster_version,
+    };
+    Ok(HistoryKey {
+        space: w.space,
+        epoch: w.from_epoch,
+        key: plaintext,
+        walked: Some(WalkedFrom {
+            entry: newer.walked.map_or(wrap, |from| from.entry),
+            wrap,
+        }),
+    })
 }
 
 pub(crate) fn archive_info_and_aad(
@@ -836,7 +639,12 @@ pub(crate) fn seal_archive_with_key(
     if author.account != account_id {
         return Err(CoreError::AuthorUnknown);
     }
-    if account_key.key.len() != HISTORY_KEY_LEN || space_key.key.len() != HISTORY_KEY_LEN {
+    // An archived key becomes a known key on the account's other devices.
+    if account_key.is_unconfirmed()
+        || space_key.is_unconfirmed()
+        || account_key.key.len() != HISTORY_KEY_LEN
+        || space_key.key.len() != HISTORY_KEY_LEN
+    {
         return Err(CoreError::HistoryWrapInvalid);
     }
     let mut key_arr: [u8; HISTORY_KEY_LEN] = space_key
@@ -1073,13 +881,10 @@ pub(crate) fn open_archive_from_chain(
     )?;
     // Verify authorship BEFORE history key lookup, HKDF, or AEAD (spec/01, spec/02).
     let verified = verify_archive_author(crypto, account_id, entry, &aad, roster, now, sink)?;
-    let account_key =
-        history
-            .get(signing_group.id(), entry.account_epoch)
-            .ok_or(CoreError::HistoryGap {
-                epoch: entry.account_epoch,
-            })?;
-    let (key, group_info) = decrypt_archive_with_key(crypto, &info, &aad, account_key, entry)?;
+    let (key, group_info) =
+        history.open_with(signing_group.id(), entry.account_epoch, |account_key| {
+            decrypt_archive_with_key(crypto, &info, &aad, account_key, entry)
+        })?;
     Ok((key, group_info, crate::authorship::AcceptedObject(verified)))
 }
 
@@ -1117,7 +922,7 @@ mod tests {
     use openmls_libcrux_crypto::Provider;
 
     #[test]
-    fn two_valid_signed_wraps_disagree_is_fork() {
+    fn only_account_on_an_edge_keeps_both_keys_it_signed() {
         let p = Provider::new().unwrap();
         let device = gotthard_core::device::Device::generate(&p, AccountId([7; 32])).unwrap();
         let space = SpaceId::random(p.rand()).unwrap();
@@ -1141,19 +946,21 @@ mod tests {
         assert_eq!(ok.len(), 2);
         assert!(ok[1].as_bytes() == h0.as_bytes());
 
-        // Two valid wraps opening to different keys on the same edge are a fork (spec/01 Q1.2).
+        // One account signed different keys and nobody else signed the edge, so both stay.
         let w_fork = wrap(&h0_fork, &h1, &p, device.signer(), device.author_ref(0)).unwrap();
-        assert_eq!(
-            unwrap_chain(
-                &h1,
-                &[w_a.clone(), w_fork],
-                0,
-                p.crypto(),
-                &mut WrapFixture::new(&device, h1.space).verification()
-            )
-            .err(),
-            Some(CoreError::HistoryWrapInvalid)
-        );
+        let both = unwrap_chain(
+            &h1,
+            &[w_a.clone(), w_fork],
+            0,
+            p.crypto(),
+            &mut WrapFixture::new(&device, h1.space).verification(),
+        )
+        .unwrap();
+        assert_eq!(both.len(), 3);
+        assert!(both[1..].iter().all(HistoryKey::is_unconfirmed));
+        for key in [&h0, &h0_fork] {
+            assert!(both.iter().any(|k| k.as_bytes() == key.as_bytes()));
+        }
 
         // A tampered or losing-branch wrap alongside a valid wrap on the same edge is skipped.
         let mut w_bad = w_a.clone();
@@ -1180,6 +987,49 @@ mod tests {
             )
             .err(),
             Some(CoreError::AuthorSignatureInvalid)
+        );
+    }
+
+    #[test]
+    fn object_opening_under_two_branches_is_refused_in_any_order() {
+        let space = SpaceId([3; 32]);
+        let author = AuthorRef {
+            account: AccountId([1; 32]),
+            device: crate::DeviceId([1; 16]),
+            roster_version: 0,
+        };
+        let branch = |fill| {
+            let mut key = HistoryKey::from_bytes(space, 4, [fill; 32]);
+            key.walked = Some(WalkedFrom {
+                entry: author,
+                wrap: author,
+            });
+            key
+        };
+        for order in [[1, 2, 3], [3, 2, 1], [2, 1, 3]] {
+            let mut chain = HistoryChain::new();
+            chain.extend(order.map(branch));
+            assert!(chain.get(space, 4).is_none());
+            assert!(chain.known(space, 4).is_none());
+            let open = |accepts: &[u8]| {
+                chain.open_with(space, 4, |key| {
+                    let fill = key.as_bytes()[0];
+                    accepts
+                        .contains(&fill)
+                        .then_some(fill)
+                        .ok_or(CoreError::ItemOpenFailed)
+                })
+            };
+            assert_eq!(open(&[2]), Ok(2));
+            assert_eq!(open(&[1, 3]), Err(CoreError::HistoryWrapInvalid));
+            assert_eq!(open(&[]), Err(CoreError::ItemOpenFailed));
+            // Opening on one branch leaves the others usable.
+            assert_eq!(open(&[1]), Ok(1));
+            assert_eq!(open(&[3]), Ok(3));
+        }
+        assert_eq!(
+            HistoryChain::new().open_with(space, 4, |_| Ok(())),
+            Err(CoreError::HistoryGap { epoch: 4 })
         );
     }
 
@@ -1256,7 +1106,7 @@ mod tests {
             boot_id: [1; 16],
         };
         let (mut acct, _) =
-            crate::account::Account::create(&p, &dev, rec_pk, rec_seal_pk, None, now).unwrap();
+            crate::account::Account::create(&p, &dev, rec_pk, rec_seal_pk, now).unwrap();
         let mut roster = acct.roster().clone();
         let author = crate::authorship::AuthorRef {
             account,
