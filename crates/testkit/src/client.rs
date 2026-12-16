@@ -29,7 +29,7 @@ use gotthard_core::{
     roster::{PendingVetoMessage, RosterChange, RosterView, ServerTime, SignedRoster},
     space::{Space, SpaceEvent, SpaceRule},
     AccountId, AdmissionReason, CoreError, DeviceId, ItemId, RecoveryCode, SpaceId, TimeSample,
-    VecSink, GOTTHARD_SUITE,
+    VecSink, GOTTHARD_SUITE, PROTOCOL_VERSION,
 };
 use openmls::prelude::{
     tls_codec::Serialize, KeyPackageIn, MlsMessageBodyIn, MlsMessageIn, OpenMlsCrypto,
@@ -185,11 +185,25 @@ pub fn wrap_blob_key(
     Ok(format!("wrap/{}/{}/{}", hex(&space.0), to_epoch, hex(&digest)).into_bytes())
 }
 
-/// A version already in effect at the server conflicts with the one this device published.
-/// Like every `RosterFork`, it needs the person's attention. The server's word installs nothing.
+/// A version at the server conflicts with the one this device published, or with the one it is
+/// built on. Like every `RosterFork`, it needs the person's attention. The server's word installs
+/// nothing. `UnsupportedVersion` names this device's own format: the server has to be updated.
 fn roster_refused(refusal: PublishRefusal) -> CoreError {
     match refusal {
-        PublishRefusal::AlreadyTookEffect => CoreError::RosterFork,
+        PublishRefusal::AlreadyTookEffect | PublishRefusal::BuiltOnLostChange => {
+            CoreError::RosterFork
+        }
+        PublishRefusal::UnknownFormat => CoreError::UnsupportedVersion(PROTOCOL_VERSION),
+    }
+}
+
+/// Ask before preparing a change to the device list. Afterwards this device or the server could
+/// already hold a part of it.
+fn check_server_format(s: &mut dyn DeliveryServer) -> Result<(), CoreError> {
+    if s.knows_roster_format(PROTOCOL_VERSION) {
+        Ok(())
+    } else {
+        Err(roster_refused(PublishRefusal::UnknownFormat))
     }
 }
 
@@ -382,6 +396,7 @@ impl TestClient {
         s: &mut dyn DeliveryServer,
         now: TimeSample,
     ) -> Result<(Self, RecoveryCode), CoreError> {
+        check_server_format(s)?;
         let p = provider()?;
         let id = AccountId::random(p.rand())?;
         let device = Device::generate(&p, id)?;
@@ -423,6 +438,7 @@ impl TestClient {
         target: DeviceId,
         now: TimeSample,
     ) -> Result<SignedRoster, CoreError> {
+        check_server_format(s)?;
         let mut events = VecSink::default();
         let result = self
             .account
@@ -449,6 +465,7 @@ impl TestClient {
         s: &mut dyn DeliveryServer,
         now: TimeSample,
     ) -> Result<Self, CoreError> {
+        check_server_format(s)?;
         // Simulate the QR scan. This is the only out-of-band transfer.
         let offer = self.account.start_pairing(&self.p)?;
         let scanned = PairingOffer::from_bytes(&offer.to_bytes())?;
@@ -610,6 +627,21 @@ impl TestClient {
         Ok(message)
     }
 
+    /// Stop a rival of a version that this device has installed, after the person said so.
+    pub fn deny_rival(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        rival: &SignedRoster,
+    ) -> Result<PendingVetoMessage, CoreError> {
+        let signer = self.device.signer();
+        let message = self
+            .account
+            .roster()
+            .deny_rival(rival, signer, self.p.crypto())?;
+        self.post_veto(s, &message);
+        Ok(message)
+    }
+
     pub fn receive_account_message(
         &mut self,
         s: &mut dyn DeliveryServer,
@@ -654,6 +686,8 @@ impl TestClient {
             Err(PublishRefusal::AlreadyTookEffect) => {
                 self.already_took_effect.insert(message.veto.proposal_hash);
             }
+            // Only for rosters. The device keeps the veto and sends it again with each sync.
+            Err(PublishRefusal::UnknownFormat | PublishRefusal::BuiltOnLostChange) => {}
         }
     }
 
@@ -1176,6 +1210,7 @@ impl TestClient {
             }
         }
         if let Some(released) = &self.recovery_index {
+            check_server_format(s)?;
             let entries = load_index_archives(s, self.device.account, self.device.id);
             let update = self.account.propose_released_removals(
                 released,
@@ -2070,6 +2105,7 @@ impl TestClient {
         start: TimeSample,
         complete: TimeSample,
     ) -> Result<(Self, RecoveryCode), CoreError> {
+        check_server_format(s)?;
         let p = provider()?;
         let device = Device::generate(&p, account)?;
         let initial_chain = s

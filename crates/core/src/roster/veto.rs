@@ -296,6 +296,54 @@ impl RosterView {
         Ok(message)
     }
 
+    /// Sign a veto for `rival`, a validly signed change under the same parent as a version that
+    /// this view has installed. Call it only after the person has said that the rival is wrong.
+    ///
+    /// After [`Self::accept_denied_change`], the server still counts the accepted change as
+    /// stopped, so another change that waits would win there. The signer must have been listed
+    /// in the parent. A rival that never waits gives [`CoreError::PendingVetoInvalid`].
+    ///
+    /// Anything that is no rival gives [`CoreError::NoPendingProposal`]. So does a recovery if
+    /// the installed version is one too, because a veto of one recovery stops them all. This
+    /// changes nothing in the view, and signing again gives the same message.
+    ///
+    /// A stolen device can use this against the person's change too. That is no new power: any
+    /// device listed in the parent could always sign such a veto. So show the resulting
+    /// [`SecurityEvent::ForkDetected`] as "investigate", not as "compromised".
+    pub fn deny_rival(
+        &self,
+        rival: &SignedRoster,
+        signer: &SignatureKeyPair,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<PendingVetoMessage, CoreError> {
+        rival.check_sizes()?;
+        let version = rival.roster.version;
+        let parent_version = version.checked_sub(1).ok_or(CoreError::NoPendingProposal)?;
+        let both_recoveries = |installed: &SignedRoster| {
+            installed.signer_kind == SignerKind::Recovery
+                && rival.signer_kind == SignerKind::Recovery
+        };
+        let parent = self
+            .effective_version(version)
+            .filter(|installed| *installed != rival && !both_recoveries(installed))
+            .and_then(|_| self.effective_version(parent_version))
+            .ok_or(CoreError::NoPendingProposal)?;
+        let device = parent
+            .roster
+            .devices
+            .iter()
+            .find(|d| d.signature_key == signer.public())
+            .ok_or(CoreError::RosterUnauthorisedSigner)?
+            .device;
+        let message = PendingVetoMessage {
+            veto: PendingVeto::with_key(rival.hash(crypto)?, device, signer)?,
+            proposal: rival.clone(),
+        };
+        let ancestors = usize::try_from(parent_version).map_err(|_| CoreError::Codec)?;
+        message.verify(parent, self.history.iter().take(ancestors), crypto)?;
+        Ok(message)
+    }
+
     /// Authenticate even duplicates. A veto from a device removed by a matured
     /// proposal is still verifiable under the parent that authorized that proposal.
     pub fn apply_pending_veto(
