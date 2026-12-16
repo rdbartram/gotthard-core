@@ -20,7 +20,14 @@ pub struct IndexArchiveCursor {
 }
 
 /// Authority to rebuild roots for exactly the recovery whose history tier opened.
-/// Only the gated opener constructs this value.
+/// Only the gated opener constructs this value. Keep it until the signed
+/// proposal is effective, including through the veto window. Save the manifests
+/// before publishing. This capability is not serialized in a device snapshot.
+/// For restart, protect the pre-open escrow request, share and matching
+/// encrypted tiers. Keep the code used for this recovery separate from the
+/// share and tiers. The newly issued code cannot reopen them. Retry through
+/// the local release gate. Delete the saved share and tiers when the
+/// backfill becomes effective.
 pub struct ReleasedIndex {
     pub(crate) recovery: [u8; 32],
     pub(crate) roots: Vec<IndexCommitment>,
@@ -33,7 +40,16 @@ impl ReleasedIndex {
     }
 }
 
+/// First settled change that made a dropped device ineligible for backfill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackfillOmission {
+    Returned,
+    AlreadySealed,
+}
+
 pub struct RecoveryManifests {
+    /// Show the user each omitted device and its reason, even on success.
+    pub omitted: BTreeMap<DeviceId, BackfillOmission>,
     pub roster: SignedRoster,
     pub manifests: Vec<(DeviceId, RemovalManifest)>,
 }
@@ -297,6 +313,7 @@ impl Account {
         }
         // Only settled, verified versions can connect the opened tier to our tip.
         // Never carry a drop across a new device lifetime or publish it twice.
+        let mut omitted = BTreeMap::new();
         let (recovery, dropped) = {
             let mut chain = self.roster.history();
             let recovery = loop {
@@ -306,27 +323,34 @@ impl Account {
                     break row;
                 }
             };
-            let dropped: BTreeSet<_> = recovery.roster.removals.iter().map(|s| s.device).collect();
-            if dropped.is_empty()
-                || chain.any(|row| {
-                    row.roster
-                        .devices
-                        .iter()
-                        .any(|d| dropped.contains(&d.device))
-                        || row
-                            .roster
-                            .removals
-                            .iter()
-                            .any(|s| dropped.contains(&s.device))
-                })
-            {
+            let mut dropped: BTreeSet<_> =
+                recovery.roster.removals.iter().map(|s| s.device).collect();
+            for row in chain {
+                for device in &row.roster.devices {
+                    if dropped.remove(&device.device) {
+                        omitted.insert(device.device, BackfillOmission::Returned);
+                    }
+                }
+                for seal in &row.roster.removals {
+                    if dropped.remove(&seal.device) {
+                        omitted.insert(seal.device, BackfillOmission::AlreadySealed);
+                    }
+                }
+            }
+            if dropped.is_empty() {
                 return Err(CoreError::RemovalSealNotEscrowed);
             }
             (recovery, dropped)
         };
         let mut next = parent.roster.clone();
         next.prev = parent.hash(crypto)?;
-        next.removals.clone_from(&recovery.roster.removals);
+        next.removals = recovery
+            .roster
+            .removals
+            .iter()
+            .filter(|seal| dropped.contains(&seal.device))
+            .cloned()
+            .collect();
         let mut budgets: BTreeMap<_, _> = released
             .roots
             .iter()
@@ -425,10 +449,30 @@ impl Account {
             .version
             .checked_add(1)
             .ok_or(CoreError::RosterChainMissing)?;
+        // Re-delivery after a partial upload must return the identical
+        // proposal. Never sign a competing child of a pending change.
+        if let Some((pending, at)) = self.roster.pending() {
+            if pending.signer_kind == SignerKind::Device
+                && pending.reason == crate::roster::ChangeReason::Revoke
+                && pending.signer_key == self.local_signature_key()
+                && pending.roster == next
+            {
+                return Ok(RecoveryManifests {
+                    omitted,
+                    roster: pending.clone(),
+                    manifests,
+                });
+            }
+            return Err(CoreError::RecoveryNotYetEffective { at });
+        }
         let roster = next.sign(&self.signer, SignerKind::Device)?;
         self.roster
             .apply_with_events(roster.clone(), now, crypto, sink)?;
-        Ok(RecoveryManifests { roster, manifests })
+        Ok(RecoveryManifests {
+            omitted,
+            roster,
+            manifests,
+        })
     }
 }
 
@@ -617,3 +661,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod backfill_tests;
