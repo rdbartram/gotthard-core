@@ -2348,6 +2348,44 @@ fn early_mls_remove_retries_after_local_maturity() {
 }
 
 #[test]
+fn queued_remove_starts_the_wait_on_first_sync() {
+    let (mut server, mut a, b, mut c, _) = three_devices();
+    let proposed = T + DEVICE_EXPIRY_SECS + 100;
+    let expiry = a
+        .account
+        .propose_expiry(&a.p, b.device.id, sample(proposed), &mut VecSink::default())
+        .unwrap();
+    server
+        .publish_roster(a.device.account, expiry.tls_serialize_detached().unwrap())
+        .unwrap();
+
+    // C was offline until A's wait elapsed and the matching Remove was queued.
+    let first = proposed + RECOVERY_DELAY_SECS;
+    assert_eq!(a.account.roster().effective(sample(first)), &expiry.roster);
+    post_mls_remove_only(&mut server, &mut a, &b);
+    let ready = first + RECOVERY_DELAY_SECS;
+    let initial = c.sync(&mut server, sample(first));
+    let pending = c
+        .account
+        .roster()
+        .pending()
+        .map(|(r, at)| (r == &expiry, at));
+    let early = c.sync(&mut server, sample(ready - 1));
+    let mature = c.sync(&mut server, sample(ready));
+    assert_eq!(
+        (initial, pending, early, mature),
+        (
+            Err(CoreError::RecoveryNotYetEffective { at: ready }),
+            Some((true, ready)),
+            Err(CoreError::RecoveryNotYetEffective { at: ready }),
+            Ok(vec!["DeviceRemoved".to_owned()]),
+        )
+    );
+    assert_eq!(c.account.roster().effective(sample(ready)), &expiry.roster);
+    assert!(c.account.members_match_roster(sample(ready)));
+}
+
+#[test]
 fn s4_sync_staged_expiry_promotes_and_processes_mls_remove() {
     let (mut server, mut a, b, mut c, _code) = three_devices();
     let account = a.device.account;
