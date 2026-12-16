@@ -1347,7 +1347,7 @@ impl Account {
     }
 
     pub fn current_history_key(&self) -> Option<&HistoryKey> {
-        self.history.get(self.id, self.epoch())
+        self.history.known(self.id, self.epoch())
     }
 
     /// Seal a space `HistoryKey` and its `GroupInfo` into a signed account archive entry
@@ -1566,7 +1566,7 @@ impl Account {
             return Err(deny(AdmissionReason::PendingDevice));
         }
         let tip = roster.hash(p.crypto())?;
-        let h_prev = match self.history.get(self.id, self.group.epoch().as_u64()) {
+        let h_prev = match self.history.known(self.id, self.group.epoch().as_u64()) {
             Some(k) => k.clone(),
             None => HistoryKey::current(&self.group, self.id, p.crypto())?,
         };

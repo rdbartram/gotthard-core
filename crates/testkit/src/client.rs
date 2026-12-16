@@ -363,10 +363,12 @@ fn unwrap_space_history(
     if start_epoch <= down_to {
         return Ok(());
     }
-    let Some(start_key) = space.history().get(space.id(), start_epoch).cloned() else {
+    let Some(start_key) = space.history().known(space.id(), start_epoch).cloned() else {
         return Ok(());
     };
-    let mut walker = HistoryWalker::new(start_key, wraps, down_to)?;
+    let members = space.membership_at_current_epoch()?;
+    let mut walker = HistoryWalker::new(start_key, wraps, down_to)?
+        .with_current_members(members.into_iter().map(|m| m.account));
     while walker.next_page_into_observing(space.history_mut(), crypto, verification, |r| {
         receipts.push(r)
     })? == WalkStep::More

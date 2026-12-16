@@ -212,14 +212,14 @@ impl Account {
                 return Err(CoreError::RemovalSealNotEscrowed);
             }
         }
-        let key = released
+        let open = |key: &HistoryKey| decrypt_archive_payload(crypto, &info, &aad, key, entry);
+        let pt = match released
             .map(|(release, _)| &release.key)
             .filter(|k| k.epoch == entry.account_epoch)
-            .or_else(|| self.history.get(self.id, entry.account_epoch))
-            .ok_or(CoreError::HistoryGap {
-                epoch: entry.account_epoch,
-            })?;
-        let pt = decrypt_archive_payload(crypto, &info, &aad, key, entry)?;
+        {
+            Some(key) => open(key)?,
+            None => self.history.open_with(self.id, entry.account_epoch, open)?,
+        };
         let delta: AuthoredIndexArchive = crate::decode_exact(&pt)?;
         if delta.after.count() != entry.space_epoch
             || !delta.valid_transition(account, verified.device, crypto)?
