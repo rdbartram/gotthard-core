@@ -345,8 +345,7 @@ fn preaccepted_exception_is_local_and_hash_exact() {
         .seal_keypair(late.device.account, late.p.crypto())
         .unwrap()
         .public;
-    let (mut late_account, _) =
-        Account::create(&late.p, &late.device, pk, seal, None, NOW).unwrap();
+    let (mut late_account, _) = Account::create(&late.p, &late.device, pk, seal, NOW).unwrap();
     let (mut successor, first, new, bridge) = sources.publish_bridge(&mut pair);
     let (_, welcome, _) = successor
         .add_members(

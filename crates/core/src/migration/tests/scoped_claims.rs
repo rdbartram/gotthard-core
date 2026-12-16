@@ -80,7 +80,7 @@ fn person(n: u8) -> (Actor, Account) {
         .seal_keypair(l.device.account, l.p.crypto())
         .unwrap()
         .public;
-    let (a, _) = Account::create(&l.p, &l.device, pk, seal, None, NOW).unwrap();
+    let (a, _) = Account::create(&l.p, &l.device, pk, seal, NOW).unwrap();
     (l, a)
 }
 fn bridge(

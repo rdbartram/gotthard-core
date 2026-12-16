@@ -40,6 +40,11 @@ id_type!(
     16
 );
 id_type!(
+    /// Identifies a tenant (a company).
+    TenantId,
+    32
+);
+id_type!(
     /// Identifies an item.
     ItemId,
     16

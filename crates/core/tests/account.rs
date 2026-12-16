@@ -227,7 +227,8 @@ fn real_removal_then_paired_welcome_uses_settled_history() {
         .roster()
         .apply(signed.clone(), sample(now), b.p.crypto())
         .unwrap();
-    s.publish_roster(a.device.account, signed.tls_serialize_detached().unwrap());
+    s.publish_roster(a.device.account, signed.tls_serialize_detached().unwrap())
+        .unwrap();
     s.post(a.account.id().0, commit.tls_serialize_detached().unwrap());
     assert_eq!(
         b.account
@@ -386,39 +387,21 @@ fn honest_sync_applies_multiple_commits_in_order() {
 }
 
 #[test]
-fn create_binds_generated_user_and_tenant_material() {
-    use gotthard_core::{generate_recovery_key, roster::RecoverySigner};
+fn new_account_belongs_to_no_tenant() {
+    use gotthard_core::generate_recovery_key;
     let p = Provider::new().unwrap();
     let id = AccountId::random(p.rand()).unwrap();
     let device = Device::generate(&p, id).unwrap();
     let (user, pk) = generate_recovery_key(&p).unwrap();
-    let (tenant, tenant_pk) = generate_recovery_key(&p).unwrap();
     let seal = user.seal_keypair(id, p.crypto()).unwrap().public;
-    let tenant_seal = tenant.seal_keypair(id, p.crypto()).unwrap().public;
-    let signer = RecoverySigner {
-        kind: RecoverySignerKind::TenantRecovery,
-        signature_key: tenant_pk,
-        threshold: 1,
-        tenant_policy: Some(gotthard_core::roster::TenantRecoveryPolicy {
-            admin_set_version: 0,
-            admin_set_hash: [0; 32],
-            account_access: gotthard_core::roster::TenantAccountAccess::Delayed,
-            history: gotthard_core::roster::TenantHistoryRelease::AfterDelay,
-        }),
+    let (_, first) = Account::create(&p, &device, pk.clone(), seal.clone(), sample(T)).unwrap();
+    let [signer] = first.roster.recovery_signers.as_slice() else {
+        panic!("only the user recovery signer");
     };
-    let (_, first) = Account::create(
-        &p,
-        &device,
-        pk.clone(),
-        seal.clone(),
-        Some((signer.clone(), tenant_seal.clone())),
-        sample(T),
-    )
-    .unwrap();
-    assert_eq!(first.roster.recovery_signers[0].signature_key, pk);
-    assert_eq!(first.roster.recovery_signers[1], signer);
+    assert_eq!(signer.kind, RecoverySignerKind::UserRecovery);
+    assert_eq!(signer.signature_key, pk);
     assert_eq!(first.roster.recovery_seal_key, seal);
-    assert_eq!(first.roster.tenant_seal_key, Some(tenant_seal));
+    assert_eq!(first.roster.tenant_seal_key, None);
 }
 
 #[test]
@@ -450,7 +433,6 @@ fn server_fake_account_chain_and_welcome_rejected() {
         &attacker,
         pk,
         code.seal_keypair(id, evil.crypto()).unwrap().public,
-        None,
         sample(T),
     )
     .unwrap();
@@ -864,7 +846,6 @@ fn tenant_seal_is_sealed_to_the_tenant_key_with_its_own_share() {
     use gotthard_core::{
         generate_recovery_key,
         recovery::{open_history_seal_with_keypair, open_immediate_seal_with_keypair},
-        roster::RecoverySigner,
     };
     let p = Provider::new().unwrap();
     let id = AccountId::random(p.rand()).unwrap();
@@ -873,23 +854,17 @@ fn tenant_seal_is_sealed_to_the_tenant_key_with_its_own_share() {
     let (tenant, tenant_pk) = generate_recovery_key(&p).unwrap();
     let user_kp = user.seal_keypair(id, p.crypto()).unwrap();
     let tenant_kp = tenant.seal_keypair(id, p.crypto()).unwrap();
-    let signer = RecoverySigner {
-        kind: RecoverySignerKind::TenantRecovery,
-        signature_key: tenant_pk,
-        threshold: 1,
-        tenant_policy: Some(gotthard_core::roster::TenantRecoveryPolicy {
-            admin_set_version: 0,
-            admin_set_hash: [0; 32],
-            account_access: gotthard_core::roster::TenantAccountAccess::Immediate,
-            history: gotthard_core::roster::TenantHistoryRelease::TwoAdminsImmediate,
-        }),
-    };
-    let (account, _) = Account::create(
+    let (mut account, _) =
+        Account::create(&p, &device, pk.clone(), user_kp.public.clone(), sample(T)).unwrap();
+    gotthard_testkit::enrol_tenant(
+        &mut account,
         &p,
-        &device,
-        pk.clone(),
-        user_kp.public.clone(),
-        Some((signer, tenant_kp.public.clone())),
+        &tenant.bind(&tenant_pk, p.crypto()).unwrap(),
+        tenant_kp.public.clone(),
+        (
+            gotthard_core::roster::TenantAccountAccess::Immediate,
+            gotthard_core::roster::TenantHistoryRelease::TwoAdminsImmediate,
+        ),
         sample(T),
     )
     .unwrap();
@@ -947,8 +922,7 @@ fn tenant_seal_is_sealed_to_the_tenant_key_with_its_own_share() {
     );
 
     // No tenant recovery: no tenant seal.
-    let (plain, _) =
-        Account::create(&p, &device, pk, user_kp.public.clone(), None, sample(T)).unwrap();
+    let (plain, _) = Account::create(&p, &device, pk, user_kp.public.clone(), sample(T)).unwrap();
     assert!(plain.seal_tenant_recovery(&p).unwrap().is_none());
 }
 
