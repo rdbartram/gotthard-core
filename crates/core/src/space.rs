@@ -143,6 +143,7 @@ pub enum SpaceEvent {
 }
 
 pub struct Space {
+    pub(crate) local_table: crate::device::LocalTable,
     freshness: Freshness,
     own_account: AccountId,
     signer: std::sync::Arc<crate::device::SignatureKeyPair>,
@@ -174,6 +175,52 @@ fn encode(msg: &impl Serialize) -> Result<Vec<u8>, CoreError> {
 }
 
 impl Space {
+    /// A retired space keeps its successor after the app deletes its MLS
+    /// state. Refuse its ID before a new group with that ID is stored.
+    fn check_not_retired(id: SpaceId, device: &Device) -> Result<(), CoreError> {
+        if let Some(shared) = device.local_table().upgrade() {
+            if shared.lock().map_err(mls)?.successor(id).is_some() {
+                return Err(CoreError::SuccessorForkDetected);
+            }
+        }
+        Ok(())
+    }
+
+    /// An account group is never upgraded into a space. Refuse a space that
+    /// names one held here as an ancestor, at any depth. The stored group
+    /// decides: only a space carries a rule.
+    fn check_no_account_ancestor(
+        next: &Extensions<GroupContext>,
+        p: &impl OpenMlsProvider,
+    ) -> Result<(), CoreError> {
+        let mut bytes = next.unknown(LINEAGE).map(|e| e.0.as_slice());
+        while let Some(body) = bytes {
+            let claim = crate::history::bridge::Lineage::decode_exact(body)?;
+            let old = GroupId::from_slice(&claim.fields.old_space.0);
+            let held = MlsGroup::load(p.storage(), &old).map_err(mls)?;
+            if held.is_some_and(|g| g.extensions().unknown(RULE).is_none()) {
+                return Err(CoreError::SuccessorForkDetected);
+            }
+            bytes = claim.prev_lineage;
+        }
+        Ok(())
+    }
+
+    fn register_admission(
+        group: &MlsGroup,
+        device: &Device,
+        p: &impl OpenMlsProvider,
+    ) -> Result<(), CoreError> {
+        Self::check_local_member(group, device.account, device.id, device.public_key())?;
+        if let Some(shared) = device.local_table().upgrade() {
+            let mut table = shared.lock().map_err(mls)?;
+            table.observe_content_group(group)?;
+            table.observe_local_space(SpaceId::from_group_id(group.group_id())?);
+            table.recall_left_spaces(group, p)?;
+        }
+        Ok(())
+    }
+
     pub fn create(
         p: &impl OpenMlsProvider,
         device: &Device,
@@ -199,11 +246,13 @@ impl Space {
         let h0 = HistoryKey::current(&group, id, p.crypto())?;
         let mut history = HistoryChain::new();
         history.insert(h0);
+        Self::register_admission(&group, device, p)?;
         Ok(Self {
             freshness: Freshness::new(now),
             watched: Default::default(),
             lineage_floor: Some(0),
             own_account: device.account,
+            local_table: device.local_table(),
             signer: device.shared_signer(),
             activity: GroupActivity::new(&group, now),
             group,
@@ -347,6 +396,7 @@ impl Space {
             own_account: device.account,
             group,
             id,
+            local_table: device.local_table(),
             signer: device.shared_signer(),
             rule,
             freshness,
@@ -532,7 +582,7 @@ impl Space {
         &mut self.history
     }
     pub fn current_history_key(&self) -> Option<&HistoryKey> {
-        self.history.get(self.id, self.epoch())
+        self.history.known(self.id, self.epoch())
     }
     pub fn export_group_info(
         &self,
@@ -645,6 +695,7 @@ impl Space {
         {
             return Err(denied);
         }
+        Self::check_not_retired(id, device)?;
         let view = dir.view(&device.account).ok_or_else(|| denied.clone())?;
         let effective = view.effective(now);
         if effective.account != device.account || !listed(effective, device.id, device.public_key())
@@ -695,6 +746,7 @@ impl Space {
         if !account_present {
             return Err(denied);
         }
+        Self::check_no_account_ancestor(gi.group_context().extensions(), p)?;
 
         let config = MlsGroupJoinConfig::builder()
             .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
@@ -705,6 +757,8 @@ impl Space {
             .build();
         let (group, bundle) = MlsGroup::external_commit_builder()
             .with_config(config)
+            // As in `wire::stage_welcome`: a silent member's expired package blocks nobody.
+            .skip_lifetime_validation()
             .build_group(p, gi, device.credential_with_key())
             .map_err(mls)?
             .leaf_node_parameters(params)
@@ -719,6 +773,7 @@ impl Space {
         let h = HistoryKey::current(&group, id, p.crypto())?;
         let mut history = HistoryChain::new();
         history.insert(h);
+        Self::register_admission(&group, device, p)?;
         Ok((
             Self {
                 freshness: Freshness::new(now),
@@ -726,6 +781,7 @@ impl Space {
                 watched: Default::default(),
                 lineage_floor: Some(group.epoch().as_u64()),
                 own_account: device.account,
+                local_table: device.local_table(),
                 signer: device.shared_signer(),
                 group,
                 id,
@@ -747,6 +803,7 @@ impl Space {
         let (staged, kp_guard) = crate::wire::stage_welcome(p, welcome, crate::MAX_GROUP_LEAVES)?;
         let result = (|| {
             let id = SpaceId::from_group_id(staged.group_context().group_id())?;
+            Self::check_not_retired(id, device)?;
             let rule = SpaceRule::read(staged.group_context().extensions(), id)?;
             let mut devices = BTreeMap::<AccountId, BTreeSet<DeviceId>>::new();
             let mut own = false;
@@ -766,6 +823,7 @@ impl Space {
             for (account, ids) in devices {
                 check_cover(account, &ids, dir, now)?;
             }
+            Self::check_no_account_ancestor(staged.group_context().extensions(), p)?;
             let group = staged.into_group(p).map_err(mls)?;
             Ok((id, rule, group))
         })();
@@ -779,7 +837,9 @@ impl Space {
                 return Err(err);
             }
         };
-        Self::from_admitted_group(group, id, rule, device, now, p)
+        let space = Self::from_admitted_group(group, id, rule, device, now, p)?;
+        Self::register_admission(&space.group, device, p)?;
+        Ok(space)
     }
 
     pub(crate) fn from_admitted_group(
@@ -799,6 +859,7 @@ impl Space {
             watched: Default::default(),
             lineage_floor: Some(group.epoch().as_u64()),
             own_account: device.account,
+            local_table: device.local_table(),
             signer: device.shared_signer(),
             activity: GroupActivity::new(&group, now),
             group,
@@ -1251,6 +1312,14 @@ impl Space {
                 self.activity.reconcile(&trial, &removed, refreshed);
                 self.freshness.forget_removed(removed);
                 self.group = trial;
+                if ordinary && !self.group.is_active() {
+                    if let Some(shared) = self.local_table.upgrade() {
+                        shared
+                            .lock()
+                            .map_err(mls)?
+                            .leave_local_space(self.id, parent.0);
+                    }
+                }
                 if ordinary {
                     self.observe_ordinary_merge(parent.0, &parent.1);
                 }

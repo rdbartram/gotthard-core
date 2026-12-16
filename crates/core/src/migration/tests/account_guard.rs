@@ -4,12 +4,19 @@ use crate::account::reinit::{AccountReinit, RevokedLeaf};
 use crate::events::{NoopSink, SecurityEvent, SecurityEventSink, VecSink};
 use crate::recovery::start_recovery;
 use crate::roster::{
-    RecoveryMode, RecoverySigner, RecoverySignerKind, RosterChange, RosterEntry, SignedRoster,
-    SignerKind, TenantAccountAccess, TenantHistoryRelease, TenantRecoveryPolicy,
+    RecoveryMode, RosterChange, RosterEntry, SignedRoster, SignedTenantPolicy, SignerKind,
+    TenantAccountAccess, TenantEnrolmentAnchor, TenantHistoryRelease, TenantRecoveryPolicy,
     NEW_DEVICE_COOL_OFF_SECS, RECOVERY_DELAY_SECS,
 };
 
 const SUITE: Ciphersuite = crate::GOTTHARD_SUITE;
+
+/// Long enough after the parent module's `NOW` for a tenant enrolment to take effect.
+const NOW: TimeSample = TimeSample {
+    wall_secs: super::NOW.wall_secs + RECOVERY_DELAY_SECS,
+    mono_secs: super::NOW.mono_secs + RECOVERY_DELAY_SECS,
+    ..super::NOW
+};
 
 fn at(secs: u64) -> TimeSample {
     TimeSample {
@@ -211,33 +218,49 @@ fn fixture() -> Fixture {
 }
 
 fn fixture_with(account_access: TenantAccountAccess) -> Fixture {
+    build(Some(account_access))
+}
+
+/// With a tenant, A created the account 72 hours before NOW and is past its own cool-off.
+/// Without one, A creates it at NOW.
+fn build(tenant_access: Option<TenantAccountAccess>) -> Fixture {
     let id = AccountId([72; 32]);
     let (a, b, t) = (Actor::new(id), Actor::new(id), Actor::new(id));
     let (code, pk) = crate::generate_recovery_key(&a.p).unwrap();
     let seal = code.seal_keypair(id, a.p.crypto()).unwrap().public;
-    let signer = RecoverySigner {
-        kind: RecoverySignerKind::TenantRecovery,
-        signature_key: t.device.public_key().to_vec(),
-        threshold: 1,
-        tenant_policy: Some(TenantRecoveryPolicy {
+    let created = tenant_access.map_or(NOW, |_| super::NOW);
+    let (mut account, genesis) =
+        Account::create(&a.p, &a.device, pk, seal.clone(), created).unwrap();
+    assert_eq!(genesis.roster.recovery_mode, RecoveryMode::Escrowed);
+    let mut chain = vec![genesis];
+    if let Some(account_access) = tenant_access {
+        let tenant = crate::TenantId([9; 32]);
+        let anchor =
+            TenantEnrolmentAnchor::new(tenant, t.device.public_key().to_vec(), seal).unwrap();
+        let policy = TenantRecoveryPolicy {
             admin_set_version: 0,
             admin_set_hash: [0; 32],
             account_access,
             history: TenantHistoryRelease::AfterDelay,
-        }),
-    };
-    let tenant = Some((signer, seal.clone()));
-    let (mut account, genesis) = Account::create(&a.p, &a.device, pk, seal, tenant, NOW).unwrap();
-    assert_eq!(genesis.roster.recovery_mode, RecoveryMode::Escrowed);
+        };
+        let policy = SignedTenantPolicy::sign(tenant, 1, policy, t.device.signer()).unwrap();
+        let crypto = a.p.crypto();
+        let enrolled = account
+            .enrol_tenant(&anchor, &policy, None, created, crypto, &mut NoopSink)
+            .unwrap();
+        assert_eq!(account.roster().effective(NOW), &enrolled.roster);
+        chain.push(enrolled);
+    }
     let offer = account.start_pairing(&a.p).unwrap();
     let kp = seal_key_package(&b.p, &offer, &b.device.key_package(&b.p).unwrap()).unwrap();
     let approval = account.approve_device(&a.p, &offer, &kp, NOW).unwrap();
+    chain.push(approval.roster);
     let joined = Account::join(
         &b.p,
         &b.device,
         &offer,
         &approval.welcome,
-        &[genesis, approval.roster],
+        &chain,
         &approval.confirmation,
         NOW,
     )
@@ -381,7 +404,7 @@ fn refused<T>(result: Result<T, CoreError>) {
 #[test]
 fn account_reinit_blocked_on_both_sides() {
     // Ordinary new-device cool-off applies at stage; an ordinarily paired receiver accepts.
-    let mut f = fixture();
+    let mut f = build(None);
     let early = at(SETTLED - 1);
     let before = f.a.state();
     refused(f.a.stage(1, early));
@@ -959,6 +982,28 @@ fn add_tenant_recovered(f: &mut Fixture, access: TenantAccountAccess) -> (Side, 
     .unwrap();
     let account = rebuilt(group, f.a.account.roster().clone(), &c, at(done));
     (Side { actor: c, account }, done)
+}
+
+#[test]
+fn never_listed_leaf_does_not_start_a_wait_for_a_recovered_committer() {
+    let mut f = fixture_with(TenantAccountAccess::Immediate);
+    let (recovered, done) = add_tenant_recovered(&mut f, TenantAccountAccess::Immediate);
+    let now = at(done);
+    let old = f.a.account.roster().clone();
+    let committer = &recovered.actor.device;
+    assert!(old.in_post_recovery_cool_off(committer.id, committer.public_key()));
+    // Pair another device with the recovered committer following the change.
+    f.b = recovered;
+    f.pair(now);
+    let next = f.a.tip();
+    // The receiver knows the MLS leaf but has not seen its roster yet.
+    *f.a.account.roster() = old;
+    let wire = f.b.stage_unchecked(7);
+    assert_eq!(f.a.receive(&wire, now).err(), Some(NOT_LISTED));
+
+    // Only a ReInit refused solely for cool-off may block ordinary commits.
+    f.a.apply(&next, now);
+    f.a.account.self_update(&f.a.actor.p, now).unwrap();
 }
 
 #[test]

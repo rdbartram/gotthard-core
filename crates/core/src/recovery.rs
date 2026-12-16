@@ -923,6 +923,8 @@ pub fn complete_recovery_with_events(
         .build();
     let (mut group, bundle) = MlsGroup::external_commit_builder()
         .with_config(config)
+        // As in `wire::stage_welcome`: a silent device's expired package blocks nobody.
+        .skip_lifetime_validation()
         .build_group(p, gi, new_device.credential_with_key())
         .map_err(mls)?
         .leaf_node_parameters(

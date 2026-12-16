@@ -73,6 +73,12 @@
       "label": "676f7474686172642f76312f6974656d2d736967",
       "okm": "b4aa87a6145f37530eb200f90bc94b7e"
     },
+    "gotthard/v1/kt-epoch-root": {
+      "expect": "ok",
+      "info": "19676f7474686172642f76312f6b742d65706f63682d726f6f74000204ec4bf141e8defc332991392fabc599",
+      "label": "676f7474686172642f76312f6b742d65706f63682d726f6f74",
+      "okm": "c4658a6ea7d56ca3e319957d983b4212"
+    },
     "gotthard/v1/pairing-code": {
       "expect": "ok",
       "info": "18676f7474686172642f76312f70616972696e672d636f6465000204ec4bf141e8defc332991392fabc599",
@@ -114,6 +120,12 @@
       "info": "11676f7474686172642f76312f7374617465000204ec4bf141e8defc332991392fabc599",
       "label": "676f7474686172642f76312f7374617465",
       "okm": "9ccebf9284dded461d3e4ef3eefba789"
+    },
+    "gotthard/v1/tenant-policy": {
+      "expect": "ok",
+      "info": "19676f7474686172642f76312f74656e616e742d706f6c696379000204ec4bf141e8defc332991392fabc599",
+      "label": "676f7474686172642f76312f74656e616e742d706f6c696379",
+      "okm": "eaa772679dffe0b166540492e9ccdb77"
     },
     "inputs": {
       "context": "04ec4bf141e8defc332991392fabc599",
