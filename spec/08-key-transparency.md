@@ -159,7 +159,7 @@ Whenever unchecked after restore or `age >= KT_WARN_SECS`, `SecurityEvent::KtSta
 
 - An audit from before the Stop isn't enough, and neither is a new device that never audited, although `WidenRoster` allows both for 48 hours.
 - The device compares its own uptime at both moments, so a changed wall clock doesn't matter. The same second doesn't count.
-- `AlreadyCounted` doesn't count. If the log has no new entry since the last audit, the person waits for the next one, at most about 6 hours with an honest directory.
+- `AlreadyCounted` doesn't count. If the log has no new entry since the last audit, the person waits for the next one, at most about 6 hours with an honest directory. A restart ends this wait early: the device has then forgotten its last audit, so a new audit of the same entry counts, if the entry is still fresh enough.
 - The moment of the Stop isn't saved. After a restart every audit is forgotten too, so the next one is newer. Section 10 will save the audit, so it must then save the moment of the Stop as well, or ask for a new audit after each restart.
 - **An audit proves only a recent view of the log.** It doesn't show that the log holds the stopped change. The log entry itself can also be older than the Stop. This holds until T7 compares the roster version in the log.
 
