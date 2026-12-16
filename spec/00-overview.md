@@ -102,7 +102,7 @@ Every GOT-42 wire and snapshot change exists **only at `PROTOCOL_VERSION = 2`**.
 **Draft for Ryan.** If Ryan approves them, version 2 also gains the changes below. They alter version-2 bytes that are already on main, so he must decide whether they still belong to version 2 or need a new version.
 
 - the `leave` byte in `TenantRecoveryPolicy`, which changes every roster with a tenant signer ([03](03-admin-assisted-recovery.md#leaving-a-tenant-draft-for-ryan));
-- `ChangeReason` value 4 (`CoSigned`) with one `CoSignature` after the roster signature, and an optional `CoSignature` in veto messages for a co-signed removal ([02](02-device-group.md#rosters-with-a-second-signature-draft-for-ryan));
+- `ChangeReason` value 4 (`CoSigned`) with one `CoSignature` after the roster signature, and an optional `CoSignature` of the recovery code in veto messages for a co-signed removal ([02](02-device-group.md#rosters-with-a-second-signature-draft-for-ryan));
 - the label `gotthard/v1/co-signature`.
 
 **Migration.** Version-1 encodings, signatures and KATs stay frozen, and a version-2 client rejects them (`UnsupportedVersion`); there is no dual-version reader. No persistent version-1 data exists, because the openmls 0.10 code-point change already forces a flag day (design-got41 C1). Groups, rosters and snapshots are therefore created afresh at version 2, and a version-1 snapshot is refused rather than upgraded.
@@ -211,7 +211,7 @@ Every implemented label is a constant in `crates/core/src/labels.rs`. This regis
 | `gotthard/v1/item-sig` | Author signatures on items |
 | `gotthard/v1/admin-approval` | Business admin approvals of a tenant recovery ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
 | `gotthard/v1/space-authority` | **Draft for Ryan (space permissions, Q-P2):** tenant-anchor-signed `Appointment` (`tag = 1`) and `TenantAnchorRotation` (`tag = 2`) ([03](03-admin-assisted-recovery.md#space-admin-appointment-p3-draft-for-ryan)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
-| `gotthard/v1/co-signature` | **Draft for Ryan:** second signature on a roster or a veto, by the recovery code or the tenant ([02](02-device-group.md#rosters-with-a-second-signature-draft-for-ryan)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
+| `gotthard/v1/co-signature` | **Draft for Ryan:** second signature on a roster (by the recovery code or the tenant) or on a veto (by the recovery code) ([02](02-device-group.md#rosters-with-a-second-signature-draft-for-ryan)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
 
 G0 (2026-12-12, see spec/README.md, G0 decisions 4) adopted two labels, `gotthard/v1/index-manifest` (manifest signatures, 04 Q4.2) and `gotthard/v1/item-sig` (author signatures on items, 01 Q1.7), bringing the G0 registry to 12 labels. The local state store adds `gotthard/v1/state`. D-024 adds the two chunked-sealing labels (`gotthard/v1/item-chunk` for the chunk root and `gotthard/v1/item-chunk-key` for the per-object chunk key) under `PROTOCOL_VERSION = 1` (see [06](06-chunked-sealing.md) Q6.3: stays v1 pre-G0; registry frozen at G0; any later change bumps the version).
 

@@ -124,7 +124,7 @@ The tenant sets a `TenantRecoveryPolicy` ([02](02-device-group.md#tenant-signed-
 
 **Draft for Ryan. Where the value lives (proposal).** `TenantRecoveryPolicy` gains a field `leave` ([02](02-device-group.md#tenant-signed-rosters-got-42-g4)). The tenant signs it as part of the policy, and the person's device copies it into the roster at enrolment. The enrolment call **returns** it, so an app can't miss it; whether to show it is the app's choice. There is no default: a policy without the field gives `Codec`. Until S0b T7, a server can replay an older policy that the company really signed, with its older `leave` value.
 
-**Draft for Ryan. One rule for `company_approves` (open question for him).** A roster signed by a device or by the code that changes **anything** in the tenant signer entry (key, policy, admin set) or `tenant_seal_key` needs the tenant's [second signature](02-device-group.md#rosters-with-a-second-signature-draft-for-ryan). Without it: `CoSignatureInvalid`, and nothing becomes pending.
+**Draft for Ryan. One rule for `company_approves` (open question for him).** A roster signed by a device or by the code that changes **anything** in the tenant signer entry (key, policy, admin set) or `tenant_seal_key` needs the tenant's [second signature](02-device-group.md#rosters-with-a-second-signature-draft-for-ryan) on a roster signed by a device. Without it: `CoSignatureInvalid`, and nothing becomes pending. A roster signed by the code can't change the entry at all; a device is enough for that.
 
 - Approving only the leaving itself isn't enough. A thief could switch `account_access` to `delayed`, wait 72 hours and then veto every recovery. The company would still be listed but could do nothing.
 - With the signature, the change waits 72 hours and any device can veto it.
@@ -142,7 +142,7 @@ The tenant sets a `TenantRecoveryPolicy` ([02](02-device-group.md#tenant-signed-
 
 It closes a trap. While a thief's change is pending, an admin's recovery is refused, but the thief's phone can veto that refused roster. On main, that veto blocks every later recovery under this parent.
 
-**Draft for Ryan. Two rule changes that need his decision:**
+**Draft for Ryan. Two rule changes that need his decision.** Both change his S2 ruling of 2026-12-15, that a pending change by the person blocks an immediate recovery, or the veto rule that goes with it. So does the rule that an immediate recovery replaces a waiting [removal with the code](02-device-group.md#removing-a-stolen-device-draft-for-ryan).
 
 1. **A veto of a user recovery should no longer block the tenant's recovery.** Otherwise a thief with the phone and the code signs a recovery, vetoes it themselves, and keeps the admin out for as long as they like. A veto of a *tenant* recovery still blocks the tenant, except for the rescue above.
 2. **Under `company_approves` and `immediate`, a tenant recovery should replace a pending device-signed change without the code**, unless that change carries the tenant's second signature. Otherwise a thief who keeps proposing harmless-looking changes blocks an admin who doesn't have the code. S2 protects the person's right to leave on their own, and with this value they don't have it. This narrows S2.
@@ -155,7 +155,7 @@ It closes a trap. While a thief's change is pending, an admin's recovery is refu
 | The same, `delayed` | Neither an admin nor the code can get the thief out, because the thief's device can veto every recovery. The thief can leave after 72 hours. |
 | A thief has the only device, `company_approves`, `immediate` | They can't leave or weaken the policy without the company's signature. An admin recovers the account with the code, or without it if Ryan accepts rule change 2. |
 | The same, `delayed` | They can't leave, but they can veto every recovery. This is today's limit of `delayed`. |
-| A thief has a device and the code, `immediate` | With rule change 1 the thief can't block the admin with their own recovery. They can still keep a change pending, or veto a tenant recovery that was refused because of it; then the admin needs the person's copy of the code. |
+| A thief has a device and the code, `immediate` | With rule change 1 the thief can't block the admin with their own recovery, nor with a removal signed with the code, which an immediate recovery replaces. They can still keep a change pending, or veto a tenant recovery that was refused because of it; then the admin needs the person's copy of the code. |
 | A thief deceives an admin | The admin signs the thief's leave or removes the honest device. Admins must check with the person another way, not through the device that asked. |
 | An admin never answers | Under `company_approves` the person stays enrolled. Silence is never approval. The person can start a new account. |
 | Nobody holds the tenant recovery key any more | `person_decides`: leaving works. `company_approves`: leaving is **no longer possible** for this account. The core can't tell a lost key from a silent admin. |
@@ -163,7 +163,7 @@ It closes a trap. While a thief's change is pending, an admin's recovery is refu
 | A bad admin has the person's code, `immediate` | They can take over the account even while the person is leaving. Everyone is told. They can't quietly hold the person in place. |
 | A leave is pending and the person starts recovery with the code | Refused with `RosterFork`, as today, until the leave is vetoed or takes effect. |
 | A leave is pending and a co-signed removal arrives | The leave is discarded. The person asks again if they want to leave. |
-| A server withholds a veto for 72 hours | The leave takes effect on the devices that didn't see the veto. A late veto follows today's rule: the chain stays and the device reports `ForkDetected`. |
+| A server withholds a veto for 72 hours | The leave takes effect on the devices that didn't see the veto. On those, a late veto changes nothing and reports `ForkDetected`. A device that was offline can refuse the leave for good until it accepts the [published end of the wait](02-device-group.md#a-device-alone-never-removes-another-at-once-draft-for-ryan). |
 | Accounts enrolled before this change | They are enrolled again with a newly signed policy. Only test accounts should exist at that point; if that is wrong, this needs a migration. |
 
 **Draft for Ryan. Race.** A change by the thief's device that is accepted first makes a rescue void, as for a [removal](02-device-group.md#what-two-factors-cant-solve-draft-for-ryan). The admin and the code must sign again.
