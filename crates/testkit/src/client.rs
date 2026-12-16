@@ -2783,6 +2783,7 @@ mod tests {
         let tablet = laptop.add_own_device(s, sample(30));
         let watch = laptop.add_own_device(s, sample(40));
         let now = sample(100 + 2 * NEW_DEVICE_COOL_OFF_SECS);
+        s.set_server_time(ServerTime(now.wall_secs));
         remove_fully(s, &mut laptop, &watch, &tablet.device, now);
 
         let tip = laptop.account.roster().history().last().unwrap();
