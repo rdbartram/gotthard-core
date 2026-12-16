@@ -95,7 +95,11 @@ impl Evidence {
         scoped: &ScopedHistory,
         out: &mut Vec<u8>,
     ) -> Result<(), CoreError> {
-        if self.live.is_empty() && self.frozen.is_empty() && table.accepted_welcomes.is_empty() {
+        if self.live.is_empty()
+            && self.frozen.is_empty()
+            && table.accepted_welcomes.is_empty()
+            && table.opened.is_empty()
+        {
             return Ok(());
         }
         let mut live = Vec::new();
@@ -137,8 +141,16 @@ impl Evidence {
                 put(&mut suspended, &stamp.authenticator)?;
             }
         }
-        if !suspended.is_empty() {
+        if !suspended.is_empty() || !table.opened.is_empty() {
             put(out, &VLByteSlice(&suspended))?;
+        }
+        if !table.opened.is_empty() {
+            let mut opened = Vec::new();
+            for (anchor, depth) in &table.opened {
+                put(&mut opened, anchor)?;
+                put(&mut opened, depth)?;
+            }
+            put(out, &VLByteSlice(&opened))?;
         }
         Ok(())
     }
@@ -160,12 +172,35 @@ impl Evidence {
             &[]
         } else {
             let rows = vector(input, MAX_SNAPSHOT_BYTES)?;
-            if rows.is_empty() {
+            if rows.is_empty() && input.is_empty() {
                 return Err(CoreError::Codec);
             }
             rows
         };
-        if !input.is_empty() || (live.is_empty() && frozen.is_empty() && welcomes.is_empty()) {
+        if !input.is_empty() {
+            let mut opened = vector(input, MAX_SNAPSHOT_BYTES)?;
+            if opened.is_empty() {
+                return Err(CoreError::Codec);
+            }
+            while !opened.is_empty() {
+                let anchor = read(&mut opened)?;
+                ordered(&table.opened, anchor)?;
+                let depth = read::<u8>(&mut opened)?;
+                if !inventory.spaces.contains_key(&anchor)
+                    || depth == 0
+                    || usize::from(depth) > crate::limits::MAX_BRIDGE_DEPTH
+                {
+                    return Err(CoreError::Codec);
+                }
+                table.opened.insert(anchor, depth);
+            }
+        }
+        if !input.is_empty()
+            || (live.is_empty()
+                && frozen.is_empty()
+                && welcomes.is_empty()
+                && table.opened.is_empty())
+        {
             return Err(CoreError::Codec);
         }
         while !live.is_empty() {

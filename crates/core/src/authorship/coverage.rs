@@ -104,7 +104,11 @@ impl LocalReceipt {
         space: SpaceId,
         hash: [u8; 32],
     ) -> Result<(), CoreError> {
-        if Arc::ptr_eq(&reader.0, &self.reader.0) && self.space == space && self.hash == hash {
+        if matches!(reader.1, ReadPath::Local)
+            && Arc::ptr_eq(&reader.0, &self.reader.0)
+            && self.space == space
+            && self.hash == hash
+        {
             Ok(())
         } else {
             Err(CoreError::AuthorNotCovered)
@@ -115,12 +119,26 @@ impl LocalReceipt {
 /// A shared view of the reader's authenticated lineage table. A handle
 /// obtained before adoption observes newly recorded retirement edges.
 #[derive(Clone)]
-pub struct ContentReadAuthority(Arc<Mutex<LineageTable>>);
+pub struct ContentReadAuthority(Arc<Mutex<LineageTable>>, ReadPath);
+
+#[derive(Clone, Copy)]
+enum ReadPath {
+    Local,
+    History(SpaceId),
+}
+
+impl ContentReadAuthority {
+    /// Restrict historical verification to bridges opened through this anchor.
+    pub fn via(mut self, anchor: SpaceId) -> Self {
+        self.1 = ReadPath::History(anchor);
+        self
+    }
+}
 
 impl crate::account::Account {
     /// Supply the authenticated live space inventory, including successor Welcomes
-    /// whose bridges have not arrived. Observing a predecessor here only denies
-    /// live reads. Native adoption or a verified bridge authorizes historical reads.
+    /// whose bridges have not arrived. Local membership takes precedence over claims.
+    /// Use [`ContentReadAuthority::via`] to select a verified historical path.
     pub fn content_read_authority<'a>(
         &self,
         spaces: impl IntoIterator<Item = &'a crate::space::Space>,
@@ -129,10 +147,23 @@ impl crate::account::Account {
             .lineage
             .lock()
             .map_err(|_| CoreError::MigrationRejected)?;
+        let owner = self.author_ref();
         for space in spaces {
-            table.observe_content_group(space.mls_group())?;
+            let group = space.mls_group();
+
+            if crate::space::Space::check_local_member(
+                group,
+                owner.account,
+                owner.device,
+                self.local_signature_key(),
+            )
+            .is_ok()
+            {
+                table.observe_content_group(group)?;
+                table.observe_local_space(space.id());
+            }
         }
-        Ok(ContentReadAuthority(self.lineage.clone()))
+        Ok(ContentReadAuthority(self.lineage.clone(), ReadPath::Local))
     }
 
     pub fn local_acceptance(
@@ -147,7 +178,7 @@ impl crate::account::Account {
             return Err(CoreError::AuthorNotCovered);
         }
         Ok(LocalAcceptance(LocalReceipt {
-            reader: ContentReadAuthority(self.lineage.clone()),
+            reader: ContentReadAuthority(self.lineage.clone(), ReadPath::Local),
             space,
             hash,
         }))
@@ -162,7 +193,7 @@ impl crate::account::Account {
             return Err(CoreError::AuthorNotCovered);
         }
         Ok(LocalHold(LocalReceipt {
-            reader: ContentReadAuthority(self.lineage.clone()),
+            reader: ContentReadAuthority(self.lineage.clone(), ReadPath::Local),
             space,
             hash,
         }))
@@ -205,7 +236,7 @@ impl<'a, D> SpaceAuthorDirectory<'a, D> {
     /// Synthetic live-only authority for tests and fuzzing. Absent from production builds.
     #[cfg(any(test, feature = "testkit", fuzzing))]
     pub fn into_unmigrated_fixture(self) -> ContentAuthorDirectory<'a, D> {
-        self.for_content(ContentReadAuthority(Arc::default()))
+        self.for_content(ContentReadAuthority(Arc::default(), ReadPath::Local))
     }
 
     /// Synthetic live-only authority for tests and fuzzing. Absent from production builds.
@@ -245,12 +276,17 @@ impl<D: AuthorDirectory> ContentAuthorDirectory<'_, D> {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<AuthorVerification, CoreError> {
-        let context = self
-            .authority
-            .0
-            .lock()
-            .map_err(|_| CoreError::MigrationRejected)?
-            .content_context(space)?;
+        let context = {
+            let table = self
+                .authority
+                .0
+                .lock()
+                .map_err(|_| CoreError::MigrationRejected)?;
+            match self.authority.1 {
+                ReadPath::Local => table.content_context_at(space, epoch)?,
+                ReadPath::History(anchor) => Some(table.context_via(anchor, space)?),
+            }
+        };
         let Some(context) = context else {
             if self.retired.is_some() {
                 return Err(CoreError::MigrationRejected);
@@ -361,5 +397,27 @@ impl<D: AuthorDirectory> ContentAuthorDirectory<'_, D> {
             }
         }
         Ok(AuthorVerification::Accepted(author))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Coverage checked through one group's bridge says nothing about local receipts.
+    #[test]
+    fn local_receipt_needs_the_local_path() {
+        let (space, hash) = (SpaceId([1; 32]), [2; 32]);
+        let reader = ContentReadAuthority(Arc::default(), ReadPath::Local);
+        let receipt = LocalReceipt {
+            reader: reader.clone(),
+            space,
+            hash,
+        };
+        assert_eq!(receipt.check(&reader, space, hash), Ok(()));
+        assert_eq!(
+            receipt.check(&reader.via(SpaceId([3; 32])), space, hash),
+            Err(CoreError::AuthorNotCovered)
+        );
     }
 }

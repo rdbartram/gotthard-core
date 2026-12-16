@@ -68,7 +68,7 @@ impl MemberDevice {
             .seal_keypair(self.device.account, self.provider.crypto())
             .unwrap()
             .public;
-        Account::create(&self.provider, &self.device, key, seal, None, NOW).unwrap()
+        Account::create(&self.provider, &self.device, key, seal, NOW).unwrap()
     }
     fn package(&self) -> KeyPackage {
         self.device.key_package(&self.provider).unwrap()
