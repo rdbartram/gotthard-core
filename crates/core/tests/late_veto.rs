@@ -515,6 +515,52 @@ fn a_vetoed_removal_published_again_takes_effect() {
     assert!(!stored.contains(&rival.tls_serialize_detached().unwrap()));
 }
 
+/// A stopped change can take effect later, when it is published again. Devices show a recovery
+/// built on it only from then on, so the old messages wait 72 hours from that moment too.
+#[test]
+fn a_recovery_on_a_change_published_again_still_waits_72_hours() {
+    let f = Setup::new();
+    let mut s = f.server();
+    s.escrow_upload(f.account(), 5, vec![3; 32]);
+    let added = f.add(&f.g, &f.fresh, &f.a);
+    f.publish(&mut s, &added, T0).unwrap();
+    let removal = f.remove(&added, &f.b, &f.fresh);
+    f.publish(&mut s, &removal, T0 + HOUR).unwrap();
+    f.post(&mut s, &f.veto(&removal, &f.b), T0 + HOUR + 1)
+        .unwrap();
+    let mut n = f.next(&removal);
+    let parent_devices = std::mem::take(&mut n.devices);
+    n.devices = vec![entry(&f.device())];
+    n.removals = parent_devices.iter().map(RemovalSeal::unsealed).collect();
+    n.removals.sort_by_key(|s| s.device);
+    let recovery = n.sign(f.code.signer(), SignerKind::Recovery).unwrap();
+    f.publish(&mut s, &recovery, T0 + HOUR + 2).unwrap();
+    let again = T0 + 2 * WAIT;
+    s.set_server_time(ServerTime(again));
+    let hash = f.hash(&recovery);
+    assert_eq!(
+        s.escrow_decision(f.account(), hash),
+        ReleaseDecision::Cancelled
+    );
+    f.publish(&mut s, &removal, again).unwrap();
+    for at in [again, again + WAIT - 1] {
+        s.restart();
+        s.set_server_time(ServerTime(at));
+        assert_eq!(
+            s.escrow_decision(f.account(), hash),
+            ReleaseDecision::NotYet {
+                release_at: ServerTime(again + WAIT)
+            }
+        );
+        assert_eq!(s.escrow_release(f.account(), 5, hash), None);
+    }
+    s.set_server_time(ServerTime(again + WAIT));
+    assert_eq!(
+        s.escrow_decision(f.account(), hash),
+        ReleaseDecision::Release
+    );
+}
+
 /// The limit: the rule does nothing against a server that helps the thief.
 #[test]
 fn dishonest_server_still_blocks_is_a_stated_limit() {

@@ -88,6 +88,8 @@ struct SyncEvents {
     awaiting_remove: Option<u64>,
     applied_despite_veto: u64,
     pending_veto: u64,
+    /// The account queue waits behind a delayed change, so owed reports come first.
+    waiting: bool,
 }
 
 impl SyncEvents {
@@ -803,7 +805,7 @@ impl TestClient {
         if batch.awaiting_remove.is_some() {
             self.sync_reports.defer(Report::Fork, 1);
         }
-        match self.finish_sync(work, retry) {
+        match self.finish_sync(work, retry || batch.waiting) {
             Ok(()) => {
                 self.last_sync_error_events.clear();
                 Ok(batch.events)
@@ -833,6 +835,7 @@ impl TestClient {
         // conflict or persistent overflow veto (S2).
         self.poll_veto_blobs(s, now, sink, &mut deferred_err)?;
         let rosters = s.rosters_for(self.device.account, self.device.id);
+        let mut blocked: Option<CoreError> = None;
         for (seq, msg) in s.fetch(self.account.id().0, self.cursor) {
             // Re-poll vetoes for the current parent before each queued commit so multi-commit
             // catch-up applies deferred vetoes as soon as their parent is installed (S1).
@@ -951,7 +954,10 @@ impl TestClient {
                 self.sync_reports.defer(Report::Vetoed, 1);
                 return Ok(());
             } else if let Some(at) = pending_at {
-                return Err(CoreError::RecoveryNotYetEffective { at });
+                // The commit stays queued. The scan below keeps the first observation, so a
+                // later sync does not restart the wait, and reports every rival change.
+                blocked = Some(CoreError::RecoveryNotYetEffective { at });
+                break;
             } else if let Some(err) = first_err {
                 return Err(err);
             } else if saw_rate_limit {
@@ -968,7 +974,13 @@ impl TestClient {
             let changes = match self.receive_account_message_with_events(s, &msg, now, sink) {
                 Ok(event) => event,
                 Err(e) => {
+                    let vetoed = auto_veto.is_some();
                     *self.account.roster() = auto_veto.unwrap_or(old);
+                    if pending_at.is_some() && !vetoed {
+                        // The queued commit can belong to the waiting change instead.
+                        blocked = Some(e);
+                        break;
+                    }
                     return Err(e);
                 }
             };
@@ -1084,6 +1096,10 @@ impl TestClient {
                 }
             }
             self.sync_reports.last_roster_scan = scan.prefix();
+        }
+        if let Some(err) = blocked {
+            batch.waiting = true;
+            return Err(err);
         }
         for welcome in s.take_welcomes(self.device.id) {
             let own_roster = self.account.roster().clone();
@@ -2753,6 +2769,7 @@ mod tests {
         let tablet = laptop.add_own_device(s, sample(30));
         let watch = laptop.add_own_device(s, sample(40));
         let now = sample(100 + 2 * NEW_DEVICE_COOL_OFF_SECS);
+        s.set_server_time(ServerTime(now.wall_secs));
         remove_fully(s, &mut laptop, &watch, &tablet.device, now);
 
         let tip = laptop.account.roster().history().last().unwrap();

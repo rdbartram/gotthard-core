@@ -1243,7 +1243,8 @@ impl Space {
         {
             return Err(mls(()));
         }
-        let processed = trial.process_message(&scratch.0, message).map_err(mls)?;
+        let processed =
+            crate::wire::process_message(&mut trial, &scratch.0, message).map_err(mls)?;
         let sender = match *processed.sender() {
             Sender::Member(index) => {
                 let member = self.group.member_at(index).ok_or(CoreError::NotInRoster)?;
