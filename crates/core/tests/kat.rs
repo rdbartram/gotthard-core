@@ -1803,7 +1803,6 @@ fn owner_removal_record_cases(v: &mut Vectors) {
         encode_author_sig_input(SignedKind::OwnerRemoval, &tbs_bytes, ct_hash, author).unwrap();
     let aad = SpaceCommitAad {
         owner_removal_hashes: vec![record_hash],
-        frontiers: Vec::new(),
     };
     let aad_bytes = wire(&aad);
     // Privacy invariant: removed_owner AccountId MUST NOT appear in clear in SpaceCommitAad.

@@ -13,7 +13,7 @@
       "expect": "error"
     },
     "owner_removal": {
-      "commit_aad": "20acc36e0e2e197b90696dd3f438d86c1db135965a90df3f2ad846c31b097839e800",
+      "commit_aad": "20acc36e0e2e197b90696dd3f438d86c1db135965a90df3f2ad846c31b097839e8",
       "expect": "ok",
       "nonce": "4b0fafb899c1a2601f342420be1249f53dac209a55695a439239e33c8f8c7b47",
       "object_hash": "acc36e0e2e197b90696dd3f438d86c1db135965a90df3f2ad846c31b097839e8",

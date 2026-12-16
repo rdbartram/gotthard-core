@@ -946,7 +946,7 @@ impl SpacePolicy {
             return Err(deny(PermissionReason::ImmutableOwnerRole));
         }
 
-        if !role_map.contains_key(&self.default_role) {
+        if self.default_role == ROLE_OWNER || !role_map.contains_key(&self.default_role) {
             return Err(CoreError::Codec);
         }
 
@@ -1012,7 +1012,7 @@ impl SpacePolicy {
 }
 
 /// Structured summary returned by [`check_policy_diff`] for downstream admission hooks
-/// (P2 owner-removal records, T5 P5 demotion frontiers, and `RoleChanged` events).
+/// (P2 owner-removal records and `RoleChanged` events; P5 demotion-frontier fields arrive in T5).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PolicyDiff {
     /// Accounts holding `ROLE_OWNER` that were removed or demoted in this diff (P2).
@@ -1020,18 +1020,8 @@ pub struct PolicyDiff {
     /// Subset of `removed_owners` that were demoted to a non-owner role rather than removed
     /// from the space (T2a r2 demotion notice).
     pub demoted_owners: BTreeSet<AccountId>,
-    /// Accounts that were removed from the space (`pre_live_accounts - post_live_accounts`
-    /// or dropped from explicit assignments) or lost any group or content capability in
-    /// this diff (T5 P5 frontiers).
-    pub demoted_or_removed_accounts: BTreeSet<AccountId>,
-    /// All subjects that were removed or lost any group or content capability in this diff.
-    pub demoted_or_removed_subjects: BTreeSet<Subject>,
     /// `(subject, new_role_id)` for every explicit assignment role change in this diff.
     pub role_changes: Vec<(Subject, u16)>,
-    /// Subjects newly added to `assignments`.
-    pub added_subjects: Vec<Subject>,
-    /// Subjects removed from `assignments` and no longer live in the space.
-    pub removed_subjects: Vec<Subject>,
 }
 
 /// Effective content ops of `rules` for a given `kind` selector (`""` = wildcard).
@@ -1098,10 +1088,7 @@ fn check_role_ceiling(
 /// - `auto_promote` completeness (`since_policy_seq` present for every post-commit live
 ///   account), join/rejoin stamping (`since_policy_seq == new.policy_seq` on enable, new
 ///   join, or dormant-account rejoin, I2/I4), and immutability of existing `since_policy_seq`
-///   values for continuously live accounts;
-/// - complete P5 demotion/removal reporting in `demoted_or_removed_accounts` (including
-///   removed default-role members via `pre_live_accounts - post_live_accounts`, I1) and
-///   `demoted_or_removed_subjects`.
+///   values for continuously live accounts.
 pub fn check_policy_diff(
     old: &SpacePolicy,
     new: &SpacePolicy,
@@ -1339,17 +1326,24 @@ pub(crate) fn check_policy_diff_with_hygiene(
                     return Err(deny(PermissionReason::InvalidPolicyDiff));
                 }
                 if !materialized_for_auto_promote {
-                    let has_add = actor_caps.has(GroupCaps::MEMBER_ADD);
-                    let has_assign = actor_caps.has(GroupCaps::ROLE_ASSIGN);
-                    if !has_add && !has_assign {
-                        return Err(deny(PermissionReason::MissingCapability));
-                    }
-                    check_role_ceiling(new_r, new.members_manage, actor_caps, actor_content)?;
-                    if !has_add {
+                    let is_new_joiner = !pre_live_accounts.contains(&acct);
+                    if is_new_joiner {
+                        // Brand-new account joining in this commit: member.add + target role ceiling.
+                        if !actor_caps.has(GroupCaps::MEMBER_ADD) {
+                            return Err(deny(PermissionReason::MissingCapability));
+                        }
+                        check_role_ceiling(new_r, new.members_manage, actor_caps, actor_content)?;
+                    } else {
+                        // Account already live (held old.default_role without an explicit entry):
+                        // assigning any explicit role requires role.assign and BOTH old and new
+                        // role ceilings (I-1).
+                        if !actor_caps.has(GroupCaps::ROLE_ASSIGN) {
+                            return Err(deny(PermissionReason::MissingCapability));
+                        }
                         let old_def = old_roles[&old.default_role];
                         check_role_ceiling(old_def, old.members_manage, actor_caps, actor_content)?;
+                        check_role_ceiling(new_r, new.members_manage, actor_caps, actor_content)?;
                     }
-                    diff.added_subjects.push(subject);
                     diff.role_changes.push((subject, new_a.role_id));
                 }
             }
@@ -1389,7 +1383,6 @@ pub(crate) fn check_policy_diff_with_hygiene(
                     if old_a.role_id == ROLE_OWNER {
                         diff.removed_owners.push(acct);
                     }
-                    diff.removed_subjects.push(subject);
                 }
             }
             (None, None) => {}
@@ -1398,43 +1391,6 @@ pub(crate) fn check_policy_diff_with_hygiene(
 
     if !any_change {
         return Err(deny(PermissionReason::InvalidPolicyDiff));
-    }
-
-    // Compute demoted or removed accounts (I1, R2: ONLY accounts that left the live set in
-    // this commit, lost their explicit assignment while not live, or lost capabilities;
-    // untouched dormant accounts and newly joining accounts are never reported) for P5 frontier
-    // coverage (T5).
-    let mut candidate_accounts: BTreeSet<AccountId> = pre_live_accounts.iter().copied().collect();
-    for &Subject::Account(acct) in old_assignments.keys() {
-        candidate_accounts.insert(acct);
-    }
-
-    for acct in candidate_accounts {
-        let subj = Subject::Account(acct);
-        let removed_from_live =
-            pre_live_accounts.contains(&acct) && !post_live_accounts.contains(&acct);
-        let removed_dormant_entry = !post_live_accounts.contains(&acct)
-            && old_assignments.contains_key(&subj)
-            && !new_assignments.contains_key(&subj);
-        if removed_from_live || removed_dormant_entry {
-            diff.demoted_or_removed_accounts.insert(acct);
-            diff.demoted_or_removed_subjects.insert(subj);
-            continue;
-        }
-        let old_caps = old.effective_caps(&subj);
-        let new_caps = new.effective_caps(&subj);
-        let old_content = old
-            .role_for(&subj)
-            .map(|r| r.content.as_slice())
-            .unwrap_or(&[]);
-        let new_content = new
-            .role_for(&subj)
-            .map(|r| r.content.as_slice())
-            .unwrap_or(&[]);
-        if !old_caps.is_subset_of(new_caps) || !content_rules_subset_of(old_content, new_content) {
-            diff.demoted_or_removed_accounts.insert(acct);
-            diff.demoted_or_removed_subjects.insert(subj);
-        }
     }
 
     Ok(diff)
@@ -1685,45 +1641,29 @@ impl OwnerRemovalRecord {
     }
 }
 
-/// Privileged-operation frontier commitment for a removed or demoted account (`spec/01` P5).
-/// Populated in T5; carried inside [`SpaceCommitAad::frontiers`] (empty in T2a).
-#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
-pub struct DemotionFrontier {
-    pub account: AccountId,
-    pub cutoff_epoch: u64,
-    pub frontier_root: [u8; 32],
-    pub count: u64,
-}
-
 /// Combined MLS commit `authenticated_data` envelope for space commits carrying P2 owner
-/// removal/demotion record hashes and/or P5 demotion frontiers (`spec/01` I2, T2a r1 privacy).
+/// removal/demotion record hashes (`spec/01` I2, T2a r1 privacy; P5 demotion frontiers
+/// arrive in T5).
 ///
 /// Carries ONLY opaque 32-byte `record_hash` commitments (never `AccountId`s in clear),
 /// ordered positionally to match the commit's affected owners in ascending `AccountId` order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpaceCommitAad {
     pub owner_removal_hashes: Vec<[u8; 32]>,
-    pub frontiers: Vec<DemotionFrontier>,
 }
 
 impl SpaceCommitAad {
     pub fn is_empty(&self) -> bool {
-        self.owner_removal_hashes.is_empty() && self.frontiers.is_empty()
+        self.owner_removal_hashes.is_empty()
     }
 
-    /// Validate bounds, distinct record hashes, and strictly ascending frontier accounts.
+    /// Validate bounds and distinct record hashes.
     pub fn validate(&self) -> Result<(), CoreError> {
         limits::space_accounts(self.owner_removal_hashes.len())?;
-        limits::space_accounts(self.frontiers.len())?;
         let mut seen_hashes = BTreeSet::new();
         for hash in &self.owner_removal_hashes {
             if !seen_hashes.insert(hash) {
                 return Err(deny(PermissionReason::OwnerRemovalRecordInvalid));
-            }
-        }
-        for pair in self.frontiers.windows(2) {
-            if pair[0].account >= pair[1].account {
-                return Err(CoreError::Codec);
             }
         }
         Ok(())
@@ -1732,15 +1672,13 @@ impl SpaceCommitAad {
 
 impl Size for SpaceCommitAad {
     fn tls_serialized_len(&self) -> usize {
-        self.owner_removal_hashes.tls_serialized_len() + self.frontiers.tls_serialized_len()
+        self.owner_removal_hashes.tls_serialized_len()
     }
 }
 
 impl Serialize for SpaceCommitAad {
     fn tls_serialize<W: Write>(&self, writer: &mut W) -> Result<usize, TlsError> {
-        let mut written = self.owner_removal_hashes.tls_serialize(writer)?;
-        written += self.frontiers.tls_serialize(writer)?;
-        Ok(written)
+        self.owner_removal_hashes.tls_serialize(writer)
     }
 }
 
@@ -1748,14 +1686,8 @@ impl Deserialize for SpaceCommitAad {
     fn tls_deserialize<R: Read>(bytes: &mut R) -> Result<Self, TlsError> {
         let owner_removal_hashes =
             read_vec_bounded::<[u8; 32], _>(bytes, MAX_SPACE_ACCOUNTS, MAX_WIRE_MESSAGE_BYTES)?;
-        let frontiers = read_vec_bounded::<DemotionFrontier, _>(
-            bytes,
-            MAX_SPACE_ACCOUNTS,
-            MAX_WIRE_MESSAGE_BYTES,
-        )?;
         Ok(Self {
             owner_removal_hashes,
-            frontiers,
         })
     }
 }

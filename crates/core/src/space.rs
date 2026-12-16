@@ -681,11 +681,14 @@ impl Space {
                     ) else {
                         continue;
                     };
-                    // Committer cannot commit their own removal; self-leave must be proposed by target_acct.
+                    // Committer cannot commit their own removal; self-leave must be proposed by
+                    // a currently effective device of target_acct (I-2).
                     if target_acct == device.account {
                         continue;
                     }
-                    if identity_of(&prop_m.credential).ok().map(|(a, _)| a) != Some(target_acct) {
+                    if identity_of(&prop_m.credential).ok().map(|(a, _)| a) != Some(target_acct)
+                        || check_member(&prop_m, dir, now).is_err()
+                    {
                         continue;
                     }
                     // I4: deduplicate distinct proposals for the same leaf deterministically.
@@ -967,6 +970,11 @@ impl Space {
     }
 
     /// Rejoin a space by MLS external commit from an archived `GroupInfo` (spec/02).
+    ///
+    /// Requires `device` to be in `dir`'s effective roster for `device.account` at `now`,
+    /// `device.account` to already have a leaf in the archived group's ratchet tree,
+    /// and the `GroupInfo` signer leaf to be in the current effective roster
+    /// (non-signer leaves are authenticated against the trusted roster history).
     pub fn rejoin_external(
         p: &impl OpenMlsProvider,
         device: &Device,
@@ -978,6 +986,14 @@ impl Space {
     }
 
     /// Rejoin a space by MLS external commit during post-recovery restore (spec/02).
+    ///
+    /// Binds the `GroupInfo`'s `(group_id, epoch)` to `(expected_space, expected_epoch)`
+    /// from the opened archive entry. Identical to [`Self::rejoin_external`], except when
+    /// `device.account`'s current effective roster was installed by
+    /// [`crate::roster::SignerKind::Recovery`], the `GroupInfo` signer leaf may also match
+    /// that account's immediate predecessor roster (`version - 1`). Once any subsequent
+    /// roster update is installed, or for devices removed earlier than `version - 1`, the
+    /// signer must be in the current effective roster.
     pub fn rejoin_external_for_recovery(
         p: &impl OpenMlsProvider,
         device: &Device,
@@ -1035,6 +1051,10 @@ impl Space {
             .ratchet_tree()
             .ok_or(CoreError::Codec)?
             .ratchet_tree();
+        // Authenticate the GroupInfo signer leaf against the current effective
+        // roster (or, on the recovery path only when the current roster was
+        // installed by Recovery, its immediate predecessor), and non-signer
+        // leaves against the trusted roster history.
         let mut seen = BTreeSet::<(AccountId, DeviceId)>::new();
         // C1 / spec/01 line 32: external join requires an existing leaf in the GroupInfo tree.
         let mut account_present = false;
@@ -1701,43 +1721,6 @@ impl Space {
         )
     }
 
-    /// Close/archive the space (requires `space.close`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn close_space(
-        &mut self,
-        p: &impl OpenMlsProvider,
-        device: &Device,
-        roster_version: u64,
-        dir: &mut dyn RosterDirectory,
-        now: TimeSample,
-    ) -> Result<SpaceCommit, CoreError> {
-        let actor = self.actor_subject(device);
-        if !self
-            .policy
-            .effective_caps(&actor)
-            .has(GroupCaps::SPACE_CLOSE)
-        {
-            return Err(PermissionDenied(PermissionReason::MissingCapability));
-        }
-        self.commit(
-            p,
-            device,
-            roster_version,
-            vec![],
-            vec![],
-            Some(SpaceRule {
-                history_for_new_people: HistoryAccess::Deny,
-            }),
-            None,
-            &[],
-            OwnerRemovalCause::RemovedByOwner,
-            true,
-            dir,
-            now,
-            &mut NoopSink,
-        )
-    }
-
     fn build_owner_removal_aad(
         &self,
         p: &impl OpenMlsProvider,
@@ -1770,7 +1753,6 @@ impl Space {
         }
         let aad = SpaceCommitAad {
             owner_removal_hashes: hashes,
-            frontiers: Vec::new(),
         };
         aad.validate()?;
         Ok((records, Some(encode(&aad)?)))
@@ -2074,6 +2056,9 @@ impl Space {
 
     /// Report device removals, owner removals, and role changes only after authenticating,
     /// admitting and merging the commit.
+    /// Before calling `admit`, authenticate the commit in the trial group,
+    /// admit the member sender and resolve trusted rosters through `dir`.
+    /// For an external commit, `admit` checks the joining leaf itself.
     pub fn process_with_events(
         &mut self,
         p: &Provider,
@@ -2095,6 +2080,8 @@ impl Space {
         if message.wire_format() != WireFormat::PrivateMessage && !message.is_external() {
             return Err(AdmissionDenied(ExternalJoinNotAllowed));
         }
+        // Spaces retain no past epochs. Reject misrouted or stale frames
+        // before allocating a trial store. These headers confer no authority.
         if message.group_id() != self.group.group_id() || message.epoch() != self.group.epoch() {
             return Err(mls(()));
         }
@@ -2239,6 +2226,7 @@ impl Space {
                 Ok(events)
             }
             ProcessedMessageContent::ApplicationMessage(data) => {
+                // Persist the authenticated application's receive ratchet.
                 let message = crate::wire::protocol(msg)?
                     .try_into_protocol_message()
                     .map_err(mls)?;
@@ -2548,5 +2536,148 @@ mod tests {
         assert_eq!(staged(&space), before);
         space.merge_pending_commit_at(&p, now).unwrap();
         assert_eq!(space.epoch(), 1);
+    }
+
+    #[test]
+    fn m7_selector_skips_cross_account_and_sole_owner_remove_proposals() {
+        use crate::{
+            account::Account, generate_recovery_key, permissions::ROLE_GUEST, roster::RosterView,
+        };
+        let now = TimeSample {
+            wall_secs: 100_000,
+            mono_secs: 0,
+            boot_id: [1; 16],
+        };
+        let mk = |now: TimeSample| {
+            let p = Provider::new().unwrap();
+            let acct = AccountId::random(p.rand()).unwrap();
+            let dev = Device::generate(&p, acct).unwrap();
+            let (code, rec_pk) = generate_recovery_key(&p).unwrap();
+            let seal_pk = code.seal_keypair(acct, p.crypto()).unwrap().public;
+            let (account, _) = Account::create(&p, &dev, rec_pk, seal_pk, None, now).unwrap();
+            (p, dev, account)
+        };
+        let (p_owner, dev_owner, mut acct_owner) = mk(now);
+        let (p_guest, dev_guest, mut acct_guest) = mk(now);
+        let (p_carol, dev_carol, mut acct_carol) = mk(now);
+
+        let mut dir: BTreeMap<AccountId, RosterView> = BTreeMap::from([
+            (dev_owner.account, acct_owner.roster().clone()),
+            (dev_guest.account, acct_guest.roster().clone()),
+            (dev_carol.account, acct_carol.roster().clone()),
+        ]);
+
+        let mut s_owner = Space::create(&p_owner, &dev_owner, SpaceRule::default(), now).unwrap();
+        let c1 = s_owner
+            .add_person_with_role(
+                &p_owner,
+                &dev_owner,
+                0,
+                acct_guest.roster(),
+                vec![dev_guest.key_package(&p_guest).unwrap()],
+                ROLE_GUEST,
+                now,
+            )
+            .unwrap();
+        let mut s_guest = Space::join(
+            &p_guest,
+            &dev_guest,
+            c1.welcome.as_ref().unwrap(),
+            &mut dir,
+            now,
+        )
+        .unwrap();
+        let c2 = s_owner
+            .add_person(
+                &p_owner,
+                &dev_owner,
+                0,
+                acct_carol.roster(),
+                vec![dev_carol.key_package(&p_carol).unwrap()],
+                now,
+            )
+            .unwrap();
+        s_guest
+            .process(&p_guest, &c2.commit, &mut dir, now)
+            .unwrap();
+        let mut s_carol = Space::join(
+            &p_carol,
+            &dev_carol,
+            c2.welcome.as_ref().unwrap(),
+            &mut dir,
+            now,
+        )
+        .unwrap();
+
+        // 1. Cross-account Remove proposal (guest targeting carol) injected directly into s_owner's
+        //    pending queue -> selector at space.rs:688 MUST skip it so Carol is NOT evicted.
+        let carol_idx = s_guest
+            .group
+            .members()
+            .find(|m| m.signature_key.as_slice() == dev_carol.public_key())
+            .unwrap()
+            .index;
+        let (cross_prop, _) = s_guest
+            .group
+            .propose_remove_member(&p_guest, dev_guest.signer(), carol_idx)
+            .unwrap();
+        let cross_msg = crate::wire::protocol(&encode(&cross_prop).unwrap())
+            .unwrap()
+            .try_into_protocol_message()
+            .unwrap();
+        let ProcessedMessageContent::ProposalMessage(q_cross) = s_owner
+            .group
+            .process_message(&p_owner, cross_msg)
+            .unwrap()
+            .into_content()
+        else {
+            panic!("expected ProposalMessage");
+        };
+        s_owner
+            .group
+            .store_pending_proposal(p_owner.storage(), *q_cross)
+            .unwrap();
+
+        let refresh1 = s_owner
+            .self_update(&p_owner, &dev_owner, &mut dir, now)
+            .unwrap();
+        s_carol
+            .process(&p_carol, &refresh1.commit, &mut dir, now)
+            .unwrap();
+        s_guest
+            .process(&p_guest, &refresh1.commit, &mut dir, now)
+            .unwrap();
+
+        // 2. Sole-owner self-leave Remove proposal injected directly into s_carol's pending queue
+        //    -> selector (last-owner guard) MUST skip it so self_update succeeds and owner stays.
+        let owner_idx = s_owner.group.own_leaf_index();
+        let (owner_prop, _) = s_owner
+            .group
+            .propose_remove_member(&p_owner, dev_owner.signer(), owner_idx)
+            .unwrap();
+        let owner_msg = crate::wire::protocol(&encode(&owner_prop).unwrap())
+            .unwrap()
+            .try_into_protocol_message()
+            .unwrap();
+        let ProcessedMessageContent::ProposalMessage(q_owner) = s_carol
+            .group
+            .process_message(&p_carol, owner_msg)
+            .unwrap()
+            .into_content()
+        else {
+            panic!("expected ProposalMessage");
+        };
+        s_carol
+            .group
+            .store_pending_proposal(p_carol.storage(), *q_owner)
+            .unwrap();
+
+        let refresh2 = s_carol
+            .self_update(&p_carol, &dev_carol, &mut dir, now)
+            .unwrap();
+        s_owner
+            .process(&p_owner, &refresh2.commit, &mut dir, now)
+            .unwrap();
+        assert_eq!(s_owner.epoch(), s_carol.epoch());
     }
 }

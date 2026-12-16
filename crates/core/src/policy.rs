@@ -451,15 +451,15 @@ pub(crate) fn admit_with_context(
         let is_dropped_hygiene = effective.account == target_acct
             && !listed(effective, target_dev, &member.signature_key);
 
-        // Self-leave hygiene: proposal sender belongs to target_acct.
-        let proposer_acct = match q.sender() {
-            Sender::Member(prop_idx) => group
-                .member_at(*prop_idx)
-                .and_then(|m| identity_of(&m.credential).ok())
-                .map(|(acct, _)| acct),
-            _ => None,
+        // Self-leave hygiene (I-2): proposal sender belongs to target_acct AND the
+        // proposing device still passes `check_member` against its current effective roster.
+        let is_self_proposal = match q.sender() {
+            Sender::Member(prop_idx) => group.member_at(*prop_idx).is_some_and(|prop_m| {
+                identity_of(&prop_m.credential).ok().map(|(acct, _)| acct) == Some(target_acct)
+                    && check_member(&prop_m, dir, now).is_ok()
+            }),
+            _ => false,
         };
-        let is_self_proposal = proposer_acct == Some(target_acct);
 
         if !is_dropped_hygiene && !is_self_proposal {
             if !actor_caps.has(GroupCaps::MEMBER_REMOVE) {
@@ -563,12 +563,6 @@ pub(crate) fn admit_with_context(
         let aad: SpaceCommitAad = decode_exact(commit_aad)
             .map_err(|_| PermissionDenied(PermissionReason::OwnerRemovalRecordInvalid))?;
         aad.validate()?;
-        // M1: frontiers are populated in T5; reject unverified frontiers in T2a.
-        if !aad.frontiers.is_empty() {
-            return Err(PermissionDenied(
-                PermissionReason::OwnerRemovalRecordInvalid,
-            ));
-        }
         if aad.owner_removal_hashes.len() != removed_owners_set.len() {
             return Err(PermissionDenied(
                 PermissionReason::OwnerRemovalRecordInvalid,
