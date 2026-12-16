@@ -324,8 +324,8 @@ impl<'a> CheckedLineage<'a> {
             epoch: self.predecessor.epoch,
             key: plaintext,
             // `check_old` compares it with the commitment agreed by the group.
-            walked: None,
-            archived: None,
+            source: super::super::Source::Own,
+            disputed: false,
         };
         self.check_old(&old, c)?;
         Ok(old)

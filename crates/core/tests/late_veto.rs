@@ -358,7 +358,12 @@ fn invalid_or_foreign_objects_never_count_as_late() {
         rival_genesis,
         other.remove(&other.g, &other.b, &other.a), // another account's roster
     ] {
-        assert_eq!(f.publish(&mut s, &r, after), Ok(()));
+        let honest = f.publish(&mut s, &r, after);
+        let unverified = [PublishRefusal::DoesNotVerify, PublishRefusal::ParentMissing];
+        assert!(unverified.iter().any(|e| honest == Err(*e)), "{honest:?}");
+        // Stored without that check, it isn't late and doesn't move the server's view.
+        let raw = r.tls_serialize_detached().unwrap();
+        assert_eq!(s.publish_unverified_roster(f.account(), raw), Ok(()));
     }
     assert_eq!(s.publish_roster(f.account(), vec![0xFF; 7]), UNKNOWN);
 
@@ -374,7 +379,9 @@ fn invalid_or_foreign_objects_never_count_as_late() {
 
     // None of it counts as the next version, so the first valid one is not late.
     let outsider = f.add(&change, &f.device(), &f.b);
-    f.publish(&mut s, &outsider, after + 1).unwrap();
+    s.set_server_time(ServerTime(after + 1));
+    let raw = outsider.tls_serialize_detached().unwrap();
+    s.publish_unverified_roster(f.account(), raw).unwrap();
     let next = f.add(&change, &f.fresh, &f.a);
     assert_eq!(f.publish(&mut s, &next, after + 2), Ok(()));
     let rival = f.add(&change, &f.device(), &f.a);
@@ -798,7 +805,15 @@ fn accept(
 ) -> (Result<RosterChange, CoreError>, Vec<SecurityEvent>) {
     let mut sink = VecSink::default();
     let hash = f.hash(change);
-    let result = view.accept_denied_change(hash, sample(at), f.p.crypto(), &mut sink);
+    // The list is a contact's here. The key log rule for the own account is in kt_freshness.
+    let (p, id) = (&f.p, AccountId::random(f.p.rand()).unwrap());
+    let (own, code) = (
+        Device::generate(p, id).unwrap(),
+        f.code.public_key().to_vec(),
+    );
+    let (account, _) = Account::create(p, &own, code, vec![1; 1216], sample(at)).unwrap();
+    let result =
+        account.accept_denied_contact_change(view, hash, sample(at), p.crypto(), &mut sink);
     (result, sink.0)
 }
 

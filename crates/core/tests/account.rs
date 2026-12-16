@@ -903,7 +903,7 @@ fn tenant_seal_is_sealed_to_the_tenant_key_with_its_own_share() {
         p.crypto()
     )
     .is_err());
-    let (_, roots) = open_history_seal_with_keypair(
+    let (key, roots) = open_history_seal_with_keypair(
         &tenant_kp,
         &tenant_seals.escrow.share,
         &tenant_seals.history,
@@ -912,6 +912,9 @@ fn tenant_seal_is_sealed_to_the_tenant_key_with_its_own_share() {
         p.crypto(),
     )
     .unwrap();
+    // Nothing in the archive can put the key behind the code in doubt, also after a restart.
+    let (origin, _) = key.to_save().unwrap();
+    assert_eq!(origin, gotthard_core::history::KeyOrigin::Own);
     assert_eq!(
         roots,
         vec![gotthard_core::recovery::IndexCommitment {

@@ -4,6 +4,9 @@ use super::*;
 use crate::{sample, HonestServer, InMemoryKeyStore};
 use gotthard_core::{roster::RECOVERY_DELAY_SECS, store::StateStore};
 
+#[path = "archive_dispute_tests.rs"]
+mod disputed;
+
 type Blobs = BTreeMap<Vec<u8>, Vec<u8>>;
 
 const ARCHIVES: &[u8] = b"archive/";

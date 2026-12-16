@@ -294,7 +294,9 @@ Whenever unchecked after restore or `age >= KT_WARN_SECS`, `SecurityEvent::KtSta
 - The moment of the Stop isn't saved. After a restart every audit is forgotten too, so the next one is newer. Section 10 will save the audit, so it must then save the moment of the Stop as well, or ask for a new audit after each restart.
 - **An audit proves only a recent view of the log.** It doesn't show that the log holds the stopped change. The log entry itself can also be older than the Stop. This holds until T7 compares the roster version in the log.
 
-`RosterView::accept_denied_change` can't ask, so on the view of the person's own account it refuses the same changes with `KtStale`, also after a fresh check. The key log doesn't cover a contact's change yet. The app must ask the contact another way.
+**Draft for Ryan. A list without its account.** `RosterView::accept_denied_change` can't ask the key log and doesn't know whose list it has. It takes only a change that just removes devices, for every list. Any other gives `AcceptThroughAccount` and changes nothing, also after a fresh check. This holds wherever the list comes from: a saved state, signed versions or a recovery. So during a recovery the person can't accept a stopped change before the account exists again.
+
+The key log doesn't cover a contact's change yet, so the app must ask the contact another way and then call `Account::accept_denied_contact_change`. That call gives `AcceptThroughAccount` for the person's own list and for any list that is connected to an account. **Limit:** if a device has two accounts, each one's list counts as a contact's for the other, so the app must accept changes to its own lists through the account they belong to.
 
 ### What a restart means before snapshot section 10 lands (**Draft for Ryan**)
 

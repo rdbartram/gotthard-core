@@ -405,15 +405,18 @@ fn decrypt_chunk_ct(
     }
 }
 
-/// Chunk keys for every history key that may be the true one, and the associated data.
-type ReadKeys = (Vec<Zeroizing<[u8; KEY_LEN]>>, Vec<u8>);
+/// A chunk key with the history key it comes from.
+type ReadKey<K> = (Zeroizing<[u8; KEY_LEN]>, K);
 
-fn prepare_read_keys(
+/// Chunk keys for every history key that may be the true one, and the associated data.
+type ReadKeys<'a> = (Vec<ReadKey<&'a HistoryKey>>, Vec<u8>);
+
+fn prepare_read_keys<'a>(
     desc: &ChunkDescriptor,
     expected: &TrustedItemRef,
-    chain: &HistoryChain,
+    chain: &'a HistoryChain,
     crypto: &impl OpenMlsCrypto,
-) -> Result<ReadKeys, CoreError> {
+) -> Result<ReadKeys<'a>, CoreError> {
     let ItemFormat::Chunked { object_id } = expected.format else {
         return Err(CoreError::ItemOpenFailed);
     };
@@ -433,10 +436,9 @@ fn prepare_read_keys(
         }
         let chunk_root = derive_chunk_root(history_key, &item_header, crypto)
             .map_err(|_| CoreError::ItemOpenFailed)?;
-        keys.push(
-            derive_chunk_key(&chunk_root, object_id, crypto)
-                .map_err(|_| CoreError::ItemOpenFailed)?,
-        );
+        let chunk_key = derive_chunk_key(&chunk_root, object_id, crypto)
+            .map_err(|_| CoreError::ItemOpenFailed)?;
+        keys.push((chunk_key, history_key));
     }
     if keys.is_empty() {
         return Err(CoreError::ItemOpenFailed);
@@ -447,8 +449,8 @@ fn prepare_read_keys(
 
 /// Open a record and keep only the key that opened it, so one object never mixes branches.
 /// A record that opens under two keys is refused (see `HistoryChain::open_with`).
-fn decrypt_and_settle_key(
-    keys: &mut Vec<Zeroizing<[u8; KEY_LEN]>>,
+fn decrypt_and_settle_key<K>(
+    keys: &mut Vec<ReadKey<K>>,
     desc: &ChunkDescriptor,
     aad: &[u8],
     index: u32,
@@ -457,7 +459,7 @@ fn decrypt_and_settle_key(
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
     let mut plaintext = None;
     keys.retain(
-        |key| match decrypt_chunk_ct(key, desc, aad, index, ct, crypto) {
+        |(key, _)| match decrypt_chunk_ct(key, desc, aad, index, ct, crypto) {
             Ok(opened) => {
                 plaintext = Some(opened);
                 true
@@ -747,6 +749,9 @@ pub fn open_object_with_receipt(
     if held {
         return Err(CoreError::AuthorRemovedUnsealed);
     }
+    for (_, opened_under) in decrypt.iter().flat_map(|(keys, _)| keys) {
+        chain.report_disputed(opened_under, sink);
+    }
     Ok((desc, crate::authorship::AcceptedObject(verified)))
 }
 
@@ -941,7 +946,11 @@ fn open_proven_record(
     )?
     .accepted_content()?;
     let (mut keys, aad) = prepare_read_keys(descriptor, expected, chain, crypto)?;
-    decrypt_and_settle_key(&mut keys, descriptor, &aad, index, ct, crypto)
+    let plaintext = decrypt_and_settle_key(&mut keys, descriptor, &aad, index, ct, crypto)?;
+    for (_, opened_under) in &keys {
+        chain.report_disputed(opened_under, sink);
+    }
+    Ok(plaintext)
 }
 
 #[cfg(test)]
@@ -1008,9 +1017,13 @@ mod tests {
             )
             .unwrap();
         let open = |fills: &[u8]| {
-            let mut keys: Vec<_> = fills.iter().copied().map(key).collect();
-            decrypt_and_settle_key(&mut keys, &desc, &aad, 0, &ct, p.crypto())
-                .map(|text| (text.to_vec(), keys.iter().map(|k| k[0]).collect::<Vec<_>>()))
+            let mut keys: Vec<_> = fills.iter().map(|fill| (key(*fill), ())).collect();
+            decrypt_and_settle_key(&mut keys, &desc, &aad, 0, &ct, p.crypto()).map(|text| {
+                (
+                    text.to_vec(),
+                    keys.iter().map(|(k, ())| k[0]).collect::<Vec<_>>(),
+                )
+            })
         };
         assert_eq!(open(&[2, 1, 3]).unwrap(), (body, vec![1]));
         assert_eq!(open(&[2, 3]), Err(CoreError::ItemOpenFailed));

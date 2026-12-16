@@ -604,7 +604,7 @@ impl Account {
         let mut retained = BTreeSet::new();
         for member in group.members() {
             if member.encryption_key.len() != HYBRID_LEN
-                || !retained.insert(retained_id(&member, &state.roster)?)
+                || !retained.insert(restored_id(&member, &state.roster)?)
             {
                 return Err(CoreError::Codec);
             }
@@ -949,8 +949,32 @@ impl Account {
             Ok(crate::kt::KtGate::Allow)
         ) && audited
             .is_some_and(|at| self.roster.checked_after_stop(&proposal_hash, at));
+        let widening = may_widen.then_some(()).ok_or(CoreError::KtStale);
         self.roster
-            .accept_denied(proposal_hash, now, may_widen, crypto, sink)
+            .accept_denied(proposal_hash, now, widening, crypto, sink)
+    }
+
+    /// Install a contact's change that this device refuses because of a veto. Call it only after
+    /// the person has asked the contact another way. The key log doesn't cover contacts yet.
+    ///
+    /// The person's own list, or any list that belongs to an [`Account`], gives
+    /// [`CoreError::AcceptThroughAccount`] and changes nothing. If this device has a second
+    /// account, its list counts as a contact's here: the app must accept changes to its own
+    /// lists through the account they belong to, with [`Self::accept_denied_change`].
+    ///
+    /// The rest is as for [`RosterView::accept_denied_change`].
+    pub fn accept_denied_contact_change(
+        &self,
+        contact: &mut RosterView,
+        proposal_hash: [u8; 32],
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<crate::roster::RosterChange, CoreError> {
+        if contact.has_group() || contact.tip().roster.account == self.roster.tip().roster.account {
+            return Err(CoreError::AcceptThroughAccount);
+        }
+        contact.accept_denied(proposal_hash, now, Ok(()), crypto, sink)
     }
 
     pub fn due_self_update(&self, now: TimeSample) -> bool {
@@ -2104,6 +2128,22 @@ pub(crate) fn retained_id(member: &Member, view: &RosterView) -> Result<DeviceId
             } else {
                 Err(deny(AdmissionReason::KeyNotInRoster))
             }
+        }
+        other => other,
+    }
+}
+
+/// [`retained_id`] for opening saved state. Before the restart, this device already had
+/// every leaf that its own authenticated chain has ever listed, so a removal that took
+/// effect at once may still wait for its MLS Remove. This only lets the group open: sending,
+/// receiving and commits keep their own, stricter checks.
+pub(crate) fn restored_id(member: &Member, view: &RosterView) -> Result<DeviceId, CoreError> {
+    let (_, id) = identity_of(&member.credential)?;
+    match retained_id(member, view) {
+        Err(CoreError::AdmissionDenied(AdmissionReason::KeyNotInRoster))
+            if view.was_listed(id, &member.signature_key) =>
+        {
+            Ok(id)
         }
         other => other,
     }

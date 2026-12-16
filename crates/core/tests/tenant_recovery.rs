@@ -823,3 +823,51 @@ fn recovery_still_works_under_both_policies_but_not_with_a_lost_id() {
         }
     }
 }
+
+/// The company's admin recovers Anna's account at once. The stolen laptop, listed until then,
+/// posts a list whose parent it invented. Her new phone must still get in.
+#[test]
+fn an_invented_parent_cannot_stop_an_immediate_admin_recovery() {
+    use gotthard_testkit::{DeliveryServer, HonestServer, PublishRefusal};
+    use tls_codec::Serialize;
+    let f = Setup::new(TenantAccountAccess::Immediate);
+    let (crypto, account) = (f.p.crypto(), f.a.account);
+    let (chain, now) = ([f.g.clone()], sample(T + 1));
+    let wire = |l: &SignedRoster| l.tls_serialize_detached().unwrap();
+    let proposal = start_tenant_recovery(&f.p, f.tenant.signer(), &chain, &f.fresh, now).unwrap();
+    for honest in [true, false] {
+        let mut s = HonestServer::default();
+        s.set_server_time(ServerTime(T + 1));
+        for list in [&f.g, &proposal] {
+            s.publish_roster(account, wire(list)).unwrap();
+        }
+        for version in [1, 2, 3] {
+            let mut list = f.g.roster.clone();
+            (list.version, list.prev) = (version, [9; 32]);
+            let list = list.sign(f.a.signer(), SignerKind::Device).unwrap();
+            if honest {
+                let got = s.publish_roster(account, wire(&list));
+                assert_eq!(got, Err(PublishRefusal::ParentMissing));
+            } else {
+                s.publish_unverified_roster(account, wire(&list)).unwrap();
+            }
+        }
+        let log = s.rosters(account);
+        let log: Vec<SignedRoster> = log
+            .iter()
+            .map(|r| gotthard_core::decode_exact(r).unwrap())
+            .collect();
+        let sink = &mut VecSink::default();
+        let mut view =
+            observe_tenant_recovery(&chain, proposal.clone(), now, crypto, sink).unwrap();
+        let group = SpaceId(account.0);
+        // There is no group info here, so `Codec` means that the whole log was read.
+        let got = complete_recovery(&f.p, &f.fresh, &mut view, &log, &[], group, 0, now);
+        let expected = if honest {
+            CoreError::Codec
+        } else {
+            CoreError::RosterFork
+        };
+        assert_eq!(got.err(), Some(expected));
+    }
+}

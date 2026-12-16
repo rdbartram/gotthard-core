@@ -407,7 +407,7 @@ impl Sections<'_> {
             .ok_or(CoreError::NotInRoster)?;
         if crate::device::identity_of(&own.credential)?
             != (self.roster.tip().roster.account, self.device)
-            || crate::account::retained_id(&own, &self.roster)? != self.device
+            || crate::account::restored_id(&own, &self.roster)? != self.device
         {
             return Err(CoreError::NotInRoster);
         }

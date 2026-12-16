@@ -26,8 +26,8 @@ use gotthard_core::{
     device::{identity_of, Device},
     generate_recovery_key,
     history::{
-        wrap, ArchiveEntry, HistoryChain, HistoryKey, HistoryWalker, WalkStep, WrapVerification,
-        WrappedHistoryKey,
+        wrap, ArchiveEntry, HistoryChain, HistoryKey, HistoryWalker, KeyOrigin, WalkStep,
+        WrapVerification, WrappedHistoryKey,
     },
     item::{open_item_with_receipt, ContentType, SealedItem},
     policy::RosterDirectory,
@@ -48,8 +48,26 @@ use openmls_libcrux_crypto::Provider;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+/// What limits the search from the device's own keys, see [`HistoryChain::full_walk`].
+#[derive(Default)]
+struct FullWalks {
+    /// Spaces searched since the last sync.
+    walked: BTreeSet<SpaceId>,
+    /// What the last search of a space had to go on. The same again would find the same.
+    /// Not saved, so a restart searches once more.
+    basis: BTreeMap<SpaceId, Vec<u8>>,
+    /// How many wraps the server handed over for the last walk of any kind.
+    served: usize,
+    /// Spaces with a message reported as closed since the last sync.
+    reported: BTreeSet<SpaceId>,
+}
+
 pub struct TestClient {
     index_cursor: std::cell::RefCell<gotthard_core::account::IndexArchiveCursor>,
+    full_walk: FullWalks,
+    /// Number of those walks so far, for tests.
+    #[cfg(test)]
+    full_walks: usize,
     recovery_index: Option<gotthard_core::account::ReleasedIndex>,
     recovery_checkpoint: Option<HistoryKey>,
     /// This device's own wrap from the first account epoch after the released one.
@@ -209,6 +227,8 @@ fn roster_refused(refusal: PublishRefusal) -> CoreError {
             CoreError::RosterFork
         }
         PublishRefusal::UnknownFormat => CoreError::UnsupportedVersion(PROTOCOL_VERSION),
+        PublishRefusal::ParentMissing => CoreError::RosterChainMissing,
+        PublishRefusal::DoesNotVerify => CoreError::RosterFork,
     }
 }
 
@@ -276,20 +296,28 @@ fn is_invalid_pending_veto_input(err: &CoreError) -> bool {
     )
 }
 
+fn wrap_prefix(space: SpaceId) -> Vec<u8> {
+    format!("wrap/{}/", hex(&space.0)).into_bytes()
+}
+
+/// The wraps of a space, and how many blobs the server handed over, also unreadable ones.
+fn served_wraps(s: &mut dyn DeliveryServer, space: SpaceId) -> (Vec<WrappedHistoryKey>, usize) {
+    let mut wraps = Vec::new();
+    let mut served = 0;
+    for key in s.list_blobs(&wrap_prefix(space)) {
+        if let Some(raw) = s.get_blob(&key) {
+            served += 1;
+            wraps.extend(decode_exact(&raw));
+        }
+    }
+    (wraps, served)
+}
+
 fn load_wraps(
     s: &mut dyn DeliveryServer,
     space: SpaceId,
 ) -> Result<Vec<WrappedHistoryKey>, CoreError> {
-    let prefix = format!("wrap/{}/", hex(&space.0)).into_bytes();
-    let mut wraps = Vec::new();
-    for key in s.list_blobs(&prefix) {
-        if let Some(raw) = s.get_blob(&key) {
-            if let Ok(wrap) = decode_exact(&raw) {
-                wraps.push(wrap);
-            }
-        }
-    }
-    Ok(wraps)
+    Ok(served_wraps(s, space).0)
 }
 
 /// Record only epochs actually observed through the local MLS state. Adjacent
@@ -369,7 +397,7 @@ fn unwrap_chain_paginated(
 
 /// Walk backward from `start_epoch` toward `down_to` in bounded pages, stepping across
 /// any `Deny` breaks using archived keys already stored in `space.history()` without
-/// fabricating wraps.
+/// fabricating wraps. Returns the first error, after going on below it where keys are held.
 fn unwrap_space_history(
     space: &mut Space,
     wraps: &[WrappedHistoryKey],
@@ -382,17 +410,30 @@ fn unwrap_space_history(
     if start_epoch <= down_to {
         return Ok(());
     }
-    let Some(start_key) = space.history().known(space.id(), start_epoch).cloned() else {
+    let (chain, id) = (space.history(), space.id());
+    if chain.candidates(id, start_epoch).is_empty() {
         return Ok(());
-    };
+    }
     let members = space.membership_at_current_epoch()?;
-    let mut walker = HistoryWalker::new(start_key, wraps, down_to)?
+    let mut walker = HistoryWalker::from_held(chain, id, start_epoch, wraps, down_to)?
         .with_current_members(members.into_iter().map(|m| m.account));
-    while walker.next_page_into_observing(space.history_mut(), crypto, verification, |r| {
-        receipts.push(r)
-    })? == WalkStep::More
-    {}
-    Ok(())
+    let mut failed = Ok(());
+    loop {
+        let history = space.history_mut();
+        let step = walker.next_page_into_observing(history, crypto, verification, |r| {
+            receipts.push(r);
+        });
+        match step {
+            Ok(WalkStep::More) => continue,
+            Ok(WalkStep::Done) => break,
+            Ok(WalkStep::Gap { .. }) => {}
+            Err(err) => failed = failed.and(Err(err)),
+        }
+        if !walker.resume_below_gap(space.history()) {
+            break;
+        }
+    }
+    failed
 }
 
 impl TestClient {
@@ -434,6 +475,9 @@ impl TestClient {
             backfill_omissions: BTreeMap::new(),
             personal_archive_epochs: BTreeSet::new(),
             index_cursor: Default::default(),
+            full_walk: Default::default(),
+            #[cfg(test)]
+            full_walks: 0,
             archived_space_keys: BTreeMap::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),
@@ -444,6 +488,35 @@ impl TestClient {
         };
         client.publish_account_recovery_state(s)?;
         Ok((client, code))
+    }
+
+    /// Publish this device's next list. If the server lacks the one it is built on, send that
+    /// one first. The device holds all of them.
+    fn publish_list(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        list: &SignedRoster,
+    ) -> Result<(), CoreError> {
+        let account = self.device.account;
+        let mut unsent = vec![list.clone()];
+        // Go down until the server takes one, then up again. Each way ends, whatever it answers.
+        while let Some(next) = unsent.last() {
+            match s.publish_roster(account, bytes(next)?) {
+                Ok(()) => break,
+                Err(PublishRefusal::ParentMissing) => {}
+                Err(refusal) => return Err(roster_refused(refusal)),
+            }
+            let below = next.roster.version.checked_sub(1);
+            let mut own = self.account.roster().history();
+            let parent = own.find(|r| Some(r.roster.version) == below).cloned();
+            unsent.push(parent.ok_or(CoreError::RosterChainMissing)?);
+        }
+        unsent.pop();
+        for next in unsent.iter().rev() {
+            s.publish_roster(account, bytes(next)?)
+                .map_err(roster_refused)?;
+        }
+        Ok(())
     }
 
     pub fn revoke_device(
@@ -460,8 +533,7 @@ impl TestClient {
         self.last_security_events.extend(events.0);
         let (proposal, manifest) = result?;
         crate::server::publish_removal_manifest(s, self.device.account, target, &manifest)?;
-        s.publish_roster(self.device.account, bytes(&proposal)?)
-            .map_err(roster_refused)?;
+        self.publish_list(s, &proposal)?;
         Ok(proposal)
     }
 
@@ -514,8 +586,7 @@ impl TestClient {
             )?,
             wrap_bytes,
         );
-        s.publish_roster(self.device.account, bytes(&approval.roster)?)
-            .map_err(roster_refused)?;
+        self.publish_list(s, &approval.roster)?;
         self.cursor = s.post(self.account.id().0, approval.commit);
         // Carry the delivery cursor as queue metadata alongside the paired response.
         s.send_welcome(
@@ -608,6 +679,9 @@ impl TestClient {
             backfill_omissions: BTreeMap::new(),
             personal_archive_epochs: BTreeSet::new(),
             index_cursor: Default::default(),
+            full_walk: Default::default(),
+            #[cfg(test)]
+            full_walks: 0,
             archived_space_keys: BTreeMap::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),
@@ -714,7 +788,12 @@ impl TestClient {
                 self.already_took_effect.insert(message.veto.proposal_hash);
             }
             // Only for rosters. The device keeps the veto and sends it again with each sync.
-            Err(PublishRefusal::UnknownFormat | PublishRefusal::BuiltOnLostChange) => {}
+            Err(
+                PublishRefusal::UnknownFormat
+                | PublishRefusal::BuiltOnLostChange
+                | PublishRefusal::ParentMissing
+                | PublishRefusal::DoesNotVerify,
+            ) => {}
         }
     }
 
@@ -829,6 +908,8 @@ impl TestClient {
         now: TimeSample,
         sink: &mut dyn gotthard_core::SecurityEventSink,
     ) -> Result<Vec<String>, CoreError> {
+        self.full_walk.walked.clear();
+        self.full_walk.reported.clear();
         let retry = self.sync_reports.pending();
         let mut batch = SyncEvents::default();
         let told = self.already_took_effect.len();
@@ -1298,8 +1379,7 @@ impl TestClient {
                         )?;
                     }
                     self.recovery_backfill = Some(update.roster.hash(self.p.crypto())?);
-                    s.publish_roster(self.device.account, bytes(&update.roster)?)
-                        .map_err(roster_refused)?;
+                    self.publish_list(s, &update.roster)?;
                     return Ok(false);
                 }
                 Err(CoreError::BackfillAllOmitted { omitted }) => {
@@ -1674,6 +1754,132 @@ impl TestClient {
         s: &mut dyn DeliveryServer,
         space: SpaceId,
         epoch: u64,
+        membership: &[SpaceMembershipInterval],
+        evidence: &RetiredReadProofs,
+    ) -> Result<(), CoreError> {
+        let history = self.space_history(space)?;
+        let Some(start) = history.nearest_at_or_after(space, epoch) else {
+            return Ok(());
+        };
+        let start = start.epoch;
+        let result = self.walk_space_history(s, space, start, epoch, membership, evidence);
+        if self
+            .space_history(space)?
+            .candidates(space, epoch)
+            .is_empty()
+        {
+            // The walk may have begun at a false archive key.
+            self.walk_from_own_key(s, space, epoch, membership, evidence)?;
+        }
+        // A bad wrap doesn't matter once a key is held for the epoch.
+        if self
+            .space_history(space)?
+            .candidates(space, epoch)
+            .is_empty()
+        {
+            result
+        } else {
+            Ok(())
+        }
+    }
+
+    fn space_history(&self, space: SpaceId) -> Result<&HistoryChain, CoreError> {
+        let joined = self.spaces.get(&space).ok_or(CoreError::ItemOpenFailed)?;
+        Ok(joined.history())
+    }
+
+    /// An archive key can be false, so look for another one from the device's own key down, for
+    /// the whole space at once. It can be a long walk, so do it at most once per sync, and only
+    /// if there is something new since the last time. Returns whether it ran.
+    fn walk_from_own_key(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        space: SpaceId,
+        epoch: u64,
+        membership: &[SpaceMembershipInterval],
+        evidence: &RetiredReadProofs,
+    ) -> Result<bool, CoreError> {
+        let Some(joined) = self.spaces.get(&space) else {
+            return Ok(false);
+        };
+        let Some((own, down_to)) = joined.history().full_walk(space, epoch) else {
+            return Ok(false);
+        };
+        if self.full_walk.walked.contains(&space) {
+            return Ok(false);
+        }
+        let before = self.search_basis(s, space, membership, evidence)?;
+        if self.full_walk.basis.get(&space) == Some(&before) {
+            return Ok(false);
+        }
+        self.full_walk.walked.insert(space);
+        #[cfg(test)]
+        {
+            self.full_walks += 1;
+        }
+        // Whatever the walk found before it failed is kept, and the caller tries again with it.
+        let _ = self.walk_space_history(s, space, own, down_to, membership, evidence);
+        // A wrap that the server lists but doesn't hand over may come later.
+        let names = s.list_blobs(&wrap_prefix(space));
+        if names.len() == self.full_walk.served {
+            let after = self.search_basis(s, space, membership, evidence)?;
+            self.full_walk.basis.insert(space, after);
+        }
+        Ok(true)
+    }
+
+    /// Hash of everything that decides what a search finds: the wraps that the server lists,
+    /// the archive keys, and the proofs of who was in the space. Reads no blob.
+    fn search_basis(
+        &self,
+        s: &mut dyn DeliveryServer,
+        space: SpaceId,
+        membership: &[SpaceMembershipInterval],
+        evidence: &RetiredReadProofs,
+    ) -> Result<Vec<u8>, CoreError> {
+        let mut parts: BTreeSet<Vec<u8>> = s.list_blobs(&wrap_prefix(space)).into_iter().collect();
+        for key in self.space_history(space)?.keys_to_save() {
+            let (origin, secret) = key.to_save().ok_or(CoreError::HistoryWrapInvalid)?;
+            if origin != KeyOrigin::Own {
+                parts.insert([&b"key"[..], &key.epoch.to_be_bytes(), secret].concat());
+            }
+        }
+        for m in self.historical_membership.iter().chain(membership) {
+            let epochs = [m.first_epoch.to_be_bytes(), m.last_epoch.to_be_bytes()];
+            parts.insert([&b"member"[..], &m.account.0, &epochs.concat()].concat());
+        }
+        let proofs = evidence.keys().chain(self.removal_proofs.keys());
+        parts.extend(proofs.map(|hash| [&b"proof"[..], hash].concat()));
+        let mut all = Vec::new();
+        for part in parts {
+            all.extend((part.len() as u64).to_be_bytes());
+            all.extend(part);
+        }
+        let hash = self
+            .p
+            .crypto()
+            .hash(GOTTHARD_SUITE.hash_algorithm(), &all)
+            .map_err(|_| CoreError::Mls("hash failed"))?;
+        Ok(hash)
+    }
+
+    /// Tell the person once per space and sync that a message stays closed.
+    fn report_closed(&mut self, expected: &TrustedItemRef, archived: &HistoryChain) {
+        let mut sink = VecSink::default();
+        let joined = self.spaces.get(&expected.space);
+        let history = joined.map_or(archived, Space::history);
+        history.report_closed(expected.space, expected.epoch, &mut sink);
+        if !sink.0.is_empty() && self.full_walk.reported.insert(expected.space) {
+            self.last_security_events.extend(sink.0);
+        }
+    }
+
+    fn walk_space_history(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        space: SpaceId,
+        start_epoch: u64,
+        epoch: u64,
         supplied_membership: &[SpaceMembershipInterval],
         evidence: &RetiredReadProofs,
     ) -> Result<(), CoreError> {
@@ -1682,14 +1888,11 @@ impl TestClient {
             .spaces
             .get_mut(&space)
             .ok_or(CoreError::ItemOpenFailed)?;
-        let Some(start) = sp.history().nearest_at_or_after(space, epoch) else {
-            return Ok(());
-        };
-        let start_epoch = start.epoch;
         if start_epoch == epoch || start_epoch > sp.epoch() {
             return Ok(());
         }
-        let wraps = load_wraps(s, space)?;
+        let (wraps, served) = served_wraps(s, space);
+        self.full_walk.served = served;
         let mut membership = sp.membership_at_current_epoch()?;
         membership.extend_from_slice(&self.historical_membership);
         membership.extend_from_slice(supplied_membership);
@@ -1720,12 +1923,7 @@ impl TestClient {
             self.account.record_accepted(receipt, self.p.crypto())?;
         }
         self.last_security_events.extend(events.0);
-        // Contradictory archive keys are held, but no walk starts from them.
-        if sp.history().candidates(space, epoch).is_empty() {
-            result
-        } else {
-            Ok(())
-        }
+        result
     }
 
     /// Fetch `item/<space>/<item>`, validate the header against an authenticated single-shot
@@ -1833,35 +2031,55 @@ impl TestClient {
         // A covered account archive permits a historical read even when the
         // device has not joined the live space. It grants no MLS membership.
         let archived = self.prepare_read_history(s, expected, membership, evidence)?;
-        let history = self
-            .spaces
-            .get(&expected.space)
-            .map_or(&archived, Space::history);
-        let mut sink = VecSink::default();
-        let content_authority = self.account.content_read_authority(self.spaces.values())?;
-        let mut tracked = self.account.lineage_sink(&mut sink);
-        let mut dir = Directory::new(s, &self.p, self.device.id, self.now);
-        dir.own = Some((self.device.account, self.account.roster()));
-        let mut proofs = dir.with_proofs(&self.removal_proofs);
-        let mut author_dir = SpaceAuthorDirectory {
-            rosters: &mut proofs,
-            membership,
-        }
-        .for_content(content_authority)
-        .with_retired_objects(evidence);
-        let opened = open_item_with_receipt(
-            sealed,
-            expected,
-            history,
-            &mut author_dir,
-            self.now,
-            self.p.crypto(),
-            &mut tracked,
-        );
-        if !sink.0.is_empty() {
-            self.last_security_events.extend(sink.0);
-        }
-        let (plaintext, receipt) = opened?;
+        let mut searched = false;
+        let (plaintext, receipt) = loop {
+            let history = self
+                .spaces
+                .get(&expected.space)
+                .map_or(&archived, Space::history);
+            let mut sink = VecSink::default();
+            let content_authority = self.account.content_read_authority(self.spaces.values())?;
+            let mut tracked = self.account.lineage_sink(&mut sink);
+            let mut dir = Directory::new(s, &self.p, self.device.id, self.now);
+            dir.own = Some((self.device.account, self.account.roster()));
+            let mut proofs = dir.with_proofs(&self.removal_proofs);
+            let mut author_dir = SpaceAuthorDirectory {
+                rosters: &mut proofs,
+                membership,
+            }
+            .for_content(content_authority)
+            .with_retired_objects(evidence);
+            let opened = open_item_with_receipt(
+                sealed,
+                expected,
+                history,
+                &mut author_dir,
+                self.now,
+                self.p.crypto(),
+                &mut tracked,
+            );
+            if !sink.0.is_empty() {
+                self.last_security_events.extend(sink.0);
+            }
+            // An archive key can be false. Look for another one, then try once more.
+            if !searched
+                && matches!(opened, Err(CoreError::ItemOpenFailed))
+                && self.walk_from_own_key(
+                    s,
+                    expected.space,
+                    expected.epoch,
+                    membership,
+                    evidence,
+                )?
+            {
+                searched = true;
+                continue;
+            }
+            if matches!(opened, Err(CoreError::ItemOpenFailed)) {
+                self.report_closed(expected, &archived);
+            }
+            break opened?;
+        };
         self.account.record_accepted(receipt, self.p.crypto())?;
         Ok(plaintext.to_vec())
     }
@@ -2001,35 +2219,56 @@ impl TestClient {
             Err(CoreError::AuthorRemovedUnsealed) => HistoryChain::new(),
             Err(err) => return Err(err),
         };
-        let history = self
-            .spaces
-            .get(&expected.space)
-            .map_or(&archived, Space::history);
-        let mut sink = VecSink::default();
-        let content_authority = self.account.content_read_authority(self.spaces.values())?;
-        let mut tracked = self.account.lineage_sink(&mut sink);
-        let mut dir = Directory::new(s, &self.p, self.device.id, self.now);
-        dir.own = Some((self.device.account, self.account.roster()));
         let mut out = Vec::new();
-        let opened = open_object_with_receipt(
-            expected,
-            &raw[..],
-            &mut out,
-            &leaves,
-            &sig,
-            &mut SpaceAuthorDirectory {
-                rosters: &mut dir.with_proofs(&self.removal_proofs),
-                membership,
+        let mut searched = false;
+        let (_, receipt) = loop {
+            let history = self
+                .spaces
+                .get(&expected.space)
+                .map_or(&archived, Space::history);
+            let mut sink = VecSink::default();
+            let content_authority = self.account.content_read_authority(self.spaces.values())?;
+            let mut tracked = self.account.lineage_sink(&mut sink);
+            let mut dir = Directory::new(s, &self.p, self.device.id, self.now);
+            dir.own = Some((self.device.account, self.account.roster()));
+            out.clear();
+            let opened = open_object_with_receipt(
+                expected,
+                &raw[..],
+                &mut out,
+                &leaves,
+                &sig,
+                &mut SpaceAuthorDirectory {
+                    rosters: &mut dir.with_proofs(&self.removal_proofs),
+                    membership,
+                }
+                .for_content(content_authority)
+                .with_retired_objects(evidence),
+                self.now,
+                &mut tracked,
+                history,
+                self.p.crypto(),
+            );
+            self.last_security_events.extend(sink.0);
+            // An archive key can be false. Look for another one, then try once more.
+            if !searched
+                && matches!(opened, Err(CoreError::ItemOpenFailed))
+                && self.walk_from_own_key(
+                    s,
+                    expected.space,
+                    expected.epoch,
+                    membership,
+                    evidence,
+                )?
+            {
+                searched = true;
+                continue;
             }
-            .for_content(content_authority)
-            .with_retired_objects(evidence),
-            self.now,
-            &mut tracked,
-            history,
-            self.p.crypto(),
-        );
-        self.last_security_events.extend(sink.0);
-        let (_, receipt) = opened?;
+            if matches!(opened, Err(CoreError::ItemOpenFailed)) {
+                self.report_closed(expected, &archived);
+            }
+            break opened?;
+        };
         self.account.record_accepted(receipt, self.p.crypto())?;
         Ok(out)
     }
@@ -2322,6 +2561,9 @@ impl TestClient {
             backfill_omissions: BTreeMap::new(),
             personal_archive_epochs: BTreeSet::new(),
             index_cursor: Default::default(),
+            full_walk: Default::default(),
+            #[cfg(test)]
+            full_walks: 0,
             archived_space_keys: BTreeMap::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),
@@ -2876,8 +3118,10 @@ mod tests {
                 ..
             } = lists_that_reuse_an_id(&mut s);
             let before = laptop.account.roster().effective(now).clone();
-            s.publish_roster(laptop.device.account, bytes(&lists[i]).unwrap())
-                .unwrap();
+            let (account, raw) = (laptop.device.account, bytes(&lists[i]).unwrap());
+            let honest = s.publish_roster(account, raw.clone());
+            assert_eq!(honest, Err(PublishRefusal::DoesNotVerify));
+            s.publish_unverified_roster(account, raw).unwrap();
             for _ in 0..3 {
                 laptop.sync(&mut s, now).unwrap();
             }

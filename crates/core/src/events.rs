@@ -24,6 +24,24 @@ pub enum SecurityEvent {
         from_epoch: u64,
         account: AccountId,
     },
+    /// Draft for Ryan: an object opened under a key from the history walk, while an account
+    /// archive entry names a different key for the same epoch. `entry` signed the archive
+    /// entry and `wrap` the history wrap. The two keys contradict each other, and this doesn't
+    /// show which one is false. Possible causes: the device behind `entry` is stolen, the
+    /// person behind `wrap` signed a false wrap and made the object, or the server has split
+    /// the group, so that both keys are real and nobody signed anything false.
+    /// Raised each time such an object opens, so the caller has to filter repeats.
+    ArchiveKeyDisputed {
+        space: SpaceId,
+        epoch: u64,
+        entry: crate::authorship::AuthorRef,
+        wrap: crate::authorship::AuthorRef,
+    },
+    /// Draft for Ryan: an object by a verified author opens under none of the keys held for
+    /// its epoch, and none of them comes from the device's own MLS state. The true key may be
+    /// missing, or its author sealed it under a key that nobody has. This names nobody.
+    /// Raised by [`HistoryChain::report_closed`](crate::history::HistoryChain::report_closed).
+    MessageStaysClosed { space: SpaceId, epoch: u64 },
     /// Authenticated snapshot outside the trusted counter window.
     StateRollbackRefused {
         device: DeviceId,

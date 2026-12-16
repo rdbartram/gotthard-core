@@ -22,8 +22,12 @@ use openmls::prelude::{
 use std::collections::BTreeMap;
 
 pub enum Attack {
-    /// Store and deliver late rosters and vetoes of `account` that an honest server refuses with
-    /// "already took effect". The sender is told that they were accepted.
+    /// Claim for every roster of `account` that the one it is built on is missing.
+    ClaimParentMissing {
+        account: AccountId,
+    },
+    /// Store and deliver rosters and late vetoes of `account` that an honest server refuses,
+    /// whatever the reason. The sender is told that they were accepted.
     DeliverLateObjects {
         account: AccountId,
     },
@@ -303,6 +307,41 @@ impl MaliciousServer {
             }
         }
         chain
+    }
+
+    /// Publish a list without the check whether it verifies, see
+    /// [`HonestServer::publish_unverified_roster`].
+    pub fn publish_unverified_roster(
+        &mut self,
+        account: AccountId,
+        r: Vec<u8>,
+    ) -> Result<(), PublishRefusal> {
+        let answer = self.inner.publish_unverified_roster(account, r.clone());
+        self.after_publish(account, r, answer)
+    }
+
+    /// Store a refused list anyway if an attack says so, and note when a recovery arrived.
+    fn after_publish(
+        &mut self,
+        account: AccountId,
+        r: Vec<u8>,
+        answer: Result<(), PublishRefusal>,
+    ) -> Result<(), PublishRefusal> {
+        if let Err(refusal) = answer {
+            if !self.delivers_late(account) {
+                return Err(refusal);
+            }
+            self.inner.store_roster(account, r.clone());
+        }
+        if let Ok(signed) = decode_exact::<SignedRoster>(&r) {
+            if signed.signer_kind == SignerKind::Recovery {
+                let p = openmls_libcrux_crypto::Provider::default();
+                if let Ok(hash) = signed.hash(openmls::prelude::OpenMlsProvider::crypto(&p)) {
+                    self.pending_since.entry(hash).or_insert(self.server_now);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn delivers_late(&self, id: AccountId) -> bool {
@@ -630,21 +669,13 @@ impl DeliveryServer for MaliciousServer {
     }
 
     fn publish_roster(&mut self, account: AccountId, r: Vec<u8>) -> Result<(), PublishRefusal> {
-        if let Err(refusal) = self.inner.publish_roster(account, r.clone()) {
-            if !self.delivers_late(account) {
-                return Err(refusal);
-            }
-            self.inner.store_roster(account, r.clone());
+        let claims =
+            |a: &Attack| matches!(a, Attack::ClaimParentMissing { account: x } if *x == account);
+        if self.attacks.iter().any(claims) {
+            return Err(PublishRefusal::ParentMissing);
         }
-        if let Ok(signed) = decode_exact::<SignedRoster>(&r) {
-            if signed.signer_kind == SignerKind::Recovery {
-                let p = openmls_libcrux_crypto::Provider::default();
-                if let Ok(hash) = signed.hash(openmls::prelude::OpenMlsProvider::crypto(&p)) {
-                    self.pending_since.entry(hash).or_insert(self.server_now);
-                }
-            }
-        }
-        Ok(())
+        let answer = self.inner.publish_roster(account, r.clone());
+        self.after_publish(account, r, answer)
     }
 
     fn escrow_upload(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>) {
@@ -923,8 +954,10 @@ mod tests {
         let v0 = s.rosters(account)[0].clone();
         let v1_recovery = make(1, SignerKind::Recovery);
         let v1_veto = make(1, SignerKind::Device);
-        s.publish_roster(account, v1_recovery.clone()).unwrap();
-        s.publish_roster(account, v1_veto.clone()).unwrap();
+        // Their signatures are wrong. Here only the delivery matters.
+        for raw in [&v1_recovery, &v1_veto] {
+            s.publish_unverified_roster(account, raw.clone()).unwrap();
+        }
 
         s.attack(Attack::SuppressRoster {
             account,

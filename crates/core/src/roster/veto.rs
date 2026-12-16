@@ -407,12 +407,13 @@ impl RosterView {
         Ok(())
     }
 
-    /// Install a contact's change that this device refuses because of a veto. Call it only after
-    /// the person has asked the contact another way. The key log doesn't cover contacts yet.
+    /// Install a change that this device refuses because of a veto, if it only removes devices.
+    /// Call it only after the person has said that the change is right.
     ///
-    /// For the person's own account, call [`crate::account::Account::accept_denied_change`]. The
-    /// own view can't ask the key log, so here it takes only a change that just removes devices.
-    /// Any other gives [`CoreError::KtStale`] and changes nothing.
+    /// A bare list can't ask the key log and doesn't know whose it is. Any other change gives
+    /// [`CoreError::AcceptThroughAccount`] and changes nothing: call
+    /// [`crate::account::Account::accept_denied_change`] for the person's own account, or
+    /// [`crate::account::Account::accept_denied_contact_change`] for a contact.
     ///
     /// The server's "already took effect" is never enough, because a dishonest server could
     /// otherwise cancel a Stop. This is local: nothing is signed or sent.
@@ -429,17 +430,21 @@ impl RosterView {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<RosterChange, CoreError> {
-        // Only the view of an `Account` is bound to a group.
-        let may_widen = self.vetoes.group.is_none();
-        self.accept_denied(proposal_hash, now, may_widen, crypto, sink)
+        let widening = Err(CoreError::AcceptThroughAccount);
+        self.accept_denied(proposal_hash, now, widening, crypto, sink)
     }
 
-    /// `may_widen` is the key log's answer for a change that does more than remove devices.
+    /// Whether this list belongs to an [`crate::account::Account`].
+    pub(crate) fn has_group(&self) -> bool {
+        self.vetoes.group.is_some()
+    }
+
+    /// `widening` is the answer for a change that does more than remove devices.
     pub(crate) fn accept_denied(
         &mut self,
         proposal_hash: [u8; 32],
         now: TimeSample,
-        may_widen: bool,
+        widening: Result<(), CoreError>,
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<RosterChange, CoreError> {
@@ -451,8 +456,8 @@ impl RosterView {
             .get(&proposal_hash)
             .ok_or(CoreError::NoPendingProposal)?;
         message.verify(&self.current, self.history.iter(), crypto)?;
-        if !may_widen && message.proposal.roster.widens(&self.current.roster) {
-            return Err(CoreError::KtStale);
+        if message.proposal.roster.widens(&self.current.roster) {
+            widening?;
         }
         let proposal = message.proposal.clone();
 

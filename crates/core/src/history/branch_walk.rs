@@ -6,7 +6,7 @@
 use super::*;
 use crate::authorship::{AcceptedObject, VerifiedAuthor};
 use crate::DeviceId;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 /// Outcome of one bounded page step in [`HistoryWalker::next_page_into`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,23 +95,56 @@ struct Kept<'a> {
 }
 
 impl<'a> Kept<'a> {
-    /// Follow this key too, unless it disagrees with a known key or every branch is in use.
+    /// Follow this key too, unless it disagrees with the device's own key or every branch is in use.
     /// Returns whether the key is followed.
     fn add_key(&mut self, key: HistoryKey) -> bool {
         if self.keys.iter().any(|k| k.as_bytes() == key.as_bytes()) {
             return true;
         }
-        let known = self.keys.first().is_some_and(|k| !k.is_unconfirmed());
-        if known || self.keys.len() == crate::MAX_WRAP_CANDIDATES_PER_EDGE {
+        let own = self.keys.first().is_some_and(HistoryKey::is_own);
+        if own || self.keys.len() == crate::MAX_WRAP_CANDIDATES_PER_EDGE {
             return false;
         }
         self.keys.push(key);
         true
     }
 
-    fn add(&mut self, signed: Signed<'a>) {
-        if self.add_key(signed.key) {
-            self.receipts.extend(signed.wraps);
+    /// Share the places as `make_room` does: each signer of archive keys is a group, and so are
+    /// all keys from wraps. Every group gets one place in turn, so a group with many keys ends
+    /// no branch of one with fewer. Within a group, the first keys win.
+    fn share(&mut self, held: &[HistoryKey], walked: Vec<Signed<'a>>) {
+        let mut groups: Vec<(Group, VecDeque<&HistoryKey>)> = Vec::new();
+        for key in held.iter().filter(|key| key.is_claimed()) {
+            match groups.iter_mut().find(|(group, _)| *group == key.group()) {
+                Some((_, keys)) => keys.push_back(key),
+                None => groups.push((key.group(), VecDeque::from([key]))),
+            }
+        }
+        let mut walked = walked.into_iter();
+        loop {
+            let before = self.keys.len();
+            for (_, keys) in &mut groups {
+                let count = self.keys.len();
+                while let Some(key) = keys.pop_front() {
+                    self.add_key(key.clone());
+                    if self.keys.len() > count {
+                        break;
+                    }
+                }
+            }
+            let count = self.keys.len();
+            for signed in walked.by_ref() {
+                if self.add_key(signed.key) {
+                    self.receipts.extend(signed.wraps);
+                }
+                if self.keys.len() > count {
+                    break;
+                }
+            }
+            // Without a new key, this round has gone through everything that was left.
+            if self.keys.len() == before {
+                break;
+            }
         }
     }
 }
@@ -270,6 +303,34 @@ impl<'a> HistoryWalker<'a> {
         })
     }
 
+    /// Like [`new`](Self::new), starting from every key that `chain` holds for `epoch`. An
+    /// archive entry there can be false or disputed, so one key alone may be the wrong start.
+    pub fn from_held(
+        chain: &HistoryChain,
+        space: SpaceId,
+        epoch: u64,
+        wraps: &'a [WrappedHistoryKey],
+        down_to: u64,
+    ) -> Result<Self, CoreError> {
+        let held = chain.candidates(space, epoch);
+        let first = held.first().ok_or(CoreError::HistoryGap { epoch })?;
+        let mut walker = Self::new(first.clone(), wraps, down_to)?;
+        walker.branches = held.to_vec();
+        Ok(walker)
+    }
+
+    /// After a [`WalkStep::Gap`] or an error, go on from the newest epoch below the cursor that
+    /// `chain` holds keys for, such as one from the account archive. Returns `false`, changing
+    /// nothing, if there is none. Each call moves the cursor down, so this ends.
+    pub fn resume_below_gap(&mut self, chain: &HistoryChain) -> bool {
+        let below = (self.space, self.down_to)..(self.space, self.epoch);
+        let Some((&(_, epoch), held)) = chain.keys.range(below).next_back() else {
+            return false;
+        };
+        (self.epoch, self.branches, self.edge) = (epoch, held.clone(), Edge::default());
+        true
+    }
+
     /// Name the accounts in the group now, taken from the reader's own MLS state.
     ///
     /// Their keys are kept first when an edge has more distinct keys than the branch limit.
@@ -375,18 +436,19 @@ impl<'a> HistoryWalker<'a> {
                     });
             }
         }
-        let known = held.iter().find(|key| !key.is_unconfirmed());
         let mut kept = Kept {
-            keys: known.cloned().into_iter().collect(),
+            keys: held.iter().filter(|key| key.is_own()).cloned().collect(),
             receipts: Vec::new(),
         };
+        // How many different keys each device has wrapped so far, now or in an earlier walk.
+        let mut provided: BTreeMap<(AccountId, DeviceId), usize> = BTreeMap::new();
+        // The keys from wraps, best ranked first.
+        let mut walked = Vec::new();
         // Current members first, then ascending account ID.
         let (current, other): (Vec<_>, Vec<_>) = edge
             .accounts
             .into_iter()
             .partition(|(account, _)| self.current_members.contains(account));
-        // How many different keys each device has provided so far, now or in an earlier walk.
-        let mut provided: BTreeMap<(AccountId, DeviceId), usize> = BTreeMap::new();
         let mut several = Vec::new();
         for (account, signed) in current.into_iter().chain(other) {
             if conflicting(&signed) {
@@ -400,7 +462,7 @@ impl<'a> HistoryWalker<'a> {
                     s.key = key.clone();
                 }
                 provided.insert((account, s.device), 1);
-                kept.add(s);
+                walked.push(s);
             }
         }
         // One stolen device is enough to make an honest account sign several keys, so these stay
@@ -409,7 +471,7 @@ impl<'a> HistoryWalker<'a> {
         // held, only as many other devices as there are branches can drop it.
         let mut last = Vec::new();
         for key in held {
-            if let Some(from) = key.walked_from() {
+            if let Source::Walk(from) = &key.source {
                 last.push((
                     from.wrap.account,
                     Signed {
@@ -428,7 +490,8 @@ impl<'a> HistoryWalker<'a> {
             *next += 1;
         }
         last.sort_by_key(|(_, s)| s.rank);
-        last.into_iter().for_each(|(_, s)| kept.add(s));
+        walked.extend(last.into_iter().map(|(_, s)| s));
+        kept.share(held, walked);
         if kept.keys.is_empty() {
             return if wraps.is_some() {
                 Err(edge.error.unwrap_or(CoreError::HistoryWrapInvalid))
@@ -503,10 +566,11 @@ impl<'a> HistoryWalker<'a> {
     }
 
     /// Advance backward by at most one bounded page, inserting recovered keys into `chain`.
-    /// A known key in `chain` for the next epoch, such as one from the account archive, bridges
-    /// a missing wrap edge and ends every branch that disagrees with it.
+    /// A key in `chain` for the next epoch bridges a missing wrap edge. One from the device's own
+    /// MLS state also ends every branch that disagrees with it. One from the account archive
+    /// doesn't: both keys stay, unconfirmed.
     ///
-    /// Never fabricates wraps and never replaces a known key in `chain`.
+    /// Never fabricates wraps and never replaces the device's own key in `chain`.
     ///
     /// Progress made before a [`WalkStep::Gap`] or error is kept: keys recovered on earlier
     /// edges remain in `chain` and [`cursor_epoch`](Self::cursor_epoch) stays at the last
@@ -548,7 +612,7 @@ impl<'a> HistoryWalker<'a> {
                 return Err(CoreError::HistoryWrapInvalid);
             }
             match self.step(held, &mut checks, crypto, verification, &mut accepted)? {
-                EdgeStep::Advanced => chain.extend(self.branches.iter().cloned()),
+                EdgeStep::Advanced => chain.settle_walked(&self.branches),
                 EdgeStep::Paused => break,
                 EdgeStep::Gap => return Ok(WalkStep::Gap { epoch }),
             }

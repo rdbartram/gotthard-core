@@ -525,8 +525,14 @@ fn a_valid_veto_behind_junk_still_stops_recovery() {
 fn a_valid_newer_list_is_the_start_of_recovery() {
     let mut f = fixture();
     let newer = f.ordinary();
-    for list in [&f.junk(), &newer, &f.junk()] {
-        f.server.publish_roster(f.account, wire(list)).unwrap();
+    for (list, honest) in [(&f.junk(), false), (&newer, true), (&f.junk(), false)] {
+        let raw = wire(list);
+        let stored = if honest {
+            f.server.publish_roster(f.account, raw)
+        } else {
+            f.server.publish_unverified_roster(f.account, raw)
+        };
+        assert_eq!(stored, Ok(()));
     }
     let mut client = f.recover().unwrap();
     let list = client.account.roster().effective(f.done()).clone();
@@ -765,4 +771,125 @@ fn a_log_without_a_valid_start_is_refused() {
     assert_eq!(read(&[], f.account), missing);
     assert_eq!(read(&f.chain, AccountId([9; 32])), missing);
     assert_eq!(read(&f.chain[1..], f.account), missing);
+}
+
+const MISSING: Result<(), PublishRefusal> = Err(PublishRefusal::ParentMissing);
+const INVALID: Result<(), PublishRefusal> = Err(PublishRefusal::DoesNotVerify);
+
+#[test]
+fn an_honest_server_refuses_lists_that_do_not_verify() {
+    let mut f = fixture();
+    let before = f.server.all_stored_bytes();
+    // A first list of its own, signed by a device that is still listed.
+    let mut first = f.chain[0].roster.clone();
+    first.devices[0].signature_key = f.watch.device.public_key().to_vec();
+    first.devices[0].device = f.watch.device.id;
+    let mut lists = f.invalid_lists();
+    lists.push(("first list by the watch", sign(first, &f.watch.device)));
+    for (name, list) in &lists {
+        let expected = if name.starts_with("unknown parent") {
+            MISSING
+        } else if name.starts_with("newer format") {
+            Err(PublishRefusal::UnknownFormat)
+        } else {
+            INVALID
+        };
+        for _ in 0..2 {
+            let got = f.server.publish_roster(f.account, wire(list));
+            assert_eq!(got, expected, "{name}");
+        }
+    }
+    assert_eq!(f.server.all_stored_bytes(), before);
+    f.recover().unwrap();
+
+    // A server that holds nothing for an account takes only that account's first list.
+    let mut empty = HonestServer::default();
+    let mut other = f.account;
+    other.0[0] ^= 1;
+    let first = wire(&f.chain[0]);
+    assert_eq!(empty.publish_roster(other, first.clone()), INVALID);
+    let second = empty.publish_roster(f.account, wire(&f.chain[1]));
+    assert_eq!(second, MISSING);
+    assert_eq!(empty.publish_roster(f.account, first), Ok(()));
+}
+
+/// The watch is stolen but still listed. It signs a list whose parent it invented.
+#[test]
+fn an_invented_parent_cannot_stop_a_recovery() {
+    for honest in [true, false] {
+        let mut f = fixture();
+        for version in [1, 4, 5, 90] {
+            let mut list = f.child(f.tip());
+            (list.version, list.prev) = (version, [9; 32]);
+            let raw = wire(&sign(list, &f.watch.device));
+            if honest {
+                assert_eq!(f.server.publish_roster(f.account, raw), MISSING);
+            } else {
+                let got = f.server.publish_unverified_roster(f.account, raw);
+                assert_eq!(got, Ok(()));
+            }
+        }
+        let got = f.recover().map(|_| ());
+        // Phones have to stop there, because a real list could be missing.
+        assert_eq!(got.is_ok(), honest, "{got:?}");
+    }
+}
+
+/// Two honest changes arrive in the wrong order. The sender learns which one to send first, and
+/// the same bytes are then accepted.
+#[test]
+fn a_list_that_arrives_before_its_parent_is_accepted_later() {
+    for restart in [false, true] {
+        let mut f = fixture();
+        let first = f.ordinary();
+        let mut second = f.child(&first);
+        second.recovery_seal_key = first.roster.recovery_seal_key.clone();
+        let second = sign(second, &f.watch.device);
+        assert_eq!(f.server.publish_roster(f.account, wire(&second)), MISSING);
+        assert_eq!(f.server.rosters(f.account).len(), 4);
+        if restart {
+            f.server.restart();
+        }
+        for list in [&first, &second, &second] {
+            assert_eq!(f.server.publish_roster(f.account, wire(list)), Ok(()));
+        }
+        assert_eq!(
+            f.server.rosters(f.account)[4..],
+            [wire(&first), wire(&second)]
+        );
+        f.recover().unwrap();
+    }
+}
+
+/// The server never received the laptop's last changes. With its next one, the laptop sends
+/// them again by itself.
+#[test]
+fn a_device_sends_the_missing_lists_again() {
+    for kept in 1..4 {
+        let mut f = fixture();
+        let mut log = f.server.rosters(f.account);
+        log.truncate(kept);
+        f.server.replace_rosters(f.account, log);
+        let change = f
+            .laptop
+            .revoke_device(&mut f.server, f.watch.device.id, f.now)
+            .unwrap();
+        let all = [&f.chain[..], &[change]].concat();
+        let all: Vec<_> = all.iter().map(wire).collect();
+        assert_eq!(f.server.rosters(f.account), all, "{kept} lists kept");
+    }
+}
+
+/// A dishonest server claims every time that something is missing. The device gives up.
+#[test]
+fn a_device_does_not_send_lists_forever() {
+    let mut s = MaliciousServer::default();
+    let (mut laptop, _) = TestClient::first_device(&mut s, sample(10));
+    let phone = laptop.add_own_device(&mut s, sample(20));
+    let account = laptop.device.account;
+    let before = s.rosters(account);
+    s.attack(Attack::ClaimParentMissing { account });
+    let got = laptop.revoke_device(&mut s, phone.device.id, sample(30));
+    assert_eq!(got.err(), Some(CoreError::RosterChainMissing));
+    assert_eq!(s.rosters(account), before);
 }

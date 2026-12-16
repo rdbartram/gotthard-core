@@ -10,8 +10,9 @@ use gotthard_core::{
         EpochRoot, KtAction, KtGate, KtState, QuorumPolicy, VerifiedEpochRoot, WitnessKey,
         KT_DIRECTORY_ORIGIN,
     },
+    recovery::observe_recovery,
     roster::*,
-    store::StateStore,
+    store::{RestoredState, StateStore},
     AccountId, CoreError, DeviceId, SecurityEvent, TimeSample, VecSink, GOTTHARD_SUITE,
     KT_BLOCK_SECS, KT_MAX_FUTURE_SECS, KT_MAX_STALENESS_SECS, KT_PENDING_EXPIRY_SECS, KT_WARN_SECS,
     MAX_KT_PENDING,
@@ -2422,12 +2423,17 @@ impl Stopped {
         change.hash(self.p.crypto()).unwrap()
     }
 
-    /// The person pressed Stop on the laptop.
-    fn stop(&mut self, change: &SignedRoster, at: u64) -> Result<(), CoreError> {
-        let message = PendingVetoMessage {
+    /// The laptop's signed Stop of `change`.
+    fn veto(&self, change: &SignedRoster) -> PendingVetoMessage {
+        PendingVetoMessage {
             veto: PendingVeto::sign(self.hash(change), &self.a).unwrap(),
             proposal: change.clone(),
-        };
+        }
+    }
+
+    /// The person pressed Stop on the laptop.
+    fn stop(&mut self, change: &SignedRoster, at: u64) -> Result<(), CoreError> {
+        let message = self.veto(change);
         self.account.roster().apply_pending_veto(
             &message,
             sample(at),
@@ -2488,14 +2494,19 @@ impl Stopped {
         kt.record_audit_for_test(&root, sample(at), sink).unwrap()
     }
 
-    fn restart(&mut self) {
+    /// Save the laptop and open the saved state, without connecting it to the account yet.
+    fn reopen(&self) -> RestoredState {
         let mut keys = InMemoryKeyStore::new().unwrap();
         let mut store = StateStore::new(&mut keys, self.a.id);
         let snapshot = self.account.snapshot(Vec::new()).unwrap();
         let wire = store.seal(None, &snapshot, &self.p).unwrap();
-        let state = store
+        store
             .open(&wire, self.p.crypto(), &mut VecSink::default())
-            .unwrap();
+            .unwrap()
+    }
+
+    fn restart(&mut self) {
+        let state = self.reopen();
         self.account = Account::from_restored(&self.p, &self.a, self.account.id(), state).unwrap();
         self.checked_size = 0;
     }
@@ -2756,10 +2767,145 @@ fn the_own_roster_view_is_no_way_round_the_key_log() {
             )
         };
         for (name, change) in &widening {
-            assert_eq!(direct(&mut f, change), Err(CoreError::KtStale), "{name}");
+            let refused = Err(CoreError::AcceptThroughAccount);
+            assert_eq!(direct(&mut f, change), refused, "{name}");
         }
         assert_eq!(f.account.roster().encode_state().unwrap(), before);
         assert_eq!(direct(&mut f, &removal), Ok(RosterChange::Applied));
+    }
+}
+
+/// Accept `change` on `view` without an account, which can't ask the key log.
+fn accept_on(
+    f: &Stopped,
+    view: &mut RosterView,
+    change: &SignedRoster,
+) -> Result<RosterChange, CoreError> {
+    let sink = &mut VecSink::default();
+    view.accept_denied_change(f.hash(change), sample(LATER), f.p.crypto(), sink)
+}
+
+/// Accept `change` on `view` as a contact's change on the device of `account`.
+fn accept_contact(
+    f: &Stopped,
+    account: &Account,
+    view: &mut RosterView,
+    change: &SignedRoster,
+) -> Result<RosterChange, CoreError> {
+    let (hash, sink) = (f.hash(change), &mut VecSink::default());
+    account.accept_denied_contact_change(view, hash, sample(LATER), f.p.crypto(), sink)
+}
+
+fn hold_stop(f: &Stopped, view: &mut RosterView, change: &SignedRoster) {
+    let sink = &mut VecSink::default();
+    view.apply_pending_veto(&f.veto(change), sample(LATER), f.p.crypto(), sink)
+        .unwrap();
+}
+
+/// Every way to hold a device list without its account, each with the Stop of `change`.
+fn lists_without_account(
+    f: &mut Stopped,
+    change: &SignedRoster,
+) -> Vec<(&'static str, RosterView)> {
+    let chain: Vec<_> = f.account.roster().history().cloned().collect();
+    let bytes = f.account.roster().encode_state().unwrap();
+    let entry = f.new_device();
+    let recovery = f.recovery(entry);
+    let (now, crypto, sink) = (sample(LATER), f.p.crypto(), &mut VecSink::default());
+    let mut all = vec![
+        ("opened saved state", f.reopen().roster),
+        (
+            "decode_state",
+            RosterView::decode_state(&bytes, crypto).unwrap(),
+        ),
+        (
+            "from_history",
+            RosterView::from_history(&chain, now, crypto).unwrap(),
+        ),
+        (
+            "observe_recovery",
+            observe_recovery(&chain, recovery, now, crypto, sink).unwrap(),
+        ),
+    ];
+    for (_, view) in &mut all {
+        hold_stop(f, view, change);
+    }
+    all
+}
+
+/// The person's own list is refused both without an account and as a contact's list.
+fn assert_own_list_refused(f: &Stopped, name: &str, view: &mut RosterView, change: &SignedRoster) {
+    view.effective(sample(LATER));
+    let before = view.encode_state().unwrap();
+    let refused = Err(CoreError::AcceptThroughAccount);
+    assert_eq!(accept_on(f, view, change), refused, "{name}");
+    let as_contact = accept_contact(f, &f.account, view, change);
+    assert_eq!(as_contact, refused, "{name}");
+    assert_eq!(view.encode_state().unwrap(), before, "{name}");
+}
+
+#[test]
+fn the_own_list_without_its_account_is_no_way_round_the_key_log() {
+    let mut f = Stopped::new();
+    let (_, removal) = f.removals_only().remove(0);
+    for (name, change) in f.widening() {
+        for (source, mut view) in lists_without_account(&mut f, &change) {
+            assert_own_list_refused(&f, &format!("{source}: {name}"), &mut view, &change);
+            // A change that only removes devices needs no key log.
+            hold_stop(&f, &mut view, &removal);
+            let removed = accept_on(&f, &mut view, &removal);
+            assert_eq!(removed, Ok(RosterChange::Applied), "{source}");
+        }
+    }
+    // `from_chain` can't end a wait, so this uses the tenant change that had one.
+    let chain: Vec<_> = f.account.roster().history().cloned().collect();
+    let mut view = RosterView::from_chain(&chain[..3], sample(LATER), f.p.crypto()).unwrap();
+    hold_stop(&f, &mut view, &chain[3]);
+    assert_own_list_refused(&f, "from_chain", &mut view, &chain[3]);
+}
+
+/// After a restart the stopped change can still be accepted, through the account.
+#[test]
+fn a_reopened_own_list_accepts_through_its_account() {
+    let mut f = Stopped::new();
+    let (name, change) = f.widening().remove(0);
+    f.stop(&change, LATER).unwrap();
+    let mut state = f.reopen();
+    assert_own_list_refused(&f, name, &mut state.roster, &change);
+    f.account = Account::from_restored(&f.p, &f.a, f.account.id(), state).unwrap();
+    f.checked_size = 0;
+    f.assert_refused(name, &change, LATER);
+    f.audit(LATER + 1);
+    assert_eq!(f.accept(&change, LATER + 1), Ok(RosterChange::Applied));
+}
+
+/// The key log doesn't cover contacts, so their changes need only the account's own call. It
+/// works for every source, and it refuses a list that belongs to an account.
+#[test]
+fn a_contacts_stopped_change_is_accepted_through_the_account() {
+    let mut f = Stopped::new();
+    let friend = Device::generate(&f.p, AccountId([0x78; 32])).unwrap();
+    let code = f.code.public_key().to_vec();
+    let (friend, _) = Account::create(&f.p, &friend, code, vec![1; 1216], sample(LATER)).unwrap();
+    let refused = Err(CoreError::AcceptThroughAccount);
+    for (name, change) in f.widening() {
+        for (source, mut view) in lists_without_account(&mut f, &change) {
+            assert_eq!(
+                accept_on(&f, &mut view, &change),
+                refused,
+                "{source}: {name}"
+            );
+            let accepted = accept_contact(&f, &friend, &mut view, &change);
+            assert_eq!(accepted, Ok(RosterChange::Applied), "{source}: {name}");
+        }
+        // The laptop's own list is connected to its account, so not even another account helps.
+        let mut own = f.account.roster().clone();
+        hold_stop(&f, &mut own, &change);
+        assert_eq!(
+            accept_contact(&f, &friend, &mut own, &change),
+            refused,
+            "{name}"
+        );
     }
 }
 

@@ -51,10 +51,44 @@ pub struct HistoryKey {
     pub space: SpaceId,
     pub epoch: u64,
     key: Zeroizing<Vec<u8>>,
-    /// Set for a key opened from a history wrap. Clones keep it, so it cannot be lost by copying.
-    walked: Option<WalkedFrom>,
-    /// Signer of the account archive entry that contained this key.
-    archived: Option<Box<AuthorRef>>,
+    /// Clones keep it, so it cannot be lost by copying.
+    source: Source,
+    /// Another key is held for the epoch, and this one isn't the device's own.
+    disputed: bool,
+}
+
+/// Where a key came from.
+#[derive(Clone)]
+enum Source {
+    /// This device's own MLS state.
+    Own,
+    /// An account archive entry by this signer.
+    Archive(Box<AuthorRef>),
+    /// Saved by an app without its signer.
+    Unknown,
+    /// A history wrap.
+    Walk(Box<WalkedFrom>),
+}
+
+/// Where a saved key came from. Save it with the bytes, or a false key from the archive would
+/// come back after a restart as one that nothing can correct.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyOrigin {
+    /// The device's own MLS state, a verified group bridge, or the history key that the recovery
+    /// code opened. Nothing disputes such a key.
+    Own,
+    /// An account archive entry by this signer.
+    Archive(AuthorRef),
+    /// Saved without its origin. Another key can dispute it, like one from the archive.
+    Unknown,
+}
+
+/// The keys of one epoch that share their places, see [`make_room`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Device(crate::DeviceId),
+    Unknown,
+    Walk,
 }
 
 impl HistoryKey {
@@ -78,8 +112,8 @@ impl HistoryKey {
             space,
             epoch: group.epoch().as_u64(),
             key: Zeroizing::new(exported.as_slice().to_vec()),
-            walked: None,
-            archived: None,
+            source: Source::Own,
+            disputed: false,
         })
     }
 
@@ -105,85 +139,117 @@ impl HistoryKey {
             space,
             epoch,
             key: Zeroizing::new(exported.as_slice().to_vec()),
-            walked: None,
-            archived: None,
+            source: Source::Own,
+            disputed: false,
         })
     }
 
-    /// Construct a known `HistoryKey` from persisted or synthetic 32-byte key material.
+    /// A key of [unknown origin](KeyOrigin::Unknown). To restore a saved key, use
+    /// [`restore`](Self::restore).
+    pub fn from_bytes(space: SpaceId, epoch: u64, bytes: [u8; HISTORY_KEY_LEN]) -> Self {
+        Self::restore(space, epoch, KeyOrigin::Unknown, bytes)
+    }
+
+    /// Restore a key saved with [`to_save`](Self::to_save).
     ///
-    /// Use this only for bytes from [`known_bytes`](Self::known_bytes). Walk again after a
-    /// restart to recover [unconfirmed](Self::is_unconfirmed) keys.
-    pub fn from_bytes(space: SpaceId, epoch: u64, mut bytes: [u8; HISTORY_KEY_LEN]) -> Self {
+    /// Doubt isn't saved. The next walk or entry that names another key raises it again. Walk
+    /// again after a restart to recover the keys from history wraps.
+    pub fn restore(
+        space: SpaceId,
+        epoch: u64,
+        origin: KeyOrigin,
+        mut bytes: [u8; HISTORY_KEY_LEN],
+    ) -> Self {
         let key = Zeroizing::new(bytes.to_vec());
         bytes.zeroize();
         Self {
             space,
             epoch,
             key,
-            walked: None,
-            archived: None,
+            source: match origin {
+                KeyOrigin::Own => Source::Own,
+                KeyOrigin::Archive(signer) => Source::Archive(Box::new(signer)),
+                KeyOrigin::Unknown => Source::Unknown,
+            },
+            disputed: false,
         }
     }
 
-    /// Restore a key saved with [`archived`](Self::archived), naming the signer of its entry.
-    /// Restored this way, it can still be disputed by an entry that arrives later.
+    /// A key from an account archive entry by `signer`.
     pub fn from_archive(
         space: SpaceId,
         epoch: u64,
         bytes: [u8; HISTORY_KEY_LEN],
         signer: AuthorRef,
     ) -> Self {
-        let mut key = Self::from_bytes(space, epoch, bytes);
-        key.archived = Some(Box::new(signer));
-        key
+        Self::restore(space, epoch, KeyOrigin::Archive(signer), bytes)
     }
 
-    /// Signer and raw bytes of a key from an account archive entry, for saving both across a
-    /// restart. Also available for a disputed key. Treat the bytes as secret.
-    pub fn archived(&self) -> Option<(AuthorRef, &[u8])> {
-        self.archived
-            .as_deref()
-            .map(|signer| (*signer, self.key.as_slice()))
-    }
-
-    /// An archive entry proves who signed it, not that its key is true. Once two disagree,
-    /// neither key is known, and both name their signer.
-    fn dispute(&mut self) {
-        if let Some(signer) = self.archived.as_deref().copied() {
-            self.walked = Some(WalkedFrom {
-                entry: signer,
-                wrap: signer,
-            });
+    /// Signer of the account archive entry that contained this key, also if it is disputed.
+    pub fn archived(&self) -> Option<AuthorRef> {
+        match &self.source {
+            Source::Archive(signer) => Some(**signer),
+            _ => None,
         }
     }
 
-    /// `true` for a key recovered by walking history wraps, or from an account archive entry
-    /// that another entry contradicts.
+    /// Origin and raw bytes, for saving both across a restart. Treat the bytes as secret.
+    ///
+    /// Also available for a disputed key. `None` for a key from a history wrap: walk again.
+    pub fn to_save(&self) -> Option<(KeyOrigin, &[u8])> {
+        let origin = match &self.source {
+            Source::Own => KeyOrigin::Own,
+            Source::Archive(signer) => KeyOrigin::Archive(**signer),
+            Source::Unknown => KeyOrigin::Unknown,
+            Source::Walk(_) => return None,
+        };
+        Some((origin, &self.key))
+    }
+
+    /// A key from this device's own MLS state. Nothing disputes it.
+    fn is_own(&self) -> bool {
+        matches!(self.source, Source::Own)
+    }
+
+    fn is_walked(&self) -> bool {
+        matches!(self.source, Source::Walk(_))
+    }
+
+    /// From the account archive, or saved without its signer. Such a key can be false.
+    fn is_claimed(&self) -> bool {
+        !self.is_own() && !self.is_walked()
+    }
+
+    fn group(&self) -> Group {
+        match &self.source {
+            Source::Archive(signer) => Group::Device(signer.device),
+            Source::Walk(_) => Group::Walk,
+            Source::Own | Source::Unknown => Group::Unknown,
+        }
+    }
+
+    /// `true` for a key recovered by walking history wraps, or for one from an account archive
+    /// entry or of unknown origin that another key contradicts.
     ///
     /// A wrap proves who signed it, not that its key is the true one. The mark is permanent:
     /// whoever signed a false wrap can also seal an object that opens under the false key, so
     /// opening one object does not show that a key is true for others. Such a key opens
     /// content, but it never replaces a known key and cannot be wrapped or archived.
     pub fn is_unconfirmed(&self) -> bool {
-        self.walked.is_some()
+        self.disputed || self.is_walked()
     }
 
-    /// Who signed the wraps that led to an unconfirmed key. `None` for a known key.
+    /// Who signed the wraps that led to an unconfirmed key, or the entry of a disputed archive
+    /// key. `None` for a known key and for one of unknown origin.
     pub fn walked_from(&self) -> Option<WalkedFrom> {
-        self.walked
-    }
-
-    /// The raw key, for saving it across a restart. Treat the returned slice as secret.
-    ///
-    /// Fails with [`CoreError::HistoryWrapInvalid`] for an
-    /// [unconfirmed](Self::is_unconfirmed) key. [`from_bytes`](Self::from_bytes) would turn it
-    /// into a known one, which wins over the walk and can be wrapped and archived.
-    pub fn known_bytes(&self) -> Result<&[u8], CoreError> {
-        if self.is_unconfirmed() {
-            return Err(CoreError::HistoryWrapInvalid);
+        match &self.source {
+            Source::Walk(from) => Some(**from),
+            Source::Archive(signer) if self.disputed => Some(WalkedFrom {
+                entry: **signer,
+                wrap: **signer,
+            }),
+            _ => None,
         }
-        Ok(&self.key)
     }
 
     /// Raw bytes of any key, also an unconfirmed one. Public in test builds only.
@@ -239,8 +305,8 @@ impl tls_codec::Deserialize for WrappedHistoryKey {
 /// Local in-memory store of recovered and exported history keys, keyed by `(SpaceId, epoch)`.
 ///
 /// Each epoch holds either one known key or up to [`crate::MAX_WRAP_CANDIDATES_PER_EDGE`]
-/// [unconfirmed](HistoryKey::is_unconfirmed) candidates from the history walk or from account
-/// archive entries that contradict each other.
+/// [unconfirmed](HistoryKey::is_unconfirmed) candidates from the history walk and from account
+/// archive entries that are contradicted.
 ///
 /// Intentionally does not implement `Debug`.
 #[derive(Default)]
@@ -254,70 +320,69 @@ impl HistoryChain {
         Self::default()
     }
 
-    /// Store a key. A known key replaces whatever the epoch held. An unconfirmed key joins the
-    /// other candidates, dropping the oldest at the limit, and is ignored next to a known key.
-    /// For keys from the account archive, use [`insert_archived`](Self::insert_archived),
-    /// which also reports a contradiction.
+    /// Store a key. One from this device's own MLS state replaces whatever the epoch held and is
+    /// never disputed. For keys from the account archive, use
+    /// [`insert_archived`](Self::insert_archived), which also reports a contradiction.
     pub fn insert(&mut self, key: HistoryKey) {
         self.insert_archived(key, &mut crate::VecSink::default());
     }
 
     /// Store a key from an account archive entry.
     ///
-    /// Such a key is known until a second entry names a different one. Then both stay as
-    /// unconfirmed candidates, so the content decides and not the order of delivery. A key
-    /// from this device's own MLS state is never disputed. A contradiction raises
+    /// Such a key is known until another entry or the history walk names a different one. Then
+    /// all of them stay as unconfirmed candidates, so the content decides and not the order of
+    /// delivery. Two entries that differ raise
     /// [`SecurityEvent::HistoryKeyConflict`](crate::SecurityEvent::HistoryKeyConflict) on
-    /// every call, so a caller that retries entries has to filter repeats.
-    pub fn insert_archived(
-        &mut self,
-        mut key: HistoryKey,
-        sink: &mut dyn crate::SecurityEventSink,
-    ) {
+    /// every call, so a caller that retries entries has to filter repeats. An entry and a walk
+    /// that differ raise nothing here, because different people signed them.
+    pub fn insert_archived(&mut self, key: HistoryKey, sink: &mut dyn crate::SecurityEventSink) {
         let slot = self.keys.entry((key.space, key.epoch)).or_default();
-        if let Some(signer) = key.archived.as_deref().copied() {
-            let own = |held: &HistoryKey| !held.is_unconfirmed() && held.archived.is_none();
-            let disagrees = slot.iter().any(|held| {
-                (own(held) || held.archived.is_some()) && held.as_bytes() != key.as_bytes()
-            });
-            if disagrees {
+        if key.is_own() {
+            *slot = vec![key];
+            return;
+        }
+        if let Some(signer) = key.archived() {
+            let disagrees =
+                |held: &HistoryKey| !held.is_walked() && held.as_bytes() != key.as_bytes();
+            if slot.iter().any(disagrees) {
                 sink.emit(crate::SecurityEvent::HistoryKeyConflict {
                     space: key.space,
                     from_epoch: key.epoch,
                     account: signer.account,
                 });
             }
-            if slot.iter().any(own) {
-                return;
-            }
-            if disagrees {
-                key.dispute();
-                slot.iter_mut().for_each(HistoryKey::dispute);
-                insert_disputed(slot, key);
-                return;
-            }
         }
-        if !key.is_unconfirmed() {
-            slot.clear();
-        } else {
-            if slot.iter().any(|held| !held.is_unconfirmed()) {
+        if slot.iter().any(HistoryKey::is_own) {
+            return;
+        }
+        if let Some(same) = slot.iter().position(|k| k.as_bytes() == key.as_bytes()) {
+            // Neither a walk nor the same entry again removes an archive key's mark or place.
+            // A key of unknown origin gains a signer.
+            let held = &mut slot[same];
+            if held.is_claimed() {
+                if held.archived().is_none() && key.archived().is_some() {
+                    held.source = key.source;
+                }
                 return;
             }
-            // A walk that finds an archive key again must not remove its mark or its place.
-            let from_archive = |held: &HistoryKey| held.archived.is_some();
-            let same = |held: &HistoryKey| held.as_bytes() == key.as_bytes();
-            if slot.iter().any(|held| from_archive(held) && same(held)) {
-                return;
-            }
-            slot.retain(|held| !same(held));
-            if slot.len() == crate::MAX_WRAP_CANDIDATES_PER_EDGE {
-                match slot.iter().position(|held| !from_archive(held)) {
-                    Some(oldest) => slot.remove(oldest),
-                    None => return,
-                };
-            }
+            slot.remove(same);
+        }
+        if slot.len() == crate::MAX_WRAP_CANDIDATES_PER_EDGE && !make_room(slot, &key) {
+            return;
         }
         slot.push(key);
+        dispute_all(slot);
+    }
+
+    /// Replace the candidates for an epoch by the ones that a walk chose from them and its wraps.
+    /// The walk keeps the device's own key as the only one.
+    fn settle_walked(&mut self, branches: &[HistoryKey]) {
+        let Some(first) = branches.first() else {
+            return;
+        };
+        let mut chosen = branches.to_vec();
+        dispute_all(&mut chosen);
+        self.keys.insert((first.space, first.epoch), chosen);
     }
 
     /// The only key held for this epoch, or `None` if there is none or several branches remain.
@@ -329,8 +394,8 @@ impl HistoryChain {
         }
     }
 
-    /// Every key that may be the true one for this epoch. Do not save these: use
-    /// [`known_keys`](Self::known_keys) for that.
+    /// Every key that may be the true one for this epoch. To save keys, use
+    /// [`keys_to_save`](Self::keys_to_save).
     pub fn candidates(&self, space: SpaceId, epoch: u64) -> &[HistoryKey] {
         self.keys.get(&(space, epoch)).map_or(&[], Vec::as_slice)
     }
@@ -345,8 +410,13 @@ impl HistoryChain {
         self.keys.values().flatten()
     }
 
-    /// All known keys. These are the keys to save across a restart, with
-    /// [`HistoryKey::known_bytes`].
+    /// The keys to save across a restart, each with [`HistoryKey::to_save`]: the device's own
+    /// and those from the archive, also disputed ones. Never save a key without its origin.
+    pub fn keys_to_save(&self) -> impl Iterator<Item = &HistoryKey> {
+        self.keys.values().flatten().filter(|key| !key.is_walked())
+    }
+
+    /// All known keys. Not the list to save: that is [`keys_to_save`](Self::keys_to_save).
     pub fn known_keys(&self) -> impl Iterator<Item = &HistoryKey> {
         self.keys
             .values()
@@ -354,24 +424,90 @@ impl HistoryChain {
             .filter(|key| !key.is_unconfirmed())
     }
 
-    /// Nearest known key from which a missing epoch can be reached by walking backward.
-    /// Starting from a known key lets a later walk find wraps that were missing before.
+    /// Nearest known or archive key from which a missing epoch can be reached by walking
+    /// backward. Starting there lets a later walk find wraps that were missing before.
+    ///
+    /// An archive key counts even when disputed, since it may be the only way to older epochs.
+    /// Begin with [`HistoryWalker::from_held`], which follows every key held for that epoch. An
+    /// archive key can be false, so if nothing opens, make the [`full_walk`](Self::full_walk).
     pub fn nearest_at_or_after(&self, space: SpaceId, epoch: u64) -> Option<&HistoryKey> {
-        self.keys
-            .range((space, epoch)..=(space, u64::MAX))
-            .flat_map(|(_, keys)| keys)
-            .find(|key| !key.is_unconfirmed())
+        self.held_from(space, epoch).find(|key| !key.is_walked())
+    }
+
+    /// First and last epoch of the walk that looks for the true key next to every archive key
+    /// of the space at once. It begins at a key of the device's own MLS state, which no archive
+    /// entry can spoil, and goes down to the oldest archive key, or to `epoch` if that is older.
+    ///
+    /// `None` if no archive key lies between `epoch` and the next own key: the walk from
+    /// [`nearest_at_or_after`](Self::nearest_at_or_after) was then already the full one. Make it
+    /// once per space, and again only when there is something new, such as another wrap.
+    pub fn full_walk(&self, space: SpaceId, epoch: u64) -> Option<(u64, u64)> {
+        let own = self.held_from(space, epoch).find(|key| key.is_own())?.epoch;
+        let mut doubtful = self.held_from(space, epoch).filter(|key| key.is_claimed());
+        doubtful.next().filter(|key| key.epoch < own)?;
+        let mut claimed = self.held_from(space, 0).filter(|key| key.is_claimed());
+        let oldest = claimed.next()?.epoch;
+        let newest = claimed.last().map_or(oldest, |key| key.epoch);
+        let above = self.held_from(space, newest).find(|key| key.is_own());
+        let own_keys = self.held_from(space, 0).filter(|key| key.is_own());
+        let start = above.or(own_keys.last())?.epoch;
+        Some((start, oldest.min(epoch)))
+    }
+
+    /// Report that an object of `epoch` stays closed, although its author is verified and keys
+    /// for the epoch are held, none of them from the device's own MLS state. Call this after
+    /// the last attempt, at most once per space and sync.
+    pub fn report_closed(
+        &self,
+        space: SpaceId,
+        epoch: u64,
+        sink: &mut dyn crate::SecurityEventSink,
+    ) {
+        if self
+            .candidates(space, epoch)
+            .iter()
+            .any(|key| !key.is_own())
+        {
+            sink.emit(crate::SecurityEvent::MessageStaysClosed { space, epoch });
+        }
+    }
+
+    fn held_from(&self, space: SpaceId, epoch: u64) -> impl Iterator<Item = &HistoryKey> {
+        let epochs = self.keys.range((space, epoch)..=(space, u64::MAX));
+        epochs.flat_map(|(_, keys)| keys)
+    }
+
+    /// Report the archive entries that name another key than the walked one that just opened an
+    /// object. Nothing to report if that key is in the archive as well.
+    pub(crate) fn report_disputed(
+        &self,
+        opened: &HistoryKey,
+        sink: &mut dyn crate::SecurityEventSink,
+    ) {
+        let Source::Walk(from) = &opened.source else {
+            return;
+        };
+        for held in self.candidates(opened.space, opened.epoch) {
+            if let Some(entry) = held.archived() {
+                sink.emit(crate::SecurityEvent::ArchiveKeyDisputed {
+                    space: opened.space,
+                    epoch: opened.epoch,
+                    entry,
+                    wrap: from.wrap,
+                });
+            }
+        }
     }
 
     /// Open one authenticated object under every candidate key for its epoch.
     ///
     /// AES-GCM does not commit to its key, so a dishonest author can build an object that opens
     /// under two branches. Refuse it instead of letting the order of the branches decide.
-    pub(crate) fn open_with<T>(
-        &self,
+    pub(crate) fn open_with<'a, T>(
+        &'a self,
         space: SpaceId,
         epoch: u64,
-        mut open: impl FnMut(&HistoryKey) -> Result<T, CoreError>,
+        mut open: impl FnMut(&'a HistoryKey) -> Result<T, CoreError>,
     ) -> Result<T, CoreError> {
         let mut result = Err(CoreError::HistoryGap { epoch });
         for key in self.candidates(space, epoch) {
@@ -401,25 +537,31 @@ impl HistoryChain {
     }
 }
 
-/// Add one of several contradictory archive keys. At the limit, a device makes room only
-/// while it holds more keys than the new one's signer, so one stolen device cannot push out
-/// the keys that other devices signed.
-fn insert_disputed(slot: &mut Vec<HistoryKey>, key: HistoryKey) {
-    if slot.iter().any(|held| held.as_bytes() == key.as_bytes()) {
-        return;
+/// An archive entry proves who signed it, not that its key is true. Next to any other key, its
+/// key is no longer known, and neither is one of unknown origin.
+fn dispute_all(slot: &mut [HistoryKey]) {
+    if slot.len() > 1 {
+        slot.iter_mut().for_each(|key| key.disputed = true);
     }
-    let device = |key: &HistoryKey| key.archived.as_ref().map(|signer| signer.device);
-    let count = |slot: &[HistoryKey], of| slot.iter().filter(|held| device(held) == of).count();
-    if slot.len() == crate::MAX_WRAP_CANDIDATES_PER_EDGE {
-        let heaviest = (0..slot.len()).max_by_key(|i| count(slot, device(&slot[*i])));
-        match heaviest {
-            Some(i) if count(slot, device(&slot[i])) > count(slot, device(&key)) + 1 => {
-                slot.remove(i);
-            }
-            _ => return,
-        }
-    }
-    slot.push(key);
+}
+
+/// Make room for `key` in a full slot. Each device's archive keys form a group, and so do all
+/// walked keys. A group gives up a key only while it holds more than the new key's group, so
+/// one stolen device can push out neither the keys other devices signed nor those from the walk.
+/// Otherwise a walked key replaces the oldest walked one. The walk shares the places in the
+/// same way.
+fn make_room(slot: &mut Vec<HistoryKey>, key: &HistoryKey) -> bool {
+    let count = |of| slot.iter().filter(|held| held.group() == of).count();
+    let heaviest = (0..slot.len()).max_by_key(|i| count(slot[*i].group()));
+    let gives = heaviest.filter(|i| count(slot[*i].group()) > count(key.group()) + 1);
+    let oldest_walked = || slot.iter().position(HistoryKey::is_walked);
+    let out = match gives {
+        Some(i) if !slot[i].is_walked() => Some(i),
+        Some(_) => oldest_walked(),
+        None if key.is_walked() => oldest_walked(),
+        None => None,
+    };
+    out.map(|i| slot.remove(i)).is_some()
 }
 
 /// Sealed space `HistoryKey` plus `GroupInfo` stored in a person's account archive (spec 02).
@@ -700,11 +842,11 @@ fn open_wrap(
         space: w.space,
         epoch: w.from_epoch,
         key: plaintext,
-        walked: Some(WalkedFrom {
-            entry: newer.walked.map_or(wrap, |from| from.entry),
+        source: Source::Walk(Box::new(WalkedFrom {
+            entry: newer.walked_from().map_or(wrap, |from| from.entry),
             wrap,
-        }),
-        archived: None,
+        })),
+        disputed: false,
     })
 }
 
@@ -1119,12 +1261,14 @@ mod tests {
             roster_version: 0,
         };
         let branch = |fill| {
-            let mut key = HistoryKey::from_bytes(space, 4, [fill; 32]);
-            key.walked = Some(WalkedFrom {
+            let from = WalkedFrom {
                 entry: author,
                 wrap: author,
-            });
-            key
+            };
+            HistoryKey {
+                source: Source::Walk(Box::new(from)),
+                ..HistoryKey::from_bytes(space, 4, [fill; 32])
+            }
         };
         for order in [[1, 2, 3], [3, 2, 1], [2, 1, 3]] {
             let mut chain = HistoryChain::new();
@@ -1364,14 +1508,19 @@ mod tests {
         assert_eq!(held(&chain), [0x11, 0x22]);
         assert!(chain.known(space, epoch).is_none());
         for key in chain.candidates(space, epoch) {
-            assert!(key.known_bytes().is_err());
-            let (signer, bytes) = key.archived().unwrap();
+            let signer = key.archived().unwrap();
             assert_eq!(key.walked_from().unwrap().entry, signer);
-            assert_eq!(bytes, key.as_bytes());
+            let saved = (KeyOrigin::Archive(signer), key.as_bytes());
+            assert!(key.is_unconfirmed() && key.to_save() == Some(saved));
         }
 
         // The own MLS state settles it, and no later entry disputes that key.
-        chain.insert(HistoryKey::from_bytes(space, epoch, [0x33; 32]));
+        chain.insert(HistoryKey::restore(
+            space,
+            epoch,
+            KeyOrigin::Own,
+            [0x33; 32],
+        ));
         assert_eq!(held(&chain), [0x33]);
         sink.0.clear();
         chain.insert_archived(archived_key(1, 0x11), &mut sink);
@@ -1400,14 +1549,172 @@ mod tests {
         }
     }
 
+    /// The exact limit: a device gives up a key only to one that then holds no more than it does.
+    #[test]
+    fn a_closed_message_is_reported_only_without_an_own_key() {
+        let space = SpaceId([7; 32]);
+        let own = || HistoryKey::restore(space, 5, KeyOrigin::Own, [9; 32]);
+        let unknown = HistoryKey::from_bytes(space, 5, [8; 32]);
+        let cases = [
+            (vec![], 0),
+            (vec![own()], 0),
+            (vec![own(), walked(1)], 0),
+            (vec![walked(1)], 1),
+            (vec![archived_key(1, 1)], 1),
+            (vec![unknown], 1),
+        ];
+        for (index, (keys, expected)) in cases.into_iter().enumerate() {
+            let mut chain = HistoryChain::new();
+            chain.extend(keys);
+            let mut sink = crate::VecSink::default();
+            chain.report_closed(space, 5, &mut sink);
+            assert_eq!(sink.0.len(), expected, "case {index}");
+        }
+    }
+
+    #[test]
+    fn devices_share_the_places_evenly() {
+        let limit = crate::MAX_WRAP_CANDIDATES_PER_EDGE as u8;
+        let count = |chain: &HistoryChain, device: u8| {
+            let held = chain.candidates(SpaceId([7; 32]), 5).iter();
+            held.filter(|key| key.archived().unwrap().device == crate::DeviceId([device; 16]))
+                .count()
+        };
+        // With a third device that has one entry, 15 places are left for two.
+        for (third, expected) in [(false, (8, 8)), (true, (8, 7))] {
+            let mut chain = HistoryChain::new();
+            if third {
+                chain.insert(archived_key(3, 0xFF));
+            }
+            chain.extend((0..limit).map(|fill| archived_key(1, fill)));
+            chain.extend((0..2 * limit).map(|fill| archived_key(2, 0x40 + fill)));
+            assert_eq!((count(&chain, 1), count(&chain, 2)), expected);
+            assert_eq!(count(&chain, 3), usize::from(third));
+        }
+    }
+
+    fn walked(fill: u8) -> HistoryKey {
+        let key = archived_key(1, fill);
+        let signer = key.archived().unwrap();
+        let from = WalkedFrom {
+            entry: signer,
+            wrap: signer,
+        };
+        HistoryKey {
+            source: Source::Walk(Box::new(from)),
+            ..key
+        }
+    }
+
+    /// An entry and a walk disagree. The order doesn't matter, also if both come again.
+    #[test]
+    fn a_walk_disputes_an_archive_key_in_either_order() {
+        let (space, epoch) = (SpaceId([7; 32]), 5);
+        let (entry, walk) = (|| archived_key(1, 0x11), || walked(0x22));
+        for order in [
+            vec![entry(), walk()],
+            vec![walk(), entry()],
+            vec![entry(), walk(), entry(), walk()],
+            vec![walk(), entry(), walk(), entry()],
+            // The walk agrees at first, and then finds the other key as well.
+            vec![walked(0x11), entry(), walk(), entry()],
+            vec![entry(), walked(0x11), walk(), entry()],
+        ] {
+            let mut chain = HistoryChain::new();
+            let mut sink = crate::VecSink::default();
+            for key in order {
+                chain.insert_archived(key, &mut sink);
+            }
+            // Two different signers, so this says nothing about the account.
+            assert!(sink.0.is_empty());
+            let held = chain.candidates(space, epoch);
+            let mut fills: Vec<_> = held.iter().map(|key| key.as_bytes()[0]).collect();
+            fills.sort_unstable();
+            assert_eq!(fills, [0x11, 0x22]);
+            assert!(held.iter().all(HistoryKey::is_unconfirmed));
+            assert!(chain.known(space, epoch).is_none());
+            for key in held {
+                assert_eq!(key.archived().is_some(), key.as_bytes()[0] == 0x11);
+            }
+            // A later walk can begin here.
+            assert!(chain.nearest_at_or_after(space, 0).is_some());
+
+            chain.insert(HistoryKey::restore(
+                space,
+                epoch,
+                KeyOrigin::Own,
+                [0x33; 32],
+            ));
+            chain.insert(entry());
+            chain.insert(walk());
+            assert_eq!(chain.known(space, epoch).unwrap().as_bytes(), [0x33; 32]);
+        }
+    }
+
+    /// An entry and a walk that agree leave the key known.
+    #[test]
+    fn a_walk_that_agrees_does_not_dispute_an_archive_key() {
+        let (space, epoch) = (SpaceId([7; 32]), 5);
+        for archive_first in [true, false] {
+            let mut keys = [archived_key(1, 0x11), walked(0x11)];
+            if !archive_first {
+                keys.reverse();
+            }
+            let mut chain = HistoryChain::new();
+            chain.extend(keys);
+            assert!(chain.known(space, epoch).unwrap().archived().is_some());
+        }
+    }
+
+    /// One stolen device fills every place with false entries. A key from the walk still gets
+    /// one, and walked keys never push out the only entry of a device.
+    #[test]
+    fn neither_entries_nor_walks_can_fill_every_place() {
+        let (space, epoch) = (SpaceId([7; 32]), 5);
+        let limit = crate::MAX_WRAP_CANDIDATES_PER_EDGE as u8;
+        for walk_first in [true, false] {
+            let mut chain = HistoryChain::new();
+            if walk_first {
+                chain.insert(walked(0xFF));
+            }
+            for fill in 0..2 * limit {
+                chain.insert(archived_key(2, fill));
+            }
+            if !walk_first {
+                chain.insert(walked(0xFF));
+            }
+            let held = chain.candidates(space, epoch);
+            assert_eq!(held.len(), usize::from(limit));
+            assert!(
+                held.iter().any(|key| key.as_bytes() == [0xFF; 32]),
+                "{walk_first}"
+            );
+        }
+        let mut chain = HistoryChain::new();
+        chain.insert(archived_key(1, 0xFF));
+        chain.extend((0..2 * limit).map(walked));
+        let held = chain.candidates(space, epoch);
+        assert_eq!(held.len(), usize::from(limit));
+        assert!(held.iter().any(|key| key.archived().is_some()));
+    }
+
+    #[test]
+    fn a_new_walked_key_replaces_the_oldest_walked_one() {
+        let limit = crate::MAX_WRAP_CANDIDATES_PER_EDGE as u8;
+        let mut chain = HistoryChain::new();
+        chain.insert(archived_key(1, 0xFF));
+        chain.extend((0..2 * limit).map(walked));
+        let held = chain.candidates(SpaceId([7; 32]), 5);
+        let fills: Vec<_> = held.iter().map(|key| key.as_bytes()[0]).collect();
+        let newest = limit + 1..2 * limit;
+        assert_eq!(
+            fills,
+            std::iter::once(0xFF).chain(newest).collect::<Vec<_>>()
+        );
+    }
+
     #[test]
     fn a_walk_does_not_settle_a_contradiction_in_the_archive() {
-        let walked = |fill: u8| {
-            let mut key = archived_key(1, fill);
-            key.dispute();
-            key.archived = None;
-            key
-        };
         let mut chain = HistoryChain::new();
         chain.insert(archived_key(1, 0x11));
         chain.insert(archived_key(1, 0x22));

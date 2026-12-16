@@ -132,7 +132,8 @@ fn archive_cases(v: &mut Vectors) {
     )
     .unwrap();
     let epoch = account.epoch();
-    let key = HistoryKey::from_bytes(account.id(), epoch, account_secret);
+    let own = crate::history::KeyOrigin::Own;
+    let key = HistoryKey::restore(account.id(), epoch, own, account_secret);
     account.history_mut().insert(key);
     let entry = account.seal_archive(&p, &space_key, group_info).unwrap();
     let aad = [

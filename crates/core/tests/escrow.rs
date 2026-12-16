@@ -346,9 +346,13 @@ fn r1_cancel_blocks_release() {
     forged.prev = parent2.hash(r2.p.crypto()).unwrap();
     let extra = Device::generate(&r.p, account).unwrap();
     let forged = forged.sign(extra.signer(), SignerKind::Device).unwrap();
-    server2
-        .publish_roster(account2, forged.tls_serialize_detached().unwrap())
-        .unwrap();
+    let forged = forged.tls_serialize_detached().unwrap();
+    assert_eq!(
+        server2.publish_roster(account2, forged.clone()),
+        Err(PublishRefusal::DoesNotVerify)
+    );
+    // A dishonest server stores it. It still cancels nothing.
+    server2.publish_unverified_roster(account2, forged).unwrap();
     server2.set_server_time(ServerTime(T0 + RECOVERY_DELAY_SECS));
     assert_eq!(
         server2.escrow_decision(account2, r2.request.roster_hash),
