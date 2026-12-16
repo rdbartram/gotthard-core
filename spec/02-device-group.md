@@ -242,6 +242,35 @@ Allow one pending authenticated recovery proposal per effective roster parent, a
 
 Persist the successor versions promoted by the local delay timer with the authenticated roster view. Section 2 may end after its existing fork-hash list (no recorded promotions), or append a nonzero uint16 count followed by that many strictly increasing uint16 successor versions in the saved chain. Older snapshots with no such evidence cannot grant a retained-leaf exception.
 
+#### Late changes
+
+**Draft for Ryan (this whole section).** A removed device can sign a veto or a rival version after its removal took effect. Devices that are online refuse it. A device or contact that was offline can't tell that it is late, and would hold back the true change. So the server filters late objects.
+
+**What the server does.** Once a version is in effect by the server's clock, after its wait or at once, the server refuses every other change under the old version and every veto of it with **"already took effect"**, and never delivers one. One exception: a person's "no" to the release of old messages after an immediate admin recovery is still accepted.
+
+- **The server's clock.** A wait starts when the server stores the change and ends exactly `RECOVERY_DELAY_SECS` later. A veto stored one second before that is in time.
+- **Recoveries.** If the version in effect is a recovery, a veto of any other recovery under the same old version is late too, because one such veto stops them all.
+- **Old messages.** The server releases nothing for a recovery when another version under the same parent hash is in effect. It answers `cancelled`, with or without a Stop. Otherwise a late Stop that the server refuses would no longer keep the old messages from a thief who has the printed recovery code.
+- **Retries.** The same signed roster again, or the same veto again if it was stored in time, is accepted and stored once.
+- **Vetoed changes.** A waiting change that was vetoed in time doesn't take effect by the server's clock later, even when it would no longer have to wait. Only publishing the same signed bytes again can put it into effect. A veto doesn't stop a change that needs no wait at the moment it is published, for the first time or again, as on a device. A thief can use this too and publish their own vetoed change again, so the person should remove the thief's device soon after a Stop.
+- **Invalid objects** never count as late and never move the server's view. Devices refuse them as before.
+
+**What the device does.** The server and each device start the 72 hours at different moments: the server when it stored the change, a device when it first saw it. A laptop that comes online after 80 hours can therefore show "72 hours left" although its Stop is refused. The app must then show "already took effect", once for each change. The device keeps its veto and keeps refusing the change. It must not drop the veto or install the change because the server says so: a dishonest server could otherwise cancel a Stop.
+
+**What the person does.** `accept_denied_change` installs a change that the device refuses because of a veto. The app calls it only after the person has said that the change is right, and for a contact only after the person has asked them another way. Nothing calls it automatically.
+
+Before that, the app says "the server reports that this already took effect", never that it did. It shows which devices the change adds and which it removes, and then asks whether that is right. The device can't check the server's report, and a dishonest server could use it to talk the person out of a Stop.
+
+- It takes only a change whose veto the device holds under its current version. Anything else gives `NoPendingProposal` and changes nothing.
+- It verifies the change again and installs it like one whose wait has ended. The MLS Remove may arrive later, and newly listed devices start their 24-hour cool-off at that moment. Another waiting change is dropped and reported as cancelled. Vetoes of the old version are cleared, and the same veto again gives `RosterFork` and changes nothing.
+- It is local. Nothing is signed or sent.
+
+**Limits.**
+
+- **This does nothing against a server that helps the thief.** Such a server can still store and deliver late objects, and it can claim "already took effect" when that isn't true.
+- **The exception can still hold back an offline device.** A device that receives the "no" to the release of old messages before the immediate admin recovery itself treats it as a recovery veto and refuses the recovery with `RecoveryRateLimited`. A removed phone can cause this too. The person then accepts the change on that device.
+- **An installed version is never replaced.** If a device already installed a late rival, the call doesn't help. The person pairs their own device again as a new one.
+
 ### Ordinary device addition (Q2.12)
 
 The approving device transfers an offer in person and keeps its own copy. The QR or long-code channel must protect the offer from the server. Both devices use the same high-entropy pairing mechanism as [03](03-admin-assisted-recovery.md) Q3.1, with a direction byte for the two messages. A short comparison code cannot authenticate this exchange.

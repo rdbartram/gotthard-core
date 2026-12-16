@@ -649,7 +649,12 @@ impl TestClient {
     /// ([`RosterView::accept_denied_change`]), because a dishonest server could otherwise cancel
     /// a Stop.
     fn post_veto(&mut self, s: &mut dyn DeliveryServer, message: &PendingVetoMessage) {
-        let _ = s.post_veto(message);
+        match s.post_veto(message) {
+            Ok(()) => {}
+            Err(PublishRefusal::AlreadyTookEffect) => {
+                self.already_took_effect.insert(message.veto.proposal_hash);
+            }
+        }
     }
 
     pub fn sync_pending_vetoes(
@@ -765,7 +770,11 @@ impl TestClient {
     ) -> Result<Vec<String>, CoreError> {
         let retry = self.sync_reports.pending();
         let mut batch = SyncEvents::default();
+        let told = self.already_took_effect.len();
         let work = self.sync_work(s, now, sink, &mut batch);
+        for _ in told..self.already_took_effect.len() {
+            batch.events.push("AlreadyTookEffect".into());
+        }
         if batch.awaiting_remove.is_some() {
             self.sync_reports.defer(Report::Fork, 1);
         }

@@ -1,6 +1,8 @@
 //! Deterministic delivery faults. Writes always go to the honest store.
 //! Reads apply matching faults in order, leaving the original log intact.
-use crate::{chunked_blob_key, item_blob_key, DeliveryServer, HonestServer, PublishRefusal};
+use crate::{
+    chunked_blob_key, item_blob_key, server::veto_key, DeliveryServer, HonestServer, PublishRefusal,
+};
 use gotthard_core::{
     chunked::{ChunkDescriptor, DESCRIPTOR_WIRE_LEN},
     decode_exact,
@@ -299,6 +301,12 @@ impl MaliciousServer {
         chain
     }
 
+    fn delivers_late(&self, id: AccountId) -> bool {
+        self.attacks
+            .iter()
+            .any(|a| matches!(a, Attack::DeliverLateObjects { account } if *account == id))
+    }
+
     fn is_veto_suppressed(&mut self, key: &[u8], recipient: DeviceId) -> bool {
         if !key.starts_with(b"pending-veto/") {
             return false;
@@ -416,7 +424,13 @@ impl DeliveryServer for MaliciousServer {
                 );
             }
         }
-        self.inner.put_blob(key, bytes)
+        let late_veto = key.starts_with(b"pending-veto/")
+            && decode_exact::<PendingVetoMessage>(&bytes)
+                .is_ok_and(|m| self.delivers_late(m.proposal.roster.account));
+        self.inner.put_blob(key.clone(), bytes.clone());
+        if late_veto {
+            self.inner.store_blob(key, bytes);
+        }
     }
 
     fn get_blob(&mut self, key: &[u8]) -> Option<Vec<u8>> {
@@ -597,10 +611,23 @@ impl DeliveryServer for MaliciousServer {
     }
 
     fn post_veto(&mut self, message: &PendingVetoMessage) -> Result<(), PublishRefusal> {
-        self.inner.post_veto(message)
+        let sent = self.inner.post_veto(message);
+        if sent.is_err() && self.delivers_late(message.proposal.roster.account) {
+            if let Ok(wire) = message.tls_serialize_detached() {
+                self.inner.store_blob(veto_key(message), wire);
+            }
+            return Ok(());
+        }
+        sent
     }
 
     fn publish_roster(&mut self, account: AccountId, r: Vec<u8>) -> Result<(), PublishRefusal> {
+        if let Err(refusal) = self.inner.publish_roster(account, r.clone()) {
+            if !self.delivers_late(account) {
+                return Err(refusal);
+            }
+            self.inner.store_roster(account, r.clone());
+        }
         if let Ok(signed) = decode_exact::<SignedRoster>(&r) {
             if signed.signer_kind == SignerKind::Recovery {
                 let p = openmls_libcrux_crypto::Provider::default();
@@ -609,7 +636,7 @@ impl DeliveryServer for MaliciousServer {
                 }
             }
         }
-        self.inner.publish_roster(account, r)
+        Ok(())
     }
 
     fn escrow_upload(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>) {
