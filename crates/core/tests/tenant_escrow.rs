@@ -1274,6 +1274,13 @@ fn publish(
     s.publish_roster(f.account, r.tls_serialize_detached().unwrap())
 }
 
+/// Like [`publish`], to a server that stores a list without checking it.
+fn publish_unverified(f: &Setup, s: &mut HonestServer, r: &SignedRoster, at: u64) {
+    s.set_server_time(ServerTime(at));
+    let raw = r.tls_serialize_detached().unwrap();
+    s.publish_unverified_roster(f.account, raw).unwrap();
+}
+
 /// A server with the account's first version and both shares.
 fn server_with_shares(f: &Setup) -> HonestServer {
     let mut s = HonestServer::default();
@@ -1627,7 +1634,12 @@ fn a_recovery_stored_before_its_parent_still_waits_72_hours() {
     let mut s = server_with_shares(&f);
     let parent = add_device(&f, &f.g, &f.b);
     let theft = recoveries_on(&f, &parent);
-    publish(&f, &mut s, &theft[0], INSTALL).unwrap();
+    assert_eq!(
+        publish(&f, &mut s, &theft[0], INSTALL),
+        Err(PublishRefusal::ParentMissing)
+    );
+    // Even if the server had stored it, the wait would start no earlier.
+    publish_unverified(&f, &mut s, &theft[0], INSTALL);
     let late = INSTALL + WAIT;
     assert_eq!(
         decisions(&f, &mut s, &theft, late)[0],
@@ -1676,11 +1688,17 @@ fn a_recovery_on_a_forged_first_version_gets_no_old_messages() {
             .sign(f.outsider.signer(), SignerKind::Device)
             .unwrap();
         let theft = recoveries_on(&f, &forged);
-        // Before the first version below them arrives, the server can't judge them.
-        for r in &theft {
-            publish(&f, &mut s, r, INSTALL).unwrap();
+        // An honest server takes none of it. The rest is about one that stored it.
+        for (r, refusal) in [
+            (&forged, PublishRefusal::DoesNotVerify),
+            (&theft[0], PublishRefusal::ParentMissing),
+            (&theft[1], PublishRefusal::ParentMissing),
+        ] {
+            assert_eq!(publish(&f, &mut s, r, INSTALL), Err(refusal));
         }
-        publish(&f, &mut s, &forged, INSTALL).unwrap();
+        for r in theft.iter().chain([&forged]) {
+            publish_unverified(&f, &mut s, r, INSTALL);
+        }
         for r in &theft {
             assert_eq!(
                 publish(&f, &mut s, r, INSTALL),
@@ -2538,8 +2556,10 @@ fn a_list_built_on_an_admin_rescue_is_not_refused() {
                 assert_eq!(publish(&mut s, &on_attempt, INSTALL + 3), refused);
             } else {
                 publish(&mut s, &on_attempt, INSTALL + 1).unwrap();
-                publish(&mut s, &on_rescue, INSTALL + 2).unwrap();
+                let early = publish(&mut s, &on_rescue, INSTALL + 2);
+                assert_eq!(early, Err(PublishRefusal::ParentMissing));
                 publish(&mut s, &rescue, INSTALL + 3).unwrap();
+                publish(&mut s, &on_rescue, INSTALL + 3).unwrap();
             }
             assert!(has(&mut s, &rescue) && has(&mut s, &on_rescue));
             assert!(!has(&mut s, &on_attempt));

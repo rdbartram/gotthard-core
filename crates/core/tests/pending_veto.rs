@@ -671,9 +671,11 @@ fn restored_veto_retried_and_applied_by_missed_peer() {
     assert!(b.account.roster().pending().is_none());
     assert_eq!(b.account.roster().pending_vetoes().count(), 1);
 
-    fresh
-        .publish_roster(account, retry.tls_serialize_detached().unwrap())
-        .unwrap();
+    for list in chain.iter().chain([&retry]) {
+        fresh
+            .publish_roster(account, list.tls_serialize_detached().unwrap())
+            .unwrap();
+    }
     assert_eq!(
         b.sync_with_events(&mut fresh, sample(t1 + 21), &mut b_sink),
         Err(CoreError::RecoveryRateLimited)
@@ -2579,6 +2581,7 @@ fn sync_keeps_merged_conflict_when_later_message_fails() {
     publish_test_veto(&mut server, &removed, &b);
 
     // A signed successor is available for the second message, but its MLS frame is incomplete.
+    // It brings a removed device back, so only a dishonest server delivers it.
     let mut next = removed.roster.clone();
     next.version += 1;
     next.prev = removed.hash(a.p.crypto()).unwrap();
@@ -2589,7 +2592,7 @@ fn sync_keeps_merged_conflict_when_later_message_fails() {
     });
     let next = next.sign(a.device.signer(), SignerKind::Device).unwrap();
     server
-        .publish_roster(a.device.account, next.tls_serialize_detached().unwrap())
+        .publish_unverified_roster(a.device.account, next.tls_serialize_detached().unwrap())
         .unwrap();
     server.post(a.account.id().0, Vec::new());
 

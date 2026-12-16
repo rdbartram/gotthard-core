@@ -209,6 +209,8 @@ fn roster_refused(refusal: PublishRefusal) -> CoreError {
             CoreError::RosterFork
         }
         PublishRefusal::UnknownFormat => CoreError::UnsupportedVersion(PROTOCOL_VERSION),
+        PublishRefusal::ParentMissing => CoreError::RosterChainMissing,
+        PublishRefusal::DoesNotVerify => CoreError::RosterFork,
     }
 }
 
@@ -446,6 +448,35 @@ impl TestClient {
         Ok((client, code))
     }
 
+    /// Publish this device's next list. If the server lacks the one it is built on, send that
+    /// one first. The device holds all of them.
+    fn publish_list(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        list: &SignedRoster,
+    ) -> Result<(), CoreError> {
+        let account = self.device.account;
+        let mut unsent = vec![list.clone()];
+        // Go down until the server takes one, then up again. Each way ends, whatever it answers.
+        while let Some(next) = unsent.last() {
+            match s.publish_roster(account, bytes(next)?) {
+                Ok(()) => break,
+                Err(PublishRefusal::ParentMissing) => {}
+                Err(refusal) => return Err(roster_refused(refusal)),
+            }
+            let below = next.roster.version.checked_sub(1);
+            let mut own = self.account.roster().history();
+            let parent = own.find(|r| Some(r.roster.version) == below).cloned();
+            unsent.push(parent.ok_or(CoreError::RosterChainMissing)?);
+        }
+        unsent.pop();
+        for next in unsent.iter().rev() {
+            s.publish_roster(account, bytes(next)?)
+                .map_err(roster_refused)?;
+        }
+        Ok(())
+    }
+
     pub fn revoke_device(
         &mut self,
         s: &mut dyn DeliveryServer,
@@ -460,8 +491,7 @@ impl TestClient {
         self.last_security_events.extend(events.0);
         let (proposal, manifest) = result?;
         crate::server::publish_removal_manifest(s, self.device.account, target, &manifest)?;
-        s.publish_roster(self.device.account, bytes(&proposal)?)
-            .map_err(roster_refused)?;
+        self.publish_list(s, &proposal)?;
         Ok(proposal)
     }
 
@@ -514,8 +544,7 @@ impl TestClient {
             )?,
             wrap_bytes,
         );
-        s.publish_roster(self.device.account, bytes(&approval.roster)?)
-            .map_err(roster_refused)?;
+        self.publish_list(s, &approval.roster)?;
         self.cursor = s.post(self.account.id().0, approval.commit);
         // Carry the delivery cursor as queue metadata alongside the paired response.
         s.send_welcome(
@@ -714,7 +743,12 @@ impl TestClient {
                 self.already_took_effect.insert(message.veto.proposal_hash);
             }
             // Only for rosters. The device keeps the veto and sends it again with each sync.
-            Err(PublishRefusal::UnknownFormat | PublishRefusal::BuiltOnLostChange) => {}
+            Err(
+                PublishRefusal::UnknownFormat
+                | PublishRefusal::BuiltOnLostChange
+                | PublishRefusal::ParentMissing
+                | PublishRefusal::DoesNotVerify,
+            ) => {}
         }
     }
 
@@ -1298,8 +1332,7 @@ impl TestClient {
                         )?;
                     }
                     self.recovery_backfill = Some(update.roster.hash(self.p.crypto())?);
-                    s.publish_roster(self.device.account, bytes(&update.roster)?)
-                        .map_err(roster_refused)?;
+                    self.publish_list(s, &update.roster)?;
                     return Ok(false);
                 }
                 Err(CoreError::BackfillAllOmitted { omitted }) => {
@@ -2876,8 +2909,10 @@ mod tests {
                 ..
             } = lists_that_reuse_an_id(&mut s);
             let before = laptop.account.roster().effective(now).clone();
-            s.publish_roster(laptop.device.account, bytes(&lists[i]).unwrap())
-                .unwrap();
+            let (account, raw) = (laptop.device.account, bytes(&lists[i]).unwrap());
+            let honest = s.publish_roster(account, raw.clone());
+            assert_eq!(honest, Err(PublishRefusal::DoesNotVerify));
+            s.publish_unverified_roster(account, raw).unwrap();
             for _ in 0..3 {
                 laptop.sync(&mut s, now).unwrap();
             }

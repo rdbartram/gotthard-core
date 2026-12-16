@@ -24,6 +24,11 @@ pub enum PublishRefusal {
     /// change was stopped and another one is waiting in its place. Like `AlreadyTookEffect`,
     /// this proves nothing to the sender.
     BuiltOnLostChange,
+    /// The server doesn't hold the list that this one is built on, so it can't check it. The
+    /// sender publishes that list first, then the same signed bytes again.
+    ParentMissing,
+    /// The list isn't a valid next version of the one that it names.
+    DoesNotVerify,
 }
 
 pub trait DeliveryServer {
@@ -48,10 +53,10 @@ pub trait DeliveryServer {
     fn knows_roster_format(&mut self, version_tag: u16) -> bool {
         version_tag == PROTOCOL_VERSION
     }
-    /// Publish a signed roster. The server refuses one in a format it doesn't know, a valid
-    /// rival of a version that is already in effect by its own clock, and one built on a change
-    /// that lost (spec/02, Late changes). Anything else is stored, also what devices refuse
-    /// themselves. A refusal stores nothing.
+    /// Publish a signed roster. The server refuses one in a format it doesn't know, one that
+    /// doesn't verify under a list it holds, a valid rival of a version that is already in effect
+    /// by its own clock, and one built on a change that lost (spec/02, Late changes). A refusal
+    /// stores nothing.
     fn publish_roster(&mut self, account: AccountId, r: Vec<u8>) -> Result<(), PublishRefusal>;
     /// Publish a veto on the account's veto channel. The server refuses a valid veto against a
     /// version that is already in effect, except a person's history deny for a tenant recovery
@@ -629,6 +634,99 @@ impl HonestServer {
         self.store_blob(key, bytes);
     }
 
+    /// Whether `signed` is a valid next version of a list held here, or the account's one first
+    /// list. This is the check that devices make, on the whole chain. A real server can remember
+    /// what it has already checked.
+    ///
+    /// A list whose parent isn't held is refused and not kept: keeping it needs a store with its
+    /// own limit, and the sender has the parent anyway.
+    fn verify_roster(
+        &self,
+        account: AccountId,
+        signed: &SignedRoster,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<(), PublishRefusal> {
+        const FIRST: [u8; 32] = [0; 32];
+        let (held, _) = self.public_state(account);
+        let held: BTreeMap<_, _> = held
+            .iter()
+            .filter_map(|r| Some((r.hash(crypto).ok()?, r)))
+            .collect();
+        let mut chain = vec![signed.clone()];
+        let mut prev = signed.roster.prev;
+        while prev != FIRST {
+            let parent = held.get(&prev).ok_or(PublishRefusal::ParentMissing)?;
+            chain.push(SignedRoster::clone(parent));
+            prev = parent.roster.prev;
+        }
+        chain.reverse();
+        let own_first = |state: &InEffect| state.view.history().next() == chain.first();
+        let verified = signed.roster.account == account
+            && self.in_effect.get(&account).is_none_or(own_first)
+            && RosterView::from_history(&chain, server_sample(self.now.0), crypto).is_ok();
+        verified.then_some(()).ok_or(PublishRefusal::DoesNotVerify)
+    }
+
+    /// Publish a list as a **dishonest** server would: it skips the check whether the list
+    /// verifies, and nothing else. For tests of what devices do with such a list.
+    pub fn publish_unverified_roster(
+        &mut self,
+        account: AccountId,
+        r: Vec<u8>,
+    ) -> Result<(), PublishRefusal> {
+        self.take_roster(account, r, false)
+    }
+
+    fn take_roster(
+        &mut self,
+        account: AccountId,
+        r: Vec<u8>,
+        verify: bool,
+    ) -> Result<(), PublishRefusal> {
+        let p = openmls_libcrux_crypto::Provider::default();
+        // A newer format may not even decode here.
+        let signed = decode_exact::<SignedRoster>(&r)
+            .ok()
+            .filter(|signed| self.knows_roster_format(signed.roster.version_tag))
+            .ok_or(PublishRefusal::UnknownFormat)?;
+        // Also for a roster stored earlier, so that its sender learns what became of it.
+        if let Some(state) = self.in_effect.get(&account) {
+            if state.built_on_lost_change(&signed, &mut BTreeMap::new(), p.crypto()) {
+                return Err(PublishRefusal::BuiltOnLostChange);
+            }
+        }
+        if self.rosters.get(&account).is_some_and(|l| l.contains(&r)) {
+            // Stored once, but offered again: devices install a vetoed change that no longer has
+            // to wait when they receive it again.
+            if let Some(state) = self.in_effect.get_mut(&account) {
+                state.apply(&signed, p.crypto());
+                state.replay(p.crypto());
+            }
+            return Ok(());
+        }
+        if verify {
+            self.verify_roster(account, &signed, p.crypto())?;
+        }
+        if let Some(state) = self.in_effect.get_mut(&account) {
+            if state.late_roster(&signed, p.crypto()) {
+                return Err(PublishRefusal::AlreadyTookEffect);
+            }
+            // On first delivery a veto stored earlier stops only a change that has to wait, as
+            // on a device.
+            state.apply(&signed, p.crypto());
+            state.store(&signed, p.crypto());
+            state.replay(p.crypto());
+        }
+        self.store_roster(account, r);
+        if signed.signer_kind == SignerKind::Recovery {
+            if let Ok(hash) = signed.hash(p.crypto()) {
+                self.pending_since.entry(hash).or_insert(self.now);
+            }
+        }
+        self.start_view(account, &signed, &p);
+        Ok(())
+    }
+
     /// Store a roster whatever is in effect. Only the dishonest server calls it directly.
     pub(crate) fn store_roster(&mut self, account: AccountId, r: Vec<u8>) {
         self.rosters.entry(account).or_default().push(r);
@@ -799,45 +897,7 @@ impl DeliveryServer for HonestServer {
     }
 
     fn publish_roster(&mut self, account: AccountId, r: Vec<u8>) -> Result<(), PublishRefusal> {
-        let p = openmls_libcrux_crypto::Provider::default();
-        // A newer format may not even decode here.
-        let signed = decode_exact::<SignedRoster>(&r)
-            .ok()
-            .filter(|signed| self.knows_roster_format(signed.roster.version_tag))
-            .ok_or(PublishRefusal::UnknownFormat)?;
-        // Also for a roster stored earlier, so that its sender learns what became of it.
-        if let Some(state) = self.in_effect.get(&account) {
-            if state.built_on_lost_change(&signed, &mut BTreeMap::new(), p.crypto()) {
-                return Err(PublishRefusal::BuiltOnLostChange);
-            }
-        }
-        if self.rosters.get(&account).is_some_and(|l| l.contains(&r)) {
-            // Stored once, but offered again: devices install a vetoed change that no longer has
-            // to wait when they receive it again.
-            if let Some(state) = self.in_effect.get_mut(&account) {
-                state.apply(&signed, p.crypto());
-                state.replay(p.crypto());
-            }
-            return Ok(());
-        }
-        if let Some(state) = self.in_effect.get_mut(&account) {
-            if state.late_roster(&signed, p.crypto()) {
-                return Err(PublishRefusal::AlreadyTookEffect);
-            }
-            // On first delivery a veto stored earlier stops only a change that has to wait, as
-            // on a device.
-            state.apply(&signed, p.crypto());
-            state.store(&signed, p.crypto());
-            state.replay(p.crypto());
-        }
-        self.store_roster(account, r);
-        if signed.signer_kind == SignerKind::Recovery {
-            if let Ok(hash) = signed.hash(p.crypto()) {
-                self.pending_since.entry(hash).or_insert(self.now);
-            }
-        }
-        self.start_view(account, &signed, &p);
-        Ok(())
+        self.take_roster(account, r, true)
     }
 
     fn knows_roster_format(&mut self, version_tag: u16) -> bool {
