@@ -1796,7 +1796,7 @@ impl Account {
         {
             return Err(mls(()));
         }
-        let processed = group.process_message(p, message).map_err(mls)?;
+        let processed = crate::wire::process_message(&mut group, p, message).map_err(mls)?;
         let Sender::Member(sender) = *processed.sender() else {
             return Err(deny(AdmissionReason::ExternalJoinNotAllowed));
         };

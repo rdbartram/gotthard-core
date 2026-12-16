@@ -1,5 +1,6 @@
 //! Invitations that other people's devices can break: an expired key package of a silent
-//! member, and a Welcome that another member repackaged.
+//! member, a Welcome that another member repackaged, and commits that a member processes
+//! after the added package expired.
 use gotthard_core::{
     account::{seal_key_package, Account, PairingOffer},
     device::Device,
@@ -14,9 +15,9 @@ use gotthard_testkit::{
 use openmls::prelude::{
     tls_codec::{Deserialize, Serialize, VLBytes},
     GroupId, HpkeCiphertext, KeyPackage, KeyPackageBundle, KeyPackageRef, LeafNodeIndex,
-    LeafNodeParameters, Lifetime, MlsGroup, MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn,
-    OpenMlsCrypto, OpenMlsProvider, ProcessedMessageContent, StagedCommit, StagedWelcome,
-    MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY,
+    LeafNodeLifetimePolicy, LeafNodeParameters, Lifetime, MlsGroup, MlsGroupJoinConfig,
+    MlsMessageBodyIn, MlsMessageIn, OpenMlsCrypto, OpenMlsProvider, ProcessedMessageContent,
+    StagedCommit, StagedWelcome, MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY,
 };
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::storage::StorageProvider;
@@ -982,4 +983,175 @@ fn honest_invitations_with_and_without_a_path_are_accepted_on_many_trees() {
             group.merge_pending_commit(&a.p).unwrap();
         }
     }
+}
+
+// ---- A member was offline when somebody was added, and the package has expired since ----
+
+/// The state of the group as every member must compute it.
+fn group_state(p: &Provider, id: &[u8]) -> Vec<u8> {
+    let group = MlsGroup::load(p.storage(), &GroupId::from_slice(id)).unwrap();
+    group.unwrap().epoch_authenticator().as_slice().to_vec()
+}
+
+fn an_offline_member_catches_up_in_a_space(restarted: bool) {
+    let (mut a, mut online, mut late) = (client(), client(), client());
+    let (mut c, mut d, mut e) = (client(), client(), client());
+    let mut space = Space::create(&a.p, &a.device, SpaceRule::default(), sample(T)).unwrap();
+    let mut dir = directory([&mut a, &mut online, &mut late, &mut c, &mut d, &mut e]);
+    let kp = online.device.key_package(&online.p).unwrap();
+    let sent = invite(&a, &mut space, &online, &mut dir, kp);
+    let mut at_online = join(&online, sent.welcome.as_ref().unwrap(), &mut dir).unwrap();
+    let kp = late.device.key_package(&late.p).unwrap();
+    let sent = invite(&a, &mut space, &late, &mut dir, kp);
+    let mut at_late = join(&late, sent.welcome.as_ref().unwrap(), &mut dir).unwrap();
+    at_online
+        .process(&online.p, &sent.commit, &mut dir, sample(T))
+        .unwrap();
+
+    // Make all the packages first, so that they expire together.
+    let packages = [&c, &d, &e].map(|who| short_lived(&who.device, &who.p));
+    let mut missed = Vec::new();
+    for (who, kp) in [&c, &d, &e].into_iter().zip(packages) {
+        missed.push(invite(&a, &mut space, who, &mut dir, kp).commit);
+        let update = space.self_update(&a.p, &a.device, &mut dir, sample(T));
+        missed.push(update.unwrap().commit);
+    }
+    for commit in &missed {
+        at_online
+            .process(&online.p, commit, &mut dir, sample(T))
+            .unwrap();
+    }
+    wait_for_expiry();
+    if restarted {
+        restart(&mut late, Some(&mut at_late));
+    }
+    for (step, commit) in missed.iter().enumerate() {
+        let result = at_late.process(&late.p, commit, &mut dir, sample(T));
+        assert_eq!(result.map(|_| ()), Ok(()), "missed commit {step}");
+        if restarted {
+            restart(&mut late, Some(&mut at_late));
+        }
+    }
+    assert_eq!(at_late.epoch_authenticator(), space.epoch_authenticator());
+    assert_eq!(
+        at_late.epoch_authenticator(),
+        at_online.epoch_authenticator()
+    );
+    assert!(follows(&a, &mut space, &late, &mut at_late, &mut dir));
+    assert!(follows(&late, &mut at_late, &a, &mut space, &mut dir));
+}
+
+#[test]
+fn an_offline_member_follows_commits_that_added_people_whose_packages_expired() {
+    an_offline_member_catches_up_in_a_space(false);
+}
+
+#[test]
+fn an_offline_member_follows_commits_that_added_people_whose_packages_expired_after_a_restart() {
+    an_offline_member_catches_up_in_a_space(true);
+}
+
+fn an_offline_own_device_catches_up(restarted: bool) {
+    let mut server = HonestServer::default();
+    let (mut a, _) = TestClient::first_device(&mut server, sample(T));
+    let mut online = a.add_own_device(&mut server, sample(T));
+    let mut late = a.add_own_device(&mut server, sample(T));
+    for _ in 0..2 {
+        a.try_add_own_device_with(&mut server, sample(T), |d, p| Ok(short_lived(d, p)))
+            .unwrap();
+    }
+    online.sync(&mut server, sample(T)).unwrap();
+    wait_for_expiry();
+    if restarted {
+        restart(&mut late, None);
+    }
+    assert_eq!(late.sync(&mut server, sample(T)).map(|_| ()), Ok(()));
+    let id = a.account.id().0;
+    assert_eq!(group_state(&late.p, &id), group_state(&a.p, &id));
+    assert_eq!(group_state(&late.p, &id), group_state(&online.p, &id));
+    // The device is a full member again: it can add a device that the others accept.
+    late.add_own_device(&mut server, sample(T));
+    a.sync(&mut server, sample(T)).unwrap();
+    assert_eq!(group_state(&late.p, &id), group_state(&a.p, &id));
+}
+
+#[test]
+fn an_offline_own_device_follows_commits_that_added_devices_whose_packages_expired() {
+    an_offline_own_device_catches_up(false);
+}
+
+#[test]
+fn an_offline_own_device_follows_commits_that_added_devices_whose_packages_expired_after_a_restart()
+{
+    an_offline_own_device_catches_up(true);
+}
+
+/// An own device is not added with an expired package either.
+#[test]
+fn an_own_device_with_an_expired_package_is_refused() {
+    let mut server = HonestServer::default();
+    let (mut a, _) = TestClient::first_device(&mut server, sample(T));
+    let before = a.account.epoch();
+    let added = a.try_add_own_device_with(&mut server, sample(T), |d, p| {
+        let kp = short_lived(d, p);
+        wait_for_expiry();
+        Ok(kp)
+    });
+    assert_eq!(added.map(|_| ()), Err(CoreError::PairingCodeMismatch));
+    assert_eq!(a.account.epoch(), before);
+}
+
+/// The commit of a member that ignores the sender's duty to check the lifetime.
+fn careless_add(by: &TestClient, space: &Space, kp: KeyPackage) -> (Vec<u8>, Vec<u8>) {
+    let id = GroupId::from_slice(&space.id().0);
+    let mut group = MlsGroup::load(by.p.storage(), &id).unwrap().unwrap();
+    let bundle = group
+        .commit_builder()
+        .propose_adds([kp])
+        .leaf_node_lifetime_policy(LeafNodeLifetimePolicy::Skip)
+        .load_psks(by.p.storage())
+        .unwrap()
+        .build(by.p.rand(), by.p.crypto(), by.device.signer(), |_| true)
+        .unwrap()
+        .stage_commit(&by.p)
+        .unwrap();
+    group.clear_pending_commit(by.p.storage()).unwrap();
+    let welcome = bundle.to_welcome_msg().unwrap();
+    (
+        bundle.commit().tls_serialize_detached().unwrap(),
+        welcome.tls_serialize_detached().unwrap(),
+    )
+}
+
+/// A dishonest member adds people with packages that expired before the commit. The others
+/// cannot know when the commit was made, so they accept it, whenever they process it. The
+/// roster still refuses a key that it does not list, and the invited device does not join.
+#[test]
+fn a_commit_with_an_already_expired_package_is_judged_by_the_roster_only() {
+    let (mut a, mut b, mut c) = (client(), client(), client());
+    let mut space = Space::create(&a.p, &a.device, SpaceRule::default(), sample(T)).unwrap();
+    let mut dir = directory([&mut a, &mut b, &mut c]);
+    let kp = b.device.key_package(&b.p).unwrap();
+    let sent = invite(&a, &mut space, &b, &mut dir, kp);
+    let mut at_b = join(&b, sent.welcome.as_ref().unwrap(), &mut dir).unwrap();
+    let listed = short_lived(&c.device, &c.p);
+    let stranger = Device::generate(&c.p, c.device.account).unwrap();
+    let unlisted = short_lived(&stranger, &c.p);
+    wait_for_expiry();
+
+    let (commit, _) = careless_add(&a, &space, unlisted);
+    let refused = at_b.process(&b.p, &commit, &mut dir, sample(T));
+    assert_eq!(
+        refused.map(|_| ()),
+        Err(CoreError::AdmissionDenied(AdmissionReason::KeyNotInRoster))
+    );
+
+    let (commit, welcome) = careless_add(&a, &space, listed);
+    let accepted = at_b.process(&b.p, &commit, &mut dir, sample(T));
+    assert_eq!(accepted.map(|_| ()), Ok(()));
+    assert!(join(&c, &welcome, &mut dir).is_err());
+    // The silent leaf can be removed like any other.
+    let version = b.account.author_ref().roster_version;
+    at_b.remove_person(&b.p, &b.device, version, c.device.account)
+        .unwrap();
 }

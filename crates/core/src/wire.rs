@@ -2,7 +2,7 @@
 
 use crate::{check_suite, limits, CoreError};
 use openmls::{prelude::*, treesync::LeafNodeSource};
-use openmls_traits::storage::StorageProvider;
+use openmls_traits::storage::{StorageProvider, CURRENT_VERSION};
 use tls_codec::{Deserialize, Error as TlsError, Serialize, Size, TlsVarInt, VLByteSlice};
 use zeroize::Zeroizing;
 
@@ -252,6 +252,21 @@ pub(crate) fn stage_welcome<'a, P: OpenMlsProvider>(
             Err(err)
         }
     }
+}
+
+/// Authenticate a received message without checking the lifetimes of added key packages.
+/// Every member must decide the same about a commit, whenever it receives it. Its own clock
+/// cannot tell when the commit was made. The sender checks the lifetime before it adds a
+/// package (RFC 9420, section 7.3).
+pub(crate) fn process_message<P: OpenMlsProvider>(
+    group: &mut MlsGroup,
+    p: &P,
+    message: ProtocolMessage,
+) -> Result<
+    ProcessedMessage,
+    ProcessMessageError<<P::StorageProvider as StorageProvider<CURRENT_VERSION>>::Error>,
+> {
+    group.process_message_with_lifetime_policy(p, message, LeafNodeLifetimePolicy::Skip)
 }
 
 /// Whether the Welcome gives this recipient a path secret. Every member knows the joiner
