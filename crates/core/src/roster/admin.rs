@@ -16,6 +16,8 @@ pub const MAX_TENANT_ADMINS: usize = 64;
 
 const KEY_LEN: usize = 32;
 const SIG_LEN: usize = 64;
+/// One encoded `TenantAdmin`: account, device, and the key with its one-byte length.
+const ADMIN_LEN: usize = 32 + 16 + 1 + KEY_LEN;
 
 /// Struct tag of a signed admin set, right after the label. An `AdminApprovalTBS` starts with
 /// its `uint16 version`, whose first byte is 0, so the two signed inputs never coincide.
@@ -92,10 +94,44 @@ impl TenantAdminSet {
 }
 
 /// An admin set signed by the tenant recovery key (spec/03 "The admin set").
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, TlsSerialize, TlsSize)]
 pub struct SignedTenantAdminSet {
     pub set: TenantAdminSet,
     pub signature: Vec<u8>,
+}
+
+/// Bounded, and refuses a set that [`TenantAdminSet::validate`] refuses.
+impl Deserialize for SignedTenantAdminSet {
+    fn tls_deserialize<R: Read>(r: &mut R) -> Result<Self, Error> {
+        let version = u64::tls_deserialize(r)?;
+        let length =
+            bounded_length(r, MAX_TENANT_ADMINS * ADMIN_LEN).map_err(|_| Error::InvalidInput)?;
+        if length % ADMIN_LEN != 0 {
+            return Err(Error::InvalidInput);
+        }
+        let mut admins = Vec::with_capacity(length / ADMIN_LEN);
+        for _ in 0..length / ADMIN_LEN {
+            admins.push(TenantAdmin {
+                account: AccountId::tls_deserialize(r)?,
+                device: DeviceId::tls_deserialize(r)?,
+                signature_key: read_exactly::<KEY_LEN>(r)?,
+            });
+        }
+        let set = TenantAdminSet { version, admins };
+        set.validate().map_err(|_| Error::InvalidInput)?;
+        let signature = read_exactly::<SIG_LEN>(r)?;
+        Ok(Self { set, signature })
+    }
+}
+
+/// A vector of exactly `N` bytes.
+fn read_exactly<const N: usize>(r: &mut impl Read) -> Result<Vec<u8>, Error> {
+    if bounded_length(r, N).map_err(|_| Error::InvalidInput)? != N {
+        return Err(Error::InvalidInput);
+    }
+    let mut bytes = [0; N];
+    r.read_exact(&mut bytes)?;
+    Ok(bytes.to_vec())
 }
 
 impl SignedTenantAdminSet {

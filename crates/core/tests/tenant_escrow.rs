@@ -970,7 +970,7 @@ fn stop(f: &Setup, proposal: &SignedRoster, by: &Device) -> PendingVetoMessage {
 fn restart(f: &Setup, view: &RosterView) -> RosterView {
     let user = f.user.public_key().to_vec();
     let now = sample(T);
-    let (account, _) = Account::create(&f.p, &f.a, user, vec![1; 1216], None, now).unwrap();
+    let (account, _) = Account::create(&f.p, &f.a, user, vec![1; 1216], now).unwrap();
     let mut snapshot = account.snapshot(Vec::new()).unwrap();
     let held: Vec<_> = view.pending_vetoes().collect();
     let mut vetoes = u16::try_from(held.len()).unwrap().to_be_bytes().to_vec();

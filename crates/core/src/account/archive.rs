@@ -177,16 +177,13 @@ impl Account {
             proof.inclusion,
             crypto,
         )?;
-        let history_key = if entry.account_epoch == anchor.epoch {
-            anchor
+        let open = |key: &HistoryKey| decrypt_archive_with_key(crypto, &info, &aad, key, entry);
+        let opened = if entry.account_epoch == anchor.epoch {
+            open(anchor)?
         } else {
             self.history
-                .get(anchor.space, entry.account_epoch)
-                .ok_or(CoreError::HistoryGap {
-                    epoch: entry.account_epoch,
-                })?
+                .open_with(anchor.space, entry.account_epoch, open)?
         };
-        let opened = decrypt_archive_with_key(crypto, &info, &aad, history_key, entry)?;
         self.record_accepted(AcceptedObject(verified), crypto)?;
         Ok(opened)
     }

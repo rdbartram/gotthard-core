@@ -27,7 +27,6 @@ impl Fixture {
             &owner,
             public,
             code.seal_keypair(id, p.crypto()).unwrap().public,
-            None,
             now,
         )
         .unwrap();
@@ -143,26 +142,45 @@ fn release_without_drops_does_not_sign_an_empty_change() {
 }
 
 #[test]
-fn returned_id_only_excludes_its_own_drop() {
+fn dropped_id_cannot_return_to_keep_its_list_back() {
     let mut f = Fixture::new();
     let a = Device::generate(&f.p, f.owner.account).unwrap();
     let b = Device::generate(&f.p, f.owner.account).unwrap();
     f.add(&a);
     f.add(&b);
     let release = f.recover(&[a.id, b.id]);
-    f.add(&a);
-    let update = f.publish(&release, &mut Default::default()).unwrap();
+    let mut returning = f.next();
+    returning.devices.push(RosterEntry {
+        device: a.id,
+        signature_key: a.public_key().to_vec(),
+        added_at: f.now.wall_secs,
+    });
+    let returning = returning
+        .sign(f.owner.signer(), SignerKind::Device)
+        .unwrap();
     assert_eq!(
-        update.omitted,
-        BTreeMap::from([(a.id, BackfillOmission::Returned)])
+        f.account.roster.apply(returning, f.now, f.p.crypto()),
+        Err(CoreError::DeviceIdReused)
     );
-    assert_eq!(update.manifests.len(), 1);
-    assert_eq!(update.manifests[0].0, b.id);
-    assert_eq!(update.roster.roster.removals.len(), 1);
-    assert_eq!(update.roster.roster.removals[0].device, b.id);
-    let retry = f.publish(&release, &mut Default::default()).unwrap();
-    assert_eq!(retry.roster, update.roster);
-    assert_eq!(retry.omitted, update.omitted);
+    let update = f.publish(&release, &mut Default::default()).unwrap();
+    assert!(update.omitted.is_empty());
+    let listed: BTreeSet<_> = update.manifests.iter().map(|(id, _)| *id).collect();
+    assert_eq!(listed, BTreeSet::from([a.id, b.id]));
+
+    // Once that list settles, the same release has nothing left to publish.
+    f.settle();
+    let tip = f.account.roster.tip().clone();
+    assert_eq!(
+        f.propose(&release, &mut Default::default()),
+        Err(CoreError::BackfillAllOmitted {
+            omitted: BTreeMap::from([
+                (a.id, BackfillOmission::AlreadySealed),
+                (b.id, BackfillOmission::AlreadySealed),
+            ]),
+        })
+    );
+    assert_eq!(f.account.roster.tip(), &tip);
+    assert!(f.account.roster.pending().is_none());
 }
 
 #[test]

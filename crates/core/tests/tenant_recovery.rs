@@ -162,7 +162,8 @@ fn tenant_signed_roster_applies_immediately_when_policy_immediate() {
     let mut later = next.roster.clone();
     later.version = 2;
     later.prev = next.hash(f.p.crypto()).unwrap();
-    later.devices.push(entry(&f.b));
+    let added = Device::generate(&f.p, f.a.account).unwrap();
+    later.devices.push(entry(&added));
     later.removals = Vec::new();
     let later = later.sign(f.fresh.signer(), SignerKind::Device).unwrap();
     assert_eq!(
@@ -684,7 +685,7 @@ fn recovery_signers_cannot_change_a_key_under_a_kept_device_id() {
             let mut sink = VecSink::default();
             assert_eq!(
                 view.apply_with_events(swap.clone(), sample(T + 1), c, &mut sink),
-                Err(CoreError::Codec)
+                Err(CoreError::DeviceIdReused)
             );
             assert!(sink.0.is_empty(), "{:?}", sink.0);
             assert!(view.pending().is_none());
@@ -693,7 +694,7 @@ fn recovery_signers_cannot_change_a_key_under_a_kept_device_id() {
             // Nor does a chain that already contains the change verify.
             assert_eq!(
                 RosterView::from_history(&[f.g.clone(), swap], later, c).err(),
-                Some(CoreError::Codec)
+                Some(CoreError::DeviceIdReused)
             );
         }
     }
@@ -709,7 +710,10 @@ fn refused_key_change_keeps_a_pending_recovery() {
     let swap = swap_b(&f)
         .sign(f.tenant.signer(), SignerKind::Recovery)
         .unwrap();
-    assert_eq!(view.apply(swap, sample(T + 2), c), Err(CoreError::Codec));
+    assert_eq!(
+        view.apply(swap, sample(T + 2), c),
+        Err(CoreError::DeviceIdReused)
+    );
     assert_eq!(view.pending().map(|(p, _)| p), Some(&honest));
 }
 
@@ -741,4 +745,37 @@ fn recovery_may_keep_a_device_and_replace_another_under_a_new_id() {
         Ok(RosterChange::PendingRecovery { .. })
     ));
     assert_eq!(view.effective(sample(T + 1 + RECOVERY_DELAY_SECS)), &n);
+}
+
+#[test]
+fn recovery_still_works_under_both_policies_but_not_with_a_lost_id() {
+    for access in [TenantAccountAccess::Immediate, TenantAccountAccess::Delayed] {
+        let f = Setup::new(access);
+        let c = f.p.crypto();
+        for signer in [&f.tenant, &f.user] {
+            let mut n = swap_b(&f);
+            let lost = f.g.roster.devices[1].device;
+            n.devices = vec![entry(&f.fresh)];
+            n.removals = unsealed_removals(&f.g.roster, &n);
+            let recovery = n
+                .clone()
+                .sign(signer.signer(), SignerKind::Recovery)
+                .unwrap();
+            let mut view = f.view();
+            view.apply(recovery.clone(), sample(T + 1), c).unwrap();
+            let later = sample(T + 1 + RECOVERY_DELAY_SECS);
+            assert_eq!(view.effective(later), &n);
+
+            // A second recovery can't bring the lost ID back.
+            let mut again = n;
+            again.version += 1;
+            again.prev = recovery.hash(c).unwrap();
+            again.removals.clear();
+            again.devices[0].device = lost;
+            again.removals = unsealed_removals(&recovery.roster, &again);
+            let again = again.sign(signer.signer(), SignerKind::Recovery).unwrap();
+            assert_eq!(view.apply(again, later, c), Err(CoreError::DeviceIdReused));
+            assert!(view.pending().is_none());
+        }
+    }
 }
