@@ -1,8 +1,12 @@
 //! S0b T3: the tenant-signed policy and admin set at enrolment and in updates
 //! (spec/03 "Delivering the policy and the admin set").
 use gotthard_core::{
-    decode_exact, device::Device, events::VecSink, roster::*, AccountId, CoreError, SecurityEvent,
-    TenantId,
+    decode_exact,
+    device::Device,
+    events::VecSink,
+    kt::{check_kt_tenant_successor, KtTombstone, TenantKtValue, KT_DIRECTORY_ORIGIN as LOG},
+    roster::*,
+    AccountId, CoreError, SecurityEvent, TenantId,
 };
 use gotthard_testkit::{sample, HonestServer, TestClient};
 use openmls_libcrux_crypto::Provider;
@@ -721,5 +725,52 @@ fn tenant_signatures_do_not_cross_labels() {
         let mut r = roster.clone();
         r.signature.clone_from(signature);
         assert_eq!(apply(r), Err(CoreError::RosterBadSignature));
+    }
+
+    // The key log entry and the tombstone (spec/08) are signed by the same key too.
+    let value =
+        TenantKtValue::sign(LOG, &f.anchor(), 1, &policy, f.tenant.signer(), crypto).unwrap();
+    let retired = KtTombstone::for_tenant(LOG, 0, &value, f.tenant.signer()).unwrap();
+    assert!(check_kt_tenant_successor(LOG, None, &value, crypto).is_ok());
+    assert!(retired.verify_tenant(LOG, 0, &value, crypto).is_ok());
+    let older = [&policy.signature, &set.signature, &roster.signature];
+    let array = |s: &Vec<u8>| <[u8; 64]>::try_from(s.as_slice()).unwrap();
+    for signature in older.map(array).into_iter().chain([retired.signature]) {
+        let v = TenantKtValue {
+            signature,
+            ..value.clone()
+        };
+        assert_eq!(
+            check_kt_tenant_successor(LOG, None, &v, crypto),
+            Err(CoreError::TenantSignatureInvalid)
+        );
+    }
+    for signature in older.map(array).into_iter().chain([value.signature]) {
+        let t = KtTombstone {
+            signature,
+            ..retired.clone()
+        };
+        assert_eq!(
+            t.verify_tenant(LOG, 0, &value, crypto),
+            Err(CoreError::RosterBadSignature)
+        );
+    }
+    for signature in [value.signature, retired.signature] {
+        let signature = signature.to_vec();
+        let p = SignedTenantPolicy {
+            signature: signature.clone(),
+            ..policy.clone()
+        };
+        assert!(p.verify(&key, crypto).is_err());
+        let s = SignedTenantAdminSet {
+            signature: signature.clone(),
+            ..set.clone()
+        };
+        assert!(s.verify(&key, crypto).is_err());
+        let r = SignedRoster {
+            signature,
+            ..roster.clone()
+        };
+        assert!(apply(r).is_err());
     }
 }

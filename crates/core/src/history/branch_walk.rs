@@ -385,24 +385,50 @@ impl<'a> HistoryWalker<'a> {
             .accounts
             .into_iter()
             .partition(|(account, _)| self.current_members.contains(account));
-        let mut conflicts = Vec::new();
-        for (_, signed) in current.into_iter().chain(other) {
+        // How many different keys each device has provided so far, now or in an earlier walk.
+        let mut provided: BTreeMap<(AccountId, DeviceId), usize> = BTreeMap::new();
+        let mut several = Vec::new();
+        for (account, signed) in current.into_iter().chain(other) {
             if conflicting(&signed) {
-                conflicts.extend(signed);
-            } else {
-                signed.into_iter().for_each(|s| kept.add(s));
+                several.extend(signed.into_iter().map(|s| (account, s)));
+                continue;
+            }
+            for mut s in signed {
+                // A held key keeps the signer it came from. Otherwise someone who signs the same
+                // key later could take it over, and then push it out with other keys.
+                if let Some(key) = held.iter().find(|k| k.as_bytes() == s.key.as_bytes()) {
+                    s.key = key.clone();
+                }
+                provided.insert((account, s.device), 1);
+                kept.add(s);
             }
         }
-        // Keys from an earlier walk go ahead of those of accounts that signed several, so one
-        // account cannot evict them.
+        // One stolen device is enough to make an honest account sign several keys, so these stay
+        // while branches are free. Every device's first key goes ahead of any device's second,
+        // and held keys count first. An honest device signs one key per edge, so once its key is
+        // held, only as many other devices as there are branches can drop it.
+        let mut last = Vec::new();
         for key in held {
-            kept.add_key(key.clone());
+            if let Some(from) = key.walked_from() {
+                last.push((
+                    from.wrap.account,
+                    Signed {
+                        device: from.wrap.device,
+                        rank: 0,
+                        key: key.clone(),
+                        wraps: Vec::new(),
+                    },
+                ));
+            }
         }
-        // One stolen device is enough to put an honest account here, so its keys stay while
-        // branches are free. Every device's first key goes ahead of any device's second, so
-        // that device cannot fill the branches either.
-        conflicts.sort_by_key(|s| s.rank);
-        conflicts.into_iter().for_each(|s| kept.add(s));
+        last.extend(several);
+        for (account, s) in &mut last {
+            let next = provided.entry((*account, s.device)).or_default();
+            s.rank = *next;
+            *next += 1;
+        }
+        last.sort_by_key(|(_, s)| s.rank);
+        last.into_iter().for_each(|(_, s)| kept.add(s));
         if kept.keys.is_empty() {
             return if wraps.is_some() {
                 Err(edge.error.unwrap_or(CoreError::HistoryWrapInvalid))

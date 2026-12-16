@@ -923,6 +923,36 @@ impl Account {
         &mut self.roster
     }
 
+    /// Install a change to the person's own account that this device refuses because of a veto.
+    /// Call it only after the person has said that the change is right (spec/02, Late changes).
+    ///
+    /// A change that only removes devices always goes through. Any other, such as one that lists
+    /// a new device or key or changes a recovery signer, the tenant policy or a seal key, needs
+    /// [`crate::kt::KtAction::WidenRoster`] from [`Self::kt_gate`] and an audit of a new log entry
+    /// that is newer than the Stop, also on a new device that never checked. Without them the call
+    /// gives [`CoreError::KtStale`] and changes nothing: check the key log, then call again. A
+    /// check proves only a recent view of the log, not that the log holds this change.
+    ///
+    /// If the change arrives again meanwhile and no longer has to wait on this device, it is
+    /// installed with [`crate::roster::RosterChange::AppliedDespiteVeto`] (spec/02). The rest is as
+    /// for [`RosterView::accept_denied_change`].
+    pub fn accept_denied_change(
+        &mut self,
+        proposal_hash: [u8; 32],
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<crate::roster::RosterChange, CoreError> {
+        let audited = self.kt_state.as_ref().and_then(|kt| kt.last_audit_at());
+        let may_widen = matches!(
+            self.kt_gate(crate::kt::KtAction::WidenRoster, now),
+            Ok(crate::kt::KtGate::Allow)
+        ) && audited
+            .is_some_and(|at| self.roster.checked_after_stop(&proposal_hash, at));
+        self.roster
+            .accept_denied(proposal_hash, now, may_widen, crypto, sink)
+    }
+
     pub fn due_self_update(&self, now: TimeSample) -> bool {
         self.group.is_active() && self.activity.due(now)
     }
@@ -1967,7 +1997,7 @@ impl Account {
         {
             return Err(mls(()));
         }
-        let processed = group.process_message(p, message).map_err(mls)?;
+        let processed = crate::wire::process_message(&mut group, p, message).map_err(mls)?;
         let Sender::Member(sender) = *processed.sender() else {
             return Err(deny(AdmissionReason::ExternalJoinNotAllowed));
         };

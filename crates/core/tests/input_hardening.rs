@@ -1386,7 +1386,10 @@ fn m1_group_info_signer_leaf_policy_normal_and_recovery() {
     drop(e2);
 
     // Recovery #2: v1 ([e2]) -> v2 ([e3], SignerKind::Recovery).
-    let r2_start = clocks(r1_done.wall_secs + 1_000, r1_done.mono_secs + 1_000, 11);
+    // It starts once e2's own change (the late index) is in effect. Otherwise the server would
+    // count the 72 hours for the old messages only from that moment.
+    let settled = RECOVERY_DELAY_SECS + 1_000;
+    let r2_start = clocks(r1_done.wall_secs + settled, r1_done.mono_secs + settled, 11);
     let r2_done = clocks(
         r2_start.wall_secs + RECOVERY_DELAY_SECS,
         r2_start.mono_secs + RECOVERY_DELAY_SECS,

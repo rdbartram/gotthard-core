@@ -338,6 +338,31 @@ impl Crowd {
         }
     }
 
+    /// Seal an item under `key` as device `by`, then open it with the keys in `chain`.
+    fn reads_item(&self, by: usize, key: &HistoryKey, chain: &HistoryChain) -> bool {
+        let d = &self.devices[by];
+        let id = ItemId([1; 16]);
+        let (kind, text) = (ContentType::Mail, b"before");
+        let item = seal_item(key, id, 1, kind, text, d.signer(), author(d), &self.p).unwrap();
+        let mut rosters = Rosters(&self.devices, &[]);
+        let mut dir = SpaceAuthorDirectory {
+            rosters: &mut rosters,
+            membership: &self.membership,
+        }
+        .into_unmigrated_fixture();
+        let sink = &mut VecSink::default();
+        open_item_with_ref(
+            &item,
+            &item.trusted_ref(),
+            chain,
+            &mut dir,
+            T,
+            self.p.crypto(),
+            sink,
+        )
+        .is_ok_and(|opened| opened.as_slice() == text)
+    }
+
     /// Walk in both orders with several signature and edge budgets. Every run must give the same keys.
     fn walk(
         &mut self,
@@ -481,34 +506,7 @@ fn stolen_device_and_a_second_liar_do_not_close_history() {
             .walk(&truth[2], &wraps, &[AccountId([2; 32])])
             .unwrap();
         assert!(holds(&chain, &truth[1]));
-        let d = &crowd.devices[honest];
-        let item = seal_item(
-            &truth[0],
-            ItemId([1; 16]),
-            1,
-            ContentType::Mail,
-            b"before",
-            d.signer(),
-            author(d),
-            &crowd.p,
-        )
-        .unwrap();
-        let mut rosters = Rosters(&crowd.devices, &[]);
-        let mut dir = SpaceAuthorDirectory {
-            rosters: &mut rosters,
-            membership: &crowd.membership,
-        }
-        .into_unmigrated_fixture();
-        let got = open_item_with_ref(
-            &item,
-            &item.trusted_ref(),
-            &chain,
-            &mut dir,
-            T,
-            crowd.p.crypto(),
-            &mut VecSink::default(),
-        );
-        assert_eq!(got.unwrap().as_slice(), b"before");
+        assert!(crowd.reads_item(honest, &truth[0], &chain));
     }
 }
 
@@ -541,6 +539,266 @@ fn conflicting_keys_never_push_out_a_key_of_an_account_that_signed_one() {
             assert_eq!(chain.candidates(SPACE, 0).len(), limit);
         }
     }
+}
+
+/// The stolen device's false keys come first and the true wrap only in a later walk. Without the
+/// demotion, the reader loses this epoch and every older one on the path until it walks into a
+/// new chain.
+#[test]
+fn false_keys_held_from_an_earlier_walk_do_not_block_the_true_wrap() {
+    let flood = MAX_WRAP_CANDIDATES_PER_EDGE as u8;
+    let truth: Vec<_> = (0..4).map(|e| key(e, 0xA0 + e as u8)).collect();
+    for (honest, stolen) in [(0, 1), (1, 0)] {
+        let mut crowd = Crowd::new([1, 1, 2]);
+        // Account 2 signs the edges around the attacked one, 1 -> 2.
+        let around = [
+            crowd.wrap(2, &truth[2], &truth[3]),
+            crowd.wrap(2, &truth[0], &truth[1]),
+        ];
+        let lies = |first: u8| -> Vec<_> {
+            (first..first + flood)
+                .map(|fill| crowd.wrap(stolen, &key(1, fill), &truth[2]))
+                .chain(around.clone())
+                .collect()
+        };
+        let mut both = lies(0);
+        both.push(crowd.wrap(honest, &truth[1], &truth[2]));
+        let walks: Vec<_> = (1..=4).map(|round| lies(0x10 * round)).collect();
+        let first = lies(0);
+
+        let mut chain = HistoryChain::new();
+        // No branch reaches epoch 0.
+        assert!(crowd
+            .walk_into(&mut chain, truth[3].clone(), &first, &[], 1)
+            .is_err());
+        assert_eq!(
+            chain.candidates(SPACE, 1).len(),
+            MAX_WRAP_CANDIDATES_PER_EDGE
+        );
+        // The server serves the true wrap, then hides it again and adds other lies.
+        for wraps in std::iter::once(&both).chain(&walks) {
+            crowd
+                .walk_into(&mut chain, truth[3].clone(), wraps, &[], 1000)
+                .unwrap();
+            assert!(crowd.reads_item(honest, &truth[1], &chain));
+            assert!(crowd.reads_item(honest, &truth[0], &chain));
+        }
+    }
+}
+
+#[test]
+fn held_and_new_keys_of_a_conflicting_account_share_one_device_order_and_keep_receipts() {
+    let mut crowd = Crowd::new([1, 1]);
+    crowd.devices.sort_by_key(|d| d.id.0);
+    let new = key(1, 0xBB);
+    let wraps = [
+        crowd.wrap(0, &key(0, 1), &new),
+        crowd.wrap(1, &key(0, 2), &new),
+    ];
+    let (mut chain, _) = crowd.walk(&new, &wraps[1..], &[]).unwrap();
+    // The second walk meets one held key, the third two. Each accepts both wraps.
+    for _ in 0..2 {
+        let mut walker = HistoryWalker::new(new.clone(), &wraps, 0).unwrap();
+        let mut rosters = Rosters(&crowd.devices, &[]);
+        let mut verification = WrapVerification {
+            authors: SpaceAuthorDirectory {
+                rosters: &mut rosters,
+                membership: &crowd.membership,
+            }
+            .into_unmigrated_fixture(),
+            now: T,
+            sink: &mut crowd.sink,
+        };
+        let mut receipts = 0;
+        walker
+            .next_page_into_observing(&mut chain, crowd.p.crypto(), &mut verification, |_| {
+                receipts += 1
+            })
+            .unwrap();
+        assert_eq!(receipts, 2);
+        let order: Vec<_> = chain
+            .candidates(SPACE, 0)
+            .iter()
+            .map(|k| k.as_bytes()[0])
+            .collect();
+        // The held key was there first. The other device's first key follows.
+        assert_eq!(order, [2, 1]);
+    }
+}
+
+#[test]
+fn held_key_of_an_account_without_a_conflict_is_never_demoted() {
+    // Account 1 is current and sorts first. It has enough devices to fill every branch with
+    // one key each, so a demoted key of account 2 would lose its place.
+    let devices = MAX_WRAP_CANDIDATES_PER_EDGE + 2;
+    let mut crowd = Crowd::new(std::iter::repeat_n(1, devices).chain([2]));
+    let (old, new) = (key(0, 0xAA), key(1, 0xBB));
+    let current = [AccountId([1; 32])];
+    let honest = [crowd.wrap(devices, &old, &new)];
+    let (mut chain, _) = crowd.walk(&new, &honest, &current).unwrap();
+    for round in 0..4 {
+        let lies: Vec<_> = (0..2 * devices)
+            .map(|i| {
+                let lie = key(0, (round * 2 * devices + i) as u8);
+                crowd.wrap(i % devices, &lie, &new)
+            })
+            .collect();
+        crowd
+            .walk_into(&mut chain, new.clone(), &lies, &current, 1000)
+            .unwrap();
+        let held = chain.candidates(SPACE, 0);
+        assert!(held[0].as_bytes() == old.as_bytes());
+        assert_eq!(held.len(), MAX_WRAP_CANDIDATES_PER_EDGE);
+        assert!(crowd.reads_item(devices, &old, &chain));
+    }
+}
+
+#[test]
+fn a_held_true_key_named_after_the_stolen_device_is_not_lost() {
+    // The stolen device repeats the true key first, so the held key carries its name although
+    // account 2 signed it too. Later the server shows only the stolen device's false keys.
+    let mut crowd = Crowd::new([1, 2]);
+    let (old, new) = (key(0, 0xAA), key(1, 0xBB));
+    let agree = [crowd.wrap(0, &old, &new), crowd.wrap(1, &old, &new)];
+    let (mut chain, _) = crowd.walk(&new, &agree, &[]).unwrap();
+    for round in 0..4 {
+        let lies: Vec<_> = (0..MAX_WRAP_CANDIDATES_PER_EDGE as u8 + 4)
+            .map(|i| crowd.wrap(0, &key(0, 0x20 * round + i), &new))
+            .collect();
+        crowd
+            .walk_into(&mut chain, new.clone(), &lies, &[], 1000)
+            .unwrap();
+        assert!(crowd.reads_item(1, &old, &chain));
+    }
+}
+
+/// Walk 1 fills the free branches with keys of a dishonest member. Walk 2 makes the honest
+/// account conflict through its stolen device.
+#[test]
+fn a_stolen_device_and_a_dishonest_member_do_not_drop_a_held_key() {
+    let flood = MAX_WRAP_CANDIDATES_PER_EDGE as u8 + 4;
+    let (old, new) = (key(0, 0xAA), key(1, 0xBB));
+    for accounts in [[2, 2, 1], [1, 1, 2]] {
+        for (honest, stolen) in [(0, 1), (1, 0)] {
+            for (served, more) in [(true, 1), (true, 0), (false, 1), (false, 0)] {
+                let mut crowd = Crowd::new(accounts);
+                let truth = crowd.wrap(honest, &old, &new);
+                let (mut chain, _) = crowd.walk(&new, std::slice::from_ref(&truth), &[]).unwrap();
+                let lies: Vec<_> = (0..flood)
+                    .map(|i| crowd.wrap(2, &key(0, i), &new))
+                    .collect();
+                let mut second: Vec<_> = (0x20..0x22)
+                    .map(|i| crowd.wrap(stolen, &key(0, i), &new))
+                    .chain((0x30..0x30 + more).map(|i| crowd.wrap(2, &key(0, i), &new)))
+                    .collect();
+                if served {
+                    second.push(truth);
+                }
+                for wraps in [&lies, &second, &second, &lies] {
+                    crowd
+                        .walk_into(&mut chain, new.clone(), wraps, &[], 1000)
+                        .unwrap();
+                    assert!(
+                        crowd.reads_item(honest, &old, &chain),
+                        "{accounts:?}, stolen {stolen}, served {served}, {more} more"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn single_keys_of_later_walks_do_not_drop_a_held_key() {
+    // The server hides the true wrap and shows another single key of each account each time, so
+    // each walk alone looks clean.
+    let (old, new) = (key(0, 0xAA), key(1, 0xBB));
+    for (accounts, walks) in [(1, 40), (8, 5), (15, 5)] {
+        let mut crowd = Crowd::new(1..=accounts + 1);
+        let honest = usize::from(accounts);
+        let truth = [crowd.wrap(honest, &old, &new)];
+        let (mut chain, _) = crowd.walk(&new, &truth, &[]).unwrap();
+        for walk in 0..walks {
+            let lies: Vec<_> = (0..accounts)
+                .map(|i| crowd.wrap(i.into(), &key(0, walk * accounts + i), &new))
+                .collect();
+            crowd
+                .walk_into(&mut chain, new.clone(), &lies, &[], 1000)
+                .unwrap();
+            assert!(
+                crowd.reads_item(honest, &old, &chain),
+                "{accounts} accounts, walk {walk}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_held_key_counts_for_the_device_that_signed_it_not_for_the_start_of_its_branch() {
+    let mut crowd = Crowd::new([1, 3, 2]);
+    let (middle, new) = (key(1, 0xBB), key(2, 0xCC));
+    let start = crowd.wrap(2, &middle, &new);
+    let first = [
+        start.clone(),
+        crowd.wrap(0, &key(0, 1), &middle),
+        crowd.wrap(1, &key(0, 2), &middle),
+    ];
+    let (mut chain, _) = crowd.walk(&new, &first, &[]).unwrap();
+    let second = [start, crowd.wrap(0, &key(0, 3), &middle)];
+    crowd
+        .walk_into(&mut chain, new, &second, &[], 1000)
+        .unwrap();
+    // Key 1 is now the second key of its device, so it goes behind the only key of the other.
+    let held = chain.candidates(SPACE, 0);
+    let order: Vec<_> = held.iter().map(|k| k.as_bytes()[0]).collect();
+    assert_eq!(order, [3, 2, 1]);
+}
+
+#[test]
+fn signing_the_held_true_key_as_well_does_not_take_it_over() {
+    let (old, new) = (key(0, 0xAA), key(1, 0xBB));
+    // The liar's account sorts first, so it would be named for a key that both signed.
+    let mut crowd = Crowd::new([1, 2]);
+    let honest = crowd.wrap(1, &old, &new);
+    let same = crowd.wrap(0, &old, &new);
+    let (mut chain, _) = crowd
+        .walk(&new, std::slice::from_ref(&honest), &[])
+        .unwrap();
+    for wraps in [vec![same.clone()], vec![same, honest]] {
+        crowd
+            .walk_into(&mut chain, new.clone(), &wraps, &[], 1000)
+            .unwrap();
+        let named = chain.candidates(SPACE, 0)[0].walked_from().unwrap();
+        assert_eq!(named.wrap.account, AccountId([2; 32]));
+    }
+    for i in 0..40 {
+        let lie = [crowd.wrap(0, &key(0, i), &new)];
+        crowd
+            .walk_into(&mut chain, new.clone(), &lie, &[], 1)
+            .unwrap();
+        assert!(crowd.reads_item(1, &old, &chain), "walk {i}");
+    }
+}
+
+#[test]
+fn a_true_key_first_learned_from_a_liar_can_still_be_dropped() {
+    // The limit that remains (spec/01): the reader got the true key only from the liar's wrap,
+    // so it counts as one of the liar's keys, and each new one pushes it back by one place.
+    let mut crowd = Crowd::new([1, 2]);
+    let (old, new) = (key(0, 0xAA), key(1, 0xBB));
+    let first = [crowd.wrap(0, &old, &new)];
+    let (mut chain, _) = crowd.walk(&new, &first, &[]).unwrap();
+    for i in 0..MAX_WRAP_CANDIDATES_PER_EDGE as u8 {
+        assert!(holds(&chain, &old));
+        let lie = [crowd.wrap(0, &key(0, i), &new)];
+        crowd
+            .walk_into(&mut chain, new.clone(), &lie, &[], 1)
+            .unwrap();
+    }
+    assert!(!holds(&chain, &old));
+    let truth = [crowd.wrap(1, &old, &new)];
+    crowd.walk_into(&mut chain, new, &truth, &[], 1).unwrap();
+    assert!(holds(&chain, &old));
 }
 
 #[test]
@@ -599,18 +857,6 @@ fn conflicting_account_neither_hides_nor_evicts_keys_from_an_earlier_walk() {
         chain.candidates(SPACE, 0).len(),
         MAX_WRAP_CANDIDATES_PER_EDGE
     );
-
-    // The limit that remains: if one device's flood was walked first, its keys fill the chain
-    // and the true key of the same account's other device has no branch. A new chain recovers.
-    let mut both = flood.clone();
-    both.push(crowd.wrap(1, &old, &new));
-    let (mut chain, _) = crowd.walk(&new, &flood, &[]).unwrap();
-    crowd
-        .walk_into(&mut chain, new.clone(), &both, &[], 1)
-        .unwrap();
-    assert!(!holds(&chain, &old));
-    let (chain, _) = crowd.walk(&new, &both, &[]).unwrap();
-    assert!(holds(&chain, &old));
 
     // A known key still ends every branch.
     let mut chain = HistoryChain::new();

@@ -126,6 +126,12 @@ impl ElapsedClock {
         self.current()
     }
 
+    /// The current boot and its uptime. Two of them in one boot show which came first, whatever
+    /// the wall clock does.
+    pub(crate) fn uptime(&self) -> ([u8; 16], u64) {
+        (self.last_boot, self.last_mono)
+    }
+
     pub(crate) fn current(&self) -> Observation {
         Observation {
             wall: self.last_wall,

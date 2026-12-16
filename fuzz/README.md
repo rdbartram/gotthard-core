@@ -27,6 +27,7 @@ Every harness checks three properties under `-rss_limit_mb=2048 -malloc_limit_mb
 - `lineage`: `Lineage::decode_exact` and canonical re-encoding.
 - `space_policy`: `decode_exact::<SpacePolicy>` and `SpacePolicy::decode`, canonical re-encoding, and `SpacePolicy::hash`.
 - `tenant_directory`: `decode_exact` and canonical re-encoding for `SignedTenantPolicy` and `SignedTenantAdminSet`, their hashes, and `verify` returning `Err` under a key that signed neither.
+- `kt_entry`: `KtEntry::decode` and canonical re-encoding for account, tenant and retired entries. An account history without its lists, and a tenant entry as its own successor, are always refused.
 
 ## Deferred targets
 

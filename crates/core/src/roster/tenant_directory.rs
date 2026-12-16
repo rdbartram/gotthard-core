@@ -150,6 +150,11 @@ impl TenantEnrolmentAnchor {
         }
     }
 
+    /// Tenant, recovery key and seal key, for the tenant's key log entry.
+    pub(crate) fn parts(&self) -> (TenantId, &[u8], &[u8]) {
+        (self.tenant, &self.recovery_key, &self.seal_key)
+    }
+
     /// Check the policy and the admin set it names against this anchor.
     ///
     /// Any failed check of a signed object gives `TenantSignatureInvalid`. A set other than the

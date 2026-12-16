@@ -266,7 +266,11 @@ impl MaliciousServer {
     }
 
     fn roster_delivery(&mut self, id: AccountId, recipient: Option<DeviceId>) -> Vec<Vec<u8>> {
-        let mut chain = self.inner.rosters(id);
+        let mut chain = if self.delivers_late(id) {
+            self.inner.rosters_snapshot(id)
+        } else {
+            self.inner.rosters(id)
+        };
         for attack in &self.attacks {
             match attack {
                 Attack::SubstituteRoster { account, with } if *account == id => {
@@ -621,6 +625,10 @@ impl DeliveryServer for MaliciousServer {
         sent
     }
 
+    fn knows_roster_format(&mut self, version_tag: u16) -> bool {
+        self.inner.knows_roster_format(version_tag)
+    }
+
     fn publish_roster(&mut self, account: AccountId, r: Vec<u8>) -> Result<(), PublishRefusal> {
         if let Err(refusal) = self.inner.publish_roster(account, r.clone()) {
             if !self.delivers_late(account) {
@@ -723,6 +731,10 @@ impl DeliveryServer for MaliciousServer {
 
     fn publish_key_package(&mut self, device: DeviceId, kp: Vec<u8>) {
         self.inner.publish_key_package(device, kp)
+    }
+
+    fn withdraw_key_packages(&mut self, device: DeviceId, kps: &[Vec<u8>]) {
+        self.inner.withdraw_key_packages(device, kps)
     }
 
     fn claim_key_package(&mut self, device: DeviceId) -> Option<Vec<u8>> {
