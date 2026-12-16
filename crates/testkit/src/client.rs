@@ -673,7 +673,7 @@ impl TestClient {
 
     /// Send a veto. If the server says that the change already took effect, tell the person
     /// once, and keep the veto. Only the person can settle it
-    /// ([`RosterView::accept_denied_change`]), because a dishonest server could otherwise cancel
+    /// ([`Account::accept_denied_change`]), because a dishonest server could otherwise cancel
     /// a Stop.
     fn post_veto(&mut self, s: &mut dyn DeliveryServer, message: &PendingVetoMessage) {
         match s.post_veto(message) {

@@ -59,6 +59,8 @@ pub(crate) struct AuditMark {
     pub(crate) akd_epoch: u64,
     pub(crate) evidence_time: u64,
     pub(crate) observed: Observation,
+    /// The raw sample, to order the audit against a Stop (`RosterView::checked_after_stop`).
+    pub(crate) at: TimeSample,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,6 +139,11 @@ impl KtState {
 
     pub fn last_audited_epoch(&self) -> Option<u64> {
         self.last_audit_ok.map(|m| m.akd_epoch)
+    }
+
+    /// When this device last audited a newer log entry, or `None` if it never did since it started.
+    pub(crate) fn last_audit_at(&self) -> Option<TimeSample> {
+        self.last_audit_ok.map(|m| m.at)
     }
 
     pub fn last_audit_evidence_time(&self) -> Option<u64> {
@@ -269,6 +276,7 @@ impl KtState {
             akd_epoch: er.akd_epoch,
             evidence_time,
             observed,
+            at: now,
         });
         self.unchecked_after_restore = false;
         Ok(AuditOutcome::Refreshed)
