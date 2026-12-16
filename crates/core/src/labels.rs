@@ -26,6 +26,9 @@ pub const ADMIN_APPROVAL: &str = "gotthard/v1/admin-approval";
 /// Key-transparency directory epoch-root leaf prefix (spec/08, S0b T6a).
 pub const KT_EPOCH_ROOT: &str = "gotthard/v1/kt-epoch-root";
 
+/// Tenant recovery policy signed by the tenant; version 2 only (spec/03, S0b T3).
+pub const TENANT_POLICY: &str = "gotthard/v1/tenant-policy";
+
 /// Every label, for uniqueness and prefix checks.
 pub const ALL: &[&str] = &[
     STATE,
@@ -46,5 +49,6 @@ pub const ALL: &[&str] = &[
     INDEX_MANIFEST,
     ITEM_SIG,
     ADMIN_APPROVAL,
+    TENANT_POLICY,
     KT_EPOCH_ROOT,
 ];

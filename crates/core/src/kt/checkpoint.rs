@@ -5,7 +5,10 @@ use crate::{
     account::check_ed25519_key,
     kt::base64,
     labels,
-    limits::{KT_MAX_EXTERNALS, KT_MAX_FUTURE_SECS, KT_MAX_NOTE_BYTES, KT_MAX_NOTE_SIGNATURES},
+    limits::{
+        KT_MAX_EXTERNALS, KT_MAX_FUTURE_SECS, KT_MAX_KEY_NAME_BYTES, KT_MAX_NOTE_BYTES,
+        KT_MAX_NOTE_SIGNATURES,
+    },
     CoreError, GOTTHARD_SUITE,
 };
 use openmls_traits::{crypto::OpenMlsCrypto, types::SignatureScheme};
@@ -39,6 +42,7 @@ fn node_hash(
 
 pub(crate) fn valid_key_name(name: &str) -> bool {
     !name.is_empty()
+        && name.len() <= KT_MAX_KEY_NAME_BYTES
         && !name
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || c == '+')
@@ -306,6 +310,13 @@ pub struct VerifiedEpochRoot {
 }
 
 impl VerifiedEpochRoot {
+    /// Log origin of the verified checkpoint carrying this epoch root.
+    ///
+    /// Directory callers (T7) must verify that this matches the expected directory-log origin.
+    pub fn origin(&self) -> &str {
+        &self.checkpoint.checkpoint.origin
+    }
+
     pub fn checkpoint(&self) -> &VerifiedCheckpoint {
         &self.checkpoint
     }
@@ -464,6 +475,14 @@ pub fn verify_checkpoint(
         return Err(CoreError::KtQuorum);
     }
     check_ed25519_key(log_key).map_err(|_| CoreError::KtQuorum)?;
+    if log_key == policy.own.ed25519.as_slice()
+        || policy
+            .external
+            .iter()
+            .any(|w| w.ed25519.as_slice() == log_key)
+    {
+        return Err(CoreError::KtPolicyInvalid);
+    }
 
     let log_kid = key_id(origin, LOG_KEY_TYPE, log_key, crypto)?;
     let own_kid = key_id(
@@ -603,6 +622,10 @@ pub fn verify_latest_root(
 }
 
 /// Verify an RFC 6962 consistency proof from `old` to `new`.
+///
+/// Both `old` and `new` **must already be verified** via [`verify_checkpoint`] (or restored from
+/// a sealed local snapshot of a prior [`VerifiedCheckpoint`]). This function checks the Merkle
+/// tree relationship only and does not re-verify checkpoint signatures.
 ///
 /// Equal sizes require equal roots and an empty proof. `old.size == 0` requires the
 /// empty-tree root `SHA-256("")` and an empty proof. `new.size < old.size` returns

@@ -7,8 +7,8 @@ use gotthard_core::{
         base64, decode_note, key_id, verify_checkpoint, verify_consistency, verify_latest_root,
         Checkpoint, EpochRoot, QuorumPolicy, WitnessKey, EPOCH_ROOT_LEN,
     },
-    AccountId, CoreError, GOTTHARD_SUITE, KT_MAX_EXTERNALS, KT_MAX_FUTURE_SECS, KT_MAX_NOTE_BYTES,
-    KT_MAX_NOTE_SIGNATURES,
+    AccountId, CoreError, GOTTHARD_SUITE, KT_MAX_EXTERNALS, KT_MAX_FUTURE_SECS,
+    KT_MAX_KEY_NAME_BYTES, KT_MAX_NOTE_BYTES, KT_MAX_NOTE_SIGNATURES,
 };
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::{crypto::OpenMlsCrypto, signatures::Signer, OpenMlsProvider};
@@ -701,6 +701,7 @@ fn older_included_root_is_not_latest() {
     // Epoch 101 (index 2 = size - 1) succeeds.
     let proof_101 = tree.inclusion_proof(2, f.p.crypto());
     let latest = verify_latest_root(&verified, &epoch_roots[2], &proof_101, f.p.crypto()).unwrap();
+    assert_eq!(latest.origin(), DIR_ORIGIN);
     assert_eq!(latest.epoch_root(), &epoch_roots[2]);
     assert_eq!(latest.checkpoint(), &verified);
 }
@@ -956,7 +957,8 @@ fn base64_is_strict() {
         &b"Zm8"[..],      // missing single '='
         &b"Zm9v===="[..], // extra padding
         &b"Z==="[..],     // 3 padding chars
-        &b"Zg==Zm9v"[..], // padding in non-final block
+        &b"Zg==Zm9v"[..], // '==' padding in non-final block
+        &b"AAA=AAAA"[..], // single '=' padding in non-final block
         &b"-_-_"[..],     // URL-safe alphabet
         &b"Zh=="[..],     // non-zero trailing bits (4 low bits of 'h' = 33 -> 0b0001 != 0)
         &b"Zm9="[..],     // non-zero trailing bits (2 low bits of '9' = 61 -> 0b01 != 0)
@@ -1031,5 +1033,560 @@ fn note_bounds_checked_before_decoding() {
     assert_eq!(
         decode_note(&build_note(&text, &[short_sig])),
         Err(CoreError::Codec)
+    );
+}
+
+#[test]
+fn consistency_proof_rejects_wrong_old_or_new_root_and_edge_cases() {
+    let p = Provider::default();
+    let crypto = p.crypto();
+    let leaves: Vec<[u8; 32]> = (0..7u8)
+        .map(|i| {
+            let mut buf = vec![0x00, i];
+            buf.extend_from_slice(b"-leaf");
+            crypto
+                .hash(GOTTHARD_SUITE.hash_algorithm(), &buf)
+                .unwrap()
+                .try_into()
+                .unwrap()
+        })
+        .collect();
+    let cp = |origin: &str, size: usize| Checkpoint {
+        origin: origin.to_owned(),
+        size: size as u64,
+        root: MerkleTree {
+            leaves: leaves[..size].to_vec(),
+        }
+        .root(crypto),
+    };
+    let tree7 = MerkleTree {
+        leaves: leaves.clone(),
+    };
+
+    // Real proofs with 0 < old.size < new.size (both non-power-of-two 3 -> 7 and power-of-two 4 -> 7).
+    for old_size in [3usize, 4usize] {
+        let old_cp = cp(DIR_ORIGIN, old_size);
+        let new_cp = cp(DIR_ORIGIN, 7);
+        let proof = tree7.consistency_proof(old_size, crypto);
+        verify_consistency(&old_cp, &new_cp, &proof, crypto).unwrap();
+
+        // Changed old root must fail (rewritten history).
+        let mut wrong_old = old_cp.clone();
+        wrong_old.root[0] ^= 0x01;
+        assert_eq!(
+            verify_consistency(&wrong_old, &new_cp, &proof, crypto),
+            Err(CoreError::KtInclusion)
+        );
+
+        // Changed new root must fail (forked tree).
+        let mut wrong_new = new_cp.clone();
+        wrong_new.root[31] ^= 0x01;
+        assert_eq!(
+            verify_consistency(&old_cp, &wrong_new, &proof, crypto),
+            Err(CoreError::KtInclusion)
+        );
+
+        // Mismatched origin must fail.
+        let other_origin_new = cp(BUNDLE_ORIGIN, 7);
+        assert_eq!(
+            verify_consistency(&old_cp, &other_origin_new, &proof, crypto),
+            Err(CoreError::KtInclusion)
+        );
+    }
+
+    // Empty old log to empty new log with non-empty-tree root must fail.
+    let empty_old = cp(DIR_ORIGIN, 0);
+    let mut bad_empty_new = cp(DIR_ORIGIN, 0);
+    bad_empty_new.root[0] ^= 0x01;
+    assert_eq!(
+        verify_consistency(&empty_old, &bad_empty_new, &[], crypto),
+        Err(CoreError::KtInclusion)
+    );
+}
+
+#[test]
+fn quorum_requires_full_external_needed_count() {
+    let f = QuorumFixture::new(2, 1);
+    let text = checkpoint_text(DIR_ORIGIN, 12, &[0x42; 32]);
+
+    // Only 1 external cosignature when policy requires 2 -> Err(KtQuorum).
+    let one_ext = build_note(
+        &text,
+        &[
+            log_sig_line(DIR_ORIGIN, &f.log, &text, f.p.crypto()),
+            cosig_line("witness.gotthard.ch/v1", &f.own, &text, T0, f.p.crypto()),
+            cosig_line("ext1.example/v1", &f.ext[0], &text, T0, f.p.crypto()),
+        ],
+    );
+    let note1 = decode_note(&one_ext).unwrap();
+    assert_eq!(
+        verify_checkpoint(
+            &note1,
+            DIR_ORIGIN,
+            f.log.public_key(),
+            &f.policy,
+            f.p.crypto()
+        ),
+        Err(CoreError::KtQuorum)
+    );
+
+    // Adding a second distinct external satisfies external_needed = 2.
+    let two_ext = build_note(
+        &text,
+        &[
+            log_sig_line(DIR_ORIGIN, &f.log, &text, f.p.crypto()),
+            cosig_line("witness.gotthard.ch/v1", &f.own, &text, T0, f.p.crypto()),
+            cosig_line("ext1.example/v1", &f.ext[0], &text, T0, f.p.crypto()),
+            cosig_line("ext2.example/v1", &f.ext[1], &text, T0 + 10, f.p.crypto()),
+        ],
+    );
+    let note2 = decode_note(&two_ext).unwrap();
+    let v = verify_checkpoint(
+        &note2,
+        DIR_ORIGIN,
+        f.log.public_key(),
+        &f.policy,
+        f.p.crypto(),
+    )
+    .unwrap();
+    assert_eq!(v.external_time(), T0 + 10);
+}
+
+#[test]
+fn origin_mismatch_signed_by_same_log_key_refused() {
+    let f = QuorumFixture::new(1, 1);
+    let other_text = checkpoint_text(BUNDLE_ORIGIN, 5, &[0xAB; 32]);
+
+    // Case 1: Other origin signed by the SAME log key under the other origin's key ID.
+    let raw_other_label = build_note(
+        &other_text,
+        &[
+            log_sig_line(BUNDLE_ORIGIN, &f.log, &other_text, f.p.crypto()),
+            cosig_line(
+                "witness.gotthard.ch/v1",
+                &f.own,
+                &other_text,
+                T0,
+                f.p.crypto(),
+            ),
+            cosig_line("ext1.example/v1", &f.ext[0], &other_text, T0, f.p.crypto()),
+        ],
+    );
+    let note1 = decode_note(&raw_other_label).unwrap();
+    assert_eq!(
+        verify_checkpoint(
+            &note1,
+            DIR_ORIGIN,
+            f.log.public_key(),
+            &f.policy,
+            f.p.crypto()
+        ),
+        Err(CoreError::KtQuorum)
+    );
+
+    // Case 2: Body has BUNDLE_ORIGIN while signature line uses DIR_ORIGIN's name + key ID and
+    // is validly signed by the SAME log key over `other_text`. Only the `note.checkpoint.origin
+    // != origin` check rejects this.
+    let raw_dir_label = build_note(
+        &other_text,
+        &[
+            log_sig_line(DIR_ORIGIN, &f.log, &other_text, f.p.crypto()),
+            cosig_line(
+                "witness.gotthard.ch/v1",
+                &f.own,
+                &other_text,
+                T0,
+                f.p.crypto(),
+            ),
+            cosig_line("ext1.example/v1", &f.ext[0], &other_text, T0, f.p.crypto()),
+        ],
+    );
+    let note2 = decode_note(&raw_dir_label).unwrap();
+    assert_eq!(
+        verify_checkpoint(
+            &note2,
+            DIR_ORIGIN,
+            f.log.public_key(),
+            &f.policy,
+            f.p.crypto()
+        ),
+        Err(CoreError::KtQuorum)
+    );
+}
+
+#[test]
+fn weak_log_key_refused() {
+    let f = QuorumFixture::new(1, 1);
+    let text = checkpoint_text(DIR_ORIGIN, 1, &[0x55; 32]);
+
+    // Small-order Ed25519 identity point A = (0, 1) encoded as [1, 0, ..., 0], paired with the
+    // trivial forged signature R = (0, 1), s = 0 (satisfies 8*s*B == 8*R + 8*k*A = 0).
+    let mut weak_pk = [0u8; 32];
+    weak_pk[0] = 1;
+    let mut forged_sig = [0u8; 64];
+    forged_sig[0] = 1;
+
+    let kid = key_id(DIR_ORIGIN, 0x01, &weak_pk, f.p.crypto()).unwrap();
+    let mut payload = kid.to_vec();
+    payload.extend_from_slice(&forged_sig);
+    let forged_log_line = format!("— {DIR_ORIGIN} {}\n", base64::encode(&payload));
+
+    let raw = build_note(
+        &text,
+        &[
+            forged_log_line,
+            cosig_line("witness.gotthard.ch/v1", &f.own, &text, T0, f.p.crypto()),
+            cosig_line("ext1.example/v1", &f.ext[0], &text, T0, f.p.crypto()),
+        ],
+    );
+    let note = decode_note(&raw).unwrap();
+    assert_eq!(
+        verify_checkpoint(&note, DIR_ORIGIN, &weak_pk, &f.policy, f.p.crypto()),
+        Err(CoreError::KtQuorum)
+    );
+}
+
+#[test]
+fn exact_note_byte_limit_accepted_and_plus_one_refused() {
+    let f = QuorumFixture::new(1, 1);
+    let text = checkpoint_text(DIR_ORIGIN, 1, &[0x24; 32]);
+    let base = build_note(
+        &text,
+        &[
+            log_sig_line(DIR_ORIGIN, &f.log, &text, f.p.crypto()),
+            cosig_line("witness.gotthard.ch/v1", &f.own, &text, T0, f.p.crypto()),
+            cosig_line("ext1.example/v1", &f.ext[0], &text, T0, f.p.crypto()),
+        ],
+    );
+
+    // Pad with one syntactically valid unknown-witness signature line to hit `total` bytes exactly.
+    let make_padded = |total: usize| -> Vec<u8> {
+        let dash_space = "— ".len();
+        for name_len in 1..=8 {
+            // Line is "— " + name + " " + b64 + "\n"
+            let overhead = dash_space + name_len + 1 + 1;
+            let b64_len = total - base.len() - overhead;
+            if b64_len.is_multiple_of(4) && b64_len >= 8 {
+                let mut out = base.clone();
+                out.extend_from_slice("— ".as_bytes());
+                out.extend(std::iter::repeat_n(b'u', name_len));
+                out.push(b' ');
+                out.extend(std::iter::repeat_n(b'A', b64_len));
+                out.push(b'\n');
+                assert_eq!(out.len(), total);
+                return out;
+            }
+        }
+        panic!("could not construct exact-length note of {total} bytes");
+    };
+
+    // Exact KT_MAX_NOTE_BYTES (131,072) decodes and verifies cleanly.
+    let exact = make_padded(KT_MAX_NOTE_BYTES);
+    let note = decode_note(&exact).unwrap();
+    assert_eq!(note.encode().as_bytes(), exact.as_slice());
+    verify_checkpoint(
+        &note,
+        DIR_ORIGIN,
+        f.log.public_key(),
+        &f.policy,
+        f.p.crypto(),
+    )
+    .unwrap();
+
+    // One byte longer (131,073) with otherwise valid format is refused with Codec.
+    let too_long = make_padded(KT_MAX_NOTE_BYTES + 1);
+    assert_eq!(decode_note(&too_long), Err(CoreError::Codec));
+}
+
+#[test]
+fn key_name_rules_and_255_byte_limit() {
+    let f = QuorumFixture::new(1, 1);
+    let root = [0x31; 32];
+    let text = checkpoint_text(DIR_ORIGIN, 1, &root);
+    let valid_log = log_sig_line(DIR_ORIGIN, &f.log, &text, f.p.crypto());
+
+    // Decoder rejects invalid origin names (empty, '+', whitespace, control char).
+    for bad_origin in ["", "a+b", "a b", "a\tb", "a\u{00a0}b", "a\x00b", "a\x1fb"] {
+        let bad_text = format!("{bad_origin}\n1\n{}\n", base64::encode(&root));
+        assert_eq!(
+            decode_note(&build_note(&bad_text, std::slice::from_ref(&valid_log))),
+            Err(CoreError::Codec),
+            "expected Codec for origin {bad_origin:?}"
+        );
+    }
+
+    // Decoder rejects invalid signature-line names.
+    for bad_sig_name in ["", "a+b", "a\u{00a0}b", "a\x00b", "a\x07b"] {
+        let bad_line = format!("— {bad_sig_name} AAAAAAAA\n");
+        assert_eq!(
+            decode_note(&build_note(&text, &[valid_log.clone(), bad_line])),
+            Err(CoreError::Codec),
+            "expected Codec for sig name {bad_sig_name:?}"
+        );
+    }
+
+    // Policy rejects invalid witness names (own or external).
+    for bad_name in ["", "a+b", "a b", "a\x00b", "a\u{00a0}b"] {
+        assert_eq!(
+            QuorumPolicy::new(
+                witness(bad_name, &f.own),
+                vec![witness("ext1.example/v1", &f.ext[0])],
+                1,
+                1,
+            ),
+            Err(CoreError::KtPolicyInvalid)
+        );
+        assert_eq!(
+            QuorumPolicy::new(
+                witness("witness.gotthard.ch/v1", &f.own),
+                vec![witness(bad_name, &f.ext[0])],
+                1,
+                1,
+            ),
+            Err(CoreError::KtPolicyInvalid)
+        );
+    }
+
+    // C2SP 255-byte limit (M2): 255 bytes accepted in decoder and policy; 256 bytes refused.
+    let name_255 = "n".repeat(KT_MAX_KEY_NAME_BYTES);
+    let name_256 = "n".repeat(KT_MAX_KEY_NAME_BYTES + 1);
+
+    let text_255 = checkpoint_text(&name_255, 1, &root);
+    let sig_255 = format!("— {name_255} AAAAAAAA\n");
+    let raw_255 = build_note(&text_255, &[sig_255]);
+    assert!(decode_note(&raw_255).is_ok());
+
+    let text_256 = checkpoint_text(&name_256, 1, &root);
+    let raw_origin_256 = build_note(&text_256, std::slice::from_ref(&valid_log));
+    assert_eq!(decode_note(&raw_origin_256), Err(CoreError::Codec));
+
+    let sig_256 = format!("— {name_256} AAAAAAAA\n");
+    assert_eq!(
+        decode_note(&build_note(&text, &[valid_log, sig_256])),
+        Err(CoreError::Codec)
+    );
+
+    QuorumPolicy::new(
+        witness(&name_255, &f.own),
+        vec![witness("ext1.example/v1", &f.ext[0])],
+        1,
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        QuorumPolicy::new(
+            witness(&name_256, &f.own),
+            vec![witness("ext1.example/v1", &f.ext[0])],
+            1,
+            1,
+        ),
+        Err(CoreError::KtPolicyInvalid)
+    );
+    assert_eq!(
+        QuorumPolicy::new(
+            witness("witness.gotthard.ch/v1", &f.own),
+            vec![witness(&name_256, &f.ext[0])],
+            1,
+            1,
+        ),
+        Err(CoreError::KtPolicyInvalid)
+    );
+}
+
+#[test]
+fn log_key_reused_as_witness_refused() {
+    let f = QuorumFixture::new(1, 1);
+    let text = checkpoint_text(DIR_ORIGIN, 3, &[0x71; 32]);
+
+    // Log key also configured as external witness -> Err(KtPolicyInvalid).
+    let policy_ext_clash = QuorumPolicy::new(
+        witness("witness.gotthard.ch/v1", &f.own),
+        vec![witness("ext1.example/v1", &f.log)],
+        1,
+        1,
+    )
+    .unwrap();
+    let raw_ext = build_note(
+        &text,
+        &[
+            log_sig_line(DIR_ORIGIN, &f.log, &text, f.p.crypto()),
+            cosig_line("witness.gotthard.ch/v1", &f.own, &text, T0, f.p.crypto()),
+            cosig_line("ext1.example/v1", &f.log, &text, T0, f.p.crypto()),
+        ],
+    );
+    assert_eq!(
+        verify_checkpoint(
+            &decode_note(&raw_ext).unwrap(),
+            DIR_ORIGIN,
+            f.log.public_key(),
+            &policy_ext_clash,
+            f.p.crypto(),
+        ),
+        Err(CoreError::KtPolicyInvalid)
+    );
+
+    // Log key also configured as own witness -> Err(KtPolicyInvalid).
+    let policy_own_clash = QuorumPolicy::new(
+        witness("witness.gotthard.ch/v1", &f.log),
+        vec![witness("ext1.example/v1", &f.ext[0])],
+        1,
+        1,
+    )
+    .unwrap();
+    let raw_own = build_note(
+        &text,
+        &[
+            log_sig_line(DIR_ORIGIN, &f.log, &text, f.p.crypto()),
+            cosig_line("witness.gotthard.ch/v1", &f.log, &text, T0, f.p.crypto()),
+            cosig_line("ext1.example/v1", &f.ext[0], &text, T0, f.p.crypto()),
+        ],
+    );
+    assert_eq!(
+        verify_checkpoint(
+            &decode_note(&raw_own).unwrap(),
+            DIR_ORIGIN,
+            f.log.public_key(),
+            &policy_own_clash,
+            f.p.crypto(),
+        ),
+        Err(CoreError::KtPolicyInvalid)
+    );
+}
+
+#[test]
+fn upstream_witness_ed25519_checkpoints_and_consistency_verify() {
+    // Outside test data for C2SP signed-note parsing, 0x01 Ed25519 key-ID and signature
+    // verification, and RFC 6962 consistency proof verification:
+    //   Repository: https://github.com/transparency-dev/witness
+    //   File:       witness/witness_test.go (lines 35, 41-48)
+    //   Commit:     062b854fac253b66e92285ff124869c817630917
+    //   Licence:    Apache License, Version 2.0
+    //   Copyright:  Copyright 2021 Google LLC. All Rights Reserved.
+    const M_PK: &str = "monkeys+db4d9f7e+AULaJMvTtDLHPUcUrjdDad9vDlh/PTfC2VV60JUtCfWT";
+    const M_INIT: &str = "monkeys\n5\n41smjBUiAU70EtKlT6lIOIYtRTYxYXsDB+XHfcvu/BE=\n\n— monkeys 202fftzGl3LVoqjXfwCFZZXs8I+5G22+Ek2K0AOyBuSJ/8/CZawNF+6fNlTKOCd622pbzJNkkJFWuw9DbicZCkEx9AY=\n";
+    const M_NEXT: &str = "monkeys\n8\nV8K9aklZ4EPB+RMOk1/8VsJUdFZR77GDtZUQq84vSbo=\n\n— monkeys 202ffoUEboiQYpHzICeaFmoy3RNviHTpAxYrq/eO4QQVQMvu9UebKBMX2MJC76NLthZaKsnKbCA8GxrjePZhvDCH7Ag=\n";
+    const CONS_PROOF_HEX: [&str; 4] = [
+        "b9e1d62618f7fee8034e4c5010f727ab24d8e4705cb296c374bf2025a87a10d2",
+        "aac66cd7a79ce4012d80762fe8eec3a77f22d1ca4145c3f4cee022e7efcd599d",
+        "89d0f753f66a290c483b39cd5e9eafb12021293395fad3d4a2ad053cfbcfdc9e",
+        "29e40bb79c966f4c6fe96aff6f30acfce5f3e8d84c02215175d6e018a5dee833",
+    ];
+
+    let p = Provider::default();
+    let crypto = p.crypto();
+
+    // Parse verifier key string `<name>+<key_id_hex>+<base64(0x01 || pk)>` and verify key ID.
+    let vkey_parts: Vec<&str> = M_PK.split('+').collect();
+    assert_eq!(vkey_parts.len(), 3);
+    let key_bytes = base64::decode(vkey_parts[2].as_bytes()).unwrap();
+    assert_eq!(key_bytes.len(), 33);
+    assert_eq!(key_bytes[0], 0x01);
+    let log_pk = &key_bytes[1..];
+    let expected_kid: [u8; 4] = hex_to_bytes(vkey_parts[1]).try_into().unwrap();
+    assert_eq!(
+        key_id("monkeys", 0x01, log_pk, crypto).unwrap(),
+        expected_kid
+    );
+
+    // Decode both upstream notes unchanged under our strict C2SP parser.
+    let init_raw = decode_note(M_INIT.as_bytes()).unwrap();
+    assert_eq!(init_raw.encode(), M_INIT);
+    assert_eq!(init_raw.checkpoint().origin, "monkeys");
+    assert_eq!(init_raw.checkpoint().size, 5);
+    assert_eq!(init_raw.signatures().len(), 1);
+    assert_eq!(init_raw.signatures()[0].key_id, expected_kid);
+
+    let next_raw = decode_note(M_NEXT.as_bytes()).unwrap();
+    assert_eq!(next_raw.encode(), M_NEXT);
+    assert_eq!(next_raw.checkpoint().origin, "monkeys");
+    assert_eq!(next_raw.checkpoint().size, 8);
+    assert_eq!(next_raw.signatures().len(), 1);
+    assert_eq!(next_raw.signatures()[0].key_id, expected_kid);
+
+    // These upstream notes carry only the log's 0x01 Ed25519 signature (no witnesses).
+    // Rather than loosening `verify_checkpoint`'s witness-quorum requirement, append local
+    // test-generated witness cosignatures (not independent outside data) so `verify_checkpoint`
+    // checks the upstream 0x01 log signatures unmodified.
+    let own = new_key(&p, 0x5A);
+    let ext = new_key(&p, 0x5B);
+    let policy = QuorumPolicy::new(
+        witness("witness.gotthard.ch/v1", &own),
+        vec![witness("ext1.example/v1", &ext)],
+        1,
+        1,
+    )
+    .unwrap();
+
+    let with_test_witnesses = |raw: &str, text: &str| {
+        let mut s = String::from(raw);
+        s.push_str(&cosig_line(
+            "witness.gotthard.ch/v1",
+            &own,
+            text,
+            T0,
+            crypto,
+        ));
+        s.push_str(&cosig_line("ext1.example/v1", &ext, text, T0, crypto));
+        decode_note(s.as_bytes()).unwrap()
+    };
+
+    let init_note = with_test_witnesses(M_INIT, init_raw.text());
+    let v_init = verify_checkpoint(&init_note, "monkeys", log_pk, &policy, crypto).unwrap();
+    let next_note = with_test_witnesses(M_NEXT, next_raw.text());
+    let v_next = verify_checkpoint(&next_note, "monkeys", log_pk, &policy, crypto).unwrap();
+
+    // Replacing one Base64 character in the upstream 0x01 log signature fails verification.
+    let mut bad_init = init_note.encode();
+    let sig_pos = bad_init.find("202fftz").unwrap();
+    bad_init.replace_range(sig_pos + 10..sig_pos + 11, "A");
+    assert_eq!(
+        verify_checkpoint(
+            &decode_note(bad_init.as_bytes()).unwrap(),
+            "monkeys",
+            log_pk,
+            &policy,
+            crypto,
+        ),
+        Err(CoreError::KtQuorum)
+    );
+
+    // Verify the upstream RFC 6962 consistency proof from size 5 to size 8.
+    let proof: Vec<[u8; 32]> = CONS_PROOF_HEX
+        .iter()
+        .map(|h| hex_to_bytes(h).try_into().unwrap())
+        .collect();
+    verify_consistency(v_init.checkpoint(), v_next.checkpoint(), &proof, crypto).unwrap();
+
+    // Flipping one bit in the upstream consistency proof fails verification.
+    let mut bad_proof = proof;
+    bad_proof[0][0] ^= 0x01;
+    assert_eq!(
+        verify_consistency(v_init.checkpoint(), v_next.checkpoint(), &bad_proof, crypto),
+        Err(CoreError::KtInclusion)
+    );
+}
+
+#[test]
+fn upstream_tessera_cosignature_v1_key_id_matches() {
+    // Outside test data for C2SP 0x04 Ed25519 cosignature verifier key-ID derivation
+    // (key-ID layer only; upstream C2SP witness repos generate 0x04 cosignatures dynamically
+    // rather than checking in a static 0x04 cosignature paired with its checkpoint body):
+    //   Repository: https://github.com/transparency-dev/tessera
+    //   File:       internal/witness/client_test.go (line 48)
+    //   Commit:     89fbe107a89eb811315fd1edd5920e3fb3d5bf3a
+    //   Licence:    Apache License, Version 2.0
+    //   Copyright:  Copyright 2025 Google LLC. All Rights Reserved.
+    const WIT2_ALT_VKEY: &str = "Wit2+112f0455+BCy8NYvyk7N1dkxNxgrI3YAJzQDc0FIfs0q7q8U/cwOF";
+
+    let p = Provider::default();
+    let parts: Vec<&str> = WIT2_ALT_VKEY.split('+').collect();
+    assert_eq!(parts.len(), 3);
+    let key_bytes = base64::decode(parts[2].as_bytes()).unwrap();
+    assert_eq!(key_bytes.len(), 33);
+    assert_eq!(key_bytes[0], 0x04);
+    let expected_kid: [u8; 4] = hex_to_bytes(parts[1]).try_into().unwrap();
+    assert_eq!(
+        key_id(parts[0], 0x04, &key_bytes[1..], p.crypto()).unwrap(),
+        expected_kid
     );
 }

@@ -149,16 +149,78 @@ fn space_policy_seed() -> SpacePolicy {
     policy
 }
 
+/// Both objects of a company, signed by its throwaway key.
+fn tenant_directory_seeds() -> [(&'static str, Vec<u8>); 2] {
+    use gotthard_core::roster::*;
+    let p = Provider::default();
+    let device = Device::generate(&p, AccountId([0x41; 32])).unwrap();
+    let admin = |n: u8| TenantAdmin {
+        account: AccountId([n; 32]),
+        device: DeviceId([n; 16]),
+        signature_key: vec![n; 32],
+    };
+    let set = TenantAdminSet {
+        version: 1,
+        admins: vec![admin(1), admin(2)],
+    };
+    let policy = TenantRecoveryPolicy {
+        account_access: TenantAccountAccess::Delayed,
+        history: TenantHistoryRelease::TwoAdminsImmediate,
+        admin_set_version: 1,
+        admin_set_hash: set.hash(p.crypto()).unwrap(),
+    };
+    let tenant = gotthard_core::TenantId([0x77; 32]);
+    let policy = SignedTenantPolicy::sign(tenant, 1, policy, device.signer()).unwrap();
+    let set = SignedTenantAdminSet::sign(set, device.signer()).unwrap();
+    [
+        ("valid_policy.bin", policy.tls_serialize_detached().unwrap()),
+        ("valid_admin_set.bin", set.tls_serialize_detached().unwrap()),
+    ]
+}
+
+#[test]
+#[ignore = "run explicitly to regenerate the tenant_directory fuzz seeds"]
+fn generate_tenant_directory_seeds() {
+    let dir = seeds_dir().join("tenant_directory");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, bytes) in tenant_directory_seeds() {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+}
+
 #[test]
 #[ignore = "run explicitly to regenerate the kt_checkpoint fuzz seed"]
 fn generate_kt_checkpoint_seed() {
-    use gotthard_core::kt::{base64, decode_note, key_id, EpochRoot};
+    use gotthard_core::kt::{
+        base64, decode_note, key_id, verify_checkpoint, EpochRoot, QuorumPolicy, WitnessKey,
+    };
     use openmls_traits::signatures::Signer;
 
-    let p = Provider::new().unwrap();
-    let log = Device::generate(&p, AccountId([0x61; 32])).unwrap();
-    let own = Device::generate(&p, AccountId([0x62; 32])).unwrap();
-    let ext = Device::generate(&p, AccountId([0x63; 32])).unwrap();
+    // Deterministic RFC 8032 test keys 1–3 matching fuzz/fuzz_targets/kt_checkpoint.rs
+    // and vectors/kt_checkpoint.json so the seed reaches and passes signature verification.
+    let p = kat_support::provider::SeededProvider::new("kt_checkpoint");
+    let id = kat_support::identity::Identity::new();
+    let log_signer = &id.signer;
+    let own_signer = id
+        .code
+        .bind(
+            &kat_support::unhex(kat_support::identity::RECOVERY_PUBLIC),
+            p.crypto(),
+        )
+        .unwrap();
+    let ext_seed: [u8; 32] =
+        kat_support::unhex("833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42")
+            .try_into()
+            .unwrap();
+    let ext_pub =
+        kat_support::unhex("ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf");
+    let ext_signer = RecoveryCode::parse(
+        &kat_support::identity::reference_printable(&ext_seed, p.crypto()),
+        p.crypto(),
+    )
+    .unwrap()
+    .bind(&ext_pub, p.crypto())
+    .unwrap();
 
     let origin = "gotthard.ch/kt-dir/v1";
     let own_name = "witness.gotthard.ch/v1";
@@ -173,18 +235,18 @@ fn generate_kt_checkpoint_seed() {
     let root = leaf.leaf_hash(p.crypto()).unwrap();
     let text = format!("{origin}\n1\n{}\n", base64::encode(&root));
 
-    let log_kid = key_id(origin, 0x01, log.public_key(), p.crypto()).unwrap();
-    let own_kid = key_id(own_name, 0x04, own.public_key(), p.crypto()).unwrap();
-    let ext_kid = key_id(ext_name, 0x04, ext.public_key(), p.crypto()).unwrap();
+    let log_kid = key_id(origin, 0x01, log_signer.public(), p.crypto()).unwrap();
+    let own_kid = key_id(own_name, 0x04, own_signer.public(), p.crypto()).unwrap();
+    let ext_kid = key_id(ext_name, 0x04, ext_signer.public(), p.crypto()).unwrap();
 
     let mut log_raw = log_kid.to_vec();
-    log_raw.extend_from_slice(&log.signer().sign(text.as_bytes()).unwrap());
+    log_raw.extend_from_slice(&log_signer.sign(text.as_bytes()).unwrap());
     let log_line = format!("— {origin} {}\n", base64::encode(&log_raw));
 
     let mut own_raw = own_kid.to_vec();
     own_raw.extend_from_slice(&time.to_be_bytes());
     own_raw.extend_from_slice(
-        &own.signer()
+        &own_signer
             .sign(format!("cosignature/v1\ntime {time}\n{text}").as_bytes())
             .unwrap(),
     );
@@ -193,7 +255,7 @@ fn generate_kt_checkpoint_seed() {
     let mut ext_raw = ext_kid.to_vec();
     ext_raw.extend_from_slice(&(time + 5).to_be_bytes());
     ext_raw.extend_from_slice(
-        &ext.signer()
+        &ext_signer
             .sign(format!("cosignature/v1\ntime {}\n{text}", time + 5).as_bytes())
             .unwrap(),
     );
@@ -202,6 +264,21 @@ fn generate_kt_checkpoint_seed() {
     let note_bytes = format!("{text}\n{log_line}{own_line}{ext_line}").into_bytes();
     let decoded = decode_note(&note_bytes).unwrap();
     assert_eq!(decoded.encode().as_bytes(), note_bytes.as_slice());
+
+    let policy = QuorumPolicy::new(
+        WitnessKey {
+            name: own_name.to_owned(),
+            ed25519: own_signer.public().to_vec(),
+        },
+        vec![WitnessKey {
+            name: ext_name.to_owned(),
+            ed25519: ext_signer.public().to_vec(),
+        }],
+        1,
+        1,
+    )
+    .unwrap();
+    verify_checkpoint(&decoded, origin, log_signer.public(), &policy, p.crypto()).unwrap();
 
     let dir = seeds_dir().join("kt_checkpoint");
     std::fs::create_dir_all(&dir).unwrap();
@@ -615,10 +692,47 @@ fn committed_fuzz_seeds_are_valid() {
     );
     assert_eq!(decoded_policy, space_policy_seed());
 
-    // kt_checkpoint
+    // tenant_directory
+    let read = |name: &str| std::fs::read(base.join("tenant_directory").join(name)).unwrap();
+    let policy: gotthard_core::roster::SignedTenantPolicy =
+        gotthard_core::decode_exact(&read("valid_policy.bin")).unwrap();
+    let set: gotthard_core::roster::SignedTenantAdminSet =
+        gotthard_core::decode_exact(&read("valid_admin_set.bin")).unwrap();
+    assert_eq!(
+        policy.policy.admin_set_hash,
+        set.set.hash(Provider::default().crypto()).unwrap()
+    );
+
+    // kt_checkpoint (seed matches RFC 8032 test keys 1–3 in fuzz/fuzz_targets/kt_checkpoint.rs
+    // so libFuzzer reaches and exercises full Ed25519 signature verification)
     let note_wire = std::fs::read(base.join("kt_checkpoint/valid_note.bin")).unwrap();
     let decoded_note = gotthard_core::kt::decode_note(&note_wire).unwrap();
     assert_eq!(decoded_note.encode().as_bytes(), note_wire.as_slice());
+    let kt_log_pk = kat_support::unhex(kat_support::identity::DEVICE_PUBLIC);
+    let kt_own_pk = kat_support::unhex(kat_support::identity::RECOVERY_PUBLIC);
+    let kt_ext_pk =
+        kat_support::unhex("ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf");
+    let kt_policy = gotthard_core::kt::QuorumPolicy::new(
+        gotthard_core::kt::WitnessKey {
+            name: "witness.gotthard.ch/v1".to_owned(),
+            ed25519: kt_own_pk,
+        },
+        vec![gotthard_core::kt::WitnessKey {
+            name: "ext1.example/v1".to_owned(),
+            ed25519: kt_ext_pk,
+        }],
+        1,
+        1,
+    )
+    .unwrap();
+    gotthard_core::kt::verify_checkpoint(
+        &decoded_note,
+        "gotthard.ch/kt-dir/v1",
+        &kt_log_pk,
+        &kt_policy,
+        crypto,
+    )
+    .unwrap();
 }
 
 /// A roster view that installed a tenant-signed roster at once (GOT-42 G4, T11b).

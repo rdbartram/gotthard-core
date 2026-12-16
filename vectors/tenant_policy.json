@@ -1,0 +1,27 @@
+{
+  "deterministic": true,
+  "cases": {
+    "other_tenant": {
+      "error": "RosterBadSignature",
+      "expect": "error"
+    },
+    "policy": {
+      "expect": "ok",
+      "policy_hash": "a1204e89aac718a3a3f87e9bde151a3e3cbfc5d8232c6d3f6aa46aabd8d1c063",
+      "policy_version": "1",
+      "signature": "c2249969be35df4a3025c9a2b4d08630c3eb55ebfe50cfe45b136403669f673c695d76fec373de2c571d1201f9333ba1b0b57a2285cd8e8eb6d0a1320c822f0f",
+      "signed_input": "19676f7474686172642f76312f74656e616e742d706f6c696379000235e346f13a23a026dad663bbba19b7ec4499110de2fa9a0b7e551bab1714a3ef0000000000000001010200000000000000075c0cf8ded7f26e4efcbb04204aab178184c844d87b76aefcaf39b6169f403513",
+      "tenant_id": "35e346f13a23a026dad663bbba19b7ec4499110de2fa9a0b7e551bab1714a3ef",
+      "tenant_public_key": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+      "wire": "35e346f13a23a026dad663bbba19b7ec4499110de2fa9a0b7e551bab1714a3ef0000000000000001010200000000000000075c0cf8ded7f26e4efcbb04204aab178184c844d87b76aefcaf39b6169f4035134040c2249969be35df4a3025c9a2b4d08630c3eb55ebfe50cfe45b136403669f673c695d76fec373de2c571d1201f9333ba1b0b57a2285cd8e8eb6d0a1320c822f0f"
+    },
+    "version_edited": {
+      "error": "RosterBadSignature",
+      "expect": "error"
+    },
+    "version_zero": {
+      "error": "Codec",
+      "expect": "error"
+    }
+  }
+}

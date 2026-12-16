@@ -22,7 +22,11 @@ Every harness checks three properties under `-rss_limit_mb=2048 -malloc_limit_mb
 - `archive_entry`: `decode_exact::<ArchiveEntry>` and canonical re-encoding.
 - `welcome`: `Space::join` (exercising `wire::stage_welcome` framing, recipient-count bounds, and MLS Welcome decoding) returning `Err` with an empty `RosterDirectory`. The provider has no matching recipient key package. Post-decryption tree-size, leaf-count and membership-budget checks are outside this target’s coverage.
 - `sealed_state`: `SealedState::from_bytes` canonical re-encoding (via `#[cfg(fuzzing)]` `SealedState::to_bytes`) and `StateStore::open` over `InMemoryKeyStore` returning `Err` without advancing the counter.
-- `snapshot_sections`: `store::fuzz_snapshot_sections_roundtrip` (`#[cfg(fuzzing)]`), exercising `store::restore`, `RosterView::decode_state`, and the freshness and expiry decoders for canonical round-trip equality across all five sections.
+- `snapshot_sections`: `store::fuzz_snapshot_sections_roundtrip` (`#[cfg(fuzzing)]`), exercising `store::restore`, `RosterView::decode_state`, and the freshness and expiry decoders for canonical round-trip equality across all sections.
+- `removal_manifest`: `decode_exact` and canonical re-encoding for `RemovalManifestPage` and `AccumulatorProof`, then `verify_pages` and `verify` on the decoded values.
+- `lineage`: `Lineage::decode_exact` and canonical re-encoding.
+- `space_policy`: `decode_exact::<SpacePolicy>` and `SpacePolicy::decode`, canonical re-encoding, and `SpacePolicy::hash`.
+- `tenant_directory`: `decode_exact` and canonical re-encoding for `SignedTenantPolicy` and `SignedTenantAdminSet`, their hashes, and `verify` returning `Err` under a key that signed neither.
 
 ## Deferred targets
 

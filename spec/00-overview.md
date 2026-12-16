@@ -128,17 +128,17 @@ Limits are inclusive. Reject excess input with `LimitExceeded` before allocating
 | `MAX_PENDING_VETOES` | 1,032 | Fail-closed resource bound on distinct vetoed proposal hashes retained per effective roster parent (not a protocol maximum; one signer may author multiple distinct proposals). Reserve one slot for an active pending proposal and never evict a guard. When saturated, new delayed proposals fail closed with `LimitExceeded` until an ordinary successor signed by any current device (or a promoted pending proposal) installs version `n+1` and clears the set. |
 | `MAX_RECOVERY_SIGNERS` | 8 | Encoded signer entries. The stricter signer roles and thresholds in spec/02 still apply. |
 | `MAX_SPACE_ACCOUNTS` | 1,024 | Distinct accounts in a space roster or rule set. |
-| `MAX_GROUP_LEAVES` | 4,096 | MLS leaves in a Welcome, commit or external join, including the joining leaf. Also caps `SpacePolicy.assignments.len()` (draft for Ryan, space permissions). |
-| `MAX_ROLES` | 32 | **Draft for Ryan (space permissions):** maximum `RoleDef` entries in one `SpacePolicy` (`0xF0A2`). |
-| `MAX_CONTENT_RULES_PER_ROLE` | 32 | **Draft for Ryan (space permissions):** maximum `ContentRule` entries in one `RoleDef`. |
-| `MAX_ROLE_NAME_BYTES` | 64 | **Draft for Ryan (space permissions):** maximum UTF-8 bytes in `RoleDef.name`. |
-| `MAX_CONTENT_KIND_BYTES` | 64 | **Draft for Ryan (space permissions):** maximum bytes in a `ContentRule.kind` selector (`0` bytes = `"*"`, `1` byte = built-in `ContentType`, other non-empty bytes up to 64 = future/unrecognised selector). |
-| `MAX_DEMOTION_FRONTIERS` | 4,096 | **Draft for Ryan (space permissions, I3):** maximum `DemotionFrontierRecord` entries retained per space in snapshot section 9 (covering current demoted members and removed accounts). |
+| `MAX_GROUP_LEAVES` | 4,096 | MLS leaves in a Welcome, commit or external join, including the joining leaf. Also caps `SpacePolicy.assignments.len()` (space permissions). |
+| `MAX_ROLES` | 32 | Space permissions: maximum `RoleDef` entries in one `SpacePolicy` (`0xF0A2`). |
+| `MAX_CONTENT_RULES_PER_ROLE` | 32 | Space permissions: maximum `ContentRule` entries in one `RoleDef`. |
+| `MAX_ROLE_NAME_BYTES` | 64 | Space permissions: maximum UTF-8 bytes in `RoleDef.name`. |
+| `MAX_CONTENT_KIND_BYTES` | 64 | Space permissions: maximum bytes in a `ContentRule.kind` selector (`0` bytes = `"*"`, `1` byte = built-in `ContentType`, other non-empty bytes up to 64 = future/unrecognised selector). |
+| `MAX_DEMOTION_FRONTIERS` | 4,096 | Space permissions (I3): maximum `DemotionFrontierRecord` entries retained per space in snapshot section 9 (covering current demoted members and removed accounts). |
 | `MAX_BRIDGE_DEPTH` | 8 | Maximum migrations on a history path and Lineage records on one path (counting the outer record plus nested `prev_lineage` records; a ninth hop is rejected). Excess Lineage gives `Codec`. |
 | `MAX_LINEAGE_BYTES` | 4,096 | Complete encoded Lineage including nested values. Excess gives `Codec`. |
 | `MAX_HISTORY_WALK` | 4,096 | Edges per history open or roster replay or verification call. A genesis plus 4,096 successors fits one batch. Each roster message is bounded separately. An authenticated snapshot can persist at most 4,096 roster successors after genesis. |
-| `MAX_WRAP_CANDIDATES_PER_EDGE` | 16 | Wrap candidates fetched for one epoch transition. |
-| `MAX_WRAP_SLICE_PER_CALL` | 65,536 | Wraps passed to one `unwrap_chain` call (`MAX_HISTORY_WALK × MAX_WRAP_CANDIDATES_PER_EDGE`). Larger wrap sets page via `HistoryWalker`. |
+| `MAX_WRAP_CANDIDATES_PER_EDGE` | 16 | Distinct keys followed for one epoch (**Draft for Ryan**, [01](01-history-keys.md#disagreeing-wraps)), and bridge candidates read for one migration. Wraps with an invalid signature or author do not count. |
+| `MAX_WRAP_SLICE_PER_CALL` | 65,536 | Wraps passed to one `unwrap_chain` call (`MAX_HISTORY_WALK × MAX_WRAP_CANDIDATES_PER_EDGE`). Larger wrap sets page via `HistoryWalker`, which checks at most this many signatures per page (**Draft for Ryan**). **Draft for Ryan:** the walker does not limit the total. The caller decides how much to fetch, and the total work is linear in it: one signature check per distinct wrap. A fixed limit would make the caller drop wraps, and the true one could be among them. |
 | `CHUNK_BYTES` | 65,536 | Fixed chunk size (D-024, A10). |
 | `MAX_SINGLE_ITEM_BYTES` | 983,039 | Plaintext bytes in one single-shot sealed item (960 KiB − 1 B, spec/01). Larger payloads use chunked sealing (A10). |
 | `MAX_ITEM_BYTES` | 4,294,967,296 | 4 GiB, or 65,536 chunks (Task 11 and A10). |
@@ -148,6 +148,7 @@ Limits are inclusive. Reject excess input with `LimitExceeded` before allocating
 | `MAX_SEEN_BOOTS` | 64 | Recent boot IDs including the current boot (spec/02). Evict the oldest first. |
 | `KT_MAX_NOTE_BYTES` | 131,072 | **Draft for Ryan (S0b T6a):** maximum bytes in one C2SP signed checkpoint note, checked before decoding ([08](08-key-transparency.md#checkpoints)). Excess gives `Codec`. |
 | `KT_MAX_NOTE_SIGNATURES` | 32 | **Draft for Ryan (S0b T6a):** maximum signature lines in one C2SP signed checkpoint note, checked before decoding ([08](08-key-transparency.md#checkpoints)). Excess gives `Codec`. |
+| `KT_MAX_KEY_NAME_BYTES` | 255 | **Draft for Ryan (S0b T6a):** maximum UTF-8 byte length of a C2SP log origin or witness key name (matches C2SP's 1-byte name length limit; [08](08-key-transparency.md#checkpoints)). Excess gives `Codec` on wire notes or `KtPolicyInvalid` in `QuorumPolicy`. |
 | `KT_MAX_EXTERNALS` | 7 | **Draft for Ryan (S0b T6a):** maximum configured external witnesses in one `QuorumPolicy` ([08](08-key-transparency.md#checkpoints)). Excess gives `KtPolicyInvalid`. |
 | `KT_MAX_FUTURE_SECS` | 300 | **Draft for Ryan (S0b T6a):** maximum seconds a directory-log `EpochRoot.logged_at` may lie ahead of `VerifiedCheckpoint::external_time()` (and, in T6b, ahead of the device wall clock) ([08](08-key-transparency.md#checkpoints)). Excess gives `KtLoggedAtInvalid`. Also the threshold past which a cosignature is ignored for freshness. |
 | `KT_WARN_SECS` | 86,400 | **Draft for Ryan (S0b T6b, O12):** 24 h. Age on either wall clock (since `evidence_time`) or elapsed credit before `SecurityEvent::KtStaleWarning` repeats on every poll and `BulkExport` requires `StepUp` ([08](08-key-transparency.md#freshness)). |
@@ -158,12 +159,13 @@ Limits are inclusive. Reject excess input with `LimitExceeded` before allocating
 
 ### Compensating control for RUSTSEC-2026-0331
 
-The pinned `libcrux-kem` 0.0.9 panics when it decodes a short hybrid public key (D-023 review log). Key packages and leaf nodes come from other members through the server, so a malicious server could crash clients with them. Until the provider is upgraded:
+`libcrux-kem` 0.0.9 panicked when it decoded a short hybrid public key (D-023 review log). Key packages and leaf nodes come from other members through the server, so a malicious server could crash clients with them. `Cargo.lock` now has 0.0.12, which checks the length and returns `InvalidPublicKey`. Our own check stays as the first defence:
 
 - before any key package or leaf node reaches OpenMLS, gotthard-core checks the HPKE init and encryption key lengths against the suite and **rejects** short keys;
-- the boundary into OpenMLS also catches panics and turns them into errors.
+- the library's own check is the second defence;
+- there is no panic boundary around OpenMLS, so any other panic in OpenMLS or libcrux would still crash the client.
 
-A short hybrid key must be rejected, never crash the client. The malicious-server test `short_hybrid_key_is_rejected_not_panic` covers it.
+A short hybrid key must be rejected, never crash the client. The `agy01_*` tests in `crates/core/tests/input_hardening.rs` cover short keys in a GroupInfo, in ratchet-tree parent nodes and in commit update paths.
 
 ## 5. Wire encoding
 
@@ -197,14 +199,14 @@ Every implemented label is a constant in `crates/core/src/labels.rs`. This regis
 |---|---|
 | `gotthard/v1/state` | Platform key-wrapping context for [sealed device state](07-state-store.md) |
 | `gotthard/v1/history` | MLS exporter label for history keys |
-| `gotthard/v1/history-bridge` | Version 2 migration commitment, wrap derivation and author-table digest with separate TLS contexts ([01](01-history-keys.md#encoding-and-opening)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
+| `gotthard/v1/history-bridge` | Version 2 migration commitment, wrap derivation and author-table digest with separate TLS contexts ([01](01-history-keys.md#encoding-and-opening)); version 2 only. Ryan approved this addition to the registry frozen at G0 on 2026-12-15. |
 | `gotthard/v1/history-wrap` | Wrapping a history key under the next epoch's |
 | `gotthard/v1/item` | Single-shot item keys |
 | `gotthard/v1/item-chunk` | Chunked item root key (D-024) |
 | `gotthard/v1/item-chunk-key` | Per-object chunk key (D-024) |
 | `gotthard/v1/account-archive` | Archive entries in the account group |
 | `gotthard/v1/roster` | Roster signatures |
-| `gotthard/v1/pending-veto` | Device signature over a delayed proposal hash and the vetoing device ID (GOT-40, for maintainer review) |
+| `gotthard/v1/pending-veto` | Device signature over a delayed proposal hash and the vetoing device ID (GOT-40) |
 | `gotthard/v1/pairing-code` | Device pairing codes |
 | `gotthard/v1/recovery-code` | Recovery-code checksum |
 | `gotthard/v1/recovery-bind` | Binding a recovery code to its public key |
@@ -212,11 +214,12 @@ Every implemented label is a constant in `crates/core/src/labels.rs`. This regis
 | `gotthard/v1/share-link` | Share-link wrap keys |
 | `gotthard/v1/index-manifest` | Manifest signatures (search index) |
 | `gotthard/v1/item-sig` | Author signatures on items |
-| `gotthard/v1/admin-approval` | Business admin approvals of a tenant recovery ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
+| `gotthard/v1/admin-approval` | Business admin approvals of a tenant recovery ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)); version 2 only. Ryan approved this addition to the registry frozen at G0 on 2026-12-15. |
+| `gotthard/v1/tenant-policy` | **Draft for Ryan (S0b T3):** tenant-signed recovery policy ([03](03-admin-assisted-recovery.md#delivering-the-policy-and-the-admin-set-draft-for-ryan)); version 2 only. The registry was frozen at G0, so the label needs his approval. |
 | `gotthard/v1/space-authority` | **Draft for Ryan (space permissions, Q-P2):** tenant-anchor-signed `Appointment` (`tag = 1`) and `TenantAnchorRotation` (`tag = 2`) ([03](03-admin-assisted-recovery.md#space-admin-appointment-p3-draft-for-ryan)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
 | `gotthard/v1/kt-epoch-root` | **Draft for Ryan (S0b T6a):** fixed 25-byte ASCII prefix of the 73-byte directory-log `EpochRoot` leaf ([08](08-key-transparency.md#checkpoints)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
 
-G0 (2026-12-12, see spec/README.md, G0 decisions 4) adopted two labels, `gotthard/v1/index-manifest` (manifest signatures, 04 Q4.2) and `gotthard/v1/item-sig` (author signatures on items, 01 Q1.7), bringing the G0 registry to 12 labels. The local state store adds `gotthard/v1/state`. D-024 adds the two chunked-sealing labels (`gotthard/v1/item-chunk` for the chunk root and `gotthard/v1/item-chunk-key` for the per-object chunk key) under `PROTOCOL_VERSION = 1` (see [06](06-chunked-sealing.md) Q6.3: stays v1 pre-G0; registry frozen at G0; any later change bumps the version).
+G0 (2026-12-12, see spec/README.md, G0 decisions 4) adopted two labels, `gotthard/v1/index-manifest` (manifest signatures, 04 Q4.2) and `gotthard/v1/item-sig` (author signatures on items, 01 Q1.7), bringing the G0 registry to 12 labels. The local state store adds `gotthard/v1/state`. D-024 adds the two chunked-sealing labels (`gotthard/v1/item-chunk` for the chunk root and `gotthard/v1/item-chunk-key` for the per-object chunk key). They were added while `PROTOCOL_VERSION` was 1 ([06](06-chunked-sealing.md) Q6.3). Like every label, they are now used with `PROTOCOL_VERSION = 2`.
 
 The recovery seal of 02 Q2.1(A) reuses `recovery-bind`.
 
@@ -232,12 +235,13 @@ The recovery seal of 02 Q2.1(A) reuses `recovery-bind`.
 
 ## 8. Security events
 
-**Draft for Ryan (S0a A7).** The core reports security-relevant outcomes as typed `SecurityEvent` values through a `SecurityEventSink` that the app supplies. The apps show them to the user, and X10 can monitor them.
+The core reports security-relevant outcomes as typed `SecurityEvent` values through a `SecurityEventSink` that the app supplies. The apps show them to the user, and X10 can monitor them.
 
 | Event | Emitted when |
 |---|---|
-| `SuccessorForkDetected` | An authenticated ReInit or successor conflicts with the predecessor binding or verified migration parameters. Refuse adoption. Unauthenticated blobs do not raise a fork event. |
-| `LineageMismatch` | Advisory. The member’s verified local history differs from the migrator’s authenticated claim. |
+| `SuccessorForkDetected` | **Draft for Ryan (GOT-41):** An authenticated ReInit or successor conflicts with the predecessor binding or verified migration parameters. Refuse adoption. Unauthenticated blobs do not raise a fork event. |
+| `LineageMismatch` | **Draft for Ryan (GOT-41):** Advisory. The member’s verified local history differs from the migrator’s authenticated claim. |
+| `HistoryKeyConflict { space, from_epoch, account }` | **Draft for Ryan (GOT-41 history walk):** One account signed history wraps with two different keys for the edge `from_epoch → from_epoch+1` ([01](01-history-keys.md#disagreeing-wraps)). No honest device does this, so one of the account's devices is faulty or not under its owner's control. Readers follow its keys last, while branches are free. Reported at most once per account and edge in one walk. Different accounts that disagree raise no event, because the reader cannot tell which of them is wrong. |
 | `StateRollbackRefused { device, found, expected }` | An authenticated local snapshot has a counter below the trusted value or more than one ahead. No snapshot is released. |
 | `RecoveryPending { account, effective_at, signer_kind }` | A recovery-signed roster is accepted as pending (spec/02). |
 | `DeviceChangePending { account, effective_at }` | A sensitive device-signed change is pending (Q2.4). |
@@ -245,9 +249,9 @@ The recovery seal of 02 Q2.1(A) reuses `recovery-bind`.
 | `ExpiryCancelled { account, device }` | A device-signed `PendingVeto` or ordinary update drops the active pending expiry under this parent. |
 | `RecoveryCancelled { account }` | A device-signed `PendingVeto` or ordinary update drops the active pending recovery proposal. |
 | `DeviceChangeCancelled { account }` | A device-signed `PendingVeto` or ordinary update drops the active pending sensitive device change (Q2.4). |
-| `EscrowReleased { account, account_epoch }` | The device opened an R1 history tier with a released escrow share, after its own view showed the recovery roster as effective (spec/02). |
-| `TenantRecoveryApplied { account, admin_approvals }` | A tenant-signed roster was applied at once under a `TenantRecoveryPolicy` with immediate account access (spec/03). |
-| `RemovalSealMissing { account, device }` | Local and advisory: objects from a removed device are held until its removal seal is published after the history release (spec/02 Q2.16, decided). |
+| `EscrowReleased { account, account_epoch }` | **Draft for Ryan (GOT-42):** The device opened an R1 history tier with a released escrow share, after its own view showed the recovery roster as effective (spec/02). |
+| `TenantRecoveryApplied { account, admin_approvals }` | **Draft for Ryan (GOT-42):** A tenant-signed roster was applied at once under a `TenantRecoveryPolicy` with immediate account access (spec/03). |
+| `RemovalSealMissing { account, device }` | **Draft for Ryan (GOT-42):** Local and advisory: objects from a removed device are held until its removal seal is published after the history release (spec/02 Q2.16, decided). |
 | `ForkDetected { account, version }` | An **authenticated** conflicting roster is rejected as a fork: a competing version `n` signed by a signer that version `n-1` authorises, or a version `n+1` signed by a signer that version `n` authorises but that does not chain to it. A verified veto matching an already-installed successor also reports a fork and preserves the installed chain. |
 | `AccountEvent::AppliedDespiteVeto(version)` | The first merged account commit while the version remains current reports that this receiver installed a vetoed proposal classified locally as ordinary. |
 | `DeviceAdded { account, device }` | A device enters the effective roster, including when a pending roster matures. |
@@ -292,6 +296,17 @@ Rules:
 | `TakeoverNotMatured` | Local two-clock `matured(first_seen, RECOVERY_DELAY_SECS)` has not elapsed on this receiver at activation. |
 | `AgentExpiryRequired` | An `agent_device(2)` assignment omits `expires_at`. |
 | `OwnerRemovalRecordInvalid` | Removal commit's `SpaceCommitAad.owner_removals` is missing, spurious, out-of-order, or malformed pre-merge. A missing or invalid sealed record discovered post-merge is surfaced as a client warning (the MLS merge cannot be rolled back). |
+
+### Tenant enrolment errors (draft for Ryan)
+
+**Draft for Ryan (S0b T3).** A tenant is identified by `TenantId`, 32 random bytes. These errors come from the two calls in [03](03-admin-assisted-recovery.md#delivering-the-policy-and-the-admin-set-draft-for-ryan).
+
+| Error | Returned when |
+|---|---|
+| `TenantSignatureInvalid` | The policy is for another tenant, the policy or the admin set does not verify under the anchor's key, or the anchor's keys are not the enrolled ones. |
+| `AdminSetMismatch` | The admin set is not the one the policy names, or it is missing. |
+| `AdminSetRollback` | An update names an older admin set, or another set with the same version. |
+| `TenantAlreadyEnrolled` | The account already has a `tenant_recovery` signer. |
 
 ### Key-transparency errors (draft for Ryan)
 

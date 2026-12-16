@@ -1,6 +1,6 @@
 # 03 Admin-assisted recovery
 
-Status: **draft v0.1, awaiting G0 review.** Shared rules are in [00-overview.md](00-overview.md). This construction reuses the roster of [02](02-device-group.md).
+Status: **draft v0.1, G0 approved 2026-12-12.** Later changes are not all listed; see the git history, the "Draft for Ryan" markers and the [approvals after G0](README.md#approvals-after-g0). Shared rules are in [00-overview.md](00-overview.md). This construction reuses the roster of [02](02-device-group.md).
 
 ## Purpose
 
@@ -111,7 +111,49 @@ The tenant sets a `TenantRecoveryPolicy` ([02](02-device-group.md#tenant-signed-
   ```
   - `signature = Sign(tenant_recovery_sk, tls(TenantAdminSetTBS))`.
   - The tag keeps the set and approval signatures apart under the one new label.
-  - Its transport, rotation and key-transparency entry belong to S0b. The set that counts is the one the effective device-signed roster names by version and hash ([02](02-device-group.md#tenant-signed-rosters-got-42-g4)), so neither the server nor a holder of the tenant key alone can present another, older or newer. Removing an admin therefore also takes a device-signed roster change. The client checks approvals against it at the tenant gate below, and stores none ([07](07-state-store.md)).
+  - Its transport is described [below](#delivering-the-policy-and-the-admin-set-draft-for-ryan). Its key-transparency entry belongs to a later S0b task. The set that counts is the one the effective device-signed roster names by version and hash ([02](02-device-group.md#tenant-signed-rosters-got-42-g4)), so the server cannot present another, older or newer. A holder of the tenant key alone can change it only with a tenant-signed roster, which is a delayed recovery: 72 hours, and any device can veto it ([02](02-device-group.md#tenant-signed-rosters-got-42-g4)). Removing an admin therefore also takes a roster change, signed by a device or by the tenant. The client checks approvals against it at the tenant gate below, and stores none ([07](07-state-store.md)).
+
+### Delivering the policy and the admin set (draft for Ryan)
+
+> **Draft for Ryan (S0b T3).** The server only carries these objects. It cannot change them, and a device copies them into its roster only through a device-signed change. The tenant itself can also change the policy, the set and its keys in a roster it signs, as a delayed recovery ([02](02-device-group.md#tenant-signed-rosters-got-42-g4)). The checks in this section do not run on that path.
+
+**The signed policy.** The tenant recovery key signs the `TenantRecoveryPolicy` under its own label:
+
+```
+struct {
+    opaque label<V> = "gotthard/v1/tenant-policy";
+    uint16 version = PROTOCOL_VERSION;
+    opaque tenant_id[32];
+    uint64 policy_version;             /* starts at 1; 0 is refused */
+    TenantRecoveryPolicy policy;       /* encoded as in the roster */
+} TenantPolicyTBS;
+```
+
+On the wire: the fields from `tenant_id` on, then `opaque signature<V>` of exactly 64 bytes. Decoding is exact. The policy hash is the SHA-256 of `TenantPolicyTBS`.
+
+**The signed admin set.** On the wire: `admin_set_version` and `admins<V>` as in `TenantAdminSetTBS`, then `opaque signature<V>` of exactly 64 bytes. Decoding is exact. It refuses an empty set, more than 64 entries, a key that is not 32 bytes, and a device or key listed twice.
+
+**The enrolment anchor.** The Setup code delivers `TenantEnrolmentAnchor { tenant, recovery_key, seal_key }`. `recovery_key` is the tenant signing key from above, and the same key that business spaces pin in their `TenantAnchor`. `seal_key` is a separate HPKE key. Every use of the signing key has its own label or tag, so a signature for one purpose never verifies for another.
+
+**Enrolment.** This is the only way into a tenant. A new account never belongs to one: a business account is created like any other and then enrolled. The price is that the company cannot recover a new account until the enrolment takes effect, 72 hours later. In this order:
+
+1. The account has no `tenant_recovery` signer yet, else `TenantAlreadyEnrolled`.
+2. The policy names the anchor's tenant, and the policy and the admin set verify under the anchor's `recovery_key`, else `TenantSignatureInvalid`.
+3. The set's version and hash are the ones the policy names, else `AdminSetMismatch`. Without a set, the policy must name version 0 and a zero hash. A real set never has version 0.
+4. The device signs a roster that adds the `tenant_recovery` signer with this policy, and the `tenant_seal_key`. That change is sensitive: 72 hours, and any device can veto it.
+
+**Updates.** A new policy or a new admin set always comes as a newly signed policy. The anchor's `recovery_key` and `seal_key` must be the enrolled ones, else `TenantSignatureInvalid`; an update never changes a key. Steps 2 and 3 then apply. An older admin set, or another one with the same version, gives `AdminSetRollback`. An update that changes nothing gives `Codec`. The result is a sensitive device-signed change like enrolment. Until it takes effect, only the old admin set counts.
+
+**One change at a time.** While another change is pending, enrolment and updates fail with `RecoveryNotYetEffective` and the time to try again. Nothing is signed and no fork is reported. Repeating the same call returns the same signed roster.
+
+**Highest version.** A set with the highest possible `admin_set_version` blocks every later set on that account, because no set can be newer. An admin who holds the tenant key could sign one before leaving. No update repairs this. The tenant has to sign a roster that names a lower version, as a delayed recovery, and that roster should also replace the tenant key, because the departed admin may still hold it.
+
+**Known gap.** The roster does not store `policy_version`, so a device cannot yet refuse an older policy. A server can replay one that the tenant really signed: at enrolment, or in an update if it names the same admin set. The tenant's key-transparency entry closes this in a later S0b task. Two effects matter:
+
+- It can lower the protection, for example from `delayed` back to `immediate`.
+- At enrolment, an old policy together with its old admin set makes a **removed admin** count again.
+
+Until then the 72-hour wait and the veto are the only protection, and people can only veto what they recognise. `DeviceChangePending` does not say that a company is involved. So before the wait ends, the app must read the pending roster and show the company, and the old and the new policy.
 
 ### Tenant history after account ReInit
 
@@ -169,7 +211,7 @@ Under delayed release the tenant waits 72 hours without a veto. Early release un
 5. **72-hour two-clock notice and cancel flow.** The first commit does not grant the role; it records `PendingTakeover { kind = tenant_appointment(1), target = appointee, role_id = admin(2), policy_seq, log_hash = Some(change_log_hash) }` in `SpacePolicy`. Each receiver records its local two-clock `first_seen` observation in [snapshot section 9](07-state-store.md#space-permissions-state-draft-for-ryan) and emits `TakeoverPending { space, kind, target, effective_at }`.
    - **Cancel (safety valve, I1):** during the 72-hour window, any returning `owner` or `admin` may commit clearing `pending`, emitting `TakeoverCancelled { space }`. Receivers admit cancellation deterministically whenever the committer's account holds `owner(1)` or `admin(2)` in the pre-commit `SpacePolicy` (or `owner(1)` for P4 `auto_promote`).
    - **Activation:** once local two-clock `matured(first_seen, RECOVERY_DELAY_SECS)` holds on a receiver, any member may commit activation, which installs `role_id = admin(2)` for `appointee`, clears `pending`, removes or demotes nobody, and emits `TakeoverActivated { space, kind, target }`. Premature activation fails with `PermissionDenied(TakeoverNotMatured)`.
-6. **Honest limit.** Because an appointed `admin` can add their own devices/account to the space, P3 amounts to **visible, logged tenant read access** (as in D-011's owner of last resort). A returning dormant `owner` still outranks the appointed `admin` under the capability ceiling, and any live manager who sees the notice can cancel during the 72-hour window. **Late/offline activation split (I1, draft for Ryan):** because each receiver starts its 72-hour timer at local first observation, not only a server timing deliveries, **an honest device that was offline when the notice arrived** will also reject a timely activation with `TakeoverNotMatured` and drop out of the MLS group until S0b key transparency. Recommended client behaviour when this happens: warn the user clearly that a takeover activated while the device was offline, and let the device rejoin the space through ordinary device sync / external rejoin once the user confirms (alternative open for Ryan: accept activation and only warn the user if the local 72-hour window has not elapsed). The operator is never a tenant admin and holds no anchor key. Spaces with zero remaining members use the recovery share rather than P3.
+6. **Honest limit.** Because an appointed `admin` can add their own devices/account to the space, P3 amounts to **visible, logged tenant read access** (as in D-011's owner of last resort). A returning dormant `owner` still outranks the appointed `admin` under the capability ceiling, and any live manager who sees the notice can cancel during the 72-hour window. **Late/offline activation split (I1):** because each receiver starts its 72-hour timer at local first observation, not only a server timing deliveries, **an honest device that was offline when the notice arrived** will also reject a timely activation with `TakeoverNotMatured` and drop out of the MLS group until S0b key transparency. Recommended client behaviour when this happens: warn the user clearly that a takeover activated while the device was offline, and let the device rejoin the space through ordinary device sync / external rejoin once the user confirms. The operator is never a tenant admin and holds no anchor key. Spaces with zero remaining members use the recovery share rather than P3.
 
 ## Security goals (malicious server)
 
@@ -186,7 +228,7 @@ Under delayed release the tenant waits 72 hours without a veto. Early release un
 ## Non-goals
 
 - **A malicious admin.** Under `account_access = immediate`, one admin takes over an account **at once**. The controls are the notice, the Change log, and the history wait: one admin gets history only after 72 h, and the person's remaining devices can veto. Two colluding admins under `two_admins_immediate` get history at once. One admin who holds the whole tenant key cannot stand in for the second: a new admin set it signs counts only once the person's devices name it in a device-signed roster (T11b r1, I1). Under `delayed`, the 72-hour cancel applies as before. If the person has no device left, nobody cancels.
-- **Verifying the tenant's signature on the policy at enrolment.** Devices copy the `TenantRecoveryPolicy` into the roster through a device-signed update, which is sensitive. Delivering the tenant-signed policy and checking its signature belongs to S0b, with the admin set.
+- **Refusing an older policy that the tenant really signed (draft for Ryan, S0b T3).** Devices check the tenant's signature at enrolment and on every update, but not yet whether the policy is the latest one. See the known gap [above](#delivering-the-policy-and-the-admin-set-draft-for-ryan).
 - **Notice against a withholding server.** As in [02](02-device-group.md) Q2.2, notice to every device needs key transparency (next S0 plan).
 - **Restoring data without the escrow release.** The tenant seal (G0 decision 2) restores data only through the R1 history tier, so a server that refuses release denies it. This is an availability limit.
 - **The implementation.** S0 specifies and models it; building it is out of scope for S0.

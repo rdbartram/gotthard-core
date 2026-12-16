@@ -1432,8 +1432,7 @@ fn new_device_timer_starts_at_first_seen() {
     let dev = Device::generate(&p, account_id).unwrap();
     let (code, rec_pk) = generate_recovery_key(&p).unwrap();
     let seal_pk = code.seal_keypair(account_id, p.crypto()).unwrap().public;
-    let (mut account, _roster) =
-        Account::create(&p, &dev, rec_pk, seal_pk, None, sample(0)).unwrap();
+    let (mut account, _roster) = Account::create(&p, &dev, rec_pk, seal_pk, sample(0)).unwrap();
 
     let mut sink = VecSink::default();
     account.check_kt_freshness(sample(23 * HOUR), &mut sink);
@@ -1818,8 +1817,7 @@ fn restored_account_at_hour_49_keeps_warning_and_block_until_audit() {
     let dev = Device::generate(&p, account_id).unwrap();
     let (code, rec_pk) = generate_recovery_key(&p).unwrap();
     let seal_pk = code.seal_keypair(account_id, p.crypto()).unwrap().public;
-    let (mut account, _roster) =
-        Account::create(&p, &dev, rec_pk, seal_pk, None, sample(0)).unwrap();
+    let (mut account, _roster) = Account::create(&p, &dev, rec_pk, seal_pk, sample(0)).unwrap();
 
     // Advance & audit at hour 0.
     let leaves1 = vec![EpochRoot {
@@ -1998,8 +1996,7 @@ fn daily_restarts_for_30_days_never_clear_warning_or_block() {
     let dev = Device::generate(&p, account_id).unwrap();
     let (code, rec_pk) = generate_recovery_key(&p).unwrap();
     let seal_pk = code.seal_keypair(account_id, p.crypto()).unwrap().public;
-    let (mut account, _roster) =
-        Account::create(&p, &dev, rec_pk, seal_pk, None, sample(0)).unwrap();
+    let (mut account, _roster) = Account::create(&p, &dev, rec_pk, seal_pk, sample(0)).unwrap();
 
     let leaves1 = vec![EpochRoot {
         akd_epoch: 1,

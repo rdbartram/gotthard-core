@@ -807,3 +807,109 @@ fn shared_space_target_commit_cancels_its_pending_roster_expiry() {
 
 #[path = "support/removals.rs"]
 mod removal_fixture;
+
+/// A phone-signed roster that keeps the laptop's ID but lists the thief's key, and the thief's
+/// client under that ID.
+fn swap_key(
+    phone: &TestClient,
+    laptop: &TestClient,
+    view: &mut RosterView,
+    now: gotthard_core::TimeSample,
+) -> (
+    TestClient,
+    Result<gotthard_core::roster::RosterChange, gotthard_core::CoreError>,
+) {
+    let mut thief = client();
+    thief.device = Device::generate(&thief.p, phone.device.account).unwrap();
+    thief.device.id = laptop.device.id;
+    let tip = view.history().last().unwrap();
+    let mut next = tip.roster.clone();
+    next.version += 1;
+    next.prev = tip.hash(phone.p.crypto()).unwrap();
+    next.removals.clear();
+    next.devices
+        .iter_mut()
+        .find(|d| d.device == laptop.device.id)
+        .unwrap()
+        .signature_key = thief.device.public_key().to_vec();
+    let signed = next
+        .sign(phone.device.signer(), SignerKind::Device)
+        .unwrap();
+    let result = view.apply(signed, now, phone.p.crypto());
+    (thief, result)
+}
+
+#[test]
+fn swapped_key_cannot_join_by_external_commit() {
+    // The laptop is in the roster but not yet in the space, so only the key decides.
+    let mut s = HonestServer::default();
+    let mut a = client();
+    let mut x = create(&a);
+    let mut phone = TestClient::first_device(&mut s, sample(T)).0;
+    let tablet = phone.add_own_device(&mut s, sample(T));
+    let kps = [&phone, &tablet].map(|m| m.device.key_package(&m.p).unwrap());
+    x.add_person(
+        &a.p,
+        &a.device,
+        a.account.author_ref().roster_version,
+        phone.account.roster(),
+        kps.into(),
+        sample(T),
+    )
+    .unwrap();
+    let laptop = phone.add_own_device(&mut s, sample(T));
+    let mut dir = directory(&mut a, &mut phone);
+    let now = sample(T + RECOVERY_DELAY_SECS);
+    let view = dir.get_mut(&phone.device.account).unwrap();
+    view.effective(sample(T));
+    let (thief, swap) = swap_key(&phone, &laptop, view, now);
+    let msg = external(&a, &x, &thief);
+    assert_eq!(
+        (swap, x.process(&a.p, &msg, &mut dir, now).map(|_| ())),
+        (
+            Err(gotthard_core::CoreError::DeviceIdReused),
+            Err(AdmissionDenied(ExternalJoinNotAllowed))
+        )
+    );
+    // The real laptop still can.
+    let msg = external(&a, &x, &laptop);
+    x.process(&a.p, &msg, &mut dir, now).unwrap();
+}
+
+#[test]
+fn commit_cannot_replace_a_device_with_a_swapped_key() {
+    let (a, mut x, phone, y, laptop, mut dir) = two_devices();
+    let view = dir.get_mut(&phone.device.account).unwrap();
+    let (thief, swap) = swap_key(&phone, &laptop, view, sample(T));
+    let mut group = raw(&phone, &y);
+    let index = group
+        .members()
+        .find(|m| m.signature_key == laptop.device.public_key())
+        .unwrap()
+        .index;
+    let bundle = group
+        .commit_builder()
+        .propose_removals([index])
+        .propose_adds([thief.device.key_package(&thief.p).unwrap()])
+        .load_psks(phone.p.storage())
+        .unwrap()
+        .build(
+            phone.p.rand(),
+            phone.p.crypto(),
+            phone.device.signer(),
+            |_| true,
+        )
+        .unwrap()
+        .stage_commit(&phone.p)
+        .unwrap();
+    let msg = bundle.commit().tls_serialize_detached().unwrap();
+    // With two devices the swap used to wait 72 hours and then take effect.
+    let now = sample(T + RECOVERY_DELAY_SECS);
+    assert_eq!(
+        (swap, x.process(&a.p, &msg, &mut dir, now).map(|_| ())),
+        (
+            Err(gotthard_core::CoreError::DeviceIdReused),
+            Err(AdmissionDenied(KeyNotInRoster))
+        )
+    );
+}
