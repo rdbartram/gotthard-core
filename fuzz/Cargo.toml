@@ -113,3 +113,10 @@ path = "fuzz_targets/lineage.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "kt_checkpoint"
+path = "fuzz_targets/kt_checkpoint.rs"
+test = false
+doc = false
+bench = false

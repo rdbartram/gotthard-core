@@ -127,6 +127,14 @@ pub enum CoreError {
     PendingVetoRequired,
     #[error("recovery cancelled")]
     RecoveryCancelled,
+    #[error("key transparency checkpoint quorum not met")]
+    KtQuorum,
+    #[error("key transparency log inclusion or consistency proof invalid")]
+    KtInclusion,
+    #[error("key transparency quorum policy invalid")]
+    KtPolicyInvalid,
+    #[error("key transparency leaf logged_at timestamp invalid")]
+    KtLoggedAtInvalid,
     /// Only a fixed operation description is retained for Debug diagnostics.
     #[error("MLS operation failed")]
     Mls(&'static str),

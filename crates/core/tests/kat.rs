@@ -1800,12 +1800,215 @@ fn history_bridge_cases(v: &mut Vectors) {
     }
 }
 
+/// S0b T6a: directory-log `EpochRoot` leaf encoding (73 bytes) and RFC 6962 leaf hash.
+/// Shared byte-for-byte with T12b Go code (`spec/08-key-transparency.md`).
+fn kt_epoch_root_cases(v: &mut Vectors) {
+    use gotthard_core::kt::{EpochRoot, EPOCH_ROOT_LEN};
+
+    let p = SeededProvider::new("kt_epoch_root");
+    let leaf = EpochRoot {
+        akd_epoch: 7,
+        root: [0x11; 32],
+        logged_at: 1_765_843_200,
+    };
+    let wire_bytes = leaf.encode();
+    assert_eq!(wire_bytes.len(), EPOCH_ROOT_LEN);
+    let leaf_hash = leaf.leaf_hash(p.crypto()).unwrap();
+    assert_eq!(
+        leaf_hash.as_slice(),
+        unhex("ddb9f98b9505db22c84bdf4209fbf2754f4fe5858501b52d20617a4bf2725f8b").as_slice()
+    );
+
+    v.text("worked_example", "expect", "ok");
+    v.bytes("worked_example", "prefix", labels::KT_EPOCH_ROOT.as_bytes());
+    v.bytes("worked_example", "akd_epoch", &leaf.akd_epoch.to_be_bytes());
+    v.bytes("worked_example", "root", &leaf.root);
+    v.bytes("worked_example", "logged_at", &leaf.logged_at.to_be_bytes());
+    v.bytes("worked_example", "leaf_hash", &leaf_hash);
+    let frozen = EpochRoot::decode(&v.sealed("worked_example", &wire_bytes)).unwrap();
+    assert_eq!(frozen, leaf);
+    assert_eq!(frozen.leaf_hash(p.crypto()).unwrap(), leaf_hash);
+
+    // Negative: 72 bytes (truncated), 74 bytes (trailing byte), and wrong prefix -> Codec.
+    let short_wire = v.sealed("truncated_72", &wire_bytes[..72]);
+    v.error(
+        "truncated_72",
+        EpochRoot::decode(&short_wire),
+        CoreError::Codec,
+    );
+
+    let mut long = wire_bytes.to_vec();
+    long.push(0x00);
+    let long_wire = v.sealed("trailing_74", &long);
+    v.error(
+        "trailing_74",
+        EpochRoot::decode(&long_wire),
+        CoreError::Codec,
+    );
+
+    let mut bad_prefix = wire_bytes;
+    bad_prefix[0] ^= 0x01;
+    let bad_prefix_wire = v.sealed("wrong_prefix", &bad_prefix);
+    v.error(
+        "wrong_prefix",
+        EpochRoot::decode(&bad_prefix_wire),
+        CoreError::Codec,
+    );
+}
+
+/// S0b T6a: C2SP signed note, `0x04` Ed25519 witness quorum, latest directory root,
+/// and RFC 6962 consistency verification (`spec/08-key-transparency.md`).
+fn kt_checkpoint_cases(v: &mut Vectors) {
+    use gotthard_core::kt::{
+        base64, decode_note, key_id, verify_checkpoint, verify_latest_root, EpochRoot,
+        QuorumPolicy, WitnessKey,
+    };
+    use openmls_traits::signatures::Signer;
+
+    let p = SeededProvider::new("kt_checkpoint");
+    let id = Identity::new();
+    // Deterministic RFC 8032 test keys: test 1 (log), test 2 (own witness), test 3 (external).
+    let log_signer = &id.signer;
+    let own_signer = id.code.bind(&unhex(RECOVERY_PUBLIC), p.crypto()).unwrap();
+    let ext_seed: [u8; 32] =
+        unhex("833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42")
+            .try_into()
+            .unwrap();
+    let ext_pub = unhex("ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf");
+    let ext_signer = gotthard_core::RecoveryCode::parse(
+        &kat_support::identity::reference_printable(&ext_seed, p.crypto()),
+        p.crypto(),
+    )
+    .unwrap()
+    .bind(&ext_pub, p.crypto())
+    .unwrap();
+
+    let origin = "gotthard.ch/kt-dir/v1";
+    let own_name = "witness.gotthard.ch/v1";
+    let ext_name = "ext1.example/v1";
+    let time: u64 = 1_765_843_200;
+
+    let leaf = EpochRoot {
+        akd_epoch: 7,
+        root: [0x11; 32],
+        logged_at: time,
+    };
+    let tree_root = leaf.leaf_hash(p.crypto()).unwrap();
+    let text = format!("{origin}\n1\n{}\n", base64::encode(&tree_root));
+
+    let log_kid = key_id(origin, 0x01, log_signer.public(), p.crypto()).unwrap();
+    let own_kid = key_id(own_name, 0x04, own_signer.public(), p.crypto()).unwrap();
+    let ext_kid = key_id(ext_name, 0x04, ext_signer.public(), p.crypto()).unwrap();
+
+    let make_log_line = |t: &str| {
+        let sig = log_signer.sign(t.as_bytes()).unwrap();
+        let mut raw = Vec::with_capacity(4 + sig.len());
+        raw.extend_from_slice(&log_kid);
+        raw.extend_from_slice(&sig);
+        format!("— {origin} {}\n", base64::encode(&raw))
+    };
+    let make_cosig_line = |name: &str, kid: [u8; 4], signer: &dyn Signer, t: &str, ts: u64| {
+        let msg = format!("cosignature/v1\ntime {ts}\n{t}");
+        let sig = signer.sign(msg.as_bytes()).unwrap();
+        let mut raw = Vec::with_capacity(4 + 8 + sig.len());
+        raw.extend_from_slice(&kid);
+        raw.extend_from_slice(&ts.to_be_bytes());
+        raw.extend_from_slice(&sig);
+        format!("— {name} {}\n", base64::encode(&raw))
+    };
+
+    let policy = QuorumPolicy::new(
+        WitnessKey {
+            name: own_name.to_owned(),
+            ed25519: own_signer.public().to_vec(),
+        },
+        vec![WitnessKey {
+            name: ext_name.to_owned(),
+            ed25519: ext_signer.public().to_vec(),
+        }],
+        1,
+        1,
+    )
+    .unwrap();
+
+    v.text("inputs", "origin", origin);
+    v.bytes("inputs", "log_public_key", log_signer.public());
+    v.bytes("inputs", "log_key_id", &log_kid);
+    v.text("inputs", "own_witness", own_name);
+    v.bytes("inputs", "own_public_key", own_signer.public());
+    v.bytes("inputs", "own_key_id", &own_kid);
+    v.text("inputs", "ext_witness", ext_name);
+    v.bytes("inputs", "ext_public_key", ext_signer.public());
+    v.bytes("inputs", "ext_key_id", &ext_kid);
+
+    let log_line = make_log_line(&text);
+    let own_line = make_cosig_line(own_name, own_kid, &own_signer, &text, time);
+    let ext_line = make_cosig_line(ext_name, ext_kid, &ext_signer, &text, time + 5);
+
+    let valid_note = format!("{text}\n{log_line}{own_line}{ext_line}");
+    v.text("valid_checkpoint", "expect", "ok");
+    v.bytes("valid_checkpoint", "tree_root", &tree_root);
+    let frozen_bytes = v.sealed("valid_checkpoint", valid_note.as_bytes());
+    let decoded = decode_note(&frozen_bytes).unwrap();
+    assert_eq!(decoded.encode().as_bytes(), frozen_bytes.as_slice());
+    let verified =
+        verify_checkpoint(&decoded, origin, log_signer.public(), &policy, p.crypto()).unwrap();
+    assert_eq!(verified.cosig_time(own_name), Some(time));
+    assert_eq!(verified.cosig_time(ext_name), Some(time + 5));
+    assert_eq!(verified.external_time(), time + 5);
+    let latest = verify_latest_root(&verified, &leaf, &[], p.crypto()).unwrap();
+    assert_eq!(latest.epoch_root(), &leaf);
+
+    // Negative 1: duplicate witness line -> Codec.
+    let dup_note = format!("{text}\n{log_line}{own_line}{ext_line}{ext_line}");
+    let dup_wire = v.sealed("duplicate_witness", dup_note.as_bytes());
+    v.error(
+        "duplicate_witness",
+        decode_note(&dup_wire),
+        CoreError::Codec,
+    );
+
+    // Negative 2: missing log signature -> KtQuorum.
+    let no_log_note = format!("{text}\n{own_line}{ext_line}");
+    let no_log_wire = v.sealed("missing_log_sig", no_log_note.as_bytes());
+    let no_log_decoded = decode_note(&no_log_wire).unwrap();
+    v.error(
+        "missing_log_sig",
+        verify_checkpoint(
+            &no_log_decoded,
+            origin,
+            log_signer.public(),
+            &policy,
+            p.crypto(),
+        ),
+        CoreError::KtQuorum,
+    );
+
+    // Negative 3: external cosignature with time 0 does not count -> KtQuorum.
+    let ext_zero = make_cosig_line(ext_name, ext_kid, &ext_signer, &text, 0);
+    let zero_note = format!("{text}\n{log_line}{own_line}{ext_zero}");
+    let zero_wire = v.sealed("time_zero_cosig", zero_note.as_bytes());
+    let zero_decoded = decode_note(&zero_wire).unwrap();
+    v.error(
+        "time_zero_cosig",
+        verify_checkpoint(
+            &zero_decoded,
+            origin,
+            log_signer.public(),
+            &policy,
+            p.crypto(),
+        ),
+        CoreError::KtQuorum,
+    );
+}
+
 fixtures! {
     item_seal => item_cases, history_wrap => history_cases,
     history_bridge => history_bridge_cases, removal_manifest => removal_manifest_cases, roster_sign => roster_cases, pending_veto => pending_veto_cases, labels => label_cases,
     chunked_item => chunked::cases, heartbeat => heartbeat_frame::cases,
     author_sig => author_cases, admin_approval => admin_approval_cases,
-    space_policy => space_policy_cases
+    space_policy => space_policy_cases,
+    kt_epoch_root => kt_epoch_root_cases, kt_checkpoint => kt_checkpoint_cases
 }
 
 #[test]

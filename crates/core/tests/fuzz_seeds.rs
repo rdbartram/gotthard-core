@@ -150,6 +150,65 @@ fn space_policy_seed() -> SpacePolicy {
 }
 
 #[test]
+#[ignore = "run explicitly to regenerate the kt_checkpoint fuzz seed"]
+fn generate_kt_checkpoint_seed() {
+    use gotthard_core::kt::{base64, decode_note, key_id, EpochRoot};
+    use openmls_traits::signatures::Signer;
+
+    let p = Provider::new().unwrap();
+    let log = Device::generate(&p, AccountId([0x61; 32])).unwrap();
+    let own = Device::generate(&p, AccountId([0x62; 32])).unwrap();
+    let ext = Device::generate(&p, AccountId([0x63; 32])).unwrap();
+
+    let origin = "gotthard.ch/kt-dir/v1";
+    let own_name = "witness.gotthard.ch/v1";
+    let ext_name = "ext1.example/v1";
+    let time: u64 = 1_765_843_200;
+
+    let leaf = EpochRoot {
+        akd_epoch: 7,
+        root: [0x11; 32],
+        logged_at: time,
+    };
+    let root = leaf.leaf_hash(p.crypto()).unwrap();
+    let text = format!("{origin}\n1\n{}\n", base64::encode(&root));
+
+    let log_kid = key_id(origin, 0x01, log.public_key(), p.crypto()).unwrap();
+    let own_kid = key_id(own_name, 0x04, own.public_key(), p.crypto()).unwrap();
+    let ext_kid = key_id(ext_name, 0x04, ext.public_key(), p.crypto()).unwrap();
+
+    let mut log_raw = log_kid.to_vec();
+    log_raw.extend_from_slice(&log.signer().sign(text.as_bytes()).unwrap());
+    let log_line = format!("— {origin} {}\n", base64::encode(&log_raw));
+
+    let mut own_raw = own_kid.to_vec();
+    own_raw.extend_from_slice(&time.to_be_bytes());
+    own_raw.extend_from_slice(
+        &own.signer()
+            .sign(format!("cosignature/v1\ntime {time}\n{text}").as_bytes())
+            .unwrap(),
+    );
+    let own_line = format!("— {own_name} {}\n", base64::encode(&own_raw));
+
+    let mut ext_raw = ext_kid.to_vec();
+    ext_raw.extend_from_slice(&(time + 5).to_be_bytes());
+    ext_raw.extend_from_slice(
+        &ext.signer()
+            .sign(format!("cosignature/v1\ntime {}\n{text}", time + 5).as_bytes())
+            .unwrap(),
+    );
+    let ext_line = format!("— {ext_name} {}\n", base64::encode(&ext_raw));
+
+    let note_bytes = format!("{text}\n{log_line}{own_line}{ext_line}").into_bytes();
+    let decoded = decode_note(&note_bytes).unwrap();
+    assert_eq!(decoded.encode().as_bytes(), note_bytes.as_slice());
+
+    let dir = seeds_dir().join("kt_checkpoint");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("valid_note.bin"), note_bytes).unwrap();
+}
+
+#[test]
 #[ignore = "run explicitly to regenerate the space_policy fuzz seed"]
 fn generate_space_policy_seed() {
     let dir = seeds_dir().join("space_policy");
@@ -322,6 +381,7 @@ fn generate_fuzz_seeds() {
 
     generate_signed_wrap_seed();
     generate_space_policy_seed();
+    generate_kt_checkpoint_seed();
 
     // archive_entry
     let entry = ArchiveEntry {
@@ -554,6 +614,11 @@ fn committed_fuzz_seeds_are_valid() {
         policy_wire
     );
     assert_eq!(decoded_policy, space_policy_seed());
+
+    // kt_checkpoint
+    let note_wire = std::fs::read(base.join("kt_checkpoint/valid_note.bin")).unwrap();
+    let decoded_note = gotthard_core::kt::decode_note(&note_wire).unwrap();
+    assert_eq!(decoded_note.encode().as_bytes(), note_wire.as_slice());
 }
 
 /// A roster view that installed a tenant-signed roster at once (GOT-42 G4, T11b).
