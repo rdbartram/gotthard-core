@@ -1,11 +1,21 @@
 //! Attacks on the backward history walk (GOT-41): false, badly signed and flooding wraps.
 use gotthard_core::{
-    history::{wrap, HistoryChain, HistoryKey, HistoryWalker, WalkStep, WrappedHistoryKey},
+    authorship::{
+        AuthorDirectory, AuthorRef, AuthorStatus, SpaceAuthorDirectory, SpaceMembershipInterval,
+    },
+    device::Device,
+    history::{
+        wrap, HistoryChain, HistoryKey, HistoryWalker, WalkStep, WrapVerification,
+        WrappedHistoryKey,
+    },
+    item::{open_item_with_ref, seal_item, ContentType, SealedItem},
     space::{HistoryAccess, SpaceRule},
-    CoreError, ItemId, SpaceId,
+    AccountId, CoreError, DeviceId, ItemId, SecurityEventSink, SpaceId, TimeSample, VecSink,
+    MAX_WRAP_CANDIDATES_PER_EDGE,
 };
 use gotthard_testkit::{wrap_blob_key, wrap_edge_prefix, DeliveryServer, HonestServer, TestClient};
-use openmls::prelude::OpenMlsProvider;
+use openmls::prelude::{OpenMlsCrypto, OpenMlsProvider};
+use openmls_libcrux_crypto::Provider;
 use tls_codec::Serialize as _;
 
 #[path = "support/wraps.rs"]
@@ -200,4 +210,447 @@ fn badly_signed_and_unknown_author_wraps_do_not_use_up_the_edge_limit() {
     }
     let mut carla = w.carla();
     assert_eq!(w.read(&mut carla).as_deref(), Ok(&b"before"[..]));
+}
+
+/// Several accounts whose rosters and membership the reader accepts. Giving invented accounts
+/// valid evidence models the worst case: a reader who cannot tell that they were never members.
+struct Crowd {
+    p: Provider,
+    devices: Vec<Device>,
+    sink: VecSink,
+    membership: Vec<SpaceMembershipInterval>,
+    removed: Vec<AccountId>,
+}
+
+/// Accounts in the second list have been removed without a removal seal.
+struct Rosters<'a>(&'a [Device], &'a [AccountId]);
+
+impl AuthorDirectory for Rosters<'_> {
+    fn status(
+        &mut self,
+        account: AccountId,
+        device: DeviceId,
+        _: u64,
+        _: TimeSample,
+        _: &impl OpenMlsCrypto,
+        _: &mut dyn SecurityEventSink,
+    ) -> AuthorStatus {
+        self.0
+            .iter()
+            .find(|d| d.account == account && d.id == device)
+            .map_or(AuthorStatus::Unknown, |d| {
+                let pk = d.public_key().to_vec();
+                if self.1.contains(&account) {
+                    AuthorStatus::Removed { pk, seal: None }
+                } else {
+                    AuthorStatus::Listed(pk)
+                }
+            })
+    }
+}
+
+const SPACE: SpaceId = SpaceId([0x5A; 32]);
+
+fn key(epoch: u64, fill: u8) -> HistoryKey {
+    HistoryKey::from_bytes(SPACE, epoch, [fill; 32])
+}
+
+fn author(d: &Device) -> AuthorRef {
+    wrap_fixture::genesis_author(d)
+}
+
+type Keys = Vec<(u64, Vec<u8>, Option<(AccountId, AccountId)>)>;
+
+impl Crowd {
+    fn new(accounts: impl IntoIterator<Item = u8>) -> Self {
+        let p = Provider::new().unwrap();
+        let devices: Vec<_> = accounts
+            .into_iter()
+            .map(|id| Device::generate(&p, AccountId([id; 32])).unwrap())
+            .collect();
+        let membership = devices
+            .iter()
+            .map(|d| SpaceMembershipInterval {
+                space: SPACE,
+                account: d.account,
+                first_epoch: 0,
+                last_epoch: 100,
+            })
+            .collect();
+        Self {
+            p,
+            devices,
+            membership,
+            removed: Vec::new(),
+            sink: VecSink::default(),
+        }
+    }
+
+    fn wrap(&self, by: usize, older: &HistoryKey, newer: &HistoryKey) -> WrappedHistoryKey {
+        let d = &self.devices[by];
+        wrap(older, newer, &self.p, d.signer(), author(d)).unwrap()
+    }
+
+    fn walk_into(
+        &mut self,
+        chain: &mut HistoryChain,
+        newest: HistoryKey,
+        wraps: &[WrappedHistoryKey],
+        current: &[AccountId],
+        checks: usize,
+    ) -> Result<(), CoreError> {
+        let mut walker = HistoryWalker::new(newest, wraps, 0)?
+            .with_current_members(current.iter().copied())
+            .with_page_checks(checks)?;
+        let mut rosters = Rosters(&self.devices, &self.removed);
+        let mut pages = 0;
+        loop {
+            let mut verification = WrapVerification {
+                authors: SpaceAuthorDirectory {
+                    rosters: &mut rosters,
+                    membership: &self.membership,
+                }
+                .into_unmigrated_fixture(),
+                now: T,
+                sink: &mut self.sink,
+            };
+            pages += 1;
+            // Each page spends its whole signature budget, so paging always finishes.
+            assert!(pages <= wraps.len() / checks + 2);
+            match walker.next_page_into(chain, self.p.crypto(), &mut verification)? {
+                WalkStep::More => {}
+                WalkStep::Done => return Ok(()),
+                WalkStep::Gap { epoch } => return Err(CoreError::HistoryGap { epoch }),
+            }
+        }
+    }
+
+    /// Walk in both orders with several page budgets. Every run must give the same keys.
+    fn walk(
+        &mut self,
+        newest: &HistoryKey,
+        wraps: &[WrappedHistoryKey],
+        current: &[AccountId],
+    ) -> Result<(HistoryChain, Keys), CoreError> {
+        let mut first = None;
+        for reversed in [false, true] {
+            for checks in [1, 3, 1000] {
+                let mut order = wraps.to_vec();
+                if reversed {
+                    order.reverse();
+                }
+                let mut chain = HistoryChain::new();
+                let result = self
+                    .walk_into(&mut chain, newest.clone(), &order, current, checks)
+                    .map(|()| {
+                        let keys: Keys = (0..=newest.epoch)
+                            .flat_map(|e| chain.candidates(SPACE, e))
+                            .map(|k| {
+                                let from = k.walked_from();
+                                let names = from.map(|f| (f.entry.account, f.wrap.account));
+                                (k.epoch, k.as_bytes().to_vec(), names)
+                            })
+                            .collect();
+                        (chain, keys)
+                    });
+                match (&first, &result) {
+                    (None, _) => first = Some(result),
+                    (Some(Ok((_, a))), Ok((_, b))) => assert!(a == b),
+                    (Some(Err(a)), Err(b)) => assert_eq!(a, b),
+                    _ => panic!("order or page size changed the outcome"),
+                }
+            }
+        }
+        first.unwrap()
+    }
+}
+
+fn holds(chain: &HistoryChain, k: &HistoryKey) -> bool {
+    chain
+        .candidates(SPACE, k.epoch)
+        .iter()
+        .any(|held| held.as_bytes() == k.as_bytes())
+}
+
+#[test]
+fn invented_accounts_cannot_push_out_a_current_members_wrap() {
+    // Invented accounts sort first by ID. The honest member is last.
+    let invented = MAX_WRAP_CANDIDATES_PER_EDGE + 4;
+    let mut crowd = Crowd::new((0..invented as u8).chain([0xFF]));
+    let (old, new) = (key(0, 0xAA), key(1, 0xBB));
+    let mut wraps: Vec<_> = (0..invented)
+        .map(|i| crowd.wrap(i, &key(0, i as u8), &new))
+        .collect();
+    wraps.push(crowd.wrap(invented, &old, &new));
+
+    let (chain, keys) = crowd.walk(&new, &wraps, &[AccountId([0xFF; 32])]).unwrap();
+    assert!(holds(&chain, &old));
+    assert_eq!(keys.len(), MAX_WRAP_CANDIDATES_PER_EDGE + 1);
+
+    // The limit that remains: without a wrap by a current member, the true key can be lost.
+    let (chain, _) = crowd.walk(&new, &wraps, &[]).unwrap();
+    assert!(!holds(&chain, &old));
+}
+
+#[test]
+fn wrap_by_a_former_member_stays_usable_after_those_of_current_members() {
+    let mut crowd = Crowd::new([1, 2]);
+    let (old, new) = (key(0, 0xAA), key(1, 0xBB));
+    let wraps = [
+        crowd.wrap(0, &old, &new),
+        crowd.wrap(1, &key(0, 0xE0), &new),
+    ];
+    let (chain, _) = crowd.walk(&new, &wraps, &[AccountId([2; 32])]).unwrap();
+    assert!(holds(&chain, &old));
+    assert!(holds(&chain, &key(0, 0xE0)));
+}
+
+#[test]
+fn account_with_two_keys_for_an_edge_does_not_affect_others() {
+    let mut crowd = Crowd::new([1, 2]);
+    let (old, new) = (key(0, 0xAA), key(1, 0xBB));
+    let wraps = [
+        crowd.wrap(0, &key(0, 0xE0), &new),
+        crowd.wrap(0, &key(0, 0xE1), &new),
+        crowd.wrap(0, &key(0, 0xE0), &new),
+        crowd.wrap(1, &old, &new),
+    ];
+    let (chain, _) = crowd.walk(&new, &wraps, &[]).unwrap();
+    assert!(chain.get(SPACE, 0).unwrap().as_bytes() == old.as_bytes());
+    // Alone, the dishonest account yields nothing.
+    assert_eq!(
+        crowd.walk(&new, &wraps[..3], &[]).err(),
+        Some(CoreError::HistoryWrapInvalid)
+    );
+}
+
+#[test]
+fn false_branch_continues_beside_the_true_one_and_names_its_signer() {
+    let mut crowd = Crowd::new([1, 2, 3]);
+    let [honest, mallory, carol] = [1, 2, 3].map(|id| AccountId([id; 32]));
+    let truth: Vec<_> = (0..4).map(|e| key(e, 0xA0 + e as u8)).collect();
+    let lies: Vec<_> = (0..4).map(|e| key(e, 0xE0 + e as u8)).collect();
+    let wraps = [
+        crowd.wrap(0, &truth[2], &truth[3]),
+        crowd.wrap(2, &truth[1], &truth[2]),
+        crowd.wrap(0, &truth[0], &truth[1]),
+        // Mallory's branch starts at 3 -> 2 and dies at epoch 1.
+        crowd.wrap(1, &lies[2], &truth[3]),
+        crowd.wrap(1, &lies[1], &lies[2]),
+    ];
+    let (chain, _) = crowd.walk(&truth[3], &wraps, &[honest]).unwrap();
+    let names = |k: &HistoryKey| {
+        let held = chain.candidates(SPACE, k.epoch).iter();
+        let found = held.clone().find(|h| h.as_bytes() == k.as_bytes());
+        let from = found.unwrap().walked_from().unwrap();
+        (from.entry.account, from.wrap.account)
+    };
+    assert_eq!(names(&truth[1]), (honest, carol));
+    assert_eq!(names(&truth[0]), (honest, honest));
+    assert_eq!(names(&lies[1]), (mallory, mallory));
+    assert_eq!(chain.candidates(SPACE, 1).len(), 2);
+    assert_eq!(chain.candidates(SPACE, 0).len(), 1);
+
+    // A known key for epoch 2 ends the false branch, and later keys enter from there.
+    let mut chain = HistoryChain::new();
+    chain.insert(truth[2].clone());
+    crowd
+        .walk_into(&mut chain, truth[3].clone(), &wraps, &[], 1)
+        .unwrap();
+    let got = chain.get(SPACE, 1).unwrap();
+    assert!(got.as_bytes() == truth[1].as_bytes());
+    assert_eq!(got.walked_from().unwrap().entry.account, carol);
+
+    // After a restart only known keys are restored, and the walk gives the same keys again.
+    let mut restarted = HistoryChain::new();
+    restarted.extend(
+        chain
+            .known_keys()
+            .map(|k| HistoryKey::from_bytes(SPACE, k.epoch, k.as_bytes().try_into().unwrap())),
+    );
+    assert_eq!(restarted.len(), 2);
+    crowd
+        .walk_into(&mut restarted, truth[3].clone(), &wraps, &[], 2)
+        .unwrap();
+    for k in &truth {
+        assert!(restarted.get(SPACE, k.epoch).unwrap().as_bytes() == k.as_bytes());
+    }
+}
+
+#[test]
+fn unconfirmed_keys_are_never_signed_or_archived() {
+    let mut crowd = Crowd::new([1]);
+    let (old, new) = (key(0, 0xAA), key(1, 0xBB));
+    let wraps = [crowd.wrap(0, &old, &new)];
+    let (chain, _) = crowd.walk(&new, &wraps, &[]).unwrap();
+    let walked = chain.get(SPACE, 0).unwrap();
+    assert!(walked.is_unconfirmed() && chain.known(SPACE, 0).is_none());
+    let d = &crowd.devices[0];
+    assert_eq!(
+        wrap(walked, &new, &crowd.p, d.signer(), author(d)).err(),
+        Some(CoreError::HistoryWrapInvalid)
+    );
+    let older = [
+        crowd.wrap(0, &key(0, 1), &key(1, 2)),
+        crowd.wrap(0, &key(1, 2), &key(2, 3)),
+    ];
+    let (chain, _) = crowd.walk(&key(2, 3), &older, &[]).unwrap();
+    let walked_newer = chain.get(SPACE, 1).unwrap();
+    let d = &crowd.devices[0];
+    assert_eq!(
+        wrap(&key(0, 1), walked_newer, &crowd.p, d.signer(), author(d)).err(),
+        Some(CoreError::HistoryWrapInvalid)
+    );
+    let alice = client(&mut HonestServer::default());
+    for (k, ok) in [(walked, false), (&old, true)] {
+        let sealed = alice.account.seal_archive_with_hash(&alice.p, k, &[]);
+        assert_eq!(sealed.is_ok(), ok);
+    }
+}
+
+#[test]
+fn opening_on_one_branch_keeps_the_other_branch_readable() {
+    let mut crowd = Crowd::new([1, 2]);
+    let (old, lie, new) = (key(0, 0xAA), key(0, 0xE0), key(1, 0xBB));
+    let wraps = [crowd.wrap(0, &old, &new), crowd.wrap(1, &lie, &new)];
+    let (chain, _) = crowd.walk(&new, &wraps, &[]).unwrap();
+    let seal = |by: usize, k: &HistoryKey, text: &[u8]| -> SealedItem {
+        let d = &crowd.devices[by];
+        let id = ItemId([by as u8; 16]);
+        seal_item(
+            k,
+            id,
+            1,
+            ContentType::Mail,
+            text,
+            d.signer(),
+            author(d),
+            &crowd.p,
+        )
+        .unwrap()
+    };
+    let (honest, planted) = (seal(0, &old, b"true"), seal(1, &lie, b"planted"));
+    let mut sink = VecSink::default();
+    let mut rosters = Rosters(&crowd.devices, &[]);
+    for _ in 0..2 {
+        for (item, text) in [(&planted, &b"planted"[..]), (&honest, &b"true"[..])] {
+            let mut dir = SpaceAuthorDirectory {
+                rosters: &mut rosters,
+                membership: &crowd.membership,
+            }
+            .into_unmigrated_fixture();
+            let got = open_item_with_ref(
+                item,
+                &item.trusted_ref(),
+                &chain,
+                &mut dir,
+                T,
+                crowd.p.crypto(),
+                &mut sink,
+            );
+            assert_eq!(got.unwrap().as_slice(), text);
+        }
+    }
+}
+
+#[test]
+fn chunked_object_opens_beside_a_false_branch() {
+    let mut w = World::new();
+    // Epoch 2 is older than Carla's join, and Mallory plants a false key for it at 2 -> 3.
+    let body = vec![0x42; 3 * 1024 * 1024];
+    let item = w
+        .alice
+        .post_chunked_item(&mut w.server, w.space, ContentType::File, &body)
+        .unwrap();
+    w.alice.update_space(&mut w.server, w.space).unwrap();
+    w.mallory.sync(&mut w.server, T).unwrap();
+    let bad = false_wrap(&w.mallory, w.space, 3, 0xE1);
+    upload(&mut w.server, &w.mallory, &bad);
+    let mut carla = w.carla();
+    let record = carla.historical_membership.clone();
+    let got = carla
+        .read_chunked_item(&mut w.server, &item, &record)
+        .unwrap();
+    assert!(got == body);
+    assert_eq!(
+        carla.spaces[&w.space]
+            .history()
+            .candidates(w.space, 2)
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn page_stops_inside_an_edge_and_copies_cost_nothing() {
+    let mut crowd = Crowd::new([1, 2]);
+    let (old, new) = (key(0, 0xAA), key(1, 0xBB));
+    let copy = crowd.wrap(0, &old, &new);
+    let wraps = [copy.clone(), copy.clone(), crowd.wrap(1, &old, &new), copy];
+    let mut walker = HistoryWalker::new(new, &wraps, 0)
+        .unwrap()
+        .with_page_checks(1)
+        .unwrap();
+    let mut rosters = Rosters(&crowd.devices, &[]);
+    let mut chain = HistoryChain::new();
+    // Two distinct wraps, one check per page: the edge closes on the second page.
+    for expected in [(WalkStep::More, 1), (WalkStep::Done, 0)] {
+        let mut verification = WrapVerification {
+            authors: SpaceAuthorDirectory {
+                rosters: &mut rosters,
+                membership: &crowd.membership,
+            }
+            .into_unmigrated_fixture(),
+            now: T,
+            sink: &mut crowd.sink,
+        };
+        let step = walker
+            .next_page_into(&mut chain, crowd.p.crypto(), &mut verification)
+            .unwrap();
+        assert_eq!((step, walker.cursor_epoch()), expected);
+    }
+    assert!(chain.get(SPACE, 0).unwrap().as_bytes() == old.as_bytes());
+    for checks in [0, gotthard_core::MAX_WRAP_SLICE_PER_CALL + 1] {
+        let walker = HistoryWalker::new(key(1, 0xBB), &wraps, 0).unwrap();
+        assert!(matches!(
+            walker.with_page_checks(checks).err(),
+            Some(CoreError::LimitExceeded { .. })
+        ));
+    }
+}
+
+#[test]
+fn failure_does_not_depend_on_order_and_a_held_wrap_is_reported_first() {
+    let mut crowd = Crowd::new([1, 2, 3]);
+    let (old, new) = (key(0, 0xAA), key(1, 0xBB));
+    let mut bad = crowd.wrap(0, &old, &new);
+    bad.author.sig[0] ^= 1;
+    let mut unknown = crowd.wrap(1, &old, &new);
+    unknown.author.device = DeviceId([9; 16]);
+    let held = crowd.wrap(1, &old, &new);
+    let other_key = crowd.wrap(2, &old, &key(1, 0xCC));
+    crowd.removed.push(AccountId([2; 32]));
+    // `walk` fails if the two orders report different errors.
+    assert!(crowd
+        .walk(&new, &[bad.clone(), unknown.clone()], &[])
+        .is_err());
+    assert_eq!(
+        crowd
+            .walk(&new, &[bad, held, unknown, other_key], &[])
+            .err(),
+        Some(CoreError::AuthorRemovedUnsealed)
+    );
+}
+
+#[test]
+fn keys_from_an_earlier_walk_survive_when_the_server_hides_the_wraps() {
+    let mut crowd = Crowd::new([1]);
+    let (old, new) = (key(0, 0xAA), key(1, 0xBB));
+    let wraps = [crowd.wrap(0, &old, &new)];
+    let (mut chain, _) = crowd.walk(&new, &wraps, &[]).unwrap();
+    crowd
+        .walk_into(&mut chain, new.clone(), &[], &[], 1)
+        .unwrap();
+    let kept = chain.get(SPACE, 0).unwrap();
+    assert!(kept.as_bytes() == old.as_bytes() && kept.is_unconfirmed());
 }

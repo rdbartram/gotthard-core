@@ -137,8 +137,8 @@ Limits are inclusive. Reject excess input with `LimitExceeded` before allocating
 | `MAX_BRIDGE_DEPTH` | 8 | Maximum migrations on a history path and Lineage records on one path (counting the outer record plus nested `prev_lineage` records; a ninth hop is rejected). Excess Lineage gives `Codec`. |
 | `MAX_LINEAGE_BYTES` | 4,096 | Complete encoded Lineage including nested values. Excess gives `Codec`. |
 | `MAX_HISTORY_WALK` | 4,096 | Edges per history open or roster replay or verification call. A genesis plus 4,096 successors fits one batch. Each roster message is bounded separately. An authenticated snapshot can persist at most 4,096 roster successors after genesis. |
-| `MAX_WRAP_CANDIDATES_PER_EDGE` | 16 | Wrap candidates fetched for one epoch transition. |
-| `MAX_WRAP_SLICE_PER_CALL` | 65,536 | Wraps passed to one `unwrap_chain` call (`MAX_HISTORY_WALK × MAX_WRAP_CANDIDATES_PER_EDGE`). Larger wrap sets page via `HistoryWalker`. |
+| `MAX_WRAP_CANDIDATES_PER_EDGE` | 16 | Distinct keys followed for one epoch (**Draft for Ryan**, [01](01-history-keys.md#disagreeing-wraps)), and bridge candidates read for one migration. Wraps with an invalid signature or author do not count. |
+| `MAX_WRAP_SLICE_PER_CALL` | 65,536 | Wraps passed to one `unwrap_chain` call (`MAX_HISTORY_WALK × MAX_WRAP_CANDIDATES_PER_EDGE`). Larger wrap sets page via `HistoryWalker`, which checks at most this many signatures per page (**Draft for Ryan**). |
 | `CHUNK_BYTES` | 65,536 | Fixed chunk size (D-024, A10). |
 | `MAX_SINGLE_ITEM_BYTES` | 983,039 | Plaintext bytes in one single-shot sealed item (960 KiB − 1 B, spec/01). Larger payloads use chunked sealing (A10). |
 | `MAX_ITEM_BYTES` | 4,294,967,296 | 4 GiB, or 65,536 chunks (Task 11 and A10). |

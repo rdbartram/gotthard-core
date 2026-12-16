@@ -532,7 +532,7 @@ impl Space {
         &mut self.history
     }
     pub fn current_history_key(&self) -> Option<&HistoryKey> {
-        self.history.get(self.id, self.epoch())
+        self.history.known(self.id, self.epoch())
     }
     pub fn export_group_info(
         &self,

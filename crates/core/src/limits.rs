@@ -21,6 +21,7 @@ pub const MAX_LINEAGE_BYTES: usize = 4096;
 /// Total work budget for one streamed held manifest, measured in object hashes.
 pub const MAX_HELD_MANIFEST_HASHES: usize = 65_536;
 pub const MAX_HISTORY_WALK: usize = 4096;
+/// Distinct history keys followed per epoch, and bridge candidates read per migration.
 pub const MAX_WRAP_CANDIDATES_PER_EDGE: usize = 16;
 pub const MAX_WRAP_SLICE_PER_CALL: usize = MAX_HISTORY_WALK * MAX_WRAP_CANDIDATES_PER_EDGE;
 pub const CHUNK_BYTES: usize = 65_536;

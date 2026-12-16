@@ -405,21 +405,18 @@ fn decrypt_chunk_ct(
     }
 }
 
-fn prepare_read_key(
+/// Chunk keys for every history key that may be the true one, and the associated data.
+type ReadKeys = (Vec<Zeroizing<[u8; KEY_LEN]>>, Vec<u8>);
+
+fn prepare_read_keys(
     desc: &ChunkDescriptor,
     expected: &TrustedItemRef,
     chain: &HistoryChain,
     crypto: &impl OpenMlsCrypto,
-) -> Result<(Zeroizing<[u8; KEY_LEN]>, Vec<u8>), CoreError> {
+) -> Result<ReadKeys, CoreError> {
     let ItemFormat::Chunked { object_id } = expected.format else {
         return Err(CoreError::ItemOpenFailed);
     };
-    let history_key = chain
-        .get(expected.space, expected.epoch)
-        .ok_or(CoreError::ItemOpenFailed)?;
-    if history_key.as_bytes().len() != HISTORY_KEY_LEN {
-        return Err(CoreError::ItemOpenFailed);
-    }
     let item_header = ItemHeader {
         version_tag: PROTOCOL_VERSION,
         suite: u16::from(GOTTHARD_SUITE),
@@ -429,12 +426,49 @@ fn prepare_read_key(
         item_version: expected.item_version,
         content_type: expected.content_type,
     };
-    let chunk_root = derive_chunk_root(history_key, &item_header, crypto)
-        .map_err(|_| CoreError::ItemOpenFailed)?;
-    let chunk_key =
-        derive_chunk_key(&chunk_root, object_id, crypto).map_err(|_| CoreError::ItemOpenFailed)?;
+    let mut keys = Vec::new();
+    for history_key in chain.candidates(expected.space, expected.epoch) {
+        if history_key.as_bytes().len() != HISTORY_KEY_LEN {
+            return Err(CoreError::ItemOpenFailed);
+        }
+        let chunk_root = derive_chunk_root(history_key, &item_header, crypto)
+            .map_err(|_| CoreError::ItemOpenFailed)?;
+        keys.push(
+            derive_chunk_key(&chunk_root, object_id, crypto)
+                .map_err(|_| CoreError::ItemOpenFailed)?,
+        );
+    }
+    if keys.is_empty() {
+        return Err(CoreError::ItemOpenFailed);
+    }
     let aad = encode(&desc.header).map_err(|_| CoreError::ItemOpenFailed)?;
-    Ok((chunk_key, aad))
+    Ok((keys, aad))
+}
+
+/// Open a record and keep only the key that opened it, so one object never mixes branches.
+/// A record that opens under two keys is refused (see `HistoryChain::open_with`).
+fn decrypt_and_settle_key(
+    keys: &mut Vec<Zeroizing<[u8; KEY_LEN]>>,
+    desc: &ChunkDescriptor,
+    aad: &[u8],
+    index: u32,
+    ct: &[u8],
+    crypto: &impl OpenMlsCrypto,
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    let mut plaintext = None;
+    keys.retain(
+        |key| match decrypt_chunk_ct(key, desc, aad, index, ct, crypto) {
+            Ok(opened) => {
+                plaintext = Some(opened);
+                true
+            }
+            Err(_) => false,
+        },
+    );
+    match plaintext {
+        Some(plaintext) if keys.len() == 1 => Ok(plaintext),
+        _ => Err(CoreError::ItemOpenFailed),
+    }
 }
 
 /// Compute the byte offset of chunk `chunk_index` in a concatenated stream using checked 64-bit arithmetic.
@@ -664,11 +698,11 @@ pub fn open_object_with_receipt(
     if held && sink.lineage_observer().is_none() {
         return Err(CoreError::AuthorRemovedUnsealed);
     }
-    let (verified, decrypt) = match status {
+    let (verified, mut decrypt) = match status {
         crate::authorship::AuthorVerification::Held(author) => (author, None),
         other => (
             other.accepted_content()?,
-            Some(prepare_read_key(&desc, expected, chain, crypto)?),
+            Some(prepare_read_keys(&desc, expected, chain, crypto)?),
         ),
     };
     let mut i = 0;
@@ -681,8 +715,8 @@ pub fn open_object_with_receipt(
             if hash != leaves.values[i as usize] {
                 return Err(CoreError::ItemOpenFailed);
             }
-            if let Some((chunk_key, aad)) = &decrypt {
-                let plaintext = decrypt_chunk_ct(chunk_key, &desc, aad, i, &ct, crypto)?;
+            if let Some((keys, aad)) = &mut decrypt {
+                let plaintext = decrypt_and_settle_key(keys, &desc, aad, i, &ct, crypto)?;
                 output.write_all(&plaintext).map_err(|_| CoreError::Codec)?;
             }
             i += 1;
@@ -906,8 +940,8 @@ fn open_proven_record(
         sink,
     )?
     .accepted_content()?;
-    let (key, aad) = prepare_read_key(descriptor, expected, chain, crypto)?;
-    decrypt_chunk_ct(&key, descriptor, &aad, index, ct, crypto)
+    let (mut keys, aad) = prepare_read_keys(descriptor, expected, chain, crypto)?;
+    decrypt_and_settle_key(&mut keys, descriptor, &aad, index, ct, crypto)
 }
 
 #[cfg(test)]
@@ -942,6 +976,46 @@ mod tests {
             non_final_rec.tls_serialize_detached().unwrap().len() as u64,
             NON_FINAL_RECORD_WIRE_LEN
         );
+    }
+
+    #[test]
+    fn record_settles_on_the_one_key_that_opens_it() {
+        let p = Provider::new().unwrap();
+        let desc = ChunkDescriptor {
+            header: ChunkHeader {
+                version_tag: PROTOCOL_VERSION,
+                suite: u16::from(GOTTHARD_SUITE),
+                space: SpaceId([0x11; 32]),
+                epoch: 9,
+                item: ItemId([0x22; 16]),
+                item_version: 3,
+                object_id: ObjectId([0x33; 32]),
+                total_chunks: 2,
+            },
+            prefix: [0x44; PREFIX_LEN],
+        };
+        let aad = encode(&desc.header).unwrap();
+        let key = |fill| Zeroizing::new([fill; KEY_LEN]);
+        let body = vec![0x55; CHUNK_BYTES];
+        let ct = p
+            .crypto()
+            .aead_encrypt(
+                GOTTHARD_SUITE.aead_algorithm(),
+                key(1).as_slice(),
+                &body,
+                &make_nonce(&desc.prefix, 0, false),
+                &aad,
+            )
+            .unwrap();
+        let open = |fills: &[u8]| {
+            let mut keys: Vec<_> = fills.iter().copied().map(key).collect();
+            decrypt_and_settle_key(&mut keys, &desc, &aad, 0, &ct, p.crypto())
+                .map(|text| (text.to_vec(), keys.iter().map(|k| k[0]).collect::<Vec<_>>()))
+        };
+        assert_eq!(open(&[2, 1, 3]).unwrap(), (body, vec![1]));
+        assert_eq!(open(&[2, 3]), Err(CoreError::ItemOpenFailed));
+        // Two keys that both open the record stand for a record crafted for two branches.
+        assert_eq!(open(&[1, 2, 1]), Err(CoreError::ItemOpenFailed));
     }
 
     #[test]

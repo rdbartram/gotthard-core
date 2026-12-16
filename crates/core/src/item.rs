@@ -334,29 +334,27 @@ fn open_single_shot(
     // Verify space membership at `(header.space, header.epoch)` and author signature
     // BEFORE history key lookup, HKDF, or AEAD (spec/01).
     let (aad, verified) = s.verify_author_and_hash(dir, now, crypto, sink)?;
-    let key = chain
-        .get(s.header.space, s.header.epoch)
-        .ok_or(CoreError::ItemOpenFailed)?;
-    if key.as_bytes().len() != HISTORY_KEY_LEN
-        || s.ct.len() < GOTTHARD_SUITE.aead_algorithm().tag_size()
-    {
+    if s.ct.len() < GOTTHARD_SUITE.aead_algorithm().tag_size() {
         return Err(CoreError::ItemOpenFailed);
     }
-
-    let k_item = derive_item_key(key, &s.header, crypto).map_err(|_| CoreError::ItemOpenFailed)?;
-    let padded = Zeroizing::new(
-        crypto
-            .aead_decrypt(
-                GOTTHARD_SUITE.aead_algorithm(),
-                k_item.as_slice(),
-                &s.ct,
-                &s.nonce,
-                &aad,
-            )
-            .map_err(|_| CoreError::ItemOpenFailed)?,
-    );
-
-    let plaintext = unpad(padded)?;
+    let plaintext = chain
+        .open_with(s.header.space, s.header.epoch, |key| {
+            if key.as_bytes().len() != HISTORY_KEY_LEN {
+                return Err(CoreError::ItemOpenFailed);
+            }
+            let k_item = derive_item_key(key, &s.header, crypto)?;
+            let padded = crypto
+                .aead_decrypt(
+                    GOTTHARD_SUITE.aead_algorithm(),
+                    k_item.as_slice(),
+                    &s.ct,
+                    &s.nonce,
+                    &aad,
+                )
+                .map_err(|_| CoreError::ItemOpenFailed)?;
+            unpad(Zeroizing::new(padded))
+        })
+        .map_err(|_| CoreError::ItemOpenFailed)?;
     crate::history::lineage_index::observe(
         sink,
         s.header.space,
