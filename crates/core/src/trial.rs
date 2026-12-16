@@ -70,6 +70,21 @@ pub trait AccountReceiveStorage<P> {
     ) -> Result<T, CoreError>;
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_transaction_commit<T>(f: impl FnOnce() -> T) -> T {
+    FAIL_COMMIT.with(|flag| {
+        let prev = flag.replace(true);
+        let out = f();
+        flag.set(prev);
+        out
+    })
+}
+
 impl<P> AccountReceiveStorage<P> for openmls_memory_storage::MemoryStorage {
     type TransactionStorage<'tx> = Self;
 
@@ -84,6 +99,10 @@ impl<P> AccountReceiveStorage<P> for openmls_memory_storage::MemoryStorage {
             .map_err(|_| CoreError::Mls("account storage lock"))?;
         let scratch = Trial::copy(&live)?;
         let result = receive(scratch.0.storage())?;
+        #[cfg(test)]
+        if FAIL_COMMIT.with(|flag| flag.replace(false)) {
+            return Err(CoreError::Mls("storage commit failed"));
+        }
         scratch.publish(&mut live);
         Ok(result)
     }
