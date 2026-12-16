@@ -46,7 +46,7 @@ pub struct TestClient {
     recovery_index: Option<gotthard_core::account::ReleasedIndex>,
     recovery_checkpoint: Option<HistoryKey>,
     recovery_backfill: Option<[u8; 32]>,
-    /// Omitted devices from the latest successful proposal, retained through settlement.
+    /// Omitted devices from the latest proposal or final all-omitted result.
     pub backfill_omissions: BTreeMap<DeviceId, BackfillOmission>,
     personal_archive_epochs: BTreeSet<(SpaceId, u64)>,
     pub spaces: BTreeMap<SpaceId, Space>,
@@ -1160,21 +1160,36 @@ impl TestClient {
         }
         if let Some(released) = &self.recovery_index {
             let entries = load_index_archives(s, self.device.account, self.device.id);
-            let update = self.account.propose_released_removals(
+            match self.account.propose_released_removals(
                 released,
                 entries,
                 &[],
                 now,
                 self.p.crypto(),
                 sink,
-            )?;
-            self.backfill_omissions = update.omitted;
-            for (device, manifest) in &update.manifests {
-                crate::server::publish_removal_manifest(s, self.device.account, *device, manifest)?;
+            ) {
+                Ok(update) => {
+                    self.backfill_omissions = update.omitted;
+                    for (device, manifest) in &update.manifests {
+                        crate::server::publish_removal_manifest(
+                            s,
+                            self.device.account,
+                            *device,
+                            manifest,
+                        )?;
+                    }
+                    self.recovery_backfill = Some(update.roster.hash(self.p.crypto())?);
+                    s.publish_roster(self.device.account, bytes(&update.roster)?);
+                    return Ok(());
+                }
+                Err(CoreError::BackfillAllOmitted { omitted }) => {
+                    // Publication is final even if history still needs a proof.
+                    self.backfill_omissions = omitted;
+                    self.recovery_index = None;
+                    self.recovery_backfill = None;
+                }
+                Err(err) => return Err(err),
             }
-            self.recovery_backfill = Some(update.roster.hash(self.p.crypto())?);
-            s.publish_roster(self.device.account, bytes(&update.roster)?);
-            return Ok(());
         }
         let account_group = self.account.id();
         let entries = load_archives(s, self.device.account)?;

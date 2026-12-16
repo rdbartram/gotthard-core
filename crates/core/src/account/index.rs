@@ -26,8 +26,9 @@ pub struct IndexArchiveCursor {
 /// For restart, protect the pre-open escrow request, share and matching
 /// encrypted tiers. Keep the code used for this recovery separate from the
 /// share and tiers. The newly issued code cannot reopen them. Retry through
-/// the local release gate. Delete the saved share and tiers when the
-/// backfill becomes effective.
+/// the local release gate. Once the backfill takes effect or returns
+/// `BackfillAllOmitted`, stop publishing. Keep the request, share and tiers
+/// until the old history has also been restored.
 pub struct ReleasedIndex {
     pub(crate) recovery: [u8; 32],
     pub(crate) roots: Vec<IndexCommitment>,
