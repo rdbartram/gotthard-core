@@ -962,6 +962,28 @@ fn add_tenant_recovered(f: &mut Fixture, access: TenantAccountAccess) -> (Side, 
 }
 
 #[test]
+fn never_listed_leaf_does_not_start_a_wait_for_a_recovered_committer() {
+    let mut f = fixture_with(TenantAccountAccess::Immediate);
+    let (recovered, done) = add_tenant_recovered(&mut f, TenantAccountAccess::Immediate);
+    let now = at(done);
+    let old = f.a.account.roster().clone();
+    let committer = &recovered.actor.device;
+    assert!(old.in_post_recovery_cool_off(committer.id, committer.public_key()));
+    // Pair another device with the recovered committer following the change.
+    f.b = recovered;
+    f.pair(now);
+    let next = f.a.tip();
+    // The receiver knows the MLS leaf but has not seen its roster yet.
+    *f.a.account.roster() = old;
+    let wire = f.b.stage_unchecked(7);
+    assert_eq!(f.a.receive(&wire, now).err(), Some(NOT_LISTED));
+
+    // Only a ReInit refused solely for cool-off may block ordinary commits.
+    f.a.apply(&next, now);
+    f.a.account.self_update(&f.a.actor.p, now).unwrap();
+}
+
+#[test]
 fn newly_paired_device_accepts_reinit_while_recovered_device_refused() {
     // Ordinarily paired device (< 24 h old): refused at stage, accepted on receive and confirm.
     let mut f = fixture();
