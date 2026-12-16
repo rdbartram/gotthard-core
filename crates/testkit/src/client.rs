@@ -4,7 +4,7 @@ mod reports;
 use self::reports::{Report, ReportScan, SyncReports};
 use crate::DeliveryServer;
 use gotthard_core::{
-    account::{seal_key_package, Account, AccountEvent, PairingOffer},
+    account::{seal_key_package, Account, AccountEvent, BackfillOmission, PairingOffer},
     authorship::{
         AuthorDirectory, AuthorSig, AuthorStatus, RemovalProofs, RetiredReadProofs,
         SpaceAuthorDirectory, SpaceMembershipInterval,
@@ -44,6 +44,8 @@ pub struct TestClient {
     recovery_index: Option<gotthard_core::account::ReleasedIndex>,
     recovery_checkpoint: Option<HistoryKey>,
     recovery_backfill: Option<[u8; 32]>,
+    /// Omitted devices from the latest successful proposal, retained through settlement.
+    pub backfill_omissions: BTreeMap<DeviceId, BackfillOmission>,
     personal_archive_epochs: BTreeSet<(SpaceId, u64)>,
     pub spaces: BTreeMap<SpaceId, Space>,
     /// Membership intervals from locally observed MLS epochs and independently trusted fixtures.
@@ -403,6 +405,7 @@ impl TestClient {
             recovery_index: None,
             recovery_checkpoint: None,
             recovery_backfill: None,
+            backfill_omissions: BTreeMap::new(),
             personal_archive_epochs: BTreeSet::new(),
             index_cursor: Default::default(),
             archived_space_keys: BTreeMap::new(),
@@ -558,6 +561,7 @@ impl TestClient {
             recovery_index: None,
             recovery_checkpoint: None,
             recovery_backfill: None,
+            backfill_omissions: BTreeMap::new(),
             personal_archive_epochs: BTreeSet::new(),
             index_cursor: Default::default(),
             archived_space_keys: BTreeMap::new(),
@@ -1085,12 +1089,21 @@ impl TestClient {
                 }
             }
         }
-        self.retry_pending_vetoes(s)?;
-        self.restore_released_history(s, now, sink)?;
-        if let Some(err) = deferred_err {
-            return Err(err);
-        }
-        Ok(())
+        self.finish_retries(s, now, sink, deferred_err)
+    }
+
+    fn finish_retries(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+        sink: &mut dyn gotthard_core::SecurityEventSink,
+        deferred_err: Option<CoreError>,
+    ) -> Result<(), CoreError> {
+        // Complete retry work, preserving the earliest error for this sync.
+        let retry = self
+            .retry_pending_vetoes(s)
+            .and_then(|()| self.restore_released_history(s, now, sink));
+        deferred_err.map_or(Ok(()), Err).and(retry)
     }
 
     /// Commit an account epoch and upload its immutable history tier, including
@@ -1125,6 +1138,24 @@ impl TestClient {
         let Some(key) = &self.recovery_checkpoint else {
             return Ok(());
         };
+        let crypto = self.p.crypto();
+        let view = self.account.roster();
+        view.effective_with_events(now, crypto, sink);
+        if let Some(expected) = self.recovery_backfill {
+            if let Some((pending, _)) = view.pending() {
+                if pending.hash(crypto)? == expected {
+                    return Ok(());
+                }
+            }
+            // A veto or intervening change can displace our proposal. Only
+            // a settled match consumes the release, otherwise try again.
+            for row in view.history() {
+                if row.hash(crypto)? == expected {
+                    self.recovery_index = None;
+                    break;
+                }
+            }
+        }
         if let Some(released) = &self.recovery_index {
             let entries = load_index_archives(s, self.device.account, self.device.id);
             let update = self.account.propose_released_removals(
@@ -1135,26 +1166,12 @@ impl TestClient {
                 self.p.crypto(),
                 sink,
             )?;
+            self.backfill_omissions = update.omitted;
             for (device, manifest) in &update.manifests {
                 crate::server::publish_removal_manifest(s, self.device.account, *device, manifest)?;
             }
             self.recovery_backfill = Some(update.roster.hash(self.p.crypto())?);
             s.publish_roster(self.device.account, bytes(&update.roster)?);
-            self.recovery_index = None;
-        }
-        let view = self.account.roster();
-        view.effective_with_events(now, self.p.crypto(), sink);
-        let Some(expected) = self.recovery_backfill else {
-            return Ok(());
-        };
-        let mut installed = false;
-        for roster in view.history() {
-            if roster.hash(self.p.crypto())? == expected {
-                installed = true;
-                break;
-            }
-        }
-        if !installed {
             return Ok(());
         }
         let account_group = self.account.id();
@@ -2222,6 +2239,7 @@ impl TestClient {
             recovery_index: None,
             recovery_checkpoint: None,
             recovery_backfill: None,
+            backfill_omissions: BTreeMap::new(),
             personal_archive_epochs: BTreeSet::new(),
             index_cursor: Default::default(),
             archived_space_keys: BTreeMap::new(),
@@ -2594,6 +2612,109 @@ mod tests {
             .err(),
             Some(CoreError::Codec)
         );
+    }
+
+    #[test]
+    fn backfill_exposes_the_returned_device_while_publishing_the_other_list() {
+        use gotthard_core::roster::{RosterEntry, SignerKind, RECOVERY_DELAY_SECS};
+        let mut s = HonestServer::default();
+        let (mut old, code) = TestClient::first_device(&mut s, sample(10));
+        let other = old.add_own_device(&mut s, sample(20));
+        let account = old.device.account;
+        let done = sample(50000 + RECOVERY_DELAY_SECS);
+        let (mut client, _) =
+            TestClient::recover_before_backfill(&mut s, &code, account, sample(50000), done)
+                .unwrap();
+        let tip = client.account.roster().history().last().unwrap();
+        let mut next = tip.roster.clone();
+        next.prev = tip.hash(client.p.crypto()).unwrap();
+        next.version += 1;
+        next.removals.clear();
+        next.devices.push(RosterEntry {
+            device: old.device.id,
+            signature_key: old.device.public_key().to_vec(),
+            added_at: done.wall_secs,
+        });
+        let returned = next
+            .sign(client.device.signer(), SignerKind::Device)
+            .unwrap();
+        // Apply the signed roster before publication. Sync alone does not
+        // adopt a device addition without its matching MLS commit.
+        assert_eq!(
+            client.receive_roster(&mut s, returned, done),
+            Ok(RosterChange::Applied)
+        );
+        client.sync(&mut s, done).unwrap();
+        assert_eq!(
+            client.backfill_omissions,
+            BTreeMap::from([(old.device.id, BackfillOmission::Returned)])
+        );
+        let (pending, _) = client.account.roster().pending().unwrap();
+        assert_eq!(pending.roster.removals.len(), 1);
+        assert_eq!(pending.roster.removals[0].device, other.device.id);
+    }
+
+    #[test]
+    fn sync_does_not_publish_our_pending_backfill_twice() {
+        let mut s = HonestServer::default();
+        let (old, code) = TestClient::first_device(&mut s, sample(10));
+        let account = old.device.account;
+        let done = sample(50000 + gotthard_core::roster::RECOVERY_DELAY_SECS);
+        let (mut client, _) =
+            TestClient::recover(&mut s, &code, account, sample(50000), done).unwrap();
+        let published = s.rosters(account);
+        assert!(client.account.roster().pending().is_some());
+        client.sync(&mut s, done).unwrap();
+        assert_eq!(s.rosters(account).len(), published.len());
+    }
+
+    #[test]
+    fn backfill_release_survives_until_effective() {
+        use gotthard_core::roster::RECOVERY_DELAY_SECS;
+        let mut s = HonestServer::default();
+        let (old, code) = TestClient::first_device(&mut s, sample(10));
+        let done = sample(50000 + RECOVERY_DELAY_SECS);
+        let (mut client, _) =
+            TestClient::recover(&mut s, &code, old.device.account, sample(50000), done).unwrap();
+        let proposal = client.recovery_backfill.unwrap();
+        assert!(client.recovery_index.is_some());
+        client.sync(&mut s, done).unwrap();
+        assert_eq!(client.recovery_backfill, Some(proposal));
+        assert!(client.recovery_index.is_some());
+        client
+            .sync(&mut s, sample(done.wall_secs + RECOVERY_DELAY_SECS))
+            .unwrap();
+        assert!(client.recovery_index.is_none());
+    }
+
+    #[test]
+    fn deferred_error_precedes_cancelled_backfill_and_release_stays_available() {
+        let mut s = HonestServer::default();
+        let (old, code) = TestClient::first_device(&mut s, sample(10));
+        let done = sample(50000 + gotthard_core::roster::RECOVERY_DELAY_SECS);
+        let (mut client, _) =
+            TestClient::recover(&mut s, &code, old.device.account, sample(50000), done).unwrap();
+        let mut sink = VecSink::default();
+        client
+            .account
+            .roster()
+            .deny_pending(
+                client.recovery_backfill.unwrap(),
+                client.device.signer(),
+                done,
+                client.p.crypto(),
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!(
+            client.finish_retries(&mut s, done, &mut sink, Some(CoreError::Codec)),
+            Err(CoreError::Codec)
+        );
+        assert_eq!(
+            client.finish_retries(&mut s, done, &mut sink, None),
+            Err(CoreError::PendingVetoed)
+        );
+        assert!(client.recovery_index.is_some());
     }
 
     #[test]

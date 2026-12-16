@@ -33,7 +33,7 @@ mod archive;
 pub use archive::ArchiveIndexProof;
 pub(crate) use archive::LiveArchiveGroup;
 mod index;
-pub use index::{IndexArchiveCursor, RecoveryManifests, ReleasedIndex};
+pub use index::{BackfillOmission, IndexArchiveCursor, RecoveryManifests, ReleasedIndex};
 mod pairing;
 pub(crate) mod reinit;
 pub use pairing::{seal_key_package, PairingOffer};
