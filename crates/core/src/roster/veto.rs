@@ -136,6 +136,21 @@ impl RosterView {
             .any(|v| v.proposal.signer_kind == SignerKind::Recovery)
     }
 
+    /// True if a Stop of `proposal` stops every recovery under its parent. A tenant roster that
+    /// the parent's policy applies at once never waits, so a veto that names it can only be the
+    /// "no" to the release of old messages: it stops no recovery, in either order.
+    fn stops_recoveries(&self, proposal: &SignedRoster) -> bool {
+        proposal.signer_kind == SignerKind::Recovery
+            && !proposal.is_tenant_immediate(&self.current.roster)
+    }
+
+    pub(super) fn recovery_stopped(&self) -> bool {
+        self.vetoes
+            .denied
+            .values()
+            .any(|v| self.stops_recoveries(&v.proposal))
+    }
+
     /// Refuse account-group ReInit while this device's own effective view is unsettled
     /// Precondition check for staging an account-group ReInit (spec/02, Account-group
     /// migration): refuses a pending user or tenant recovery, a recovery veto retained
@@ -213,7 +228,7 @@ impl RosterView {
         let cancels_pending = self.pending.as_ref().is_some_and(|p| {
             p.signed == message.proposal
                 || (p.signed.signer_kind == SignerKind::Recovery
-                    && message.proposal.signer_kind == SignerKind::Recovery)
+                    && self.stops_recoveries(&message.proposal))
         });
         self.check_veto_capacity(!cancels_pending && self.pending.is_some())?;
         self.vetoes
