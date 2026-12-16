@@ -1929,6 +1929,199 @@ fn kt_epoch_root_cases(v: &mut Vectors) {
     );
 }
 
+/// S0b T5: key log entries of an account and a tenant, a seal anchor and a retired label
+/// (spec/08 "Entries"). The second account entry follows the first.
+fn kt_entry_cases(v: &mut Vectors) {
+    use gotthard_core::{
+        kt::{
+            check_kt_history, check_kt_tenant_successor, AccountKtValue, InstalledKt, KtEntry,
+            KtTombstone, KtTransition, SealAnchor, TenantKtValue, KT_DIRECTORY_ORIGIN as LOG,
+            KT_ENTRY_VERSION,
+        },
+        roster::{
+            SignedTenantPolicy, TenantAccountAccess, TenantEnrolmentAnchor, TenantHistoryRelease,
+            TenantRecoveryPolicy,
+        },
+        TenantId,
+    };
+    use openmls_traits::signatures::Signer;
+
+    let p = SeededProvider::new("kt_entry");
+    let id = Identity::new();
+    let crypto = p.crypto();
+    let domain = |label: &str| {
+        let mut bytes = Vec::new();
+        tls_codec::VLByteSlice(label.as_bytes())
+            .tls_serialize(&mut bytes)
+            .unwrap();
+        bytes.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+        bytes.extend_from_slice(&KT_ENTRY_VERSION.to_be_bytes());
+        tls_codec::VLByteSlice(LOG.as_bytes())
+            .tls_serialize(&mut bytes)
+            .unwrap();
+        bytes
+    };
+
+    let (account, device) = (AccountId(p.draw()), DeviceId(p.draw()));
+    let genesis = id.roster(&p, account, device);
+    let first = AccountKtValue {
+        kt_seq: 1,
+        roster_version: 0,
+        roster_hash: genesis.hash(crypto).unwrap(),
+        installed: InstalledKt {
+            kt_seq: 1,
+            from_set_seq: None,
+        },
+        pending: None,
+        anchors: Vec::new(),
+        transition: KtTransition::Genesis,
+    };
+    let case = "account_first";
+    v.text(case, "expect", "ok");
+    v.bytes(case, "account_id", &account.0);
+    v.bytes(case, "label", &gotthard_core::kt::kt_label(account, 0));
+    v.text(case, "log", LOG);
+    v.bytes(case, "roster", &wire(&genesis));
+    let bytes = KtEntry::Account(first.clone()).encode().unwrap();
+    let frozen = v.sealed(case, &bytes);
+    assert_eq!(
+        KtEntry::decode(&frozen),
+        Ok(KtEntry::Account(first.clone()))
+    );
+
+    let mut anchor = SealAnchor {
+        device,
+        account_group: SpaceId(p.draw()),
+        account_epoch: 5,
+        group_info_hash: p.draw(),
+        history_seal_hash: p.draw(),
+        predecessor: None,
+        kt_seq: 2,
+        signature: [0; 64],
+    };
+    let mut signed_input = domain(labels::SEAL_ANCHOR);
+    signed_input.extend_from_slice(&account.0);
+    let unsigned = wire(&anchor);
+    signed_input.extend_from_slice(&unsigned[..unsigned.len() - 64]);
+    anchor.signature = id.signer.sign(&signed_input).unwrap().try_into().unwrap();
+    assert_eq!(
+        anchor.verify(LOG, account, id.signer.public(), crypto),
+        Ok(())
+    );
+    let second = AccountKtValue {
+        kt_seq: 2,
+        anchors: vec![anchor.clone()],
+        transition: KtTransition::AnchorPublished,
+        ..first.clone()
+    };
+    let case = "account_anchor";
+    v.text(case, "expect", "ok");
+    v.bytes(case, "public_key", id.signer.public());
+    v.bytes(case, "signed_input", &signed_input);
+    v.bytes(case, "signature", &anchor.signature);
+    let frozen = v.sealed(case, &KtEntry::Account(second.clone()).encode().unwrap());
+    assert_eq!(
+        KtEntry::decode(&frozen),
+        Ok(KtEntry::Account(second.clone()))
+    );
+    let history = [first.clone(), second.clone()];
+    let chain = [genesis];
+    assert_eq!(
+        check_kt_history(LOG, account, &history, &chain, crypto),
+        Ok(())
+    );
+    let mut skipped = second.clone();
+    skipped.kt_seq = 3;
+    v.error(
+        "account_skipped_entry",
+        check_kt_history(LOG, account, &[first, skipped], &chain, crypto),
+        CoreError::KtRollback,
+    );
+    let mut forged = anchor;
+    forged.group_info_hash[0] ^= 1;
+    v.error(
+        "anchor_edited",
+        forged.verify(LOG, account, id.signer.public(), crypto),
+        CoreError::KtAnchorInvalid,
+    );
+
+    let other_log = second.anchors[0].verify(
+        "other.example/kt-dir/v1",
+        account,
+        id.signer.public(),
+        crypto,
+    );
+    v.error(
+        "anchor_in_another_log",
+        other_log,
+        CoreError::KtAnchorInvalid,
+    );
+
+    let key = unhex(RECOVERY_PUBLIC);
+    let tenant_key = id.code.bind(&key, crypto).unwrap();
+    let tenant = TenantId(p.draw());
+    let policy = TenantRecoveryPolicy {
+        account_access: TenantAccountAccess::Immediate,
+        history: TenantHistoryRelease::TwoAdminsImmediate,
+        admin_set_version: 7,
+        admin_set_hash: p.draw(),
+    };
+    let policy = SignedTenantPolicy::sign(tenant, 1, policy, &tenant_key).unwrap();
+    let keys = TenantEnrolmentAnchor::new(tenant, key.clone(), vec![2; 1216]).unwrap();
+    let value = TenantKtValue::sign(LOG, &keys, 1, &policy, &tenant_key, crypto).unwrap();
+    let mut signed_input = domain(labels::KT_TENANT_PUBLISH);
+    let body = wire(&value);
+    signed_input.extend_from_slice(&body[..body.len() - 64]);
+    let case = "tenant";
+    v.text(case, "expect", "ok");
+    v.bytes(case, "public_key", &key);
+    v.bytes(
+        case,
+        "label",
+        &gotthard_core::kt::kt_label_tenant(tenant, 0),
+    );
+    v.bytes(case, "signed_input", &signed_input);
+    v.bytes(case, "signature", &value.signature);
+    let frozen = v.sealed(case, &KtEntry::Tenant(value.clone()).encode().unwrap());
+    assert_eq!(KtEntry::decode(&frozen), Ok(KtEntry::Tenant(value.clone())));
+    let sig = tenant_key.sign(&signed_input).unwrap();
+    assert_eq!(sig, value.signature);
+    assert_eq!(check_kt_tenant_successor(LOG, None, &value, crypto), Ok(()));
+    let mut edited = value.clone();
+    edited.policy_hash[0] ^= 1;
+    v.error(
+        "tenant_edited",
+        check_kt_tenant_successor(LOG, None, &edited, crypto),
+        CoreError::TenantSignatureInvalid,
+    );
+
+    let retired = KtTombstone::for_tenant(LOG, 0, &value, &tenant_key).unwrap();
+    let mut signed_input = domain(labels::KT_RETIRE);
+    signed_input.extend_from_slice(&gotthard_core::kt::kt_label_tenant(tenant, 0));
+    let body = wire(&retired);
+    signed_input.extend_from_slice(&body[..body.len() - 64]);
+    let case = "retired";
+    v.text(case, "expect", "ok");
+    v.bytes(case, "signed_input", &signed_input);
+    v.bytes(case, "signature", &retired.signature);
+    let frozen = v.sealed(case, &KtEntry::Retired(retired.clone()).encode().unwrap());
+    assert_eq!(
+        KtEntry::decode(&frozen),
+        Ok(KtEntry::Retired(retired.clone()))
+    );
+    let sig = tenant_key.sign(&signed_input).unwrap();
+    assert_eq!(sig, retired.signature);
+    assert_eq!(retired.verify_tenant(LOG, 0, &value, crypto), Ok(()));
+
+    let mut newer = bytes;
+    newer[1] = 2;
+    v.error(
+        "newer_version",
+        KtEntry::decode(&newer),
+        CoreError::UnsupportedVersion(2),
+    );
+}
+
 /// S0b T6a: C2SP signed note, `0x04` Ed25519 witness quorum, latest directory root,
 /// and RFC 6962 consistency verification (`spec/08-key-transparency.md`).
 fn kt_checkpoint_cases(v: &mut Vectors) {
@@ -2082,6 +2275,7 @@ fixtures! {
     author_sig => author_cases, admin_approval => admin_approval_cases,
     tenant_policy => tenant_policy_cases,
     space_policy => space_policy_cases,
+    kt_entry => kt_entry_cases,
     kt_epoch_root => kt_epoch_root_cases, kt_checkpoint => kt_checkpoint_cases
 }
 

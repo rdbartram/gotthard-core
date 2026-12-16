@@ -188,6 +188,75 @@ fn generate_tenant_directory_seeds() {
     }
 }
 
+/// One entry of each type, signed by a throwaway key.
+fn kt_entry_seeds() -> [(&'static str, Vec<u8>); 3] {
+    use gotthard_core::{kt::*, roster::*, SpaceId, TenantId};
+    let p = Provider::default();
+    let device = Device::generate(&p, AccountId([0x41; 32])).unwrap();
+    let anchor = |n: u8, predecessor| SealAnchor {
+        device: DeviceId([n; 16]),
+        account_group: SpaceId([0x22; 32]),
+        account_epoch: 5,
+        group_info_hash: [0x33; 32],
+        history_seal_hash: [0x44; 32],
+        predecessor,
+        kt_seq: 2,
+        signature: [0x55; 64],
+    };
+    let account = AccountKtValue {
+        kt_seq: 4,
+        roster_version: 1,
+        roster_hash: [0x66; 32],
+        installed: InstalledKt {
+            kt_seq: 3,
+            from_set_seq: Some(2),
+        },
+        pending: Some(PendingKt {
+            roster_hash: [0x77; 32],
+            kind: PendingKind::Expiry,
+            set_seq: 4,
+        }),
+        anchors: vec![anchor(1, None), anchor(2, Some((SpaceId([0x21; 32]), 9)))],
+        transition: KtTransition::PendingSet,
+    };
+    let tenant = TenantId([0x77; 32]);
+    let policy = TenantRecoveryPolicy {
+        account_access: TenantAccountAccess::Delayed,
+        history: TenantHistoryRelease::AfterDelay,
+        admin_set_version: 0,
+        admin_set_hash: [0; 32],
+    };
+    let policy = SignedTenantPolicy::sign(tenant, 1, policy, device.signer()).unwrap();
+    let keys =
+        TenantEnrolmentAnchor::new(tenant, device.public_key().to_vec(), vec![2; 1216]).unwrap();
+    let value = TenantKtValue::sign(
+        KT_DIRECTORY_ORIGIN,
+        &keys,
+        1,
+        &policy,
+        device.signer(),
+        p.crypto(),
+    )
+    .unwrap();
+    let retired = KtTombstone::for_account(KT_DIRECTORY_ORIGIN, 0, &account, &device).unwrap();
+    [
+        ("valid_account.bin", KtEntry::Account(account)),
+        ("valid_tenant.bin", KtEntry::Tenant(value)),
+        ("valid_retired.bin", KtEntry::Retired(retired)),
+    ]
+    .map(|(name, entry)| (name, entry.encode().unwrap()))
+}
+
+#[test]
+#[ignore = "run explicitly to regenerate the kt_entry fuzz seeds"]
+fn generate_kt_entry_seeds() {
+    let dir = seeds_dir().join("kt_entry");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, bytes) in kt_entry_seeds() {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+}
+
 #[test]
 #[ignore = "run explicitly to regenerate the kt_checkpoint fuzz seed"]
 fn generate_kt_checkpoint_seed() {
@@ -702,6 +771,15 @@ fn committed_fuzz_seeds_are_valid() {
         policy.policy.admin_set_hash,
         set.set.hash(Provider::default().crypto()).unwrap()
     );
+
+    // kt_entry
+    for (name, fresh) in kt_entry_seeds() {
+        let wire = std::fs::read(base.join("kt_entry").join(name)).unwrap();
+        let entry = gotthard_core::kt::KtEntry::decode(&wire).unwrap();
+        assert_eq!(entry.encode().unwrap(), wire);
+        // Same type and version as the generator makes today. Keys and signatures differ.
+        assert_eq!((wire.len(), &wire[..3]), (fresh.len(), &fresh[..3]));
+    }
 
     // kt_checkpoint (seed matches RFC 8032 test keys 1–3 in fuzz/fuzz_targets/kt_checkpoint.rs
     // so libFuzzer reaches and exercises full Ed25519 signature verification)

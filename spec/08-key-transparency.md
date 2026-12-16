@@ -1,6 +1,6 @@
 # 08 Key transparency
 
-Status: **draft for Ryan** (S0b T6a: `§Checkpoints`, `0x04` Ed25519 cosignatures only; `0x06` ML-DSA awaits O2 dependency approval. S0b T6b: `§Freshness`; snapshot section 10 persistence waits for permissions T3b in a separate PR. Later S0b tasks add directory values, lookup/audit, recovery anchors, and attested time).
+Status: **draft for Ryan** (S0b T6a: `§Checkpoints`, `0x04` Ed25519 cosignatures only; `0x06` ML-DSA awaits O2 dependency approval. S0b T6b: `§Freshness`; snapshot section 10 persistence waits for permissions T3b in a separate PR. S0b T5: `§Entries`. Later S0b tasks add lookup and audit proofs, the use of seal anchors in recovery, and attested time).
 
 This file specifies Gotthard's key-transparency (KT) verification rules in `gotthard-core`. All verification runs inside the core, never in the app or services.
 
@@ -89,6 +89,137 @@ Checkpoints are carried as C2SP signed notes (`tlog-checkpoint` + `tlog-cosignat
 ### Stated residuals (O11)
 
 Launch configuration uses `own` AND `1 of ≥3` externals (`external_needed = 1`, `time_externals_needed = 1`). Under `1 of ≥3`, a malicious operator acting alone (with honest externals) can still present a forked log cosigned by a different external, or keep one honest external days behind and serve a device only through it; one colluding external can also shorten client-side attested waits or sign old sizes with a believable timestamp. Closing the single-operator fork and lag attacks requires a strict majority of configured externals (`external_needed > external.len() / 2`, O11) and external auditing before GA.
+
+## Entries
+
+**Draft for Ryan (S0b T5).** This section says what the directory holds for an account or a tenant, and which entry may follow which. The rules here read signed data only. They need no clock and no network.
+
+### Format
+
+Every entry is `version: uint16 || type: uint8 || body`, TLS-encoded, with `version = KT_ENTRY_VERSION = 1`. The version is also part of every signature in an entry. For an anchor, that is the version of the entry its `kt_seq` names, also when a later entry repeats it. For a retired label, it is the version of the type 3 entry. Another version gives `UnsupportedVersion`, so the app can say "update the app". Within version 1, an unknown type, trailing bytes or a wrong length gives `Codec`.
+
+| Type | Body |
+|---|---|
+| 1 Account | `kt_seq`, `roster_version`, `roster_hash`, `installed`, `pending`, `anchors`, `transition` |
+| 2 Tenant | `tenant`, `version`, `recovery_key`, `seal_key` (1,216 bytes), `policy_hash`, `admin_set_version`, `admin_set_hash`, `signature` |
+| 3 Retired label | `successor_label_epoch`, `kt_seq`, `signer`, `signature` |
+
+**Privacy.** An entry holds hashes, IDs and public keys, never a name. An account entry doesn't name its tenant. The list hash already covers the tenant's policy and admin set.
+
+### The name of the log
+
+A seal anchor, a tenant entry and a retired label are signed over the name of their log as well, right after the entry version and length-prefixed (`opaque log<V>`). A signature made for one log therefore doesn't verify in another. The name isn't in the entry, so entries don't get longer.
+
+- **The name is the `origin` line of the log's checkpoints, byte for byte.** Witness names and key names are something else.
+- **The name is a parameter of every check.** It is the name of the log that the device has fixed. It never comes from an entry or from the server's answer. An invalid name gives `KtPolicyInvalid`.
+- **A name belongs to one log for ever.** An app that knows a log's name refuses the same name with another key. The check for this comes with the list of logs, a later S0b task.
+- **This doesn't stop anyone from copying a history.** The other entries aren't signed, so a server can leave out the signed ones, number the rest anew and show the result as its own log.
+
+**An account entry proves something only in the log that the reader has fixed for this account. A copy in another log proves nothing.**
+
+### Labels
+
+A directory label is `kind: uint8 || id: 32 bytes || label_epoch: uint32`, big-endian, with `kind` 1 for an account and 2 for a tenant. `label_epoch` starts at 0.
+
+To retire a label, its owner leaves a type 3 entry there and continues under `label_epoch + 1`. The entry names the number of the last entry before it and is signed under `gotthard/v1/kt-retire` over the version, the log's name, the old label and its own fields. Who signs:
+
+- an account: one device in the current list. `signer` names it;
+- a tenant: its current recovery key. `signer` is empty.
+
+The server can't retire a label by itself. The next account entry carries the same tombstone and continues the count.
+
+**A label can be renewed 16 times** (`MAX_KT_LABEL_EPOCH`). One more gives `KtRollback`, so the server never stores it. A reader has to follow every renewal, so without a limit one stolen device could make an account unreadable within seconds.
+
+**What can a person do when the 16 are used up? Nothing.** The account works on and stays readable under its last label, but that label can't be renewed. A company is in the same position. Only a later entry version could allow more.
+
+### Account entry
+
+- `kt_seq` is 1 for the first entry and rises by exactly 1.
+- `roster_version` and `roster_hash` name the list in effect. The list itself contains the hash of the one before it.
+- `installed` is `{ kt_seq, from_set_seq }`: the entry that put this list into effect, and the `set_seq` of the waiting change it came from. It stays the same until the next list takes effect, whatever is logged in between.
+- `pending` is the waiting change, if any: its hash, its kind (1 the person's recovery code, 2 the tenant's recovery, 3 a change by a device, 4 expiry) and `set_seq`, the entry in which the wait began.
+- `anchors` holds at most one seal anchor per device, ascending by device, and at most `MAX_KT_ANCHORS` (64).
+- `transition` says why the entry exists, with the evidence. So the server can't hide the evidence from a reader who sees the entry.
+
+**`from_set_seq` empty means "the log shows no wait". It doesn't mean that none was needed.** See [what the log can't judge](#what-the-log-cant-judge).
+
+**An entry holds no time.** Whoever writes it could invent one. The time comes from the checkpoints that contain the entry, which witnesses signed.
+
+### Allowed steps
+
+`KtHistory` takes the log's name, the account and the signed lists, and then one entry after another. `check_kt_history` does this for all entries at once. The check always starts at the first entry. Two neighbours alone can't show that a change was stopped earlier. A step that isn't allowed gives `KtRollback`. A field that the step doesn't mention must stay the same.
+
+**The number of entries and lists has no limit.** With one, a stolen device could fill the log with anchors until its own removal no longer fits. Nor could the limit be raised later, because older apps would keep refusing. The check keeps only the last entry and the lists in memory. A list over a size limit is ignored, like one that isn't there.
+
+**A device still has a limit.** Its snapshot refuses more than 4,096 lists ([07](07-state-store.md)). A stolen device that is still listed can use that up with empty changes. The log doesn't solve this.
+
+**The server limits what it stores** (its own task, not checked by the core):
+
+- at most 8 seal anchors per device and day. A device that has more keeps the newest and publishes it the next day;
+- **never** a list change, a wait, a Stop or a matured change. They are stored even if the day's anchors are used up.
+
+The first entry has `kt_seq = 1`, the account's version 0 list, no waiting change and no anchors. After that:
+
+| Step | Allowed if | Effect |
+|---|---|---|
+| 2 `RosterInstalled` | The list follows the current one and doesn't always have to wait. If a change is waiting, this one may overtake it, as in [02](02-device-group.md) | New list, `from_set_seq` empty, nothing waiting |
+| 3 `PendingSet` | Nothing is waiting, the change may wait, and no earlier Stop forbids it | `pending`, with `set_seq` = this entry |
+| 4 `PendingVetoed` | The veto verifies and names the waiting change, or it stops all recoveries and a recovery is waiting | Nothing waiting |
+| 5 `PendingMatured` | A change is waiting | That list, with `from_set_seq` = its `set_seq` |
+| 6 `AnchorPublished` | One device of the current list replaces its own anchor | That anchor |
+| 7 `Relabelled` | The tombstone verifies against the entry before | Counts on under the new label |
+
+**Always waits:** expiry; a recovery, unless the tenant's policy is `immediate`; changed recovery signers or seal keys; late removal data; a removal that keeps no device except the signer's own.
+
+**May wait but doesn't have to:** every other removal. It waits only if the signer or the only device it keeps is younger than 24 hours. Such a removal may be logged with `PendingSet` or with `RosterInstalled`. The log can't be corrected, so the devices and the log must not part here:
+
+- The server logs such a removal as waiting only if, by the log's own dates, its signer or every other device it keeps was listed less than 24 hours ago. Otherwise it logs it as installed.
+- If a device still waits for a change that the log shows as installed, it follows the log, after asking the person if it holds a Stop.
+- **Draft for Ryan. If the log shows a removal as waiting, every device waits too**, even if its own clock would let it apply at once. So once devices read the log, a device installs a removal at once only after the log shows it as installed. Otherwise one device installs the removal while the log and the others still wait. If another change then overtakes it, that device refuses everything after it with `RosterFork`, for good.
+  - **The price:** a removal takes effect only when the device can see it in the log. If Anna removes her stolen phone while the log can't be reached, her devices keep trusting the phone until they reach the log again. A dishonest server can cause this on purpose, but it can also withhold the removal itself. Signing and sending a removal is never blocked.
+- **Draft for Ryan.** A change whose Stop is in the log is accepted later only if the log shows it as installed **after** that Stop. This can happen only with a removal that no longer has to wait, also one that adds a device. For every other change the log refuses it, so the person signs a new one ([02](02-device-group.md)).
+- **Draft for Ryan.** If the server holds a Stop of a recovery that the log doesn't show, it enters that recovery as waiting and then its Stop, before it enters any other recovery under the same list. This can happen if another change was waiting when the recovery was stopped. Otherwise the log would accept a later recovery that the devices refuse.
+
+No device reads the log yet. Until then each device follows its own clock, and these rules bind only the server.
+
+**After a Stop:** the stopped change can't begin to wait again under the same list. A Stop of a recovery ends all recoveries under that list, also the tenant's immediate one. A Stop of a tenant's *immediate* recovery is only a refusal of an old message and stops no other. The next list starts afresh. This is the rule of [02](02-device-group.md), not the first S0b plan, which let a stopped recovery start again.
+
+### Seal anchors
+
+With an anchor, a device says: "I sealed the GroupInfo with this hash, for this group at this epoch, and the person's history seal has this hash." It is signed under `gotthard/v1/seal-anchor` over the entry version, the log's name, the account and all its fields. Another signature gives `KtAnchorInvalid`.
+
+- Its `kt_seq` is that of the entry that introduced it, so an old anchor can't be used again.
+- In the same group, its epoch must rise. In another group it must name the group and epoch of the anchor it replaces (`predecessor`). A first anchor has none.
+- The epoch can still go back: from group 1 to group 2 and back to group 1. Only `kt_seq` says which anchor is newer.
+- If the answer to a new anchor gets lost, the device first looks for it in the log. The same seal isn't entered twice.
+- Each device replaces only its own. A huge epoch from a stolen device therefore doesn't lock the others out.
+- When a new list takes effect, the anchors of its devices and of the devices in the replaced list stay. The others go. So a recovery doesn't erase the anchors that it needs.
+
+The core doesn't use anchors yet. A later S0b task decides how recovery compares them.
+
+### Tenant entry
+
+Signed under `gotthard/v1/kt-tenant-publish` over the entry version, the log's name and all fields, by the recovery key **in the entry before**. Only the first one is signed by its own key. `check_kt_tenant_successor` requires:
+
+- the same tenant, and a `version` that is 1 for the first entry and rises by exactly 1, else `KtRollback`;
+- an admin set that isn't older, and the same hash for the same version, else `KtRollback`;
+- the signature, else `TenantSignatureInvalid`.
+
+**The first entry proves only that its signer had the key it names.** The tenant's admins must compare it with what they published. `policy_hash` closes the gap in [03](03-admin-assisted-recovery.md#delivering-the-policy-and-the-admin-set-draft-for-ryan) once devices look the entry up, which is a later S0b task. Until then nothing changes there.
+
+### What a proof of "this list counts since X" needs
+
+It needs the newest entry, the entry named by `installed.kt_seq`, and, if `from_set_seq` isn't empty, **every entry from that one to the installing one**, each with its checkpoint. With only the first and last of them, a Stop in between or a skipped number wouldn't be visible. The reader takes both dates from the checkpoints, so all readers get the same ones. Which witnesses count is a setting of the space, not of the entry. No such proof is built yet.
+
+### What the log can't judge
+
+- **The 72 hours.** The steps don't show how much time passed. That needs the dates of the checkpoints.
+- **The 24-hour cool-off.** An entry alone doesn't show the age of the signing device. A reader who has the dates can work out a limit for it: from the entry that first listed the signer to the one with the removal. No such check is built. Until then, treat `RosterInstalled` of a removal as "no wait shown".
+- **A Stop that the server leaves out.** The device that stopped the change must look for its own Stop in the log. That is a later S0b task.
+- **The first entry of a person (Draft for Ryan).** It can be false as long as an account ID is random, because nothing ties the ID to the first list. Whoever publishes first can enter an invented list under Bob's ID, and Bob can't correct it. The way out is to derive the account ID from the first device list. **To be decided before the first real entry.**
+- **The first entry of a company (Draft for Ryan).** Its ID is random too. Should a company's ID come from its first key? The format of the entry would stay the same. **To be decided before the first real entry.**
+- **An account that had no log until now.** It can be entered if all its lists are still there: one after the other, from version 0 on. The dates are then those of the day it was entered. An account with missing lists can't be entered.
+- **A stolen company key (Draft for Ryan).** Whoever has it can name another key in the next entry. The company then can't publish again, and nothing in version 1 gives the log back to it. The company has to start anew with a new ID. A second key that is kept offline could close this gap in a later entry version.
 
 ## Freshness
 

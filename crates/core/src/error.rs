@@ -159,6 +159,8 @@ pub enum CoreError {
     KtSplitView,
     #[error("key transparency log size or akd epoch rollback refused")]
     KtRollback,
+    #[error("key transparency seal anchor signature invalid")]
+    KtAnchorInvalid,
     #[error("key transparency view is stale")]
     KtStale,
     /// Only a fixed operation description is retained for Debug diagnostics.
