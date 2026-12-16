@@ -80,6 +80,9 @@ pub trait DeliveryServer {
 
 #[derive(Default)]
 pub struct HonestServer {
+    /// Blobs fetched by exact name, to check that clients do bounded work.
+    #[cfg(test)]
+    pub(crate) blob_reads: usize,
     messages: BTreeMap<[u8; 32], Vec<Vec<u8>>>,
     blobs: BTreeMap<Vec<u8>, Vec<u8>>,
     welcomes: BTreeMap<DeviceId, Vec<Vec<u8>>>,
@@ -347,6 +350,16 @@ impl HonestServer {
     /// first-write-wins rule. Tests only.
     pub fn tamper_escrow_share(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>) {
         self.escrow.insert((account, account_epoch), share);
+    }
+
+    /// Withhold every blob under `prefix`. Put the returned blobs back to deliver them late.
+    /// Tests only.
+    pub fn withhold_blobs(&mut self, prefix: &[u8]) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let (held, kept) = std::mem::take(&mut self.blobs)
+            .into_iter()
+            .partition(|(key, _)| key.starts_with(prefix));
+        self.blobs = kept;
+        held
     }
 
     /// The release policy for `recovery_hash` against this server's public state and clock.
@@ -662,6 +675,10 @@ impl DeliveryServer for HonestServer {
     }
 
     fn get_blob(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        #[cfg(test)]
+        {
+            self.blob_reads += 1;
+        }
         self.blobs.get(key).cloned()
     }
 
