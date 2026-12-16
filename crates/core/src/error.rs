@@ -155,6 +155,12 @@ pub enum CoreError {
     KtPolicyInvalid,
     #[error("key transparency leaf logged_at timestamp invalid")]
     KtLoggedAtInvalid,
+    #[error("key transparency conflicting checkpoints or roots detected (split view)")]
+    KtSplitView,
+    #[error("key transparency log size or akd epoch rollback refused")]
+    KtRollback,
+    #[error("key transparency view is stale")]
+    KtStale,
     /// Only a fixed operation description is retained for Debug diagnostics.
     #[error("MLS operation failed")]
     Mls(&'static str),

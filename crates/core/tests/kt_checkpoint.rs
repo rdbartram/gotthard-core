@@ -1535,7 +1535,7 @@ fn upstream_witness_ed25519_checkpoints_and_consistency_verify() {
     let next_note = with_test_witnesses(M_NEXT, next_raw.text());
     let v_next = verify_checkpoint(&next_note, "monkeys", log_pk, &policy, crypto).unwrap();
 
-    // Flipping one bit in the upstream 0x01 log signature fails verification.
+    // Replacing one Base64 character in the upstream 0x01 log signature fails verification.
     let mut bad_init = init_note.encode();
     let sig_pos = bad_init.find("202fftz").unwrap();
     bad_init.replace_range(sig_pos + 10..sig_pos + 11, "A");

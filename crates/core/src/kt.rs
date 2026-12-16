@@ -6,9 +6,11 @@
 
 pub mod base64;
 pub mod checkpoint;
+pub mod state;
 
 pub use checkpoint::{
     decode_note, key_id, verify_checkpoint, verify_consistency, verify_latest_root, Checkpoint,
     EpochRoot, NoteSignature, QuorumPolicy, SignedNote, VerifiedCheckpoint, VerifiedEpochRoot,
     WitnessKey, EPOCH_ROOT_LEN,
 };
+pub use state::{AuditOutcome, KtAction, KtGate, KtState, KT_DIRECTORY_ORIGIN};
