@@ -231,7 +231,8 @@ fn recovery(s: &mut MaliciousServer, a: &mut TestClient, code: &RecoveryCode) ->
         .bind(&next.recovery_signers[0].signature_key, a.p.crypto())
         .unwrap();
     let signed = next.sign(&signer, SignerKind::Recovery).unwrap();
-    s.publish_roster(a.device.account, signed.tls_serialize_detached().unwrap());
+    s.publish_roster(a.device.account, signed.tls_serialize_detached().unwrap())
+        .unwrap();
     d
 }
 
@@ -283,7 +284,8 @@ fn d_suppressed_veto_still_blocks_join_at_honest_devices() {
     let supersede = supersede
         .sign(a.device.signer(), SignerKind::Device)
         .unwrap();
-    s.publish_roster(account, supersede.tls_serialize_detached().unwrap());
+    s.publish_roster(account, supersede.tls_serialize_detached().unwrap())
+        .unwrap();
     s.attack(Attack::SuppressRoster {
         account,
         version: 1,
@@ -470,7 +472,8 @@ fn d_per_entry_suppressed_supersession_still_blocks_join_at_honest_devices() {
     let supersede = supersede
         .sign(a.device.signer(), SignerKind::Device)
         .unwrap();
-    s.publish_roster(account, supersede.tls_serialize_detached().unwrap());
+    s.publish_roster(account, supersede.tls_serialize_detached().unwrap())
+        .unwrap();
 
     // Suppress ONLY the device-signed superseding update at version 1 from c, leaving
     // the recovery proposal at version 1 visible on a cold read.
@@ -766,7 +769,9 @@ fn c_item_with_old_version_is_refused() {
     forged.header.item_version = 2;
     let mut forged_server = MaliciousServer::default();
     for roster in s.rosters(a.device.account) {
-        forged_server.publish_roster(a.device.account, roster);
+        forged_server
+            .publish_roster(a.device.account, roster)
+            .unwrap();
     }
     forged_server.put_blob(
         item_blob_key(id, item),
@@ -1675,7 +1680,8 @@ mod got42_sweep {
             true,
             CoreError::AuthorUnknown,
         );
-        s.publish_roster(account, pending_proposal.tls_serialize_detached().unwrap());
+        s.publish_roster(account, pending_proposal.tls_serialize_detached().unwrap())
+            .unwrap();
         check_forged_all_kinds(
             &mut s,
             &mut a,
@@ -1850,7 +1856,8 @@ mod got42_sweep {
         next.removals = vec![RemovalSeal::from_index(&removed_entry, &acc, a2.p.crypto()).unwrap()];
         next.devices.retain(|e| e.device != a1.device.id);
         let removal_roster = next.sign(a2.device.signer(), SignerKind::Device).unwrap();
-        s.publish_roster(account, removal_roster.tls_serialize_detached().unwrap());
+        s.publish_roster(account, removal_roster.tls_serialize_detached().unwrap())
+            .unwrap();
         a2.account
             .roster()
             .apply(removal_roster.clone(), sample(T + 30), a2.p.crypto())
@@ -2425,7 +2432,8 @@ mod got42_sweep {
         .unwrap();
         let imm = open_immediate_seal(&code, &imm_seal, account, p.crypto()).unwrap();
         let request = EscrowRequest::for_recovery(account, &imm, &proposal, p.crypto()).unwrap();
-        s.publish_roster(account, proposal.tls_serialize_detached().unwrap());
+        s.publish_roster(account, proposal.tls_serialize_detached().unwrap())
+            .unwrap();
 
         let mut view = observe_recovery(
             &initial_chain,
@@ -2536,7 +2544,8 @@ mod got42_sweep {
         let request =
             EscrowRequest::for_recovery(account, &imm, &proposal, p_att.crypto()).unwrap();
         s.set_server_time(ServerTime(t_start));
-        s.publish_roster(account, proposal.tls_serialize_detached().unwrap());
+        s.publish_roster(account, proposal.tls_serialize_detached().unwrap())
+            .unwrap();
 
         // Surviving device a sees the proposal and publishes a PendingVeto; peer b observes it.
         a.account
@@ -3252,9 +3261,11 @@ mod got42_sweep {
         {
             let mut s = MaliciousServer::default();
             s.set_server_time(ServerTime(T));
-            s.publish_roster(f.account, f.genesis.tls_serialize_detached().unwrap());
+            s.publish_roster(f.account, f.genesis.tls_serialize_detached().unwrap())
+                .unwrap();
             let proposal = f.tenant_recovery_roster(T + 1);
-            s.publish_roster(f.account, proposal.tls_serialize_detached().unwrap());
+            s.publish_roster(f.account, proposal.tls_serialize_detached().unwrap())
+                .unwrap();
 
             let served: Vec<SignedRoster> = s
                 .rosters(f.account)
@@ -3372,8 +3383,10 @@ mod got42_sweep {
         {
             let mut s = MaliciousServer::default();
             s.set_server_time(ServerTime(T));
-            s.publish_roster(f.account, f.genesis.tls_serialize_detached().unwrap());
-            s.publish_roster(f.account, leave_tenant.tls_serialize_detached().unwrap());
+            s.publish_roster(f.account, f.genesis.tls_serialize_detached().unwrap())
+                .unwrap();
+            s.publish_roster(f.account, leave_tenant.tls_serialize_detached().unwrap())
+                .unwrap();
             let mut peer_b = f.view();
             let initial_chain = s.rosters_for(f.account, f.a2.id);
             let pending_seen: SignedRoster = decode_exact(&initial_chain[1]).unwrap();
@@ -3382,7 +3395,8 @@ mod got42_sweep {
                 Ok(RosterChange::PendingRecovery { .. })
             ));
             let tenant = f.tenant_recovery_roster(t_cool + 1);
-            s.publish_roster(f.account, tenant.tls_serialize_detached().unwrap());
+            s.publish_roster(f.account, tenant.tls_serialize_detached().unwrap())
+                .unwrap();
             s.attack(Attack::SuppressRoster {
                 account: f.account,
                 version: 1,
@@ -3490,7 +3504,8 @@ mod got42_sweep {
 
             let mut s = MaliciousServer::default();
             s.set_server_time(ServerTime(T));
-            s.publish_roster(f.account, f.genesis.tls_serialize_detached().unwrap());
+            s.publish_roster(f.account, f.genesis.tls_serialize_detached().unwrap())
+                .unwrap();
             s.tenant_escrow_upload(f.account, 2, seals_old.escrow.share.to_vec());
             s.tenant_escrow_upload(f.account, 5, seals_latest.escrow.share.to_vec());
             s.escrow_upload(f.account, 5, user_seals.escrow.share.to_vec());
@@ -3505,7 +3520,8 @@ mod got42_sweep {
             let tenant_rec = f.tenant_recovery_roster(T + 1);
             let t_hash = tenant_rec.hash(crypto).unwrap();
             s.set_server_time(ServerTime(T + 1));
-            s.publish_roster(f.account, tenant_rec.tls_serialize_detached().unwrap());
+            s.publish_roster(f.account, tenant_rec.tls_serialize_detached().unwrap())
+                .unwrap();
             s.set_tenant_admin_set(f.set_v2.clone());
             // Even with 2 valid distinct admin approvals, after_delay waits 72 h.
             s.put_admin_approval(f.approve(&f.adm1, t_hash, 2));
@@ -3556,8 +3572,11 @@ mod got42_sweep {
             assert_eq!(s.escrow_release(f.account, 5, t_hash), None);
             let user_rec = f.user_recovery_roster(T + 1);
             let u_hash = user_rec.hash(crypto).unwrap();
+            // The tenant roster is in effect, so only a dishonest server still stores this one.
+            s.attack(Attack::DeliverLateObjects { account: f.account });
             s.set_server_time(ServerTime(T + 1));
-            s.publish_roster(f.account, user_rec.tls_serialize_detached().unwrap());
+            s.publish_roster(f.account, user_rec.tls_serialize_detached().unwrap())
+                .unwrap();
             s.set_server_time(ServerTime(T + 1 + RECOVERY_DELAY_SECS));
             assert_eq!(
                 s.tenant_escrow_decision(f.account, u_hash),
@@ -3588,7 +3607,8 @@ mod got42_sweep {
 
             let mut s = MaliciousServer::default();
             s.set_server_time(ServerTime(T));
-            s.publish_roster(f.account, f.genesis.tls_serialize_detached().unwrap());
+            s.publish_roster(f.account, f.genesis.tls_serialize_detached().unwrap())
+                .unwrap();
             s.tenant_escrow_upload(f.account, 3, vec![0x99; ESCROW_SHARE_LEN]);
             s.tenant_escrow_upload(f.account, 7, seals.escrow.share.to_vec());
             s.set_tenant_admin_set(f.set_v2.clone());
@@ -3596,7 +3616,8 @@ mod got42_sweep {
             let tenant_rec = f.tenant_recovery_roster(T + 1);
             let t_hash = tenant_rec.hash(crypto).unwrap();
             s.set_server_time(ServerTime(T + 1));
-            s.publish_roster(f.account, tenant_rec.tls_serialize_detached().unwrap());
+            s.publish_roster(f.account, tenant_rec.tls_serialize_detached().unwrap())
+                .unwrap();
 
             // 0 approvals -> NotYet.
             s.set_server_time(ServerTime(T + 2));
@@ -3724,14 +3745,16 @@ mod got42_sweep {
 
             let mut s = MaliciousServer::default();
             s.set_server_time(ServerTime(T));
-            s.publish_roster(f.account, f.genesis.tls_serialize_detached().unwrap());
+            s.publish_roster(f.account, f.genesis.tls_serialize_detached().unwrap())
+                .unwrap();
             s.tenant_escrow_upload(f.account, 3, seals.escrow.share.to_vec());
 
             let t_start = T + 100;
             let proposal = f.tenant_recovery_roster(t_start);
             let p_hash = proposal.hash(crypto).unwrap();
             s.set_server_time(ServerTime(t_start));
-            s.publish_roster(f.account, proposal.tls_serialize_detached().unwrap());
+            s.publish_roster(f.account, proposal.tls_serialize_detached().unwrap())
+                .unwrap();
 
             let mut view = f.view();
             assert_eq!(
@@ -3951,14 +3974,16 @@ mod got42_sweep {
 
         let mut s = MaliciousServer::default();
         s.set_server_time(ServerTime(T));
-        s.publish_roster(f.account, f.genesis.tls_serialize_detached().unwrap());
+        s.publish_roster(f.account, f.genesis.tls_serialize_detached().unwrap())
+            .unwrap();
         s.tenant_escrow_upload(f.account, 4, seals.escrow.share.to_vec());
         s.set_tenant_admin_set(f.set_v2.clone());
 
         let tenant_rec = f.tenant_recovery_roster(T + 1);
         let t_hash = tenant_rec.hash(crypto).unwrap();
         s.set_server_time(ServerTime(T + 1));
-        s.publish_roster(f.account, tenant_rec.tls_serialize_detached().unwrap());
+        s.publish_roster(f.account, tenant_rec.tls_serialize_detached().unwrap())
+            .unwrap();
 
         // T9 client gate refuses an immediately-installed tenant roster even if server releases early.
         let mut view = f.view();

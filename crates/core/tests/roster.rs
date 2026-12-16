@@ -2,7 +2,7 @@ use gotthard_core::{
     decode_exact,
     device::{identity_of, Device},
     roster::*,
-    AccountId, CoreError, PROTOCOL_VERSION,
+    AccountId, CoreError, DeviceId, PROTOCOL_VERSION,
 };
 use gotthard_testkit::sample;
 use openmls_libcrux_crypto::Provider;
@@ -1336,44 +1336,36 @@ fn malformed_removal_seals_do_not_change_the_effective_roster() {
 }
 
 #[test]
-fn readded_device_with_new_key_matches_seal_by_device_and_key_pair() {
+fn rotated_device_matches_seal_by_device_and_key_pair() {
     use gotthard_core::authorship::{AuthorDirectory, AuthorStatus};
     let f = Setup::new();
     let c = f.p.crypto();
-    let mut parent = f.g.clone();
-    let mut chain = vec![parent.clone()];
-    let mut next = f.next();
-    let old = next.devices.pop().unwrap();
+    let old = entry(&f.b);
     let mut replacement = old.clone();
     replacement.signature_key = f.c.public_key().to_vec();
-    for version in 1..=3 {
-        next.prev = parent.hash(c).unwrap();
-        next.version = version;
-        next.removals.clear();
-        match version {
-            1 | 3 => {
-                let removed = if version == 1 { &old } else { &replacement };
-                next.devices.retain(|e| e.device != old.device);
-                next.removals.push(RemovalSeal {
-                    authored_count: 1,
-                    authored_root: Some([version as u8; 32]),
-                    ..RemovalSeal::unsealed(removed)
-                });
-            }
-            _ => next.devices.push(replacement.clone()),
-        }
-        parent = device(next.clone(), &f.a);
-        chain.push(parent.clone());
-    }
+    let seal = |e: &RosterEntry, root| RemovalSeal {
+        authored_count: 1,
+        authored_root: Some(root),
+        ..RemovalSeal::unsealed(e)
+    };
+    let mut rotation = key_swap(&f.g, &f, &f.b).roster;
+    rotation.removals = vec![seal(&old, [1; 32])];
+    let rotation = device(rotation, &f.b);
+    let mut last = successor(&f, &rotation);
+    last.devices.retain(|e| e.device != old.device);
+    last.removals = vec![seal(&replacement, [2; 32])];
+    let removals = last.removals.clone();
+    let last = device(last, &f.a);
+    let chain = [f.g.clone(), rotation, last.clone()];
     let mut view = RosterView::from_history(&chain, sample(T), c).unwrap();
-    for (version, entry, root) in [(0, old, [1; 32]), (2, replacement, [3; 32])] {
+    for (version, entry, root) in [(0, old, [1; 32]), (1, replacement, [2; 32])] {
         assert!(
             matches!(view.status(f.a.account,entry.device,version,sample(T),c,&mut gotthard_core::VecSink::default()),
             AuthorStatus::Removed { pk, seal:Some(seal) } if pk == entry.signature_key && seal.authored_root == root)
         );
     }
-    let mut edit = successor(&f, &parent);
-    edit.removals = next.removals;
+    let mut edit = successor(&f, &last);
+    edit.removals = removals;
     edit.removals[0].authored_root = Some([4; 32]);
     assert_eq!(
         view.apply(device(edit, &f.a), sample(T), c),
@@ -1403,72 +1395,6 @@ fn removal_wire_rejects_invalid_key_lengths_optional_tags_and_excess_entries() {
     assert!(decode_exact::<DeviceRoster>(&oversized.tls_serialize_detached().unwrap()).is_err());
 }
 
-#[test]
-fn recovery_backfill_stops_when_the_same_key_is_readded() {
-    check_second_lifetime_seal(true);
-}
-
-#[test]
-fn recovery_backfill_ignores_seal_for_a_replacement_key() {
-    check_second_lifetime_seal(false);
-}
-
-fn check_second_lifetime_seal(same_key: bool) {
-    use gotthard_core::authorship::{AuthorDirectory, AuthorStatus};
-    let f = Setup::new();
-    let c = f.p.crypto();
-    let mut view = f.view();
-    let mut drop = f.next();
-    drop.devices.retain(|d| d.device != f.b.id);
-    drop.removals.push(RemovalSeal {
-        device: f.b.id,
-        signature_key: f.b.public_key().to_vec(),
-        authored_root: None,
-        authored_count: 0,
-    });
-    let recovery = drop.sign(f.r.signer(), SignerKind::Recovery).unwrap();
-    assert!(matches!(
-        view.apply(recovery.clone(), sample(T), c),
-        Ok(RosterChange::PendingRecovery { .. })
-    ));
-    let t = T + RECOVERY_DELAY_SECS;
-    assert_eq!(view.effective(sample(t)).version, 1);
-    let mut add = successor(&f, &recovery);
-    let mut returning = entry(if same_key { &f.b } else { &f.c });
-    returning.device = f.b.id;
-    returning.added_at = t;
-    add.devices.push(returning);
-    let add = device(add, &f.a);
-    assert_eq!(
-        view.apply(add.clone(), sample(t), c),
-        Ok(RosterChange::Applied)
-    );
-    let mut remove = successor(&f, &add);
-    remove.removals = removal_fixture::empty_index_drops(&remove, |e| e.device == f.b.id, c);
-    remove.devices.retain(|d| d.device != f.b.id);
-    view.apply(device(remove, &f.a), sample(t), c).unwrap();
-    let now = sample(t + RECOVERY_DELAY_SECS);
-    assert_eq!(view.effective(now).version, 3);
-    let mut status = |version| {
-        view.status(
-            f.a.account,
-            f.b.id,
-            version,
-            now,
-            c,
-            &mut gotthard_core::VecSink::default(),
-        )
-    };
-    assert!(matches!(
-        status(2),
-        AuthorStatus::Removed { seal: Some(_), .. }
-    ));
-    assert!(matches!(
-        status(0),
-        AuthorStatus::Removed { seal: None, .. }
-    ));
-}
-
 /// A phone-signed roster that keeps the laptop's ID and `added_at` but lists the thief's key.
 fn key_swap(parent: &SignedRoster, f: &Setup, signer: &Device) -> SignedRoster {
     let mut n = successor(f, parent);
@@ -1494,7 +1420,7 @@ fn key_swap_by_other_device_refused() {
     let now = sample(T + 2 * NEW_DEVICE_COOL_OFF_SECS);
     assert_eq!(
         view.apply(key_swap(&parent, &f, &f.a), now, c),
-        Err(CoreError::Codec)
+        Err(CoreError::DeviceIdReused)
     );
     assert_eq!(view.effective(now), &parent.roster);
     // The laptop itself may rotate to the same key.
@@ -1514,7 +1440,7 @@ fn a_device_cannot_rotate_itself_and_another_device_together() {
     n.devices[0].signature_key = replacement.public_key().to_vec();
     assert_eq!(
         f.view().apply(device(n, &f.a), sample(T), c),
-        Err(CoreError::Codec)
+        Err(CoreError::DeviceIdReused)
     );
 }
 
@@ -1525,7 +1451,7 @@ fn key_swap_with_two_devices_never_becomes_pending() {
     let mut view = f.view();
     assert_eq!(
         view.apply(key_swap(&f.g, &f, &f.a), sample(T), c),
-        Err(CoreError::Codec)
+        Err(CoreError::DeviceIdReused)
     );
     assert!(view.pending().is_none());
     let later = sample(T + RECOVERY_DELAY_SECS);
@@ -1549,7 +1475,7 @@ fn key_swap_leaves_a_pending_proposal_in_place() {
     ));
     assert_eq!(
         view.apply(key_swap(&parent, &f, &f.a), now, c),
-        Err(CoreError::Codec)
+        Err(CoreError::DeviceIdReused)
     );
     assert_eq!(view.pending().map(|(p, _)| p), Some(&recovery));
 }
@@ -1579,7 +1505,7 @@ fn key_swap_is_refused_on_replay_and_restart() {
     assert!(RosterView::from_history(&chain(&honest), sample(T), c).is_ok());
     assert_eq!(
         RosterView::from_history(&chain(&swapped), sample(T), c).err(),
-        Some(CoreError::Codec)
+        Some(CoreError::DeviceIdReused)
     );
 
     // Same encoded state, with only the signed roster replaced.
@@ -1590,7 +1516,7 @@ fn key_swap_is_refused_on_replay_and_restart() {
     assert!(RosterView::decode_state(&state, c).is_ok());
     assert_eq!(
         RosterView::decode_state(&replace_once(&state, &honest, &swapped), c).err(),
-        Some(CoreError::Codec)
+        Some(CoreError::DeviceIdReused)
     );
 }
 
@@ -1611,7 +1537,7 @@ fn pending_key_swap_is_refused_on_restart() {
     let swapped = key_swap(&f.g, &f, &f.a);
     assert_eq!(
         RosterView::decode_state(&replace_once(&state, &sensitive, &swapped), c).err(),
-        Some(CoreError::Codec)
+        Some(CoreError::DeviceIdReused)
     );
 }
 
@@ -1903,4 +1829,166 @@ fn vetoed_removal_installs_once_its_signer_is_established() {
         view.apply(next, sample(at + DAY), c),
         Err(CoreError::RosterFork)
     );
+}
+
+/// `b` is out of the effective chain, removed by `a`.
+fn without_b(f: &Setup) -> Vec<SignedRoster> {
+    vec![f.g.clone(), removal(f, &f.g, &f.b, &f.a)]
+}
+
+fn with_entry(f: &Setup, parent: &SignedRoster, id: DeviceId, key: &Device) -> DeviceRoster {
+    let mut n = successor(f, parent);
+    n.devices.push(RosterEntry {
+        device: id,
+        ..entry(key)
+    });
+    n
+}
+
+#[test]
+fn removed_device_id_never_returns_whoever_signs() {
+    let mut f = Setup::with_tenant_recovery();
+    let tenant = Device::generate(&f.p, f.a.account).unwrap();
+    let mut genesis = f.g.roster.clone();
+    genesis.recovery_signers[1].signature_key = tenant.public_key().to_vec();
+    f.g = device(genesis, &f.a);
+    let c = f.p.crypto();
+    let mut chain = without_b(&f);
+    // The same holds right after the removal and one version later.
+    for _ in 0..2 {
+        let tip = chain.last().unwrap().clone();
+        for key in [&f.b, &f.c] {
+            for (signer, kind) in [
+                (&f.a, SignerKind::Device),
+                (&f.r, SignerKind::Recovery),
+                (&tenant, SignerKind::Recovery),
+            ] {
+                let returning = with_entry(&f, &tip, f.b.id, key)
+                    .sign(signer.signer(), kind)
+                    .unwrap();
+                let mut view = RosterView::from_history(&chain, sample(T), c).unwrap();
+                assert_eq!(
+                    view.apply(returning, sample(T), c),
+                    Err(CoreError::DeviceIdReused)
+                );
+                assert!(view.pending().is_none());
+                assert_eq!(view.effective(sample(T)), &tip.roster);
+                // The same device under a new ID is fine.
+                let fresh = with_entry(&f, &tip, f.c.id, key)
+                    .sign(signer.signer(), kind)
+                    .unwrap();
+                assert!(view.apply(fresh, sample(T), c).is_ok());
+            }
+        }
+        chain.push(device(successor(&f, &tip), &f.a));
+    }
+}
+
+#[test]
+fn chain_that_reuses_a_device_id_is_refused_on_replay_and_restart() {
+    let f = Setup::new();
+    let c = f.p.crypto();
+    let mut honest = without_b(&f);
+    let reused = device(with_entry(&f, &honest[1], f.b.id, &f.c), &f.a);
+    honest.push(device(with_entry(&f, &honest[1], f.c.id, &f.c), &f.a));
+    let mut bad = honest.clone();
+    bad[2] = reused.clone();
+    assert!(RosterView::from_history(&honest, sample(T), c).is_ok());
+    assert_eq!(
+        RosterView::from_history(&bad, sample(T), c).err(),
+        Some(CoreError::DeviceIdReused)
+    );
+    // Same encoded state, with only the signed roster replaced.
+    let state = RosterView::from_history(&honest, sample(T), c)
+        .unwrap()
+        .encode_state()
+        .unwrap();
+    assert!(RosterView::decode_state(&state, c).is_ok());
+    assert!(matches!(
+        RosterView::decode_state(&replace_once(&state, &honest[2], &reused), c),
+        Err(CoreError::DeviceIdReused)
+    ));
+}
+
+#[test]
+fn pending_change_that_reuses_a_device_id_is_refused_on_restart() {
+    let f = Setup::new();
+    let c = f.p.crypto();
+    let chain = without_b(&f);
+    let signed = |id| {
+        with_entry(&f, &chain[1], id, &f.c)
+            .sign(f.r.signer(), SignerKind::Recovery)
+            .unwrap()
+    };
+    let mut view = RosterView::from_history(&chain, sample(T), c).unwrap();
+    let honest = signed(f.c.id);
+    assert_pending(&mut view, &honest, T, &f);
+    let state = view.encode_state().unwrap();
+    assert!(RosterView::decode_state(&state, c).is_ok());
+    assert!(matches!(
+        RosterView::decode_state(&replace_once(&state, &honest, &signed(f.b.id)), c),
+        Err(CoreError::DeviceIdReused)
+    ));
+}
+
+#[test]
+fn undone_removal_leaves_the_device_listed_under_its_id() {
+    let f = Setup::new();
+    let c = f.p.crypto();
+    let (mut view, added, at) = x_added(&f);
+    let next = removal(&f, &added, &f.b, &f.c);
+    assert_pending(&mut view, &next, at + 1, &f);
+    let hash = next.hash(c).unwrap();
+    let mut sink = gotthard_core::VecSink::default();
+    view.deny_pending(hash, f.b.signer(), sample(at + 2), c, &mut sink)
+        .unwrap();
+    let later = sample(at + 2 + RECOVERY_DELAY_SECS);
+    assert_eq!(view.effective(later), &added.roster);
+    // The chain goes on with `b` in it.
+    let onward = device(successor(&f, &added), &f.b);
+    assert_eq!(
+        view.apply(onward.clone(), later, c),
+        Ok(RosterChange::Applied)
+    );
+    assert_eq!(view.effective(later), &onward.roster);
+}
+
+#[test]
+fn id_from_a_stopped_addition_is_not_used_up() {
+    let f = Setup::new();
+    let c = f.p.crypto();
+    let mut view = f.view();
+    let recovery = f.recovery();
+    assert_pending(&mut view, &recovery, T, &f);
+    let mut sink = gotthard_core::VecSink::default();
+    let hash = recovery.hash(c).unwrap();
+    view.deny_pending(hash, f.a.signer(), sample(T + 1), c, &mut sink)
+        .unwrap();
+    assert_eq!(
+        view.apply(device(f.add(), &f.a), sample(T + 2), c),
+        Ok(RosterChange::Applied)
+    );
+}
+
+#[test]
+fn rotated_device_id_cannot_return_after_its_removal() {
+    let f = Setup::new();
+    let c = f.p.crypto();
+    let rotated = key_swap(&f.g, &f, &f.b);
+    let mut n = successor(&f, &rotated);
+    n.removals = removal_fixture::empty_index_drops(&n, |e| e.device == f.b.id, c);
+    n.devices.retain(|d| d.device != f.b.id);
+    let removed = device(n, &f.a);
+    let chain = [f.g.clone(), rotated, removed.clone()];
+    let mut view = RosterView::from_history(&chain, sample(T), c).unwrap();
+    for key in [&f.b, &f.c] {
+        assert_eq!(
+            view.apply(
+                device(with_entry(&f, &removed, f.b.id, key), &f.a),
+                sample(T),
+                c
+            ),
+            Err(CoreError::DeviceIdReused)
+        );
+    }
 }

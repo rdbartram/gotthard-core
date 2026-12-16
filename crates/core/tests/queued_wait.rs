@@ -51,10 +51,12 @@ fn devices() -> Late {
 }
 
 fn publish(server: &mut HonestServer, roster: &SignedRoster) {
-    server.publish_roster(
-        roster.roster.account,
-        roster.tls_serialize_detached().unwrap(),
-    );
+    server
+        .publish_roster(
+            roster.roster.account,
+            roster.tls_serialize_detached().unwrap(),
+        )
+        .unwrap();
 }
 
 /// Queue the MLS Remove of `target` without a new roster.
@@ -465,7 +467,7 @@ fn another_change_during_a_queued_wait_cancels_it() {
     // First view: the proposal with a commit that C cannot use.
     let mut early = HonestServer::default();
     for raw in l.server.rosters(l.a.device.account) {
-        early.publish_roster(l.a.device.account, raw);
+        early.publish_roster(l.a.device.account, raw).unwrap();
     }
     let since = l.server.fetch(l.a.account.id().0, 0);
     for (_, msg) in since {

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# The core must not build for the browser target unless the application chose a random source.
-# See README.md, "Building for the browser". This does not show that a browser build works.
+# Pass only if cargo check fails for the browser target and its output includes
+# getrandom's missing-source message. Cargo can stop at getrandom before it
+# checks the core, so this check can miss other browser build errors.
+# See README.md, "Building for the browser".
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

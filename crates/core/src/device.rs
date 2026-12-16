@@ -78,13 +78,41 @@ impl Signer for SignatureKeyPair {
     }
 }
 
+pub(crate) type LocalTable = std::sync::Weak<std::sync::Mutex<crate::store::lineage::LineageTable>>;
+
+/// This device's identity and signing key.
+///
+/// Create or restore the [`Account`](crate::account::Account) before creating or
+/// joining spaces with the same `Device`. Admissions register with the account
+/// bound last. A space admitted earlier stays unregistered, and another group's
+/// claim can block its reads, until it is listed in
+/// [`content_read_authority`](crate::account::Account::content_read_authority).
+/// Keep one live `Account` per `Device`: a second one takes over registration.
 pub struct Device {
+    // Admissions through this device register with its current account. A
+    // restored account replaces this link without retaining the previous one.
+    lineage: std::sync::Mutex<LocalTable>,
     pub id: DeviceId,
     pub account: AccountId,
     signer: Arc<SignatureKeyPair>,
 }
 
 impl Device {
+    pub(crate) fn bind_lineage(
+        &self,
+        table: crate::store::lineage::LineageTable,
+    ) -> Arc<std::sync::Mutex<crate::store::lineage::LineageTable>> {
+        let shared = Arc::new(std::sync::Mutex::new(table));
+        *self.lineage.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&shared);
+        shared
+    }
+    pub(crate) fn local_table(&self) -> LocalTable {
+        self.lineage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn generate(p: &impl OpenMlsProvider, account: AccountId) -> Result<Self, CoreError> {
         let id = DeviceId::random(p.rand())?;
         let (secret, public) = p
@@ -96,6 +124,7 @@ impl Device {
         Ok(Self {
             id,
             account,
+            lineage: Default::default(),
             signer: Arc::new(signer),
         })
     }
@@ -109,6 +138,7 @@ impl Device {
         Self {
             account,
             id,
+            lineage: Default::default(),
             signer: Arc::new(signer),
         }
     }

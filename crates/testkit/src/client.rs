@@ -2,7 +2,7 @@
 mod reports;
 
 use self::reports::{Report, ReportScan, SyncReports};
-use crate::DeliveryServer;
+use crate::{DeliveryServer, PublishRefusal};
 use gotthard_core::{
     account::{seal_key_package, Account, AccountEvent, BackfillOmission, PairingOffer},
     authorship::{
@@ -32,7 +32,7 @@ use gotthard_core::{
     VecSink, GOTTHARD_SUITE,
 };
 use openmls::prelude::{
-    tls_codec::Serialize, KeyPackageIn, MlsMessageBodyIn, MlsMessageIn, OpenMlsCrypto,
+    tls_codec::Serialize, KeyPackage, KeyPackageIn, MlsMessageBodyIn, MlsMessageIn, OpenMlsCrypto,
     OpenMlsProvider, ProtocolVersion,
 };
 use openmls_libcrux_crypto::Provider;
@@ -59,6 +59,9 @@ pub struct TestClient {
     /// Work error displaced by an owed report in the latest sync or veto-only sync.
     pub last_displaced_sync_error: Option<CoreError>,
     pub last_security_events: Vec<gotthard_core::SecurityEvent>,
+    /// Proposals whose veto the server refused with "already took effect". The device still
+    /// refuses them. The app must show this to the person, once for each proposal.
+    pub already_took_effect: BTreeSet<[u8; 32]>,
     now: TimeSample,
     pub p: Provider,
     pub device: Device,
@@ -184,19 +187,12 @@ pub fn wrap_blob_key(
     Ok(format!("wrap/{}/{}/{}", hex(&space.0), to_epoch, hex(&digest)).into_bytes())
 }
 
-/// Vetoes use a separate transport channel from the append-only roster log.
-fn broadcast_veto(
-    s: &mut dyn DeliveryServer,
-    message: &PendingVetoMessage,
-) -> Result<(), CoreError> {
-    let key = format!(
-        "pending-veto/{}/{}/{}",
-        hex(&message.proposal.roster.account.0),
-        hex(&message.veto.proposal_hash),
-        hex(&message.veto.signer_device.0)
-    );
-    s.put_blob(key.into_bytes(), bytes(message)?);
-    Ok(())
+/// A version already in effect at the server conflicts with the one this device published.
+/// Like every `RosterFork`, it needs the person's attention. The server's word installs nothing.
+fn roster_refused(refusal: PublishRefusal) -> CoreError {
+    match refusal {
+        PublishRefusal::AlreadyTookEffect => CoreError::RosterFork,
+    }
 }
 
 /// Post a parent device's tenant history deny ([`RosterView::deny_tenant_history`]) on the
@@ -204,8 +200,8 @@ fn broadcast_veto(
 pub fn post_tenant_history_deny(
     s: &mut dyn DeliveryServer,
     message: &PendingVetoMessage,
-) -> Result<(), CoreError> {
-    broadcast_veto(s, message)
+) -> Result<(), PublishRefusal> {
+    s.post_veto(message)
 }
 
 /// Hand the opener's view every tenant history deny the server holds for the tenant roster
@@ -243,6 +239,7 @@ fn is_invalid_pending_veto_input(err: &CoreError) -> bool {
     matches!(
         err,
         CoreError::Codec
+            | CoreError::DeviceIdReused
             | CoreError::UnsupportedVersion { .. }
             | CoreError::UnsupportedSuite
             | CoreError::RosterChainMissing
@@ -364,10 +361,12 @@ fn unwrap_space_history(
     if start_epoch <= down_to {
         return Ok(());
     }
-    let Some(start_key) = space.history().get(space.id(), start_epoch).cloned() else {
+    let Some(start_key) = space.history().known(space.id(), start_epoch).cloned() else {
         return Ok(());
     };
-    let mut walker = HistoryWalker::new(start_key, wraps, down_to)?;
+    let members = space.membership_at_current_epoch()?;
+    let mut walker = HistoryWalker::new(start_key, wraps, down_to)?
+        .with_current_members(members.into_iter().map(|m| m.account));
     while walker.next_page_into_observing(space.history_mut(), crypto, verification, |r| {
         receipts.push(r)
     })? == WalkStep::More
@@ -393,8 +392,9 @@ impl TestClient {
         let device = Device::generate(&p, id)?;
         let (code, public) = generate_recovery_key(&p)?;
         let seal = code.seal_keypair(id, p.crypto())?.public;
-        let (account, first) = Account::create(&p, &device, public, seal, None, now)?;
-        s.publish_roster(id, bytes(&first)?);
+        let (account, first) = Account::create(&p, &device, public, seal, now)?;
+        s.publish_roster(id, bytes(&first)?)
+            .map_err(roster_refused)?;
         s.publish_key_package(device.id, bytes(&device.key_package(&p)?)?);
         let mut client = Self {
             p,
@@ -415,6 +415,7 @@ impl TestClient {
             last_sync_error_events: Vec::new(),
             last_displaced_sync_error: None,
             last_security_events: Vec::new(),
+            already_took_effect: BTreeSet::new(),
             now,
         };
         client.publish_account_recovery_state(s)?;
@@ -434,7 +435,8 @@ impl TestClient {
         self.last_security_events.extend(events.0);
         let (proposal, manifest) = result?;
         crate::server::publish_removal_manifest(s, self.device.account, target, &manifest)?;
-        s.publish_roster(self.device.account, bytes(&proposal)?);
+        s.publish_roster(self.device.account, bytes(&proposal)?)
+            .map_err(roster_refused)?;
         Ok(proposal)
     }
 
@@ -452,12 +454,23 @@ impl TestClient {
         s: &mut dyn DeliveryServer,
         now: TimeSample,
     ) -> Result<Self, CoreError> {
+        self.try_add_own_device_with(s, now, |device, p| device.key_package(p))
+    }
+
+    /// [`Self::try_add_own_device`] with a key package made by the test, such as one that
+    /// expires soon.
+    pub fn try_add_own_device_with(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+        key_package: impl FnOnce(&Device, &Provider) -> Result<KeyPackage, CoreError>,
+    ) -> Result<Self, CoreError> {
         // Simulate the QR scan. This is the only out-of-band transfer.
         let offer = self.account.start_pairing(&self.p)?;
         let scanned = PairingOffer::from_bytes(&offer.to_bytes())?;
         let p = provider()?;
         let device = Device::generate(&p, scanned.account)?;
-        let kp = device.key_package(&p)?;
+        let kp = key_package(&device, &p)?;
         s.publish_key_package(device.id, seal_key_package(&p, &scanned, &kp)?);
         let incoming = s
             .claim_key_package(device.id)
@@ -475,7 +488,8 @@ impl TestClient {
             )?,
             wrap_bytes,
         );
-        s.publish_roster(self.device.account, bytes(&approval.roster)?);
+        s.publish_roster(self.device.account, bytes(&approval.roster)?)
+            .map_err(roster_refused)?;
         self.cursor = s.post(self.account.id().0, approval.commit);
         // Carry the delivery cursor as queue metadata alongside the paired response.
         s.send_welcome(
@@ -571,6 +585,7 @@ impl TestClient {
             last_sync_error_events: Vec::new(),
             last_displaced_sync_error: None,
             last_security_events: Vec::new(),
+            already_took_effect: BTreeSet::new(),
             now,
             account,
         })
@@ -587,7 +602,7 @@ impl TestClient {
             .roster()
             .apply(proposal, now, self.p.crypto())?;
         if let RosterChange::BroadcastPendingVeto(message) = &change {
-            broadcast_veto(s, message)?;
+            self.post_veto(s, message);
         }
         Ok(change)
     }
@@ -606,7 +621,7 @@ impl TestClient {
             self.p.crypto(),
             sink,
         )?;
-        broadcast_veto(s, &message)?;
+        self.post_veto(s, &message);
         self.sync_reports.remember(proposal_hash, Report::Vetoed);
         Ok(message)
     }
@@ -630,7 +645,7 @@ impl TestClient {
         let events = self.account.process_with_events(&self.p, msg, now, sink)?;
         for event in &events {
             if let AccountEvent::BroadcastPendingVeto(message) = event {
-                broadcast_veto(s, message)?;
+                self.post_veto(s, message);
             }
         }
         Ok(events)
@@ -638,10 +653,24 @@ impl TestClient {
 
     /// Republish retained vetoes on each sync so a lost broadcast can be delivered.
     pub fn retry_pending_vetoes(&mut self, s: &mut dyn DeliveryServer) -> Result<(), CoreError> {
-        for veto in self.account.roster().pending_vetoes() {
-            broadcast_veto(s, veto)?;
+        let held: Vec<_> = self.account.roster().pending_vetoes().cloned().collect();
+        for veto in &held {
+            self.post_veto(s, veto);
         }
         Ok(())
+    }
+
+    /// Send a veto. If the server says that the change already took effect, tell the person
+    /// once, and keep the veto. Only the person can settle it
+    /// ([`RosterView::accept_denied_change`]), because a dishonest server could otherwise cancel
+    /// a Stop.
+    fn post_veto(&mut self, s: &mut dyn DeliveryServer, message: &PendingVetoMessage) {
+        match s.post_veto(message) {
+            Ok(()) => {}
+            Err(PublishRefusal::AlreadyTookEffect) => {
+                self.already_took_effect.insert(message.veto.proposal_hash);
+            }
+        }
     }
 
     pub fn sync_pending_vetoes(
@@ -662,7 +691,7 @@ impl TestClient {
         message: &PendingVetoMessage,
         batch: &mut SyncEvents,
     ) -> Result<(), CoreError> {
-        broadcast_veto(server, message)?;
+        self.post_veto(server, message);
         self.sync_reports
             .remember(message.veto.proposal_hash, Report::Vetoed);
         batch.record_veto();
@@ -757,7 +786,11 @@ impl TestClient {
     ) -> Result<Vec<String>, CoreError> {
         let retry = self.sync_reports.pending();
         let mut batch = SyncEvents::default();
+        let told = self.already_took_effect.len();
         let work = self.sync_work(s, now, sink, &mut batch);
+        for _ in told..self.already_took_effect.len() {
+            batch.events.push("AlreadyTookEffect".into());
+        }
         if batch.awaiting_remove.is_some() {
             self.sync_reports.defer(Report::Fork, 1);
         }
@@ -1036,6 +1069,7 @@ impl TestClient {
                     }
                     Err(
                         CoreError::Codec
+                        | CoreError::DeviceIdReused
                         | CoreError::UnsupportedVersion { .. }
                         | CoreError::UnsupportedSuite
                         | CoreError::RosterChainMissing
@@ -1187,7 +1221,8 @@ impl TestClient {
                 crate::server::publish_removal_manifest(s, self.device.account, *device, manifest)?;
             }
             self.recovery_backfill = Some(update.roster.hash(self.p.crypto())?);
-            s.publish_roster(self.device.account, bytes(&update.roster)?);
+            s.publish_roster(self.device.account, bytes(&update.roster)?)
+                .map_err(roster_refused)?;
             return Ok(());
         }
         let account_group = self.account.id();
@@ -2087,7 +2122,8 @@ impl TestClient {
 
         // Simulation: the server's own clock reads `start` when it first sees the proposal.
         s.set_server_time(ServerTime(start.wall_secs));
-        s.publish_roster(account, bytes(&proposal)?);
+        s.publish_roster(account, bytes(&proposal)?)
+            .map_err(roster_refused)?;
         let mut sink = VecSink::default();
         let mut view = observe_recovery(&initial_chain, proposal, start, p.crypto(), &mut sink)?;
 
@@ -2263,6 +2299,7 @@ impl TestClient {
             last_sync_error_events: Vec::new(),
             last_displaced_sync_error: None,
             last_security_events: Vec::new(),
+            already_took_effect: BTreeSet::new(),
             now: complete,
         };
         client.recovery_index = Some(released);
@@ -2631,8 +2668,8 @@ mod tests {
     }
 
     #[test]
-    fn backfill_exposes_the_returned_device_while_publishing_the_other_list() {
-        use gotthard_core::roster::{RosterEntry, SignerKind, RECOVERY_DELAY_SECS};
+    fn backfill_exposes_the_omitted_device_while_publishing_the_other_list() {
+        use gotthard_core::roster::{RemovalSeal, RosterEntry, SignerKind, RECOVERY_DELAY_SECS};
         let mut s = HonestServer::default();
         let (mut old, code) = TestClient::first_device(&mut s, sample(10));
         let other = old.add_own_device(&mut s, sample(20));
@@ -2646,28 +2683,207 @@ mod tests {
         next.prev = tip.hash(client.p.crypto()).unwrap();
         next.version += 1;
         next.removals.clear();
-        next.devices.push(RosterEntry {
+        let lost = RosterEntry {
             device: old.device.id,
             signature_key: old.device.public_key().to_vec(),
             added_at: done.wall_secs,
-        });
-        let returned = next
+        };
+        let mut returning = next.clone();
+        returning.devices.push(lost.clone());
+        let returning = returning
             .sign(client.device.signer(), SignerKind::Device)
             .unwrap();
-        // Apply the signed roster before publication. Sync alone does not
-        // adopt a device addition without its matching MLS commit.
         assert_eq!(
-            client.receive_roster(&mut s, returned, done),
-            Ok(RosterChange::Applied)
+            client.receive_roster(&mut s, returning, done),
+            Err(CoreError::DeviceIdReused)
         );
-        client.sync(&mut s, done).unwrap();
+        // A list for the lost device that took effect earlier is not published again.
+        next.removals =
+            vec![RemovalSeal::from_index(&lost, &Default::default(), client.p.crypto()).unwrap()];
+        let sealed = next
+            .sign(client.device.signer(), SignerKind::Device)
+            .unwrap();
+        assert!(matches!(
+            client.receive_roster(&mut s, sealed, done),
+            Ok(RosterChange::PendingRecovery { .. })
+        ));
+        client
+            .sync(&mut s, sample(done.wall_secs + RECOVERY_DELAY_SECS))
+            .unwrap();
         assert_eq!(
             client.backfill_omissions,
-            BTreeMap::from([(old.device.id, BackfillOmission::Returned)])
+            BTreeMap::from([(old.device.id, BackfillOmission::AlreadySealed)])
         );
         let (pending, _) = client.account.roster().pending().unwrap();
         assert_eq!(pending.roster.removals.len(), 1);
         assert_eq!(pending.roster.removals[0].device, other.device.id);
+    }
+
+    /// The laptop signs the removal, and the watch commits the matching MLS Remove.
+    fn remove_fully(
+        s: &mut HonestServer,
+        laptop: &mut TestClient,
+        watch: &TestClient,
+        target: &Device,
+        now: TimeSample,
+    ) {
+        use openmls::prelude::{GroupId, MlsGroup};
+        laptop.revoke_device(s, target.id, now).unwrap();
+        let id = laptop.account.id();
+        let mut group = MlsGroup::load(watch.p.storage(), &GroupId::from_slice(&id.0))
+            .unwrap()
+            .unwrap();
+        let leaf = group
+            .members()
+            .find(|m| m.signature_key == target.public_key())
+            .unwrap()
+            .index;
+        let (remove, _, _) = group
+            .remove_members(&watch.p, watch.device.signer(), &[leaf])
+            .unwrap();
+        group.merge_pending_commit(&watch.p).unwrap();
+        s.post(id.0, bytes(&remove).unwrap());
+        laptop.sync(s, now).unwrap();
+        let key = target.public_key();
+        assert!(!laptop.account.roster().contains_key(key, now));
+    }
+
+    struct ReusedIds {
+        laptop: TestClient,
+        watch: TestClient,
+        phone: TestClient,
+        code: RecoveryCode,
+        now: TimeSample,
+        lists: [SignedRoster; 2],
+    }
+
+    /// The laptop removed a tablet; the hostile phone is still listed. The phone signs two lists
+    /// that reuse a device ID: one lists the tablet again, one gives the laptop another key.
+    fn lists_that_reuse_an_id(s: &mut HonestServer) -> ReusedIds {
+        use gotthard_core::roster::{RosterEntry, SignerKind, NEW_DEVICE_COOL_OFF_SECS};
+        let (mut laptop, code) = TestClient::first_device(s, sample(10));
+        let phone = laptop.add_own_device(s, sample(20));
+        let tablet = laptop.add_own_device(s, sample(30));
+        let watch = laptop.add_own_device(s, sample(40));
+        let now = sample(100 + 2 * NEW_DEVICE_COOL_OFF_SECS);
+        remove_fully(s, &mut laptop, &watch, &tablet.device, now);
+
+        let tip = laptop.account.roster().history().last().unwrap();
+        let mut next = tip.roster.clone();
+        next.version += 1;
+        next.prev = tip.hash(laptop.p.crypto()).unwrap();
+        next.removals.clear();
+        // Both are sensitive, so that they also fit into a veto message.
+        next.recovery_seal_key[0] ^= 1;
+        let mut returned = next.clone();
+        returned.devices.push(RosterEntry {
+            device: tablet.device.id,
+            signature_key: tablet.device.public_key().to_vec(),
+            added_at: now.wall_secs,
+        });
+        let mut swapped = next;
+        let other = Device::generate(&laptop.p, laptop.device.account).unwrap();
+        let entry = swapped
+            .devices
+            .iter_mut()
+            .find(|d| d.device == laptop.device.id)
+            .unwrap();
+        entry.signature_key = other.public_key().to_vec();
+        let lists =
+            [returned, swapped].map(|r| r.sign(phone.device.signer(), SignerKind::Device).unwrap());
+        for list in &lists {
+            assert_eq!(
+                laptop
+                    .account
+                    .roster()
+                    .clone()
+                    .apply(list.clone(), now, laptop.p.crypto()),
+                Err(CoreError::DeviceIdReused)
+            );
+        }
+        ReusedIds {
+            laptop,
+            watch,
+            phone,
+            code,
+            now,
+            lists,
+        }
+    }
+
+    /// The laptop removes the phone, which then posts both lists as veto messages.
+    fn posted_as_vetoes(s: &mut HonestServer) -> ReusedIds {
+        use gotthard_core::roster::PendingVeto;
+        let mut f = lists_that_reuse_an_id(s);
+        remove_fully(s, &mut f.laptop, &f.watch, &f.phone.device, f.now);
+        for proposal in f.lists.clone() {
+            let hash = proposal.hash(f.phone.p.crypto()).unwrap();
+            let veto = PendingVeto::sign(hash, &f.phone.device).unwrap();
+            s.post_veto(&PendingVetoMessage { proposal, veto }).unwrap();
+        }
+        f
+    }
+
+    #[test]
+    fn published_list_that_reuses_an_id_does_not_stop_sync() {
+        for i in 0..2 {
+            let mut s = HonestServer::default();
+            let ReusedIds {
+                mut laptop,
+                watch,
+                phone,
+                now,
+                lists,
+                ..
+            } = lists_that_reuse_an_id(&mut s);
+            let before = laptop.account.roster().effective(now).clone();
+            s.publish_roster(laptop.device.account, bytes(&lists[i]).unwrap())
+                .unwrap();
+            for _ in 0..3 {
+                laptop.sync(&mut s, now).unwrap();
+            }
+            assert_eq!(laptop.account.roster().effective(now), &before);
+            assert!(laptop.account.roster().pending().is_none());
+            // The laptop can still remove the phone.
+            remove_fully(&mut s, &mut laptop, &watch, &phone.device, now);
+        }
+    }
+
+    #[test]
+    fn veto_message_that_reuses_an_id_does_not_stop_sync() {
+        let mut s = HonestServer::default();
+        let ReusedIds {
+            mut laptop, now, ..
+        } = posted_as_vetoes(&mut s);
+        for _ in 0..3 {
+            laptop.sync(&mut s, now).unwrap();
+        }
+        assert_eq!(laptop.account.roster().pending_vetoes().count(), 0);
+        let tv = laptop.add_own_device(&mut s, now);
+        assert!(laptop
+            .account
+            .roster()
+            .contains_key(tv.device.public_key(), now));
+    }
+
+    #[test]
+    fn veto_message_that_reuses_an_id_does_not_stop_recovery() {
+        use gotthard_core::roster::RECOVERY_DELAY_SECS;
+        let mut s = HonestServer::default();
+        let ReusedIds {
+            laptop,
+            phone,
+            code,
+            now,
+            ..
+        } = posted_as_vetoes(&mut s);
+        let done = sample(now.wall_secs + RECOVERY_DELAY_SECS);
+        let (mut client, _) =
+            TestClient::recover(&mut s, &code, laptop.device.account, now, done).unwrap();
+        let key = client.device.public_key().to_vec();
+        assert!(client.account.roster().contains_key(&key, done));
+        let key = phone.device.public_key();
+        assert!(!client.account.roster().contains_key(key, done));
     }
 
     #[test]

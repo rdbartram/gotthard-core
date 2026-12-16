@@ -32,11 +32,23 @@ fn three_devices() -> (
     gotthard_core::RecoveryCode,
 ) {
     let mut server = HonestServer::default();
-    let (mut a, code) = TestClient::first_device(&mut server, sample(T));
-    let mut b = a.add_own_device(&mut server, sample(T));
-    let c = a.add_own_device(&mut server, sample(T));
-    b.sync(&mut server, sample(T)).unwrap();
+    let (a, b, c, code) = three_devices_on(&mut server);
     (server, a, b, c, code)
+}
+
+fn three_devices_on(
+    server: &mut dyn DeliveryServer,
+) -> (
+    TestClient,
+    TestClient,
+    TestClient,
+    gotthard_core::RecoveryCode,
+) {
+    let (mut a, code) = TestClient::first_device(server, sample(T));
+    let mut b = a.add_own_device(server, sample(T));
+    let c = a.add_own_device(server, sample(T));
+    b.sync(server, sample(T)).unwrap();
+    (a, b, c, code)
 }
 
 #[test]
@@ -53,7 +65,9 @@ fn concurrent_recovery_denies_converge() {
         start_recovery(&p_new, &code, &chain, &new_device, sample(t1)).unwrap();
     let proposal_hash = proposal.hash(a.p.crypto()).unwrap();
     // Publish the recovery proposal onto the server log and have every peer stage it via sync (I5).
-    server.publish_roster(account, proposal.tls_serialize_detached().unwrap());
+    server
+        .publish_roster(account, proposal.tls_serialize_detached().unwrap())
+        .unwrap();
 
     for peer in [&mut a, &mut b, &mut c] {
         let staged = peer.sync(&mut server, sample(t1)).unwrap();
@@ -657,7 +671,9 @@ fn restored_veto_retried_and_applied_by_missed_peer() {
     assert!(b.account.roster().pending().is_none());
     assert_eq!(b.account.roster().pending_vetoes().count(), 1);
 
-    fresh.publish_roster(account, retry.tls_serialize_detached().unwrap());
+    fresh
+        .publish_roster(account, retry.tls_serialize_detached().unwrap())
+        .unwrap();
     assert_eq!(
         b.sync_with_events(&mut fresh, sample(t1 + 21), &mut b_sink),
         Err(CoreError::RecoveryRateLimited)
@@ -1290,7 +1306,9 @@ fn sync_polls_vetoes_and_skips_junk_blobs() {
     let proposal_hash = proposal.hash(a.p.crypto()).unwrap();
 
     // Publish recovery proposal to server log and stage it on A and C.
-    server.publish_roster(account, proposal.tls_serialize_detached().unwrap());
+    server
+        .publish_roster(account, proposal.tls_serialize_detached().unwrap())
+        .unwrap();
     a.account
         .roster()
         .apply(proposal.clone(), sample(t1), a.p.crypto())
@@ -1429,10 +1447,12 @@ fn publish_ordinary_removal(
     let (commit, _, _) = sender
         .remove_members(&remover.p, remover.device.signer(), &[removed])
         .unwrap();
-    server.publish_roster(
-        remover.device.account,
-        signed.tls_serialize_detached().unwrap(),
-    );
+    server
+        .publish_roster(
+            remover.device.account,
+            signed.tls_serialize_detached().unwrap(),
+        )
+        .unwrap();
     server.post(
         remover.account.id().0,
         commit.tls_serialize_detached().unwrap(),
@@ -1550,7 +1570,9 @@ fn r1_outcomes_through_plain_apply_and_testkit_sync() {
             format!("pending-veto/{acct_hex}/a_veto").into_bytes(),
             veto.tls_serialize_detached().unwrap(),
         );
-        server.publish_roster(account, proposal.tls_serialize_detached().unwrap());
+        server
+            .publish_roster(account, proposal.tls_serialize_detached().unwrap())
+            .unwrap();
         assert_eq!(
             c.sync(&mut server, sample(t_after_cool + 1)),
             Err(CoreError::PendingVetoed)
@@ -1635,7 +1657,9 @@ fn r1_outcomes_through_plain_apply_and_testkit_sync() {
             veto: PendingVeto::sign(proposal.hash(a.p.crypto()).unwrap(), &a.device).unwrap(),
             proposal: proposal.clone(),
         };
-        server.publish_roster(account, proposal.tls_serialize_detached().unwrap());
+        server
+            .publish_roster(account, proposal.tls_serialize_detached().unwrap())
+            .unwrap();
         c.sync(&mut server, sample(t_after_cool)).unwrap();
         assert!(c.account.roster().pending().is_some());
         let after = sample(t_after_cool + RECOVERY_DELAY_SECS);
@@ -1721,7 +1745,9 @@ fn sync_broadcasts_auto_expiry_veto_and_keeps_retry_state() {
             .account
             .propose_expiry(&a.p, b.device.id, sample(t_exp), &mut VecSink::default())
             .unwrap();
-        server.publish_roster(account, expiry.tls_serialize_detached().unwrap());
+        server
+            .publish_roster(account, expiry.tls_serialize_detached().unwrap())
+            .unwrap();
 
         let events = b.sync(&mut server, sample(t_exp + 1)).unwrap();
         assert!(events.iter().any(|e| e == "PendingVeto"));
@@ -1742,20 +1768,28 @@ fn sync_broadcasts_auto_expiry_veto_and_keeps_retry_state() {
     // 2. Self-targeted expiry AND an ordinary successor (+ commit) at the SAME version `next_version`,
     //    testing BOTH orderings (expiry before ordinary AND ordinary before expiry): the auto-veto
     //    returned by core MUST be broadcast onto the server (never dropped, Codex N3).
+    //    An honest server refuses an expiry that comes second as "already took effect", so this
+    //    one is dishonest.
     for expiry_first in [true, false] {
-        let (mut server, mut a, mut b, mut c, _code) = three_devices();
+        let mut server = gotthard_testkit::MaliciousServer::default();
+        let (mut a, mut b, mut c, _code) = three_devices_on(&mut server);
         let account = a.device.account;
+        server.attack(gotthard_testkit::Attack::DeliverLateObjects { account });
         let expiry = a
             .account
             .propose_expiry(&a.p, b.device.id, sample(t_exp), &mut VecSink::default())
             .unwrap();
         if expiry_first {
-            server.publish_roster(account, expiry.tls_serialize_detached().unwrap());
+            server
+                .publish_roster(account, expiry.tls_serialize_detached().unwrap())
+                .unwrap();
         }
         // C (at the same parent version) approves a new device D (ordinary successor + commit).
         let d = c.add_own_device(&mut server, sample(t_exp + 1));
         if !expiry_first {
-            server.publish_roster(account, expiry.tls_serialize_detached().unwrap());
+            server
+                .publish_roster(account, expiry.tls_serialize_detached().unwrap())
+                .unwrap();
         }
 
         let events = b.sync(&mut server, sample(t_exp + 2)).unwrap();
@@ -1784,7 +1818,9 @@ fn sync_broadcasts_auto_expiry_veto_and_keeps_retry_state() {
             .account
             .propose_expiry(&a.p, b.device.id, sample(t_exp), &mut VecSink::default())
             .unwrap();
-        server.publish_roster(account, expiry.tls_serialize_detached().unwrap());
+        server
+            .publish_roster(account, expiry.tls_serialize_detached().unwrap())
+            .unwrap();
         server.post(a.account.id().0, vec![0xDE, 0xAD]);
 
         assert_eq!(
@@ -1812,7 +1848,9 @@ fn select_settled_chain_bounds_history_and_indexes_once() {
     let (proposal, _) = start_recovery(&p_new, &code, &base, &new_dev, sample(t1)).unwrap();
 
     // Publish a recovery proposal at version 3, then add a real device D at version 3.
-    server.publish_roster(account, proposal.tls_serialize_detached().unwrap());
+    server
+        .publish_roster(account, proposal.tls_serialize_detached().unwrap())
+        .unwrap();
     let _d = a.add_own_device(&mut server, sample(t1 + 10));
     let all: Vec<_> = server
         .rosters(account)
@@ -2215,8 +2253,12 @@ fn s3_standalone_scan_emits_pending_notification_and_surfaces_competing_delayed_
     let (p1, _) = start_recovery(&p1_prov, &code, &chain, &dev1, sample(t1)).unwrap();
 
     // Publish P1 (no commit) plus a malformed roster blob (must be skipped cleanly).
-    server.publish_roster(account, vec![0xFF, 0x00, 0x11]);
-    server.publish_roster(account, p1.tls_serialize_detached().unwrap());
+    server
+        .publish_roster(account, vec![0xFF, 0x00, 0x11])
+        .unwrap();
+    server
+        .publish_roster(account, p1.tls_serialize_detached().unwrap())
+        .unwrap();
 
     let mut sink = VecSink::default();
     let events = c
@@ -2237,7 +2279,9 @@ fn s3_standalone_scan_emits_pending_notification_and_surfaces_competing_delayed_
     let p2_prov = Provider::new().unwrap();
     let dev2 = Device::generate(&p2_prov, account).unwrap();
     let (p2, _) = start_recovery(&p2_prov, &code, &chain, &dev2, sample(t1 + 5)).unwrap();
-    server.publish_roster(account, p2.tls_serialize_detached().unwrap());
+    server
+        .publish_roster(account, p2.tls_serialize_detached().unwrap())
+        .unwrap();
 
     // Standalone scan MUST surface Err(RosterFork) and emit ForkDetected while keeping P1 pending.
     assert_eq!(
@@ -2311,7 +2355,9 @@ fn queued_remove_starts_the_wait_on_first_sync() {
         .account
         .propose_expiry(&a.p, b.device.id, sample(proposed), &mut VecSink::default())
         .unwrap();
-    server.publish_roster(a.device.account, expiry.tls_serialize_detached().unwrap());
+    server
+        .publish_roster(a.device.account, expiry.tls_serialize_detached().unwrap())
+        .unwrap();
 
     // C was offline until A's wait elapsed and the matching Remove was queued.
     let first = proposed + RECOVERY_DELAY_SECS;
@@ -2350,7 +2396,9 @@ fn s4_sync_staged_expiry_promotes_and_processes_mls_remove() {
         .account
         .propose_expiry(&a.p, b.device.id, sample(t_exp), &mut VecSink::default())
         .unwrap();
-    server.publish_roster(account, expiry.tls_serialize_detached().unwrap());
+    server
+        .publish_roster(account, expiry.tls_serialize_detached().unwrap())
+        .unwrap();
 
     // 2. Peer C stages the expiry through sync (emitting DeviceExpiryProposed & DeviceChangePending).
     let mut c_sink = VecSink::default();
@@ -2533,7 +2581,9 @@ fn sync_keeps_merged_conflict_when_later_message_fails() {
         added_at: now.wall_secs,
     });
     let next = next.sign(a.device.signer(), SignerKind::Device).unwrap();
-    server.publish_roster(a.device.account, next.tls_serialize_detached().unwrap());
+    server
+        .publish_roster(a.device.account, next.tls_serialize_detached().unwrap())
+        .unwrap();
     server.post(a.account.id().0, Vec::new());
 
     let failure = c
@@ -2570,7 +2620,9 @@ fn sync_heartbeat_before_remove_preserves_conflict() {
         child.devices.retain(|d| d.device != b.device.id);
         let removal = child.sign(a.device.signer(), SignerKind::Device).unwrap();
         publish_test_veto(&mut server, &removal, &b);
-        server.publish_roster(a.device.account, removal.tls_serialize_detached().unwrap());
+        server
+            .publish_roster(a.device.account, removal.tls_serialize_detached().unwrap())
+            .unwrap();
         server.post(a.account.id().0, a.account.heartbeat(&a.p, now).unwrap());
         if !remove_in_same_sync {
             assert_eq!(
@@ -2614,7 +2666,9 @@ fn sync_delivers_each_standalone_outcome_even_after_parent_advances() {
     let denied = proposal(1);
     publish_test_veto(&mut server, &denied, &a);
     for r in [denied, proposal(2), proposal(3), noop] {
-        server.publish_roster(a.device.account, r.tls_serialize_detached().unwrap());
+        server
+            .publish_roster(a.device.account, r.tls_serialize_detached().unwrap())
+            .unwrap();
     }
     assert_eq!(
         c.sync_with_events(&mut server, now, &mut DisabledEvents),
@@ -2655,7 +2709,9 @@ fn sync_delivers_outstanding_forks_beyond_replay_cache_capacity() {
             .clone()
             .sign(b.device.signer(), SignerKind::Device)
             .unwrap();
-        server.publish_roster(a.device.account, child.tls_serialize_detached().unwrap());
+        server
+            .publish_roster(a.device.account, child.tls_serialize_detached().unwrap())
+            .unwrap();
     }
     // The first child is pending. Every subsequent child conflicts with it.
     assert_eq!(
