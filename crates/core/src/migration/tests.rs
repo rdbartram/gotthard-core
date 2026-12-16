@@ -1,4 +1,5 @@
 use super::*;
+mod account_guard;
 use crate::account::{seal_key_package, Account};
 use crate::device::Device;
 use crate::space::Space;
