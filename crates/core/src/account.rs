@@ -293,7 +293,7 @@ impl Account {
                 signer: device.shared_signer(),
                 own_device: device.id,
                 pending_requests: Mutex::default(),
-                lineage: Default::default(),
+                lineage: device.bind_lineage(Default::default()),
                 frozen_lineages: BTreeMap::new(),
                 index: Arc::default(),
                 peer_index_roots: BTreeMap::new(),
@@ -371,6 +371,18 @@ impl Account {
         self.lineage.lock().map_err(mls)?.historical_context(space)
     }
 
+    /// Read an opened bridge only via the authenticated successor that supplied it.
+    pub fn historical_context_via(
+        &self,
+        successor: SpaceId,
+        space: SpaceId,
+    ) -> Result<crate::store::HistoricalContext, CoreError> {
+        self.lineage
+            .lock()
+            .map_err(mls)?
+            .context_via(successor, space)
+    }
+
     pub fn epoch(&self) -> u64 {
         self.group.epoch().as_u64()
     }
@@ -439,7 +451,13 @@ impl Account {
             &snapshot.index.checkpoints(),
             &self.peer_index_roots,
         )?;
-        let table = self.lineage.lock().map_err(mls)?;
+        let mut table = self.lineage.lock().map_err(mls)?.clone();
+        // A path leaves the snapshot with its anchor, including when an app
+        // deliberately omits that group. Local retirements are never filtered.
+        table
+            .opened
+            .retain(|id, _| spaces.binary_search_by_key(id, |s| s.id()).is_ok());
+        snapshot.opened.clone_from(&table.opened);
         table.check_group(&self.group)?;
         for space in &spaces {
             table.check_group(space.mls_group())?;
@@ -546,6 +564,8 @@ impl Account {
             )?;
             state.lineage.check_group(space.mls_group())?;
             state.lineage.observe_content_group(space.mls_group())?;
+            state.lineage.observe_local_space(*space_id);
+            state.lineage.recall_left_spaces(space.mls_group(), p)?;
             if let Some((floor, auth)) = state.floors.remove(space_id) {
                 if space.epoch_authenticator() != auth {
                     return Err(CoreError::AuthoredIndexMismatch);
@@ -558,6 +578,10 @@ impl Account {
             spaces.insert(*space_id, space);
         }
         state.lineage.check_group(&group)?;
+        let lineage = device.bind_lineage(state.lineage);
+        for space in spaces.values_mut() {
+            space.local_table = Arc::downgrade(&lineage);
+        }
         Ok((
             Self {
                 freshness,
@@ -568,7 +592,7 @@ impl Account {
                 signer: device.shared_signer(),
                 own_device: device.id,
                 pending_requests: Mutex::new(state.pending_requests),
-                lineage: Arc::new(Mutex::new(state.lineage)),
+                lineage,
                 frozen_lineages: state.frozen,
                 index: Arc::new(Mutex::new(Arc::new(state.index))),
                 peer_index_roots: state.peers,
@@ -1115,7 +1139,7 @@ impl Account {
             signer: device.shared_signer(),
             own_device: device.id,
             pending_requests: Mutex::default(),
-            lineage: Default::default(),
+            lineage: device.bind_lineage(Default::default()),
             frozen_lineages: BTreeMap::new(),
             index: Arc::default(),
             peer_index_roots: BTreeMap::new(),
@@ -1691,7 +1715,7 @@ impl Account {
             signer: device.shared_signer(),
             own_device: device.id,
             pending_requests: Mutex::default(),
-            lineage: Default::default(),
+            lineage: device.bind_lineage(Default::default()),
             frozen_lineages: BTreeMap::new(),
             index: Arc::default(),
             peer_index_roots: BTreeMap::new(),

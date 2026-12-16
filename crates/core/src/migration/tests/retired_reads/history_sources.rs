@@ -387,8 +387,14 @@ fn preaccepted_exception_is_local_and_hash_exact() {
     .unwrap();
     assert_eq!(
         late_account.local_acceptance(id, hash).err(),
-        Some(CoreError::AuthorNotCovered)
+        Some(CoreError::MigrationRejected)
     );
+    // An opened bridge confers no unscoped retirement or local receipt.
+    assert_eq!(
+        item.verify_author(&mut dir, NOW, imported.crypto(), &mut sink),
+        Err(CoreError::MigrationRejected)
+    );
+    dir.authority = dir.authority.via(joined.id());
     assert_eq!(
         item.verify_author(&mut dir, NOW, imported.crypto(), &mut sink),
         Err(CoreError::AuthorNotCovered)
