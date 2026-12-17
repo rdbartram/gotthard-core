@@ -228,7 +228,7 @@ fn roster_refused(refusal: PublishRefusal) -> CoreError {
         }
         PublishRefusal::UnknownFormat => CoreError::UnsupportedVersion(PROTOCOL_VERSION),
         PublishRefusal::ParentMissing => CoreError::RosterChainMissing,
-        PublishRefusal::DoesNotVerify => CoreError::RosterFork,
+        PublishRefusal::DoesNotVerify | PublishRefusal::ChangeWaiting => CoreError::RosterFork,
         // As a device would answer the same recovery.
         PublishRefusal::RecoveryStopped => CoreError::RecoveryRateLimited,
     }
@@ -795,6 +795,7 @@ impl TestClient {
                 | PublishRefusal::BuiltOnLostChange
                 | PublishRefusal::ParentMissing
                 | PublishRefusal::DoesNotVerify
+                | PublishRefusal::ChangeWaiting
                 | PublishRefusal::RecoveryStopped,
             ) => {}
         }

@@ -2578,16 +2578,22 @@ fn a_list_built_on_an_admin_rescue_is_not_refused() {
             );
         }
 
-        // The person's own change waits, so the rescue can't take effect yet. The "no" to the
-        // old messages doesn't stop the rescue, so a list built on it isn't refused.
+        // The person's own change waits, so the rescue can't take effect yet. The server refuses
+        // it and keeps nothing, with or without the "no" to the old messages.
         let mut s = start(&own, early_no);
-        publish(&mut s, &rescue, INSTALL + 1).unwrap();
-        assert_eq!(publish(&mut s, &on_rescue, INSTALL + 2), Ok(()));
+        assert_eq!(
+            publish(&mut s, &rescue, INSTALL + 1),
+            Err(PublishRefusal::ChangeWaiting)
+        );
+        let early = publish(&mut s, &on_rescue, INSTALL + 2);
+        assert_eq!(early, Err(PublishRefusal::ParentMissing));
         assert_eq!(publish(&mut s, &on_own, INSTALL + 3), Ok(()));
-        assert!(has(&mut s, &on_rescue) && has(&mut s, &on_own));
-        // The phone stops the own change. Now the rescue takes effect, as on a device, and the
-        // thief's attempt is late.
+        assert!(!has(&mut s, &rescue) && has(&mut s, &on_own));
+        // The phone stops the own change. Now the same rescue takes effect, as on a device, and
+        // the thief's attempt is late.
         s.post_veto(&stop(&f, &own, &f.b)).unwrap();
+        publish(&mut s, &rescue, INSTALL + 4).unwrap();
+        publish(&mut s, &on_rescue, INSTALL + 4).unwrap();
         assert_eq!(
             publish(&mut s, &attempt, INSTALL + 4),
             Err(PublishRefusal::AlreadyTookEffect)

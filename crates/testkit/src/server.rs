@@ -29,9 +29,16 @@ pub enum PublishRefusal {
     ParentMissing,
     /// The list isn't a valid next version of the one that it names.
     DoesNotVerify,
-    /// "recovery stopped": a device stopped a recovery with the code under the same list, so no
-    /// recovery under that list may take effect (spec/02). Like `AlreadyTookEffect`, this proves
-    /// nothing to the sender.
+    /// The server holds a change by one of the person's devices under the same parent, and no
+    /// device has stopped it, so this admin recovery can't apply at once. Nothing is stored. The
+    /// same signed bytes are accepted once a device has stopped the change. If another version
+    /// takes effect instead, the admin signs a new recovery on top of that.
+    ChangeWaiting,
+    /// "recovery stopped": a device stopped a recovery under the same parent, so no recovery under
+    /// that list may take effect (spec/02), and these bytes never work. A recovery with the code is
+    /// refused once a recovery with the code there was stopped; an admin recovery that would apply
+    /// at once, once any recovery there was stopped. The admin signs a new recovery on the next
+    /// version. Like `AlreadyTookEffect`, this proves nothing to the sender.
     RecoveryStopped,
 }
 
@@ -139,6 +146,8 @@ struct InEffect {
     clock: u64,
     // Tenant recoveries that applied at once.
     immediate: BTreeSet<u64>,
+    // Device changes that such a recovery overtook and that a device had stopped by then.
+    stopped_in_time: BTreeSet<[u8; 32]>,
     // When each version took effect by `clock`.
     since: BTreeMap<u64, u64>,
     // Everything stored in time, decoded once.
@@ -195,9 +204,96 @@ impl InEffect {
             })
     }
 
+    /// A valid rival of an admin recovery that took effect at once. No device follows it: such a
+    /// recovery takes effect only with nothing waiting, or over the person's own code recovery.
+    /// A rival of any other version is a warning, so devices must still get it: beside a code
+    /// recovery it can be the owner's answer to a thief.
+    fn overtaken(&self, rival: &SignedRoster, crypto: &impl OpenMlsCrypto) -> bool {
+        self.immediate.contains(&rival.roster.version) && self.late_roster(rival, crypto)
+    }
+
+    /// An overtaken device change that a device had stopped in time. Only such a change is no "no"
+    /// to the old messages. Any other closes the company's share, because it can be the person's
+    /// answer to something else. What counts is the moment when the recovery took effect.
+    fn overtaken_and_stopped(&self, rival: &SignedRoster, crypto: &impl OpenMlsCrypto) -> bool {
+        rival
+            .hash(crypto)
+            .is_ok_and(|hash| self.stopped_in_time.contains(&hash))
+    }
+
+    /// Stored device changes beside `recovery`, with whether a device has stopped each. `parent`
+    /// is a fresh view of the version that they all build on. Invalid ones don't count.
+    fn changes_beside<'a>(
+        &'a self,
+        recovery: &'a SignedRoster,
+        parent: &'a RosterView,
+        crypto: &'a impl OpenMlsCrypto,
+    ) -> impl Iterator<Item = (&'a SignedRoster, bool)> {
+        let now = server_sample(self.clock);
+        self.rosters
+            .iter()
+            .filter(|r| r.signer_kind == SignerKind::Device)
+            .filter(|r| r.roster.prev == recovery.roster.prev)
+            .filter(move |r| {
+                parent
+                    .clone()
+                    .apply(SignedRoster::clone(r), now, crypto)
+                    .is_ok()
+            })
+            .map(move |change| {
+                let stopped = self.vetoes.iter().any(|v| {
+                    let sink = &mut VecSink::default();
+                    v.proposal == *change
+                        && parent
+                            .clone()
+                            .apply_pending_veto(v, now, crypto, sink)
+                            .is_ok()
+                });
+                (change, stopped)
+            })
+    }
+
+    /// Why no device would take this admin recovery, although it applies at once. In the log it
+    /// would only block the next one. It is judged on the version that it names, which may
+    /// itself still wait.
+    fn refuses(
+        &self,
+        recovery: &SignedRoster,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Option<PublishRefusal> {
+        if recovery.signer_kind != SignerKind::Recovery {
+            return None;
+        }
+        let now = server_sample(self.clock);
+        let mut chain = Vec::new();
+        let mut next = self.stored(recovery.roster.prev);
+        // Hashes link these lists, so they can't form a circle.
+        while let Some(list) = next {
+            chain.push(list.clone());
+            next = self.stored(list.roster.prev);
+        }
+        chain.reverse();
+        let mut parent = RosterView::from_history(&chain, now, crypto).ok()?;
+        if parent.clone().apply(recovery.clone(), now, crypto) != Ok(RosterChange::Applied) {
+            return None;
+        }
+        let change_waits = self
+            .changes_beside(recovery, &parent, crypto)
+            .any(|(_, stopped)| !stopped);
+        for veto in &self.vetoes {
+            let _ = parent.apply_pending_veto(veto, now, crypto, &mut VecSink::default());
+        }
+        // This one first: it is final for these bytes.
+        if parent.apply(recovery.clone(), now, crypto) == Err(CoreError::RecoveryRateLimited) {
+            return Some(PublishRefusal::RecoveryStopped);
+        }
+        change_waits.then_some(PublishRefusal::ChangeWaiting)
+    }
+
     /// A valid veto that could stop a version that is in effect: one that names it, or one of
-    /// another recovery under the same parent, because a recovery veto stops them all. The
-    /// history deny of a tenant recovery that applied at once stops nothing and is never late.
+    /// another recovery under the same parent, because a recovery veto stops them all. A Stop of
+    /// anything that an immediate tenant recovery overtook is late too: it would open the old
+    /// messages afterwards. The history deny of that recovery stops nothing and is never late.
     fn late_veto(&self, message: &PendingVetoMessage, crypto: &impl OpenMlsCrypto) -> bool {
         let version = message.proposal.roster.version;
         let Some((installed, mut parent)) = self.opposed(version, crypto) else {
@@ -209,7 +305,7 @@ impl InEffect {
         }
         let both_recoveries = installed.signer_kind == SignerKind::Recovery
             && message.proposal.signer_kind == SignerKind::Recovery;
-        (names_it || both_recoveries)
+        (names_it || both_recoveries || self.immediate.contains(&version))
             && parent
                 .apply_pending_veto(
                     message,
@@ -394,6 +490,15 @@ impl InEffect {
         let applied = self.view.apply(roster.clone(), now, crypto);
         if applied == Ok(RosterChange::Applied) && roster.signer_kind == SignerKind::Recovery {
             self.immediate.insert(roster.roster.version);
+            let Some((_, parent)) = self.opposed(roster.roster.version, crypto) else {
+                return;
+            };
+            let stopped: Vec<_> = self
+                .changes_beside(roster, &parent, crypto)
+                .filter(|(_, stopped)| *stopped)
+                .filter_map(|(change, _)| change.hash(crypto).ok())
+                .collect();
+            self.stopped_in_time.extend(stopped);
         }
     }
 
@@ -554,10 +659,14 @@ impl HonestServer {
         recovery_hash: [u8; 32],
     ) -> ReleaseDecision {
         let p = openmls_libcrux_crypto::Provider::default();
-        let (chain, vetoes) = self.public_state(account);
+        let (mut chain, vetoes) = self.public_state(account);
         let Some(since) = self.wait_start(account, recovery_hash) else {
             return ReleaseDecision::Unverified;
         };
+        // The core takes every device change beside a recovery for a "no".
+        if let Some(state) = self.in_effect.get(&account) {
+            chain.retain(|r| !state.overtaken_and_stopped(r, p.crypto()));
+        }
         let approvals = self.admin_set.as_ref().map(|admin_set| EscrowApprovals {
             admin_set,
             approvals: &self.admin_approvals,
@@ -608,6 +717,7 @@ impl HonestServer {
             view,
             clock: self.now.0,
             immediate: BTreeSet::new(),
+            stopped_in_time: BTreeSet::new(),
             since: BTreeMap::new(),
             rosters: Vec::new(),
             by_hash: BTreeMap::new(),
@@ -631,6 +741,7 @@ impl HonestServer {
                 view: RosterView::decode_state(&saved, p.crypto()).expect("the view was saved"),
                 clock: old.clock,
                 immediate: old.immediate,
+                stopped_in_time: old.stopped_in_time,
                 since: old.since,
                 rosters: Vec::new(),
                 by_hash: BTreeMap::new(),
@@ -710,7 +821,8 @@ impl HonestServer {
     }
 
     /// Publish a list as a **dishonest** server would: it skips the check whether the list
-    /// verifies, and nothing else. For tests of what devices do with such a list.
+    /// verifies and the refusals `ChangeWaiting` and `RecoveryStopped`, and nothing else. For
+    /// tests of what devices do with such a list.
     pub fn publish_unverified_roster(
         &mut self,
         account: AccountId,
@@ -755,6 +867,9 @@ impl HonestServer {
             }
             if state.late_roster(&signed, p.crypto()) {
                 return Err(PublishRefusal::AlreadyTookEffect);
+            }
+            if let Some(why) = state.refuses(&signed, p.crypto()).filter(|_| verify) {
+                return Err(why);
             }
             // On first delivery a veto stored earlier stops only a change that has to wait, as
             // on a device.
@@ -961,6 +1076,7 @@ impl DeliveryServer for HonestServer {
             stored.retain(|r| {
                 decode_exact(r).map_or(true, |r| {
                     !state.built_on_lost_change(&r, &mut known, p.crypto())
+                        && !state.overtaken(&r, p.crypto())
                 })
             });
         }

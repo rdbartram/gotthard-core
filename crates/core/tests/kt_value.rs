@@ -944,6 +944,33 @@ fn what_may_overtake_a_waiting_change() {
     }
 }
 
+/// The company overtakes a stopped change or the person's own code recovery. Whoever checks the
+/// log needs that list too, although the server no longer delivers it with the device lists.
+#[test]
+fn an_overtaken_list_is_still_needed_to_check_the_log() {
+    let f = Setup::new();
+    let code = f.recover(&f.g, &f.device(), &f.code);
+    let device = f.edit(&f.g, |r| r.recovery_seal_key = vec![8; 1216]);
+    let company = f.recover(&f.g, &f.device(), &f.company);
+    for (rival, kind, stopped) in [
+        (&device, PendingKind::SensitiveDevice, true),
+        (&code, PendingKind::UserRecovery, false),
+    ] {
+        let mut log = f.log();
+        let set = log.set(rival, kind);
+        log.push(set);
+        if stopped {
+            let stop = log.stop(rival, &f.b);
+            log.push(stop);
+        }
+        let install = log.install(&company);
+        log.push(install);
+        assert_eq!(log.check_all(), Ok(()));
+        log.chain.retain(|r| r != rival);
+        assert_eq!(log.check_all(), Err(CoreError::RosterChainMissing));
+    }
+}
+
 /// spec/02: one Stop ends every recovery under that list, and a stopped change never waits
 /// again. The next list starts afresh.
 #[test]
