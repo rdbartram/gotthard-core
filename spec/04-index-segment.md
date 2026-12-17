@@ -42,6 +42,15 @@ struct {
 - The plaintext format of the index entries is not part of this stub (Q4.6).
 - **Segment size stays open until the D-013 measurement spike.** Single-shot item sealing and its A4 bucket padding live in [01-history-keys.md](01-history-keys.md#item-keys).
 
+### Writer rule across `Deny` breaks (Draft for Ryan)
+
+**Draft for Ryan (GOT-53).** A segment sealed at epoch `e` contains entries only for items that every reader holding `H(e)` may read. Across a `Deny` break at epoch `j` ([01](01-history-keys.md#the-history-rule-allow-or-deny)), entries for items sealed before `j` go only into segments sealed before `j`, never into a segment sealed at `e ≥ j`.
+
+- **Compaction (Q4.7).** The same rule applies when compacting segments: compaction never moves an entry into a segment sealed at a newer epoch than this rule allows, and each entry keeps naming its own epoch (Q4.5).
+- **Honest residual.** A dishonest member can still leak plaintext out of band, and an honest reader cannot detect a segment that breaks this rule except by an entry naming an epoch it holds no key for.
+- **No format change.** This rule adds no new primitives, labels or formats (D-014).
+- If a future per-client space scope (GOT-55 Route B) is adopted, "every reader" above extends to scoped clients as well.
+
 ### Segment manifest
 
 Each space has one signed, hash-chained **manifest** listing every segment:
