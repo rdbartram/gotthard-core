@@ -4,6 +4,7 @@ use gotthard_core::{
     account::Account, device::Device, roster::*, store::StateStore, AccountId, CoreError,
     SecurityEvent, VecSink, DEVICE_EXPIRY_SECS, PROTOCOL_VERSION,
 };
+use gotthard_testkit::AtOnce;
 use gotthard_testkit::{
     sample, Attack, DeliveryServer, HonestServer, InMemoryKeyStore, MaliciousServer,
     PublishRefusal, TestClient,
@@ -622,7 +623,7 @@ fn three_clients<S: DeliveryServer + Default>() -> (S, [TestClient; 3], SignedRo
     let t0 = T + DEVICE_EXPIRY_SECS + 100;
     let expiry = a
         .account
-        .propose_expiry(&a.p, b.device.id, sample(t0), &mut VecSink::default())
+        .expire_at_once(&a.p, b.device.id, sample(t0), &mut VecSink::default())
         .unwrap();
     s.set_server_time(ServerTime(t0));
     s.publish_roster(a.device.account, expiry.tls_serialize_detached().unwrap())

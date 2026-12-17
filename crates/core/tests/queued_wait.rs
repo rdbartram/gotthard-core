@@ -13,6 +13,7 @@ use gotthard_core::{
     store::StateStore,
     CoreError, SecurityEvent, TimeSample, VecSink, DEVICE_EXPIRY_SECS,
 };
+use gotthard_testkit::AtOnce;
 use gotthard_testkit::{
     sample, snapshot_export, snapshot_inventory, DeliveryServer, HonestServer, InMemoryKeyStore,
     TestClient,
@@ -81,7 +82,7 @@ fn queued_expiry(l: &mut Late) -> (SignedRoster, u64) {
     let proposed = T + DEVICE_EXPIRY_SECS + 100;
     let expiry =
         l.a.account
-            .propose_expiry(
+            .expire_at_once(
                 &l.a.p,
                 l.b.device.id,
                 sample(proposed),
@@ -301,7 +302,7 @@ fn queued_commit_behind_an_enrolment_keeps_its_deadline() {
     let sealed = seal_key_package(&p, &offer, &package).unwrap();
     let approval =
         l.a.account
-            .approve_device(&l.a.p, &offer, &sealed, sample(first))
+            .approve_at_once(&l.a.p, &offer, &sealed, sample(first))
             .unwrap();
     publish(&mut l.server, &approval.roster);
     l.server.post(l.a.account.id().0, approval.commit);
@@ -577,7 +578,7 @@ fn another_change_during_a_queued_wait_cancels_it() {
     let proposed = T + DEVICE_EXPIRY_SECS + 100;
     let expiry =
         l.a.account
-            .propose_expiry(
+            .expire_at_once(
                 &l.a.p,
                 l.b.device.id,
                 sample(proposed),
@@ -677,7 +678,7 @@ fn rival_waits(expiry_first: bool, queued: bool) {
     let proposed = T + DEVICE_EXPIRY_SECS + 100;
     let expiry =
         l.a.account
-            .propose_expiry(
+            .expire_at_once(
                 &l.a.p,
                 l.b.device.id,
                 sample(proposed),

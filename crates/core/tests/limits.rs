@@ -1,4 +1,5 @@
 use gotthard_core::{account::PairingOffer, roster::*, *};
+use gotthard_testkit::AtOnce;
 use gotthard_testkit::{sample, HonestServer, TestClient};
 use openmls_traits::OpenMlsProvider;
 use tls_codec::{Serialize, VLBytes};
@@ -57,7 +58,7 @@ fn wire_and_printable_bounds() {
     limited(PairingOffer::from_printable(&text));
     limited(RecoveryCode::parse(&text, a.p.crypto()));
     let offer = a.account.start_pairing(&a.p).unwrap();
-    limited(a.account.approve_device(&a.p, &offer, &encoded, sample(2)));
+    limited(a.account.approve_at_once(&a.p, &offer, &encoded, sample(2)));
     limited(a.account.process(&a.p, &encoded, sample(2)));
 }
 

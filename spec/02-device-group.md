@@ -324,7 +324,7 @@ Persist the successor versions promoted by the local delay timer with the authen
     - when it first stored each recovery;
     - all stored versions, and every veto that came in time.
 - **Retries.** The same signed roster again, or the same veto again if it was stored in time, is accepted and stored once.
-- **Vetoed changes.** A waiting change that was vetoed in time doesn't take effect by the server's clock later, even when it would no longer have to wait. Only publishing the same signed bytes again can put it into effect. A veto doesn't stop a change that needs no wait at the moment it is published, for the first time or again, as on a device. A thief can use this too and publish their own vetoed change again, so the person should remove the thief's device soon after a Stop.
+- **Vetoed changes.** A waiting change that was vetoed in time doesn't take effect by the server's clock later, even when it would no longer have to wait. Only publishing the same signed bytes again can put it into effect. A veto doesn't stop a change that needs no wait at the moment it is published, for the first time or again, as on a device. A thief can use this too and publish their own vetoed change again, so the person should remove the thief's device soon after a Stop. An honest app never publishes its own stopped change again by itself, only after the person's yes ([first stored, then installed](#first-stored-then-installed)).
 - **Invalid objects** never count as late and never move the server's view. Devices refuse them as before.
 - **Lists built on a lost change.** Example: a thief with the printed recovery code tries a recovery, the laptop stops it, and the person replaces the code. During the 72 hours of that replacement, the thief publishes a list built on the stopped attempt that already names the new code's public key. The person's next recovery would see a conflict and stop. So the server refuses such a list with **"built on a lost change"**, however many lists lie between. A change has lost when:
   - another version under the same parent hash is in effect, or
@@ -379,6 +379,35 @@ Before that, the app says "the server reports that this already took effect", ne
 - **A recovery must not build on a stopped attempt.** The server still delivers a stopped attempt, because it can't know whether the person accepted it. An app that starts a recovery from the newest list it gets would build on the thief's attempt and fail. It must ignore stopped attempts when it picks the version to build on. The test client doesn't do this yet. It needs its own change.
 - **An installed version is never replaced.** If a device already installed a late rival, the call doesn't help. The person pairs their own device again as a new one.
 
+#### First stored, then installed
+
+**Draft for Ryan (this whole section).** A device installs its own change to the device list only after the server has stored it. Otherwise it can believe something that nobody else knows. Example: the laptop removes a stolen phone, the connection drops, and the laptop thinks that the phone is gone while every other device still trusts it.
+
+1. **Sign.** The functions that sign a change to the own list change nothing on the device. This holds for a removal, a new key, an expiry, joining or updating a tenant, publishing missing removal seals, and adding a device.
+2. **Save.** The app saves the signed bytes before it sends them. If it signed again after a crash, the new bytes could differ, and the server would refuse them because of the device's own first change.
+3. **Send, then fetch the Stops.** An answer counts as stored, and so does the own change in the server's list. But the app **always** fetches the Stops before it goes on to step 4, also after an answer and also when it finds its change in the list. A stopped change stays in that list, so finding it there doesn't show that nobody stopped it. If it was stopped (`was_stopped`), the app drops it. If it is neither stopped nor stored, the app sends the same bytes again. The server stores them once. If it answers "parent missing", the app first sends the missing list, which the device holds, and then the same bytes again.
+4. **Install.** `install_stored` installs the change. Calling it again with the same change is harmless, until the app uses a new own key. A change that has to wait starts its 72 hours on this device now. To add a device, `approve_device` installs the list together with the MLS Add, and only for the device that the offer admits.
+
+**One own change at a time.** The app signs the next change only after the last one is installed or dropped. Otherwise the server can store two rival changes from the same laptop, and the devices report a conflict although nobody attacked. The core can't check this, because it doesn't save what it signed.
+
+**A Stop always wins over sending again.** Example: Anna's laptop is new and removes the phone, so the removal has to wait. The server stores it, but the answer is lost. The tablet stops the removal. A day later it would no longer have to wait, and sending it again would put it into effect at the server ("Vetoed changes" under [late changes](#late-changes)). So the app drops a stopped change and doesn't send it again by itself. While the device holds the Stop, `install_stored` and signing the same change again give `PendingVetoed`. If the person says that the change is right after all, the app sends the stopped change again and calls `accept_denied_change`.
+
+**When to drop the saved bytes.** Only when the app sees another version in effect in the server's list, or a Stop of its change. For a pairing, this includes the offer and the key package. "Refused" alone isn't enough, because a server can store the change and still say "refused". After dropping, the device still has its old list and can follow the version in effect. The person decides whether to sign again.
+
+**A lost pairing.** If the list is stored and the app has lost the offer, the list names a device that isn't in the group, and the server refuses every other change under the old version. The way out:
+
+1. `roster().apply` installs the stored list without the group.
+2. `propose_revoke` removes the new device again. The app publishes that and calls `install_stored`. If the laptop is the only device, this waits 72 hours.
+3. The other devices apply both lists in the same order, also without a message in the group.
+
+**What the app shows.** Until the change is stored, the app doesn't say "removed". It says: "Not removed yet. Your stolen phone still has access. We'll keep trying." If a Stop or another version came first, it says so and asks whether to try again.
+
+**Restart.** Between storing and installing, the device still shows its old list. The app continues with step 3 and the saved bytes. They belong to the app and aren't part of the state snapshot. For a new device the app also keeps the offer, which is secret, and the sealed key package.
+
+**Not affected.** A veto works at once on the device that signs it, because a silent server could otherwise switch off a Stop. `accept_denied_change` is a local decision and also works at once.
+
+**Price.** If the server never answers, the laptop keeps a stolen phone on its own list too. Contacts and other devices wouldn't learn of the removal in that case either.
+
 #### An early "no" to old messages
 
 **Draft for Ryan (this whole section).** An immediate admin recovery never waits, so nobody can stop it with a veto. A veto that names it can only be a person's "no" to the release of old messages. Any device of the old version can send one, also a phone that the recovery removes. A device that was offline may receive this "no" before the recovery. It must not refuse the recovery for that, or it would keep trusting the removed devices.
@@ -416,7 +445,7 @@ The approving device transfers an offer in person and keeps its own copy. The QR
 
    For each seal, draw a fresh `Nn`-byte nonce from the provider RNG. Send the raw nonce followed by the suite AEAD ciphertext and tag, using `K_pair` and the direction-specific `aad`.
 3. **New device to approver (direction 1).** The new device seals its TLS-encoded MLS KeyPackage and publishes the sealed bytes through the server. The approver opens them with its local offer, decodes exactly one package, validates it and checks the account identity. A failed open returns `PairingCodeMismatch` without changing the roster or MLS group.
-4. **Approver to new device (direction 2).** The approver signs the next roster adding the package's device ID and signature key with the current addition time, and stages the corresponding MLS Add. It seals this TLS confirmation
+4. **Approver to new device (direction 2).** The approver signs the next roster adding the package's device ID and signature key with the current addition time. **Draft for Ryan:** once the server has stored that roster ([first stored, then installed](#first-stored-then-installed)), it stages the corresponding MLS Add. It seals this TLS confirmation
 
    ```
    struct {

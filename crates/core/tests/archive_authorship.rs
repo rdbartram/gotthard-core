@@ -13,6 +13,7 @@ use gotthard_core::{
     AccountId, CoreError, SecurityEvent, SpaceId, VecSink, GOTTHARD_SUITE, MAX_WIRE_MESSAGE_BYTES,
     PROTOCOL_VERSION,
 };
+use gotthard_testkit::AtOnce;
 use gotthard_testkit::{sample, DeliveryServer, HonestServer, TestClient};
 use openmls::prelude::Ciphersuite;
 use openmls_libcrux_crypto::Provider;
@@ -1162,7 +1163,7 @@ fn revoke_builds_manifest_from_accepted_objects() {
     }
     let (roster, manifest) = alice
         .account
-        .propose_revoke(
+        .revoke_at_once(
             peer.device.id,
             now,
             alice.p.crypto(),

@@ -808,10 +808,15 @@ fn shared_space_target_commit_cancels_its_pending_roster_expiry() {
     let stale = x.stale_devices(now);
     assert_eq!(stale.len(), 1);
     let mut events = VecSink::default();
-    x.propose_expiry(&a.p, &a.device, stale[0], &mut a.account, now, &mut events)
+    let signed = x
+        .propose_expiry(&a.p, &a.device, stale[0], &mut a.account, now, &mut events)
         .unwrap();
+    a.account
+        .install_stored(&signed, now, a.p.crypto(), &mut events)
+        .unwrap();
+    // Reported on installation, like on every other device, with the account group as context.
     assert!(events.0.contains(&SecurityEvent::DeviceExpiryProposed {
-        group: x.id(),
+        group: a.account.id(),
         device: b.device.id,
         last_seen: T
     }));

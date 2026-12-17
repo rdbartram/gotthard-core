@@ -278,6 +278,13 @@ fn an_expired_phone_and_a_restart_in_between() {
     let account = w.phone.device.account;
     w.s.publish_roster(account, bytes(&expiry).unwrap())
         .unwrap();
+    // Stored on the server first, then in effect here (store-first).
+    let crypto = w.laptop.p.crypto();
+    let sink = &mut VecSink::default();
+    w.laptop
+        .account
+        .install_stored(&expiry, sample(start), crypto, sink)
+        .unwrap();
     // While the phone can still object, it counts as a member.
     assert!(w.laptop.account.archive_waits_for(sample(start)).is_empty());
     let out = start + RECOVERY_DELAY_SECS;

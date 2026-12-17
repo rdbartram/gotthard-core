@@ -557,6 +557,35 @@ impl TestClient {
         Ok(())
     }
 
+    /// Install this device's own change once the server has stored it. Fetch the Stops first,
+    /// also after an answer: a stopped change stays in the server's list (spec/02, "First
+    /// stored, then installed"). If a Stop can't be kept, nothing is installed.
+    fn install_own(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        list: &SignedRoster,
+        now: TimeSample,
+        sink: &mut dyn gotthard_core::SecurityEventSink,
+    ) -> Result<(), CoreError> {
+        self.fetch_stops(s, now, sink)?;
+        self.account
+            .install_stored(list, now, self.p.crypto(), sink)
+            .map(drop)
+    }
+
+    /// Fetch the Stops, before signing or sending an own change and before installing it. A
+    /// Stop that can't be kept is an error.
+    fn fetch_stops(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+        sink: &mut dyn gotthard_core::SecurityEventSink,
+    ) -> Result<(), CoreError> {
+        let mut failed = None;
+        self.poll_veto_blobs(s, now, sink, &mut failed)?;
+        failed.map_or(Ok(()), Err)
+    }
+
     pub fn revoke_device(
         &mut self,
         s: &mut dyn DeliveryServer,
@@ -564,6 +593,11 @@ impl TestClient {
         now: TimeSample,
     ) -> Result<SignedRoster, CoreError> {
         check_server_format(s)?;
+        // A change sent again after a lost answer must not override a Stop (spec/02, step 3).
+        let mut events = VecSink::default();
+        let fetched = self.fetch_stops(s, now, &mut events);
+        self.last_security_events.extend(events.0);
+        fetched?;
         let mut events = VecSink::default();
         let result = self
             .account
@@ -572,6 +606,10 @@ impl TestClient {
         let (proposal, manifest) = result?;
         crate::server::publish_removal_manifest(s, self.device.account, target, &manifest)?;
         self.publish_list(s, &proposal)?;
+        let mut events = VecSink::default();
+        let installed = self.install_own(s, &proposal, now, &mut events);
+        self.last_security_events.extend(events.0);
+        installed?;
         Ok(proposal)
     }
 
@@ -611,9 +649,16 @@ impl TestClient {
         let incoming = s
             .claim_key_package(device.id)
             .ok_or(CoreError::PairingCodeMismatch)?;
+        let mut events = VecSink::default();
+        let signed =
+            self.account
+                .sign_device_addition(&self.p, &offer, &incoming, now, &mut events);
+        self.last_security_events.extend(events.0);
+        let signed = signed?;
+        self.publish_list(s, &signed)?;
         let approval = self
             .account
-            .approve_device(&self.p, &offer, &incoming, now)?;
+            .approve_device(&self.p, &offer, &incoming, &signed, now)?;
         let wrap_bytes = bytes(&approval.history_wrap)?;
         s.put_blob(
             wrap_blob_key(
@@ -624,7 +669,6 @@ impl TestClient {
             )?,
             wrap_bytes,
         );
-        self.publish_list(s, &approval.roster)?;
         self.cursor = self.post_to(s, self.account.id(), approval.commit)?;
         // Carry the delivery cursor as queue metadata alongside the paired response.
         s.send_welcome(
@@ -1508,6 +1552,10 @@ impl TestClient {
                 }
             }
         }
+        if self.recovery_index.is_some() {
+            // Sent again until it settles, so fetch the Stops first (spec/02, step 3).
+            self.fetch_stops(s, now, sink)?;
+        }
         if let Some(released) = &self.recovery_index {
             check_server_format(s)?;
             let entries = load_index_archives(s, self.device.account, self.device.id);
@@ -1531,6 +1579,7 @@ impl TestClient {
                     }
                     self.recovery_backfill = Some(update.roster.hash(self.p.crypto())?);
                     self.publish_list(s, &update.roster)?;
+                    self.install_own(s, &update.roster, now, sink)?;
                     return Ok(false);
                 }
                 Err(CoreError::BackfillAllOmitted { omitted }) => {
@@ -3431,6 +3480,9 @@ mod tests {
                 later,
                 &mut VecSink::default(),
             )
+            .unwrap();
+        a.account
+            .install_stored(&proposal, later, a.p.crypto(), &mut VecSink::default())
             .unwrap();
         let hash = proposal.hash(a.p.crypto()).unwrap();
         b.update_space(&mut server, id).unwrap();

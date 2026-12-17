@@ -35,6 +35,7 @@ pub use archive::ArchiveIndexProof;
 pub(crate) use archive::LiveArchiveGroup;
 mod index;
 pub use index::{BackfillOmission, IndexArchiveCursor, RecoveryManifests, ReleasedIndex};
+mod own_list;
 mod pairing;
 pub(crate) mod reinit;
 pub use pairing::{seal_key_package, PairingOffer};
@@ -1024,7 +1025,8 @@ impl Account {
     }
 
     /// Sign an ordinary device removal with the manifest of objects accepted by this device.
-    /// The caller publishes the signed successor and its manifest together.
+    /// The caller publishes the signed successor and its manifest together. The device stays on
+    /// this device's own list until [`Self::install_stored`].
     pub fn propose_revoke(
         &mut self,
         target: DeviceId,
@@ -1041,11 +1043,12 @@ impl Account {
             .position(|member| member.device == target)
             .ok_or(CoreError::NotInRoster)?;
         let removed = next.devices.remove(position);
-        self.sign_retirement(next, removed, now, crypto, sink)
+        self.sign_retirement(next, removed, now, crypto)
     }
 
     /// Prepare the same-ID successor while the retiring signing key is still
-    /// available. Its manifest and roster are published together, as for revoke.
+    /// available. Its manifest and roster are published together and installed afterwards, as
+    /// for revoke.
     pub fn propose_key_rotation(
         &mut self,
         replacement_key: &[u8],
@@ -1066,7 +1069,7 @@ impl Account {
         }
         let retired = member.clone();
         member.signature_key = replacement_key.to_vec();
-        self.sign_retirement(next, retired, now, crypto, sink)
+        self.sign_retirement(next, retired, now, crypto)
     }
 
     fn sign_retirement(
@@ -1075,7 +1078,6 @@ impl Account {
         removed: RosterEntry,
         now: TimeSample,
         crypto: &impl OpenMlsCrypto,
-        sink: &mut dyn SecurityEventSink,
     ) -> Result<(SignedRoster, crate::frontier::RemovalManifest), CoreError> {
         let manifest = self.removal_manifest(next.account, removed.device, crypto)?;
         next.removals = vec![crate::roster::RemovalSeal {
@@ -1090,15 +1092,15 @@ impl Account {
             .ok_or(CoreError::RosterChainMissing)?;
         next.prev = self.roster.tip().hash(crypto)?;
         let proposal = next.sign(&self.signer, SignerKind::Device)?;
-        self.roster
-            .apply_with_events(proposal.clone(), now, crypto, sink)?;
+        self.check_own_change(&proposal, now, crypto)?;
         Ok((proposal, manifest))
     }
 
-    /// Join a tenant (spec/03). The signed change is applied to the own view and returned for
-    /// publishing. It is sensitive: 72 hours, and any device can veto it. On an error nothing
-    /// is proposed. While another change is pending it fails with `RecoveryNotYetEffective`;
-    /// repeating the same call returns the same signed change again.
+    /// Join a tenant (spec/03). Publish the signed change, then call [`Self::install_stored`].
+    /// It is sensitive: 72 hours, and any device can veto it. On an error nothing
+    /// is proposed. While another installed change is pending it fails with
+    /// `RecoveryNotYetEffective`; repeating the same call returns the same signed change again.
+    /// A change that is signed but not yet installed isn't seen here: install or drop it first.
     pub fn enrol_tenant(
         &mut self,
         anchor: &TenantEnrolmentAnchor,
@@ -1110,7 +1112,7 @@ impl Account {
     ) -> Result<SignedRoster, CoreError> {
         let current = self.roster.effective_with_events(now, crypto, sink);
         let next = anchor.enrol(current, policy, set, crypto)?;
-        self.sign_tenant_change(next, now, crypto, sink)
+        self.sign_tenant_change(next, now, crypto)
     }
 
     /// Change the tenant policy, the admin set or both, under the keys already enrolled;
@@ -1128,7 +1130,7 @@ impl Account {
     ) -> Result<SignedRoster, CoreError> {
         let current = self.roster.effective_with_events(now, crypto, sink);
         let next = anchor.update(current, policy, set, crypto)?;
-        self.sign_tenant_change(next, now, crypto, sink)
+        self.sign_tenant_change(next, now, crypto)
     }
 
     fn sign_tenant_change(
@@ -1136,7 +1138,6 @@ impl Account {
         mut next: DeviceRoster,
         now: TimeSample,
         crypto: &impl OpenMlsCrypto,
-        sink: &mut dyn SecurityEventSink,
     ) -> Result<SignedRoster, CoreError> {
         next.removals = Vec::new();
         next.version = next
@@ -1145,7 +1146,8 @@ impl Account {
             .ok_or(CoreError::RosterChainMissing)?;
         next.prev = self.roster.tip().hash(crypto)?;
         // Never sign a competing child of a pending change: applying it would report a fork
-        // that nobody made. A retry gets the identical proposal back.
+        // that nobody made. A retry gets the identical proposal back. This sees a change only
+        // after `install_stored`. Until then the app has to keep to one own change at a time.
         if let Some((pending, at)) = self.roster.pending() {
             if pending.signer_kind == SignerKind::Device
                 && pending.signer_key == self.signer.public()
@@ -1156,12 +1158,12 @@ impl Account {
             return Err(CoreError::RecoveryNotYetEffective { at });
         }
         let proposal = next.sign(&self.signer, SignerKind::Device)?;
-        self.roster
-            .apply_with_events(proposal.clone(), now, crypto, sink)?;
+        self.check_own_change(&proposal, now, crypto)?;
         Ok(proposal)
     }
 
-    /// Bind the expiry to all objects accepted locally for this device.
+    /// Bind the expiry to all objects accepted locally for this device. Publish the signed change,
+    /// then call [`Self::install_stored`].
     pub fn propose_expiry(
         &mut self,
         p: &impl OpenMlsProvider,
@@ -1169,28 +1171,20 @@ impl Account {
         now: TimeSample,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<SignedRoster, CoreError> {
-        let roster = self.roster.effective(now);
+        let roster = self.roster.effective_with_events(now, p.crypto(), sink);
         check_members(self.group.members(), roster)?;
         let member = self
             .group
             .members()
             .find(|m| identity_of(&m.credential).is_ok_and(|(_, id)| id == device))
             .ok_or(CoreError::NotInRoster)?;
-        let seen = self
-            .activity
+        self.activity
             .stale_since(member.index, now)
             .ok_or(CoreError::NotInRoster)?;
         let account = roster.account;
         let index = self.authored_frontier(account, device)?;
-        self.roster.propose_expiry(
-            device,
-            &self.signer,
-            (self.id, seen),
-            &index,
-            now,
-            p.crypto(),
-            sink,
-        )
+        self.roster
+            .propose_expiry(device, &self.signer, &index, now, p.crypto(), sink)
     }
 
     /// An optional MLS Update for a peer to commit. Sending does not reset the timer.
@@ -1787,6 +1781,10 @@ impl Account {
         Ok(())
     }
 
+    /// Second step of adding a device, after the server has stored `roster` from
+    /// [`Self::sign_device_addition`]: install the list and the MLS Add together. Pass the same
+    /// offer and sealed key package.
+    ///
     /// Only the locally generated offer may be used here. Never accept an
     /// offer supplied by the delivery server. Successful approval consumes the
     /// request ID on this account, including copies of the serialized offer.
@@ -1796,56 +1794,19 @@ impl Account {
         p: &impl OpenMlsProvider,
         offer: &PairingOffer,
         sealed_kp: &[u8],
+        roster: &SignedRoster,
         now: TimeSample,
     ) -> Result<DeviceApproval, CoreError> {
-        limits::wire(sealed_kp.len())?;
-        // A commit staged earlier, such as a ReInit awaiting confirmation, is not ours to
-        // replace or clear.
-        if self.group.pending_commit().is_some() {
-            return Err(mls(()));
-        }
-        if self.has_waiting_reinit(now) {
-            return Err(CoreError::MigrationRejected);
-        }
-        let requests = self.pending_requests.get_mut().map_err(mls)?;
-        if offer.account != self.roster.tip().roster.account
-            || !requests.contains(&offer.request_id)
-        {
-            return Err(CoreError::PairingCodeMismatch);
-        }
-        let new_kp = offer.open_package(p, sealed_kp).map_err(|e| match e {
-            CoreError::LimitExceeded { .. } => e,
-            _ => CoreError::PairingCodeMismatch,
-        })?;
+        let added_at = roster.roster.devices.last().map_or(0, |d| d.added_at);
+        let (new_kp, next) = self.device_addition(p, offer, sealed_kp, now, added_at)?;
+        let roster = roster.clone();
         let mut candidate = self.roster.clone();
-        let mut next = candidate.effective(now).clone();
-        next.removals.clear();
-        let own = self.group.own_leaf().ok_or(CoreError::NotInRoster)?;
-        if own.signature_key().as_slice() != self.signer.public()
-            || identity_of(own.credential())? != (next.account, self.own_device)
-        {
-            return Err(CoreError::NotInRoster);
-        }
-        check_members(self.group.members(), &next)?;
-        let leaf = new_kp.leaf_node();
-        let (account, id) = identity_of(leaf.credential())?;
-        if account != next.account {
-            return Err(deny(AdmissionReason::UnknownAccount));
-        }
-        next.version = next
-            .version
-            .checked_add(1)
-            .ok_or(CoreError::RosterChainMissing)?;
-        next.prev = candidate.tip().hash(p.crypto())?;
-        limits::devices(next.devices.len() + 1)?;
-        next.devices.push(RosterEntry {
-            device: id,
-            signature_key: leaf.signature_key().as_slice().to_vec(),
-            added_at: now.wall_secs,
-        });
-        let roster = next.sign(self.signer.as_ref(), SignerKind::Device)?;
         if candidate.apply(roster.clone(), now, p.crypto())? != RosterChange::Applied {
             return Err(deny(AdmissionReason::PendingDevice));
+        }
+        // The stored list must add exactly the device that this offer admits.
+        if roster.roster != next || roster.signer_key != self.signer.public() {
+            return Err(CoreError::PairingCodeMismatch);
         }
         let tip = roster.hash(p.crypto())?;
         let h_prev = match self.history.known(self.id, self.group.epoch().as_u64()) {

@@ -13,6 +13,7 @@ use gotthard_core::{
     CoreError, SecurityEvent, VecSink, DEVICE_EXPIRY_SECS, MAX_HISTORY_WALK, MAX_PENDING_VETOES,
     MAX_WRAP_SLICE_PER_CALL,
 };
+use gotthard_testkit::AtOnce;
 use gotthard_testkit::{
     recovery_seal_blob_key, sample, select_settled_chain, Attack, DeliveryServer, HonestServer,
     InMemoryKeyStore, MaliciousServer, PublishRefusal, TestClient,
@@ -342,7 +343,7 @@ fn ordinary_update_still_supersedes_pending() {
     // 3. Expiry superseded by ordinary update from any current device.
     let _exp_prop = a
         .account
-        .propose_expiry(&a.p, b.device.id, sample(t1), &mut VecSink::default())
+        .expire_at_once(&a.p, b.device.id, sample(t1), &mut VecSink::default())
         .unwrap();
     let mut exp_sink = VecSink::default();
     assert_eq!(
@@ -1746,7 +1747,7 @@ fn sync_broadcasts_auto_expiry_veto_and_keeps_retry_state() {
         let account = a.device.account;
         let expiry = a
             .account
-            .propose_expiry(&a.p, b.device.id, sample(t_exp), &mut VecSink::default())
+            .expire_at_once(&a.p, b.device.id, sample(t_exp), &mut VecSink::default())
             .unwrap();
         server
             .publish_roster(account, expiry.tls_serialize_detached().unwrap())
@@ -1780,7 +1781,7 @@ fn sync_broadcasts_auto_expiry_veto_and_keeps_retry_state() {
         server.attack(gotthard_testkit::Attack::DeliverLateObjects { account });
         let expiry = a
             .account
-            .propose_expiry(&a.p, b.device.id, sample(t_exp), &mut VecSink::default())
+            .expire_at_once(&a.p, b.device.id, sample(t_exp), &mut VecSink::default())
             .unwrap();
         if expiry_first {
             server
@@ -1819,7 +1820,7 @@ fn sync_broadcasts_auto_expiry_veto_and_keeps_retry_state() {
         let account = a.device.account;
         let expiry = a
             .account
-            .propose_expiry(&a.p, b.device.id, sample(t_exp), &mut VecSink::default())
+            .expire_at_once(&a.p, b.device.id, sample(t_exp), &mut VecSink::default())
             .unwrap();
         server
             .publish_roster(account, expiry.tls_serialize_detached().unwrap())
@@ -2315,7 +2316,7 @@ fn early_mls_remove_retries_after_local_maturity() {
     let start = T + DEVICE_EXPIRY_SECS + 100;
     let expiry = a
         .account
-        .propose_expiry(&a.p, b.device.id, sample(start), &mut VecSink::default())
+        .expire_at_once(&a.p, b.device.id, sample(start), &mut VecSink::default())
         .unwrap();
     let sender_ready = start + RECOVERY_DELAY_SECS;
     assert_eq!(
@@ -2363,7 +2364,7 @@ fn queued_remove_starts_the_wait_on_first_sync() {
     let proposed = T + DEVICE_EXPIRY_SECS + 100;
     let expiry = a
         .account
-        .propose_expiry(&a.p, b.device.id, sample(proposed), &mut VecSink::default())
+        .expire_at_once(&a.p, b.device.id, sample(proposed), &mut VecSink::default())
         .unwrap();
     server
         .publish_roster(a.device.account, expiry.tls_serialize_detached().unwrap())
@@ -2404,7 +2405,7 @@ fn s4_sync_staged_expiry_promotes_and_processes_mls_remove() {
     // 1. A proposes expiry of silent device B and publishes it (no MLS Remove yet, spec/02:133).
     let expiry = a
         .account
-        .propose_expiry(&a.p, b.device.id, sample(t_exp), &mut VecSink::default())
+        .expire_at_once(&a.p, b.device.id, sample(t_exp), &mut VecSink::default())
         .unwrap();
     server
         .publish_roster(account, expiry.tls_serialize_detached().unwrap())

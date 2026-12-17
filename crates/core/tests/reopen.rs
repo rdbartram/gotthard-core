@@ -13,8 +13,8 @@ use gotthard_core::{
     AdmissionReason, CoreError, DeviceId, VecSink, DEVICE_EXPIRY_SECS,
 };
 use gotthard_testkit::{
-    sample, snapshot_export, snapshot_inventory, DeliveryServer, HonestServer, InMemoryKeyStore,
-    TestClient,
+    sample, snapshot_export, snapshot_inventory, AtOnce, DeliveryServer, HonestServer,
+    InMemoryKeyStore, TestClient,
 };
 use openmls::prelude::{GroupId, MlsGroup};
 use openmls_libcrux_crypto::Provider;
@@ -129,7 +129,7 @@ fn phone_has_no_authority(laptop: &mut TestClient, from_phone: &[(Vec<u8>, Devic
     let package = seal_key_package(&p, &offer, &new.key_package(&p).unwrap()).unwrap();
     let added = laptop
         .account
-        .approve_device(&laptop.p, &offer, &package, now);
+        .approve_at_once(&laptop.p, &offer, &package, now);
     assert_eq!(added.err(), Some(NOT_LISTED));
     laptop.account.cancel_pairing(&offer).unwrap();
     assert_eq!(laptop.account.epoch(), epoch);

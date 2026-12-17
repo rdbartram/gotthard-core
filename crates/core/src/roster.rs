@@ -862,13 +862,12 @@ impl RosterView {
         &mut self,
         device: DeviceId,
         signer: &SignatureKeyPair,
-        context: (crate::SpaceId, u64),
         index: &crate::frontier::FrontierAccumulator,
         now: TimeSample,
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<SignedRoster, CoreError> {
-        let mut next = self.effective(now).clone();
+        let mut next = self.effective_with_events(now, crypto, sink).clone();
         let author = next
             .devices
             .iter()
@@ -901,7 +900,7 @@ impl RosterView {
         next.prev = self.current.hash(crypto)?;
         let signed = next.sign_with_reason(signer, SignerKind::Device, ChangeReason::Expiry)?;
         signed.expiry_target(&self.current.roster)?;
-        self.apply_reporting(signed.clone(), now, crypto, sink, Some(context))?;
+        self.clone().apply(signed.clone(), now, crypto)?;
         Ok(signed)
     }
 
@@ -1538,17 +1537,6 @@ impl RosterView {
         crypto: &impl OpenMlsCrypto,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<RosterChange, CoreError> {
-        self.apply_reporting(next, now, crypto, sink, None)
-    }
-
-    fn apply_reporting(
-        &mut self,
-        next: SignedRoster,
-        now: TimeSample,
-        crypto: &impl OpenMlsCrypto,
-        sink: &mut dyn SecurityEventSink,
-        source: Option<(crate::SpaceId, u64)>,
-    ) -> Result<RosterChange, CoreError> {
         next.check_sizes()?;
         if !sink.wants_events() {
             return self.apply_inner(next, now, crypto);
@@ -1567,13 +1555,11 @@ impl RosterView {
                 if staged.is_some() && staged != before.pending.map(|(h, _, _)| h) {
                     if candidate.reason == ChangeReason::Expiry {
                         let id = candidate.expiry_target(&self.current.roster)?;
-                        let context = source
-                            .or_else(|| {
-                                self.vetoes
-                                    .seen
-                                    .get(&id)
-                                    .map(|(group, seen)| (*group, seen.wall))
-                            })
+                        let context = self
+                            .vetoes
+                            .seen
+                            .get(&id)
+                            .map(|(group, seen)| (*group, seen.wall))
                             .or_else(|| Some((self.vetoes.group?, self.starts.get(&id)?.1.wall)));
                         if let Some((group, last_seen)) = context {
                             sink.emit(SecurityEvent::DeviceExpiryProposed {

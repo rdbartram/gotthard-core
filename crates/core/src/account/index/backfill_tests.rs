@@ -103,15 +103,50 @@ impl Fixture {
         released: &ReleasedIndex,
         events: &mut crate::VecSink,
     ) -> Result<RecoveryManifests, CoreError> {
-        self.account.propose_released_removals(
+        let crypto = self.p.crypto();
+        let update = self.account.propose_released_removals(
             released,
             std::iter::empty::<ArchiveEntry>(),
             &[],
             self.now,
-            self.p.crypto(),
+            crypto,
             events,
-        )
+        )?;
+        self.account
+            .install_stored(&update.roster, self.now, crypto, events)?;
+        Ok(update)
     }
+}
+
+/// The same fault as for a removal: this device alone would believe that the list changed.
+#[test]
+fn signing_the_missing_proofs_changes_nothing() {
+    let mut f = Fixture::new();
+    let lost = Device::generate(&f.p, f.owner.account).unwrap();
+    f.add(&lost);
+    let release = f.recover(&[lost.id]);
+    let before = f.account.roster.tip().clone();
+    let signed = f
+        .account
+        .propose_released_removals(
+            &release,
+            std::iter::empty::<ArchiveEntry>(),
+            &[],
+            f.now,
+            f.p.crypto(),
+            &mut crate::VecSink::default(),
+        )
+        .unwrap()
+        .roster;
+    assert!(f.account.roster.pending().is_none());
+    f.now.wall_secs += 2 * RECOVERY_DELAY_SECS;
+    f.now.mono_secs += 2 * RECOVERY_DELAY_SECS;
+    f.account.roster.effective(f.now);
+    assert_eq!(f.account.roster.tip(), &before);
+    f.account
+        .install_stored(&signed, f.now, f.p.crypto(), &mut crate::VecSink::default())
+        .unwrap();
+    assert!(f.account.roster.pending().is_some());
 }
 
 #[test]

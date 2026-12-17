@@ -114,15 +114,13 @@ impl Side {
         }
     }
     fn revoke(&mut self, target: &Side, now: TimeSample) -> SignedRoster {
-        self.account
-            .propose_revoke(
-                target.actor.device.id,
-                now,
-                self.actor.p.crypto(),
-                &mut NoopSink,
-            )
-            .unwrap()
-            .0
+        let crypto = self.actor.p.crypto();
+        let target = target.actor.device.id;
+        let (signed, _) = self
+            .account
+            .propose_revoke(target, now, crypto, &mut NoopSink)
+            .unwrap();
+        self.account.install_at_once(signed, now, crypto)
     }
     /// Commit membership changes directly, then reload the account around the group.
     fn commit_members(
@@ -248,12 +246,13 @@ fn build(tenant_access: Option<TenantAccountAccess>) -> Fixture {
         let enrolled = account
             .enrol_tenant(&anchor, &policy, None, created, crypto, &mut NoopSink)
             .unwrap();
+        let enrolled = account.install_at_once(enrolled, created, crypto);
         assert_eq!(account.roster().effective(NOW), &enrolled.roster);
         chain.push(enrolled);
     }
     let offer = account.start_pairing(&a.p).unwrap();
     let kp = seal_key_package(&b.p, &offer, &b.device.key_package(&b.p).unwrap()).unwrap();
-    let approval = account.approve_device(&a.p, &offer, &kp, NOW).unwrap();
+    let approval = account.approve_at_once(&a.p, &offer, &kp, NOW).unwrap();
     chain.push(approval.roster);
     let joined = Account::join(
         &b.p,
@@ -311,7 +310,7 @@ impl Fixture {
         let approval = self
             .a
             .account
-            .approve_device(&self.a.actor.p, &offer, &kp, now)
+            .approve_at_once(&self.a.actor.p, &offer, &kp, now)
             .unwrap();
         self.b.apply(&approval.roster, now);
         self.b
@@ -642,9 +641,12 @@ fn revoked_device_neither_commits_nor_enters_the_successor() {
     f.b.apply(&next, NOW);
     let wire = f.b.stage(8, now).unwrap();
     let target = f.b.actor.device.id;
-    f.a.account
-        .propose_revoke(target, now, f.a.actor.p.crypto(), &mut NoopSink)
-        .unwrap();
+    let crypto = f.a.actor.p.crypto();
+    let (signed, _) =
+        f.a.account
+            .propose_revoke(target, now, crypto, &mut NoopSink)
+            .unwrap();
+    f.a.account.install_at_once(signed, now, crypto);
     // Its MLS leaf is still present: no Remove commit has been merged.
     let tip = f.a.tip();
     assert!(tip.roster.devices.iter().all(|d| d.device != target));
@@ -681,9 +683,12 @@ fn removed_without_commit(kind: Removal) -> (Fixture, TimeSample) {
             f.a.revoke(&f.b, at(start));
         }
         Removal::Expiry => {
-            f.a.account
-                .propose_expiry(&f.a.actor.p, target, at(start), &mut NoopSink)
-                .unwrap();
+            let p = &f.a.actor.p;
+            let signed =
+                f.a.account
+                    .propose_expiry(p, target, at(start), &mut NoopSink)
+                    .unwrap();
+            f.a.account.install_at_once(signed, at(start), p.crypto());
         }
         Removal::Recovery | Removal::TenantImmediate => {
             let next = f.tenant_removal(target);
@@ -801,9 +806,12 @@ fn pending_expiry_or_sensitive_change_does_not_block() {
         });
         let pending = |f: &mut Fixture| {
             if expiry {
-                f.a.account
-                    .propose_expiry(&f.a.actor.p, f.b.actor.device.id, now, &mut NoopSink)
-                    .unwrap();
+                let p = &f.a.actor.p;
+                let signed =
+                    f.a.account
+                        .propose_expiry(p, f.b.actor.device.id, now, &mut NoopSink)
+                        .unwrap();
+                f.a.account.install_at_once(signed, now, p.crypto());
             } else {
                 f.a.revoke(&f.b, now);
             }
@@ -912,7 +920,7 @@ fn local_work_keeps_a_staged_reinit() {
     let kp = seal_key_package(&c.p, &offer, &c.device.key_package(&c.p).unwrap()).unwrap();
     let before = f.a.state();
     let busy = Some(CoreError::Mls("account group operation failed"));
-    let approval = f.a.account.approve_device(&f.a.actor.p, &offer, &kp, now);
+    let approval = f.a.account.approve_at_once(&f.a.actor.p, &offer, &kp, now);
     assert_eq!(approval.err(), busy);
     assert_eq!(f.a.account.self_update(&f.a.actor.p, now).err(), busy);
     assert_eq!(f.a.state(), before);
@@ -1139,7 +1147,7 @@ fn settled_history_joiner_waits_out_committer_cool_off_without_stranding() {
     .unwrap();
     let approval_d = r
         .account
-        .approve_device(&r.actor.p, &offer_d, &kp_d, at(t_d))
+        .approve_at_once(&r.actor.p, &offer_d, &kp_d, at(t_d))
         .unwrap();
     let chain_d: Vec<_> = r.account.roster().history().cloned().collect();
     let mut d = Side {
@@ -1167,7 +1175,7 @@ fn settled_history_joiner_waits_out_committer_cool_off_without_stranding() {
     .unwrap();
     let approval_c = r
         .account
-        .approve_device(&r.actor.p, &offer_c, &kp_c, at(t_pair))
+        .approve_at_once(&r.actor.p, &offer_c, &kp_c, at(t_pair))
         .unwrap();
     d.apply(&approval_c.roster, at(t_pair));
     d.account
@@ -1220,7 +1228,7 @@ fn settled_history_joiner_waits_out_committer_cool_off_without_stranding() {
     )
     .unwrap();
     let before = c.state();
-    refused(c.account.approve_device(&c.actor.p, &offer_e, &kp_e, mid));
+    refused(c.account.approve_at_once(&c.actor.p, &offer_e, &kp_e, mid));
     assert_eq!(c.account.epoch(), epoch);
     assert_eq!(c.state(), before);
 

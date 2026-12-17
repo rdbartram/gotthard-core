@@ -177,7 +177,7 @@ fn agy01_short_update_path_parent_key_rejected_in_space_and_account() {
         let offer = account.start_pairing(&a.provider).unwrap();
         let sealed = seal_key_package(&member.provider, &offer, &member.package()).unwrap();
         let approval = account
-            .approve_device(&a.provider, &offer, &sealed, NOW)
+            .approve_at_once(&a.provider, &offer, &sealed, NOW)
             .unwrap();
         chain.push(approval.roster);
         Account::join(

@@ -1,7 +1,11 @@
 //! The publisher can learn that all removal lists have already settled.
 use super::*;
+use crate::AtOnce;
 use crate::{sample, HonestServer, InMemoryKeyStore};
-use gotthard_core::{roster::RECOVERY_DELAY_SECS, store::StateStore};
+use gotthard_core::{
+    roster::{PendingVeto, RECOVERY_DELAY_SECS},
+    store::StateStore,
+};
 
 #[test]
 fn final_omission_restores_history_and_survives_restart() {
@@ -66,7 +70,7 @@ fn already_sealed(proof: Proof) {
     // the settled roster but has no outstanding proposal of its own.
     let update = client
         .account
-        .propose_released_removals(
+        .release_removals_at_once(
             client.recovery_index.as_ref().unwrap(),
             load_index_archives(&mut s, id, client.device.id),
             &[],
@@ -161,6 +165,46 @@ fn already_sealed(proof: Proof) {
         restarted.read_item(&mut s, space, item).unwrap(),
         b"before recovery"
     );
+}
+
+/// The missing lists are stored, their answer is lost, and a Stop arrives at the server. The
+/// publisher finds it before it installs them.
+#[test]
+fn a_stop_of_the_missing_lists_is_found_before_they_are_installed() {
+    let mut s = HonestServer::default();
+    let (mut old, code) = TestClient::first_device(&mut s, sample(10));
+    let id = old.device.account;
+    let space = old.create_space(&mut s, SpaceRule::default());
+    old.post_item(&mut s, space, b"before recovery");
+    old.checkpoint_history(&mut s, sample(20)).unwrap();
+    let done = sample(50000 + RECOVERY_DELAY_SECS);
+    let (mut client, _) =
+        TestClient::recover_before_backfill(&mut s, &code, id, sample(50000), done).unwrap();
+    let sink = &mut VecSink::default();
+    let update = client
+        .account
+        .propose_released_removals(
+            client.recovery_index.as_ref().unwrap(),
+            load_index_archives(&mut s, id, client.device.id),
+            &[],
+            done,
+            client.p.crypto(),
+            sink,
+        )
+        .unwrap();
+    s.publish_roster(id, bytes(&update.roster).unwrap())
+        .unwrap();
+    let hash = update.roster.hash(client.p.crypto()).unwrap();
+    s.post_veto(&PendingVetoMessage {
+        proposal: update.roster.clone(),
+        veto: PendingVeto::sign(hash, &client.device).unwrap(),
+    })
+    .unwrap();
+
+    let published = client.publish_backfill(&mut s, done, sink);
+    assert_eq!(published.err(), Some(CoreError::PendingVetoed));
+    assert!(client.account.was_stopped(&update.roster));
+    assert!(client.account.roster().pending().is_none());
 }
 
 fn restart(client: TestClient, now: TimeSample) -> TestClient {

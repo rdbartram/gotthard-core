@@ -76,7 +76,7 @@ impl Pair {
         let offer = acct.start_pairing(&a.p).unwrap();
         let kp = b.device.key_package(&b.p).unwrap();
         let sealed = seal_key_package(&b.p, &offer, &kp).unwrap();
-        let approval = acct.approve_device(&a.p, &offer, &sealed, NOW).unwrap();
+        let approval = acct.approve_at_once(&a.p, &offer, &sealed, NOW).unwrap();
         let receiver_account = Account::join(
             &b.p,
             &b.device,

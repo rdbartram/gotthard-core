@@ -110,6 +110,9 @@ fn joined() -> (Lost, TestClient) {
         .unwrap();
     s.set_server_time(ServerTime(JOIN));
     s.publish_roster(account, bytes(&roster)).unwrap();
+    anna.account
+        .install_stored(&roster, sample(JOIN), anna.p.crypto(), &mut sink)
+        .unwrap();
     s.set_server_time(ServerTime(JOINED));
     anna.sync(&mut s, sample(JOINED)).unwrap();
     let tip = anna.account.roster().effective(sample(JOINED));

@@ -14,6 +14,7 @@ use gotthard_core::{
     AccountId, CoreError, DeviceId, ItemId, RecoveryCode, SpaceId, TimeSample, VecSink,
     GOTTHARD_SUITE, PROTOCOL_VERSION,
 };
+use gotthard_testkit::AtOnce;
 use gotthard_testkit::{sample, HonestServer, InMemoryKeyStore, TestClient};
 use openmls::prelude::{MlsMessageBodyIn, MlsMessageIn};
 use openmls_libcrux_crypto::Provider;
@@ -415,7 +416,7 @@ fn generate_snapshot_sections_seed() {
     let mut sink = VecSink::default();
     let expiry_proposal = multi
         .account
-        .propose_expiry(&multi.p, second.device.id, at, &mut sink)
+        .expire_at_once(&multi.p, second.device.id, at, &mut sink)
         .unwrap();
     let expiry_hash = expiry_proposal.hash(multi.p.crypto()).unwrap();
     multi

@@ -1,4 +1,6 @@
 //! Test harness for `gotthard-core`.
+mod at_once;
+pub use at_once::AtOnce;
 pub mod client;
 mod keystore;
 pub use keystore::InMemoryKeyStore;
@@ -102,6 +104,7 @@ pub fn enrol_tenant(
     let policy = SignedTenantPolicy::sign(id, 1, policy, tenant_key)?;
     let sink = &mut VecSink::default();
     let signed = account.enrol_tenant(&anchor, &policy, None, now, p.crypto(), sink)?;
+    account.install_stored(&signed, now, p.crypto(), sink)?;
     let mut later = now;
     later.wall_secs += RECOVERY_DELAY_SECS;
     later.mono_secs += RECOVERY_DELAY_SECS;

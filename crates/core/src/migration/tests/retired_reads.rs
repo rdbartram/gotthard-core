@@ -300,9 +300,11 @@ fn later_removal_does_not_hide_lineage_covered_item() {
     .unwrap();
     let removed = pair.a.device.id;
     let mut sink = VecSink::default();
-    pair.receiver_account
+    let (signed, _) = pair
+        .receiver_account
         .propose_revoke(removed, NOW, crypto, &mut sink)
         .unwrap();
+    pair.receiver_account.install_at_once(signed, NOW, crypto);
     let done = TimeSample {
         wall_secs: NOW.wall_secs + crate::roster::RECOVERY_DELAY_SECS,
         mono_secs: NOW.mono_secs + crate::roster::RECOVERY_DELAY_SECS,
@@ -638,6 +640,7 @@ fn check_held(backdated: bool) {
             &mut sink,
         )
         .unwrap();
+    recovered.install_at_once(update.roster.clone(), done, crypto);
     let manifest = &update
         .manifests
         .iter()

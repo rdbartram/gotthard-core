@@ -491,7 +491,8 @@ impl Space {
     }
 
     /// Only an owning device may sign an account-roster expiry. The caller
-    /// distributes the signed successor; this never stages an MLS Remove.
+    /// distributes the signed successor and then calls
+    /// [`crate::account::Account::install_stored`]; this never stages an MLS Remove.
     #[allow(clippy::too_many_arguments)]
     pub fn propose_expiry(
         &self,
@@ -502,14 +503,13 @@ impl Space {
         now: TimeSample,
         sink: &mut dyn SecurityEventSink,
     ) -> Result<crate::roster::SignedRoster, CoreError> {
-        let seen = self
-            .activity
+        self.activity
             .stale_since(target, now)
             .ok_or(CoreError::NotInRoster)?;
         let own = self.group.own_leaf().ok_or(CoreError::NotInRoster)?;
         let member = self.group.member_at(target).ok_or(CoreError::NotInRoster)?;
         let (account, id) = identity_of(&member.credential)?;
-        owner.roster().effective(now);
+        owner.roster().effective_with_events(now, p.crypto(), sink);
         let index = owner.authored_frontier(account, id)?;
         let owner = owner.roster();
         let roster = owner.effective(now);
@@ -521,15 +521,7 @@ impl Space {
         {
             return Err(CoreError::NotInRoster);
         }
-        owner.propose_expiry(
-            id,
-            device.signer(),
-            (self.id, seen),
-            &index,
-            now,
-            p.crypto(),
-            sink,
-        )
+        owner.propose_expiry(id, device.signer(), &index, now, p.crypto(), sink)
     }
 
     /// Send an identity-preserving MLS Update for another member to commit.

@@ -295,6 +295,7 @@ fn check_escrowed_archive(mut pair: Pair, intervening_add: bool) {
             &mut sink,
         )
         .unwrap();
+    reader.install_at_once(update.roster.clone(), done, &crypto);
     let mature = advance(done);
     let manifest = &update
         .manifests
