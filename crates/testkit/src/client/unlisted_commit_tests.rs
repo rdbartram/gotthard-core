@@ -382,7 +382,6 @@ fn a_change_has_to_fit_one_list() {
 /// The same with a watch paired after the removal, which adds the phone's old key again. With
 /// the new watch in the group, no list fits any more, so the laptop refuses it.
 #[test]
-#[ignore = "known fault: a joining device gets no removal proofs; see list"]
 fn a_watch_paired_after_the_removal_cannot_add_the_phone_back() {
     fits_one_list(true);
 }

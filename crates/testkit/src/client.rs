@@ -732,9 +732,14 @@ impl TestClient {
                 let mut events = VecSink::default();
                 let authority = account.content_read_authority([])?;
                 let mut tracked = account.lineage_sink(&mut events);
+                // Removal proofs come from the server, but the seal they must verify against
+                // comes from the list this device checked in `Account::join`, never from a
+                // re-fetched chain.
+                let mut dir = Directory::new(s, &p, device.id, now);
+                dir.own = Some((device.account, account.roster()));
                 let mut verification = WrapVerification {
                     authors: SpaceAuthorDirectory {
-                        rosters: account.roster(),
+                        rosters: &mut dir,
                         membership: &membership,
                     }
                     .for_content(authority),
@@ -3463,6 +3468,14 @@ impl AuthorDirectory for Directory<'_> {
             seal,
             self.p.crypto(),
         )
+    }
+
+    fn fetch_removal_evidence(
+        &mut self,
+        author: &gotthard_core::authorship::VerifiedAuthor,
+        seal: &gotthard_core::authorship::RemovalSealRef,
+    ) -> gotthard_core::authorship::RemovalEvidence {
+        crate::server::removal_evidence(self.server, self.recipient, author, seal, self.p.crypto())
     }
 
     fn status(

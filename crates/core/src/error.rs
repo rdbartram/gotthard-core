@@ -119,6 +119,11 @@ pub enum CoreError {
     AuthorRemovedUnsealed,
     #[error("author object not covered by removal seal")]
     AuthorNotCovered,
+    /// The server served no removal manifest that matches the removed author's seal:
+    /// none at all, or one that does not rebuild to the seal's root and count. Fails closed;
+    /// a later fetch may succeed (spec/01 step 5).
+    #[error("no removal manifest matching the seal is available")]
+    RemovalManifestUnavailable,
     #[error("recovery code format invalid")]
     RecoveryCodeFormat,
     #[error("recovery code checksum invalid")]

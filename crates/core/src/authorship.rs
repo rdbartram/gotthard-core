@@ -158,6 +158,20 @@ pub trait AuthorDirectory {
         self.removal_proof(&author.object_hash).cloned()
     }
 
+    /// [`Self::fetch_removal_proof`] with "the source has nothing" told apart from "the
+    /// manifest leaves this object out". The default knows no source, so it answers
+    /// [`RemovalEvidence::NotCovered`] whenever there is no proof, as before. A directory
+    /// that fetches manifests overrides it. Any proof it gives is still checked against
+    /// the seal before it counts.
+    fn fetch_removal_evidence(
+        &mut self,
+        author: &VerifiedAuthor,
+        seal: &RemovalSealRef,
+    ) -> RemovalEvidence {
+        self.fetch_removal_proof(author, seal)
+            .map_or(RemovalEvidence::NotCovered, RemovalEvidence::Proven)
+    }
+
     fn with_proofs<'a>(&'a mut self, proofs: &'a RemovalProofs) -> ProofDirectory<'a, Self>
     where
         Self: Sized,
@@ -167,6 +181,20 @@ pub trait AuthorDirectory {
             proofs,
         }
     }
+}
+
+/// What a directory found for a sealed-removed author's object (spec/01 step 5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemovalEvidence {
+    /// An inclusion proof. Untrusted until it verifies against the seal.
+    Proven(crate::frontier::AccumulatorProof),
+    /// No manifest that matches the seal: the server served none, or only one that fails
+    /// to rebuild to the seal's root and count. Fails closed with
+    /// [`CoreError::RemovalManifestUnavailable`].
+    NoEvidence,
+    /// A manifest that rebuilds to the seal's root and count and leaves the object out.
+    /// Fails closed with [`CoreError::AuthorNotCovered`].
+    NotCovered,
 }
 
 /// Untrusted membership proofs keyed by the hash of the signed transcript.
@@ -199,6 +227,16 @@ impl<D: AuthorDirectory> AuthorDirectory for ProofDirectory<'_, D> {
             .get(&author.object_hash)
             .cloned()
             .or_else(|| self.directory.fetch_removal_proof(author, seal))
+    }
+    fn fetch_removal_evidence(
+        &mut self,
+        author: &VerifiedAuthor,
+        seal: &RemovalSealRef,
+    ) -> RemovalEvidence {
+        match self.proofs.get(&author.object_hash) {
+            Some(proof) => RemovalEvidence::Proven(proof.clone()),
+            None => self.directory.fetch_removal_evidence(author, seal),
+        }
     }
     fn removal_proof(&self, object: &[u8; 32]) -> Option<&crate::frontier::AccumulatorProof> {
         self.proofs.get(object)
@@ -270,6 +308,13 @@ impl<D: AuthorDirectory> AuthorDirectory for EpochLookup<'_, D> {
         seal: &RemovalSealRef,
     ) -> Option<crate::frontier::AccumulatorProof> {
         self.rosters.fetch_removal_proof(author, seal)
+    }
+    fn fetch_removal_evidence(
+        &mut self,
+        author: &VerifiedAuthor,
+        seal: &RemovalSealRef,
+    ) -> RemovalEvidence {
+        self.rosters.fetch_removal_evidence(author, seal)
     }
     fn removal_proof(&self, object: &[u8; 32]) -> Option<&crate::frontier::AccumulatorProof> {
         self.rosters.removal_proof(object)
@@ -668,9 +713,13 @@ pub(crate) fn resolve_coverage(
             let proof = match proof {
                 Some(proof) => proof,
                 None => {
-                    fetched = dir
-                        .fetch_removal_proof(&author, &seal)
-                        .ok_or(CoreError::AuthorNotCovered)?;
+                    fetched = match dir.fetch_removal_evidence(&author, &seal) {
+                        RemovalEvidence::Proven(proof) => proof,
+                        RemovalEvidence::NoEvidence => {
+                            return Err(CoreError::RemovalManifestUnavailable)
+                        }
+                        RemovalEvidence::NotCovered => return Err(CoreError::AuthorNotCovered),
+                    };
                     &fetched
                 }
             };

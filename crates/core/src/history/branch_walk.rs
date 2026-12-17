@@ -44,7 +44,7 @@ impl<'a> Edge<'a> {
     /// rubbish next to a held wrap cannot hide that the reader should retry.
     fn note(&mut self, err: CoreError) {
         let weight = |e: &CoreError| match e {
-            CoreError::AuthorRemovedUnsealed => 2,
+            CoreError::AuthorRemovedUnsealed | CoreError::RemovalManifestUnavailable => 2,
             CoreError::AuthorNotCovered => 1,
             _ => 0,
         };
