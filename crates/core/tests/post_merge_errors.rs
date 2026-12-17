@@ -10,7 +10,7 @@ use gotthard_core::{
     store::StateStore,
     AccountId, AdmissionReason, CoreError, SpaceId, VecSink, DEVICE_EXPIRY_SECS,
 };
-use gotthard_testkit::{sample, HonestServer, InMemoryKeyStore, TestClient};
+use gotthard_testkit::{sample, AtOnce, HonestServer, InMemoryKeyStore, TestClient};
 use openmls::prelude::{Ciphersuite, KeyPackageBundle, KeyPackageRef};
 use openmls_libcrux_crypto::{CryptoProvider, Provider};
 use openmls_memory_storage::MemoryStorage;
@@ -149,7 +149,7 @@ fn approving_a_device() {
         &alice.p,
         |p| {
             let mut account = account.borrow_mut();
-            account.approve_device(p, &offer, &sealed, sample(T))
+            account.approve_at_once(p, &offer, &sealed, sample(T))
         },
         || {
             let account = account.borrow();
@@ -172,7 +172,7 @@ fn receiving_an_account_commit() {
     b.sync(&mut server, sample(T)).unwrap();
     let now = sample(T + DEVICE_EXPIRY_SECS + 100);
     let sink = &mut VecSink::default();
-    let expiry = a.account.propose_expiry(&a.p, b.device.id, now, sink);
+    let expiry = a.account.expire_at_once(&a.p, b.device.id, now, sink);
     let view = c.account.roster();
     view.apply_with_events(expiry.unwrap(), now, c.p.crypto(), sink)
         .unwrap();
@@ -391,7 +391,7 @@ fn joining_an_account() {
     let sealed = seal_key_package(&p, &offer, &kp).unwrap();
     let ok = a
         .account
-        .approve_device(&a.p, &offer, &sealed, sample(T))
+        .approve_at_once(&a.p, &offer, &sealed, sample(T))
         .unwrap();
     let chain: Vec<_> = a.account.roster().history().cloned().collect();
     let joined = each_failure(

@@ -76,7 +76,7 @@ impl Pair {
         let offer = acct.start_pairing(&a.p).unwrap();
         let kp = b.device.key_package(&b.p).unwrap();
         let sealed = seal_key_package(&b.p, &offer, &kp).unwrap();
-        let approval = acct.approve_device(&a.p, &offer, &sealed, NOW).unwrap();
+        let approval = acct.approve_at_once(&a.p, &offer, &sealed, NOW).unwrap();
         let receiver_account = Account::join(
             &b.p,
             &b.device,
@@ -448,16 +448,16 @@ fn suspended_predecessor_refuses_external_join() {
 #[test]
 fn solo_committer_advances_without_a_welcome() {
     let a = Actor::new(AccountId([25; 32]));
-    let space = Space::create(&a.p, &a.device, Default::default(), NOW).unwrap();
-    let mut old = MlsGroup::load(a.p.storage(), &GroupId::from_slice(&space.id().0))
-        .unwrap()
-        .unwrap();
     let (code, pk) = crate::generate_recovery_key(&a.p).unwrap();
     let seal = code
         .seal_keypair(a.device.account, a.p.crypto())
         .unwrap()
         .public;
     let (mut account, _) = Account::create(&a.p, &a.device, pk, seal, NOW).unwrap();
+    let space = Space::create(&a.p, &a.device, Default::default(), NOW).unwrap();
+    let mut old = MlsGroup::load(a.p.storage(), &GroupId::from_slice(&space.id().0))
+        .unwrap()
+        .unwrap();
     let ext = lineage_extensions(&old, &a.p);
     stage(
         &a.p,
@@ -1647,7 +1647,11 @@ fn late_joiner_bridge_roundtrip(nested: bool) {
 
     // A historical path is not a final local retirement. No public section
     // edit can claim additional checked hops, even for a real nested path.
-    *after.sections[7].1.last_mut().unwrap() = 2;
+    // The depth is the last byte before the empty list of ended memberships.
+    let section = &mut after.sections[7].1;
+    assert_eq!(section.pop(), Some(0));
+    *section.last_mut().unwrap() = 2;
+    section.push(0);
     assert_eq!(
         seal_export(&mut store, Some(&second), &after, &imported),
         Err(CoreError::MigrationRejected)
@@ -1912,10 +1916,7 @@ fn lineage_snapshot_roundtrip_preserves_retirement_and_floor() {
             account.accepted_migration_welcome(id, b"different", imported.crypto()),
             Err(CoreError::SuccessorForkDetected)
         );
-        assert_eq!(
-            account.frozen_lineages[&id].seals.device(),
-            pair.b.device.id
-        );
+        assert_eq!(account.frozen(id).unwrap().seals.device(), pair.b.device.id);
     }
     assert_eq!(
         account.historical_context(tip).err(),
@@ -2111,7 +2112,7 @@ fn competing_reinit_reuses_the_losing_committers_frozen_partitions() {
         let id = pair.sender_space.id();
         let previous = staged.then(|| {
             pair.propose(&GroupId::from_slice(&[141; 32]));
-            Arc::clone(&pair.account.frozen_lineages[&id].seals)
+            Arc::clone(&pair.account.frozen(id).unwrap().seals)
         });
         let mut keys = keystore::InMemoryKeyStore::new().unwrap();
         let mut store = crate::store::StateStore::new(&mut keys, pair.a.device.id);
@@ -2190,7 +2191,7 @@ fn competing_reinit_reuses_the_losing_committers_frozen_partitions() {
         if let Some(previous) = previous {
             assert!(Arc::ptr_eq(
                 &previous,
-                &pair.account.frozen_lineages[&id].seals
+                &pair.account.frozen(id).unwrap().seals
             ));
         }
     }
@@ -2295,7 +2296,7 @@ fn suspended_space_saves_and_resumes_after_restart() {
     assert_eq!(account.epoch(), pair.receiver_account.epoch());
     assert!(!spaces[&predecessor].mls_group().is_active());
     assert!(spaces[&predecessor].current_history_key().is_none());
-    assert!(account.frozen_lineages.contains_key(&predecessor));
+    assert!(account.frozen(predecessor).is_some());
     let mut dir =
         std::collections::BTreeMap::from([(pair.b.device.account, account.roster().clone())]);
     spaces

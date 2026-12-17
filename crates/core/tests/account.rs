@@ -6,6 +6,7 @@ use gotthard_core::{
     AccountId, AdmissionReason, CoreError,
 };
 use gotthard_testkit::sample;
+use gotthard_testkit::AtOnce;
 use gotthard_testkit::{DeliveryServer, HonestServer, TestClient};
 use openmls::prelude::{MlsMessageIn, WireFormat};
 use openmls_libcrux_crypto::Provider;
@@ -70,7 +71,7 @@ fn wrong_pairing_secret_rejected() {
     let epoch = a.account.epoch();
     let before = a.account.roster().effective(sample(T)).clone();
     assert!(matches!(
-        a.account.approve_device(&a.p, &offer, &bad, sample(T)),
+        a.account.approve_at_once(&a.p, &offer, &bad, sample(T)),
         Err(CoreError::PairingCodeMismatch)
     ));
     assert_eq!(a.account.epoch(), epoch);
@@ -78,7 +79,7 @@ fn wrong_pairing_secret_rejected() {
     let good = seal_key_package(&p, &offer, &kp).unwrap();
     let approval = a
         .account
-        .approve_device(&a.p, &offer, &good, sample(T))
+        .approve_at_once(&a.p, &offer, &good, sample(T))
         .unwrap();
     assert_eq!(approval.roster.roster.version, 1);
     assert_eq!(a.account.epoch(), epoch + 1);
@@ -98,7 +99,7 @@ fn server_substituted_key_package_rejected() {
     let epoch = a.account.epoch();
     assert!(matches!(
         a.account
-            .approve_device(&a.p, &offer, &substituted, sample(T)),
+            .approve_at_once(&a.p, &offer, &substituted, sample(T)),
         Err(CoreError::PairingCodeMismatch)
     ));
     assert_eq!(a.account.epoch(), epoch);
@@ -115,7 +116,7 @@ fn device_from_other_account_rejected() {
     let offer = a.account.start_pairing(&a.p).unwrap();
     let sealed = seal_key_package(&p, &offer, &kp).unwrap();
     assert!(matches!(
-        a.account.approve_device(&a.p, &offer, &sealed, sample(T)),
+        a.account.approve_at_once(&a.p, &offer, &sealed, sample(T)),
         Err(CoreError::AdmissionDenied(AdmissionReason::UnknownAccount))
     ));
 }
@@ -255,7 +256,7 @@ fn join_rejects_signed_history_with_wrong_leaf_identity() {
     let sealed = seal_key_package(&p, &offer, &kp).unwrap();
     let approval = a
         .account
-        .approve_device(&a.p, &offer, &sealed, sample(T + 1))
+        .approve_at_once(&a.p, &offer, &sealed, sample(T + 1))
         .unwrap();
     let mut chain = history(&mut s, a.device.account);
     let mut wrong = approval.roster.roster;
@@ -415,7 +416,7 @@ fn server_fake_account_chain_and_welcome_rejected() {
     let offer = a.account.start_pairing(&a.p).unwrap();
     let honest = a
         .account
-        .approve_device(
+        .approve_at_once(
             &a.p,
             &offer,
             &seal_key_package(&p, &offer, &kp).unwrap(),
@@ -438,7 +439,7 @@ fn server_fake_account_chain_and_welcome_rejected() {
     .unwrap();
     let other = fake.start_pairing(&evil).unwrap();
     let forged = fake
-        .approve_device(
+        .approve_at_once(
             &evil,
             &other,
             &seal_key_package(&evil, &other, &kp).unwrap(),
@@ -487,7 +488,7 @@ fn replayed_confirmation_for_other_request_rejected() {
     let sealed = seal_key_package(&p, &offer, &b.key_package(&p).unwrap()).unwrap();
     let approval = a
         .account
-        .approve_device(&a.p, &offer, &sealed, sample(T + 1))
+        .approve_at_once(&a.p, &offer, &sealed, sample(T + 1))
         .unwrap();
     let chain: Vec<_> = a.account.roster().history().cloned().collect();
     let mut bytes = offer.to_bytes();
@@ -569,14 +570,14 @@ fn confirmation_nonce_failure_clears_pending_commit_for_retry() {
     let epoch = a.account.epoch();
     assert!(a
         .account
-        .approve_device(&failing, &offer, &sealed, sample(T))
+        .approve_at_once(&failing, &offer, &sealed, sample(T))
         .is_err());
     assert!(failing.1.get());
     assert_eq!(a.account.epoch(), epoch);
     assert_eq!(a.account.roster().effective(sample(T)).version, 0);
     let approval = a
         .account
-        .approve_device(&a.p, &offer, &sealed, sample(T))
+        .approve_at_once(&a.p, &offer, &sealed, sample(T))
         .unwrap();
     let chain: Vec<_> = a.account.roster().history().cloned().collect();
     Account::join(
@@ -660,7 +661,7 @@ fn confirmation_transcript_and_group_id_are_checked_independently() {
     assert_ne!(sealed, seal_key_package(&p, &offer, &kp).unwrap());
     let approval = a
         .account
-        .approve_device(&a.p, &offer, &sealed, sample(T))
+        .approve_at_once(&a.p, &offer, &sealed, sample(T))
         .unwrap();
     let chain: Vec<_> = a.account.roster().history().cloned().collect();
     let bytes = offer.to_bytes();
@@ -750,7 +751,7 @@ fn successful_pairing_consumes_offer_even_after_serialization() {
     let copy = PairingOffer::from_bytes(&offer.to_bytes()).unwrap();
     let first = seal_key_package(&p, &offer, &b.key_package(&p).unwrap()).unwrap();
     a.account
-        .approve_device(&a.p, &offer, &first, sample(T))
+        .approve_at_once(&a.p, &offer, &first, sample(T))
         .unwrap();
     let epoch = a.account.epoch();
     let before = a.account.roster().effective(sample(T)).clone();
@@ -758,7 +759,8 @@ fn successful_pairing_consumes_offer_even_after_serialization() {
     let second = seal_key_package(&p, &copy, &another).unwrap();
     for used in [&offer, &copy] {
         assert!(matches!(
-            a.account.approve_device(&a.p, used, &second, sample(T + 1)),
+            a.account
+                .approve_at_once(&a.p, used, &second, sample(T + 1)),
             Err(CoreError::PairingCodeMismatch)
         ));
         assert_eq!(a.account.epoch(), epoch);
@@ -767,7 +769,7 @@ fn successful_pairing_consumes_offer_even_after_serialization() {
     let fresh = a.account.start_pairing(&a.p).unwrap();
     let sealed = seal_key_package(&p, &fresh, &another).unwrap();
     a.account
-        .approve_device(&a.p, &fresh, &sealed, sample(T + 2))
+        .approve_at_once(&a.p, &fresh, &sealed, sample(T + 2))
         .unwrap();
 }
 
@@ -782,11 +784,11 @@ fn pairing_mismatch_leaves_offer_available_for_retry() {
     let mut damaged = sealed.clone();
     *damaged.last_mut().unwrap() ^= 1;
     assert!(matches!(
-        a.account.approve_device(&a.p, &offer, &damaged, sample(T)),
+        a.account.approve_at_once(&a.p, &offer, &damaged, sample(T)),
         Err(CoreError::PairingCodeMismatch)
     ));
     a.account
-        .approve_device(&a.p, &offer, &sealed, sample(T + 1))
+        .approve_at_once(&a.p, &offer, &sealed, sample(T + 1))
         .unwrap();
     assert!(a
         .account
@@ -817,7 +819,7 @@ fn honest_self_update_across_expiry_maturity() {
     let start = T + 2 + DEVICE_EXPIRY_SECS;
     let expiry = a
         .account
-        .propose_expiry(&a.p, c.device.id, sample(start), &mut VecSink::default())
+        .expire_at_once(&a.p, c.device.id, sample(start), &mut VecSink::default())
         .unwrap();
     b.account
         .roster()

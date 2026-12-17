@@ -70,6 +70,10 @@ pub enum CoreError {
     MigrationRejected,
     #[error("conflicting migration successor")]
     SuccessorForkDetected,
+    /// Retry the invitation after this device has processed the upgrade of `space`.
+    /// The refusal stored nothing and kept the KeyPackage (spec/01, Draft for Ryan).
+    #[error("the invitation replaces a space that is still active here: upgrade it first")]
+    PredecessorUpgradePending { space: crate::SpaceId },
     #[error("unsupported ciphersuite")]
     UnsupportedSuite,
     #[error("unsupported protocol version {0}")]
@@ -88,6 +92,9 @@ pub enum CoreError {
     RosterChainMissing,
     #[error("device not in roster")]
     NotInRoster,
+    /// Create or restore the account before this device's first space.
+    #[error("device has no live account")]
+    AccountRequired,
     #[error("pairing code mismatch")]
     PairingCodeMismatch,
     #[error("admission denied: {0}")]
@@ -121,6 +128,11 @@ pub enum CoreError {
     /// A removed device comes back only under a new ID (spec/02).
     #[error("device ID was already used by another device of this account")]
     DeviceIdReused,
+    /// A commit in the account group that names this device as its sender. Nothing was merged.
+    /// If it is byte for byte the one this device has saved, the server has accepted that one:
+    /// merge it. Otherwise somebody else in the group made it: skip it.
+    #[error("commit names this device as its sender")]
+    OwnCommit,
     #[error("recovery key mismatch")]
     RecoveryKeyMismatch,
     /// During removal backfill, another pending roster change can delay
@@ -173,6 +185,14 @@ pub enum CoreError {
     /// kept, so the original Welcome still works.
     #[error("invitation is damaged: fetch it again or ask for a new one")]
     WelcomeDamaged,
+    /// A device that the person has removed is still in the own device group and could open the
+    /// entry. Keep it and try again once the device is out.
+    #[error("archive entry held back: a removed device is still in the device group")]
+    ArchiveOnHold,
+    /// After a restore the app hasn't called `Account::hold_archive_for` yet, so a device that
+    /// was taken out of a space might be forgotten and could open the entry.
+    #[error("archive entry held back: call hold_archive_for first after a restore")]
+    ArchiveHoldNotSet,
     /// Only a fixed operation description is retained for Debug diagnostics.
     #[error("MLS operation failed")]
     Mls(&'static str),

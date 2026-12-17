@@ -1128,6 +1128,7 @@ mod got42_sweep {
     };
     use gotthard_testkit::{
         chunked_blob_key, recovery_history_seal_blob_key, recovery_seal_blob_key, wrap_blob_key,
+        PublishRefusal,
     };
     use openmls::prelude::Ciphersuite;
     use openmls_libcrux_crypto::Provider;
@@ -3395,8 +3396,13 @@ mod got42_sweep {
                 Ok(RosterChange::PendingRecovery { .. })
             ));
             let tenant = f.tenant_recovery_roster(t_cool + 1);
-            s.publish_roster(f.account, tenant.tls_serialize_detached().unwrap())
-                .unwrap();
+            let wire = tenant.tls_serialize_detached().unwrap();
+            // An honest server refuses it while the change waits. This one takes it.
+            assert_eq!(
+                s.publish_roster(f.account, wire.clone()),
+                Err(PublishRefusal::ChangeWaiting)
+            );
+            s.publish_unverified_roster(f.account, wire).unwrap();
             s.attack(Attack::SuppressRoster {
                 account: f.account,
                 version: 1,

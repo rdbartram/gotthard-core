@@ -14,11 +14,16 @@ use std::collections::BTreeMap;
 
 mod account_claims;
 mod attacks;
+mod reserved_targets;
+pub(super) use attacks::group_with;
 
 fn wrap(g: MlsGroup, d: &Actor) -> Space {
+    wrap_in(g, &d.device, &d.p)
+}
+fn wrap_in(g: MlsGroup, device: &Device, p: &Provider) -> Space {
     let id = SpaceId::from_group_id(g.group_id()).unwrap();
     let rule = crate::space::SpaceRule::read(g.extensions(), id).unwrap();
-    Space::from_admitted_group(g, id, rule, &d.device, NOW, &d.p).unwrap()
+    Space::from_admitted_group(g, id, rule, device, NOW, p).unwrap()
 }
 // hostile group claiming `old`, created by `by`, inviting `victim`
 fn hostile(
@@ -67,13 +72,29 @@ fn hostile(
         )
         .unwrap();
     g.merge_pending_commit(&by.p).unwrap();
-    let s = Space::join(&victim.p, &victim.device, &encode(&w).unwrap(), dir, NOW).unwrap();
-    (g, s)
+    (g, admit_claim(victim, &encode(&w).unwrap(), dir))
+}
+/// A device active in S now refuses a direct claim on S. It can still hold one it
+/// accepted before it was added to S, so build that state for the tests about claims.
+pub(super) fn admit_claim(
+    victim: &Actor,
+    welcome: &[u8],
+    dir: &mut BTreeMap<AccountId, RosterView>,
+) -> Space {
+    match Space::join(&victim.p, &victim.device, welcome, dir, NOW) {
+        Err(CoreError::PredecessorUpgradePending { .. }) => (),
+        joined => return joined.unwrap(),
+    }
+    let (staged, package) =
+        crate::wire::stage_welcome(&victim.p, welcome, crate::MAX_GROUP_LEAVES).unwrap();
+    let space = wrap(staged.into_group(&victim.p).unwrap(), victim);
+    package.consume();
+    space
 }
 fn late() -> (Actor, Account) {
     person(63)
 }
-fn person(n: u8) -> (Actor, Account) {
+pub(super) fn person(n: u8) -> (Actor, Account) {
     let l = Actor::new(AccountId([n; 32]));
     let (code, pk) = crate::generate_recovery_key(&l.p).unwrap();
     let seal = code
@@ -168,7 +189,7 @@ fn save(account: &Account, p: &Provider, dev: &Device, live: &[&Space]) -> Resul
         import_storage(&q, b, i)
     })?;
     let ids: Vec<_> = live.iter().map(|s| s.id()).collect();
-    Account::from_restored_with_spaces(&q, dev, account.id(), state, &ids).map(|_| ())
+    Account::from_restored_with_spaces(&q, &dev.twin(), account.id(), state, &ids).map(|_| ())
 }
 
 fn order(with_bridge: bool) {
@@ -411,8 +432,10 @@ fn nested_claim_read_through_bridge() {
 }
 
 // Honest straggler: processed the ReInit, missed the epoch-1 Welcome, added to S' later.
+// The reservation refuses even the committer's own later invitation. Only the original
+// Welcome ends the wait, so the committer has to be able to send it again.
 #[test]
-fn missed_welcome_then_readmitted() {
+fn missed_welcome_needs_the_original_one() {
     for restart in [false, true] {
         let mut pair = Pair::new(true);
         if restart {
@@ -420,10 +443,7 @@ fn missed_welcome_then_readmitted() {
                 .content_read_authority([&pair.receiver_space])
                 .unwrap();
         }
-        let old = MlsGroup::load(pair.a.p.storage(), pair.alice.group_id())
-            .unwrap()
-            .unwrap();
-        let (c, _m) = pair.suspend(&GroupId::from_slice(&[42; 32]));
+        let (c, _) = pair.suspend(&GroupId::from_slice(&[42; 32]));
         if restart {
             let id = pair.receiver_space.id();
             let snap = pair
@@ -454,10 +474,7 @@ fn missed_welcome_then_readmitted() {
             pair.receiver_account = account;
             pair.b.p = imported;
         }
-        let (mut new, _) = pair.build(&c).unwrap();
-        let first = MlsGroup::load(pair.a.p.storage(), new.group_id())
-            .unwrap()
-            .unwrap();
+        let (mut new, original) = pair.build(&c).unwrap();
         // Welcome withheld; the admin removes and re-adds the device
         let bi = new
             .members()
@@ -476,52 +493,106 @@ fn missed_welcome_then_readmitted() {
             .unwrap();
         new.merge_pending_commit(&pair.a.p).unwrap();
         let mut dir = BTreeMap::from([(pair.a.device.account, pair.account.roster().clone())]);
-        let s2 = Space::join(
-            &pair.b.p,
-            &pair.b.device,
-            &encode(&w).unwrap(),
-            &mut dir,
-            NOW,
-        )
-        .unwrap();
-        bridge(
-            &old,
-            &first,
-            &pair.a,
-            &mut pair.account,
-            &pair.receiver_account,
-            &s2,
-            &pair.b.p,
-        )
-        .unwrap();
-        // The bridge opens history through S'. It does not end the wait for
-        // the accepted upgrade, so S stays closed and stays in the saved list.
-        let s = pair.receiver_space.id();
-        let check = |account: &Account| {
-            assert_eq!(
-                account.historical_context(s).err(),
-                Some(CoreError::MigrationRejected)
-            );
-            account.historical_context_via(s2.id(), s).unwrap();
-            let table = account.lineage.lock().unwrap();
-            assert!(table.holds(s));
-            assert!(table.holds(s2.id()));
-        };
-        check(&pair.receiver_account);
         assert_eq!(
-            save(&pair.receiver_account, &pair.b.p, &pair.b.device, &[&s2]),
-            Err(CoreError::Codec)
+            Space::join(
+                &pair.b.p,
+                &pair.b.device,
+                &encode(&w).unwrap(),
+                &mut dir,
+                NOW,
+            )
+            .err(),
+            Some(CoreError::SuccessorForkDetected)
         );
-        let (restored, spaces, _) = attacks::restart(
-            &pair.receiver_account,
-            &pair.b.p,
-            &pair.b.device,
-            &[&pair.receiver_space, &s2],
-        )
+        let s = pair.receiver_space.id();
+        let waiting = loaded(&pair.b.p, &[s]).unwrap().pop().unwrap();
+        Pending::from_suspended(&pair.receiver_account, &waiting)
+            .unwrap()
+            .resume(&pair.b.p, &original, |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        assert!(pair.receiver_account.historical_context(s).is_ok());
+    }
+}
+
+/// Without the device's live account an invitation is refused before anything is stored,
+/// and it can still be accepted once the account is there.
+#[test]
+fn an_invitation_waits_for_the_devices_live_account() {
+    let (l, mut la) = person(63);
+    let (m, mut ma) = person(64);
+    let mut roster = la.roster().clone();
+    let mut dir = BTreeMap::from([
+        (l.device.account, roster.clone()),
+        (m.device.account, ma.roster().clone()),
+    ]);
+    let mut space = Space::create(&m.p, &m.device, Default::default(), NOW).unwrap();
+    let version = ma.author_ref().roster_version;
+    let package = vec![l.device.key_package(&l.p).unwrap()];
+    let welcome = space
+        .add_person(&m.p, &m.device, version, &mut roster, package, NOW)
+        .unwrap()
+        .welcome
         .unwrap();
-        check(&restored);
-        assert!(!spaces[&s].mls_group().is_active());
-        assert!(spaces[&s2.id()].mls_group().is_active());
+    drop(la);
+    let refused = Space::join(&l.p, &l.device, &welcome, &mut dir, NOW);
+    assert_eq!(refused.err(), Some(CoreError::AccountRequired));
+    let gid = GroupId::from_slice(&space.id().0);
+    assert!(MlsGroup::load(l.p.storage(), &gid).unwrap().is_none());
+    let (code, key) = crate::generate_recovery_key(&l.p).unwrap();
+    let seal = code.seal_keypair(l.device.account, l.p.crypto()).unwrap();
+    let _live = Account::create(&l.p, &l.device, key, seal.public, NOW).unwrap();
+    Space::join(&l.p, &l.device, &welcome, &mut dir, NOW).unwrap();
+}
+
+/// The app decides which spaces it saves. If it leaves out one with an accepted upgrade,
+/// the Welcome still finishes the upgrade as long as the old group is in its MLS storage.
+/// Without that group the invitation is lost, and somebody has to invite the device again.
+#[test]
+fn an_accepted_upgrade_left_out_of_a_save_needs_the_old_group() {
+    for deleted in [false, true] {
+        let mut pair = Pair::new(true);
+        let s = pair.receiver_space.id();
+        let (committer, _) = pair.suspend(&GroupId::from_slice(&[42; 32]));
+        let (mut new, welcome) = pair.build(&committer).unwrap();
+        let device = &pair.b.device;
+        if deleted {
+            attacks::delete_group(&pair.b.p, s);
+        }
+        let (account, _, q) =
+            attacks::restart(&pair.receiver_account, &pair.b.p, device, &[]).unwrap();
+        assert!(account.frozen(s).unwrap().suspension.is_some());
+        let left = MlsGroup::load(q.storage(), &GroupId::from_slice(&s.0)).unwrap();
+        assert_eq!(left.is_none(), deleted);
+        if let Some(old) = left {
+            let mut pending = Pending::from_suspended(&account, &old).unwrap();
+            let joined = pending.resume(&q, &welcome, |_| Ok(())).unwrap();
+            let joined = wrap_in(joined.unwrap(), device, &q);
+            save(&account, &q, device, &[&joined]).unwrap();
+            assert_eq!(
+                account.lineage.lock().unwrap().successor(s),
+                Some(joined.id())
+            );
+            continue;
+        }
+        let mut dir = BTreeMap::from([(pair.a.device.account, pair.account.roster().clone())]);
+        assert!(Space::join(&q, device, &welcome, &mut dir, NOW).is_err());
+        let old = new
+            .members()
+            .find(|m| m.signature_key == device.public_key())
+            .unwrap();
+        let (p, signer) = (&pair.a.p, pair.a.device.signer());
+        new.remove_members(p, signer, &[old.index]).unwrap();
+        new.merge_pending_commit(p).unwrap();
+        let package = device.key_package(&q).unwrap();
+        let (_, again, _) = new.add_members(p, signer, &[package]).unwrap();
+        // The accepted upgrade still reserves the target ID, so a later ordinary
+        // invitation to the successor is refused until a safe way back exists.
+        assert_eq!(
+            Space::join(&q, device, &encode(&again).unwrap(), &mut dir, NOW).err(),
+            Some(CoreError::SuccessorForkDetected)
+        );
+        save(&account, &q, device, &[]).unwrap();
     }
 }
 

@@ -6,8 +6,8 @@
 use gotthard_core::{
     device::Device,
     kt::{
-        check_kt_history, kt_label, AccountKtValue, KtEntry, KtTombstone, KtTransition, SealAnchor,
-        KT_DIRECTORY_ORIGIN as LOG,
+        check_kt_history, kt_label, AccountKtValue, EpochRoot, KtEntry, KtTombstone, KtTransition,
+        SealAnchor, KT_DIRECTORY_ORIGIN as LOG,
     },
     roster::*,
     AccountId, SpaceId, PROTOCOL_VERSION,
@@ -31,16 +31,14 @@ const SETTINGS: [Settings; 2] = [
         busy_interval: 60,
         quiet_interval: 6 * 3600,
         notes_per_day: 8,
-        notes_per_wait: 32,
-        reserved_per_device: 1,
+        notes_per_wait: 1,
         witnesses: 2,
     },
     Settings {
         busy_interval: 600,
         quiet_interval: 3600,
         notes_per_day: 3,
-        notes_per_wait: 8,
-        reserved_per_device: 2,
+        notes_per_wait: 2,
         witnesses: 1,
     },
 ];
@@ -278,7 +276,15 @@ impl World {
 
     // ---- Seal notes ----
 
-    /// A new seal with a note for the entry after the last one that is shown.
+    /// `kt_seq` of the device's last note that is shown, 0 if there is none.
+    fn last_note(&self, device: &Device) -> u64 {
+        let entries = self.s.entries(self.account);
+        let notes = entries.iter().flat_map(|v| &v.anchors);
+        let own = notes.filter(|n| n.device == device.id);
+        own.map(|n| n.kt_seq).max().unwrap_or(0)
+    }
+
+    /// A new seal with a note that replaces the device's last one and names the newest page.
     fn sealed(&mut self, device: &Device) -> Sealed {
         self.epoch += 1;
         let [group, history] = ["group", "history"].map(|s| format!("{s} {}", self.epoch));
@@ -294,7 +300,10 @@ impl World {
             group_info_hash: group_hash,
             history_seal_hash: history_hash,
             predecessor: None,
-            kt_seq: self.last().kt_seq + 1,
+            replaces: self.last_note(device),
+            after_epoch: self.s.page().unwrap().number,
+            after_root: self.s.page().unwrap().root,
+            kt_seq: 0,
             signature: [0; 64],
         };
         Sealed {
@@ -334,6 +343,14 @@ impl World {
         }
         self.now = date;
         matches!(self.outcome(ticket), Outcome::Shown { .. })
+    }
+}
+
+/// The note as the entry with this number shows it.
+fn entered(anchor: &SealAnchor, kt_seq: u64) -> SealAnchor {
+    SealAnchor {
+        kt_seq,
+        ..anchor.clone()
     }
 }
 
@@ -660,28 +677,20 @@ fn removal_is_entered_as_waiting_only_if_the_logs_dates_say_so() {
             assert_eq!(installs(&v, w.hash(&r)), !must_wait);
         });
     }
-    // If a device goes back to its old key, it starts again.
-    for (age, must_wait) in [(DAY - 1, true), (DAY, false)] {
-        each(|mut w| {
-            let b = w.b.clone();
-            w.nothing_on(START + DAY);
-            let mut renewed = w.device();
-            renewed.id = b.id;
-            let changed = w.change_key(&w.g, &b, &renewed);
-            w.list(&changed, w.now);
-            assert!(installs(&w.soon(), w.hash(&changed)));
-            let back = w.change_key(&changed, &renewed, &b);
-            w.list(&back, w.now);
-            assert!(installs(&w.soon(), w.hash(&back)));
-            let date = w.now + age;
-            let r = w.remove(&back, &[&w.c], &b);
-            w.list(&r, date);
-            assert!(w.allowed(Step::Install(r.clone())));
-            let v = w.page(date);
-            assert_eq!(waits(&v, w.hash(&r)), must_wait);
-            assert_eq!(installs(&v, w.hash(&r)), !must_wait);
-        });
-    }
+    // A device can't go back to its old key: that pair of ID and key stays retired (spec/02).
+    each(|mut w| {
+        let b = w.b.clone();
+        w.nothing_on(START + DAY);
+        let mut renewed = w.device();
+        renewed.id = b.id;
+        let changed = w.change_key(&w.g, &b, &renewed);
+        w.list(&changed, w.now);
+        assert!(installs(&w.soon(), w.hash(&changed)));
+        let back = w.change_key(&changed, &renewed, &b);
+        let ticket = w.list(&back, w.now);
+        w.nothing_on(w.now + w.set.busy_interval);
+        assert_eq!(w.outcome(ticket), Outcome::Refused);
+    });
     // Under its old ID, a removed device never returns at all.
     each(|mut w| {
         let gone = w.remove(&w.g, &[&w.b], &w.a);
@@ -811,7 +820,8 @@ fn doubled_account_never_stops_the_page() {
             w.list(&first, date);
         }
         w.s.publish_list(bob.account, bob.g.clone(), date);
-        for expected in [w.hash(&r), w.hash(&r), w.hash(&first), w.hash(&second)] {
+        // The two lists go into one entry, which names the second.
+        for expected in [w.hash(&r), w.hash(&r), w.hash(&second)] {
             let seq = w.last().kt_seq;
             let v = w.soon();
             assert_eq!(v.kt_seq, seq + 1);
@@ -884,52 +894,239 @@ fn list_changes_and_stops_go_before_seal_notes() {
         let a = w.a.clone();
         let r = w.recover(&w.code);
         let (ticket, sealed) = w.note(&a, w.now);
+        let notes = || Step::Notes(vec![sealed.anchor.clone()]);
         w.list(&r, w.now + 1);
-        assert!(w.allowed(Step::Note(sealed.anchor)));
+        assert!(w.allowed(notes()));
         assert!(waits(&w.soon(), w.hash(&r)));
-        assert_eq!(w.outcome(ticket), Outcome::SignAgain);
-
-        let (ticket, sealed) = w.note(&a, w.now);
         w.stop(&r, &a, w.now + 1);
-        assert!(w.allowed(Step::Note(sealed.anchor)));
+        assert!(w.allowed(notes()));
         assert!(is_stop_of(&w.soon(), w.hash(&r)));
-        assert_eq!(w.outcome(ticket), Outcome::SignAgain);
-        assert!(w.note_enters(&a));
+        // The note waited and is still valid.
+        assert_eq!(w.outcome(ticket), Outcome::Queued);
+        let kt_seq = w.soon().kt_seq;
+        assert_eq!(w.outcome(ticket), Outcome::Shown { kt_seq });
     });
 }
 
-/// A device signs the entry's number into its note. If another entry takes that number, the
-/// log refuses the note, and the device has to sign again.
+/// A note names its device's last one, not the number of its entry. So the device never has to
+/// sign again because something else went first, and sends the same bytes after a crash.
 #[test]
-fn overtaken_note_has_to_be_signed_again_even_after_a_crash() {
+fn note_stays_valid_after_a_crash_and_other_entries() {
     each(|mut w| {
-        let (a, b) = (w.a.clone(), w.b.clone());
-        // Both devices sign the same number. One gets in.
-        let (first, _) = w.note(&a, w.now);
-        let (second, overtaken) = w.note(&b, w.now);
-        w.soon();
-        assert_eq!(w.outcome(first), Outcome::Shown { kt_seq: 2 });
-        assert_eq!(w.outcome(second), Outcome::SignAgain);
-        assert!(!w.allowed(Step::Note(overtaken.anchor.clone())));
-        // The tablet crashed before it read the answer. It sends the same bytes again.
-        let retry = w.send_note(&overtaken, w.now);
-        assert_eq!(w.outcome(retry), Outcome::SignAgain);
-        w.nothing_on(w.now + w.set.quiet_interval);
-
+        let b = w.b.clone();
         // It crashed before it sent the note, and a list change got in meanwhile.
         let lost = w.sealed(&b);
         let x = w.add(&w.g, &w.device(), &w.a);
         w.list(&x, w.now);
         assert!(installs(&w.soon(), w.hash(&x)));
-        let late = w.send_note(&lost, w.now);
-        assert_eq!(w.outcome(late), Outcome::SignAgain);
-
+        for (kind, hash, bytes) in lost.blobs.clone() {
+            assert!(w.s.upload(w.account, kind, hash, bytes));
+        }
+        let ticket = w.send_note(&lost, w.now);
+        assert_eq!(w.send_note(&lost, w.now), ticket);
+        let v = w.soon();
+        assert_eq!(v.anchors, [entered(&lost.anchor, v.kt_seq)]);
         // It crashed after the note got in. The same bytes get the same answer, no new entry.
-        let (ticket, sealed) = w.note(&b, w.now);
-        let seq = w.soon().kt_seq;
-        assert_eq!(w.send_note(&sealed, w.now), ticket);
-        assert_eq!(w.outcome(ticket), Outcome::Shown { kt_seq: seq });
+        // That the sender wrote another number in doesn't matter, because it isn't signed.
+        let shown = Outcome::Shown { kt_seq: v.kt_seq };
+        for kt_seq in [0, v.kt_seq, 99] {
+            let again = entered(&lost.anchor, kt_seq);
+            assert_eq!(w.s.publish_note(w.account, again, w.now), ticket);
+        }
+        assert_eq!(w.outcome(ticket), shown);
         w.nothing_on(w.now + w.set.quiet_interval);
+        // The same after a newer note of the device.
+        assert!(w.note_enters(&b));
+        assert_eq!(w.send_note(&lost, w.now), ticket);
+        assert_eq!(w.outcome(ticket), shown);
+    });
+}
+
+/// Each note is judged alone, so a bad or unfinished one never holds up the others.
+#[test]
+fn ready_notes_of_several_devices_share_one_entry() {
+    each(|mut w| {
+        let (a, b, c) = (w.a.clone(), w.b.clone(), w.c.clone());
+        let unfinished = w.sealed(&c);
+        let third = w.send_note(&unfinished, w.now);
+        let mut forged = w.sealed(&c).anchor;
+        forged.signature = [0; 64];
+        let forged = w.s.publish_note(w.account, forged, w.now);
+        assert_eq!(w.outcome(forged), Outcome::Refused);
+        let (first, one) = w.note(&b, w.now);
+        let (second, two) = w.note(&a, w.now);
+        let v = w.soon();
+        let mut expected = [&one, &two].map(|s| entered(&s.anchor, v.kt_seq));
+        expected.sort_by_key(|n| n.device);
+        assert_eq!(v.anchors, expected);
+        for ticket in [first, second] {
+            assert_eq!(w.outcome(ticket), Outcome::Shown { kt_seq: v.kt_seq });
+        }
+        assert_eq!(w.outcome(third), Outcome::Queued);
+        // Two pages later the last upload arrives. A reader sees that the seal is older.
+        w.nothing_on(w.now + w.set.quiet_interval);
+        for (kind, hash, bytes) in unfinished.blobs.clone() {
+            assert!(w.s.upload(w.account, kind, hash, bytes));
+        }
+        let v = w.soon();
+        let note = entered(&unfinished.anchor, v.kt_seq);
+        assert!(v.anchors.contains(&note));
+        let named = EpochRoot {
+            akd_epoch: 1,
+            root: note.after_root,
+            logged_at: START,
+        };
+        let page = w.s.page().unwrap().number;
+        assert_eq!((page, note.sealed(page, &named)), (4, Ok(1..=4)));
+    });
+}
+
+/// An honest device signs two such notes only if it lost its saved state or its key changed.
+#[test]
+fn first_of_two_notes_that_replace_the_same_one_wins() {
+    for first_is_unfinished in [false, true] {
+        each(|mut w| {
+            let a = w.a.clone();
+            let one = w.sealed(&a);
+            let first = w.send_note(&one, w.now);
+            let (second, two) = w.note(&a, w.now);
+            assert_eq!(one.anchor.replaces, two.anchor.replaces);
+            if !first_is_unfinished {
+                for (kind, hash, bytes) in one.blobs.clone() {
+                    assert!(w.s.upload(w.account, kind, hash, bytes));
+                }
+            }
+            assert!(w.allowed(Step::Notes(vec![one.anchor.clone()])));
+            assert!(w.allowed(Step::Notes(vec![two.anchor.clone()])));
+            // If the seal of the first one never arrives, it must not block the device.
+            let (won, lost, winner, loser) = if first_is_unfinished {
+                (second, first, &two, &one)
+            } else {
+                (first, second, &one, &two)
+            };
+            let v = w.soon();
+            assert_eq!(v.anchors, [entered(&winner.anchor, v.kt_seq)]);
+            assert_eq!(w.outcome(won), Outcome::Shown { kt_seq: v.kt_seq });
+            assert_eq!(w.outcome(lost), Outcome::SignAgain);
+            assert!(!w.allowed(Step::Notes(vec![loser.anchor.clone()])));
+            let retry = w.send_note(loser, w.now);
+            assert_eq!(w.outcome(retry), Outcome::SignAgain);
+            w.nothing_on(w.now + w.set.quiet_interval);
+            assert!(w.note_enters(&a));
+        });
+    }
+}
+
+#[test]
+fn queued_note_is_dropped_after_a_removal_or_key_change() {
+    each(|mut w| {
+        let (a, b, c) = (w.a.clone(), w.b.clone(), w.c.clone());
+        w.nothing_on(START + DAY);
+        assert!(w.note_enters(&b));
+        let (from_b, _) = w.note(&b, w.now);
+        let (from_c, _) = w.note(&c, w.now);
+        let (from_a, _) = w.note(&a, w.now);
+
+        // The phone is removed, then the tablet changes its key. What the old key signed
+        // doesn't count any more.
+        let gone = w.remove(&w.g, &[&c], &a);
+        w.list(&gone, w.now);
+        assert!(installs(&w.soon(), w.hash(&gone)));
+        assert_eq!(w.outcome(from_c), Outcome::Refused);
+        let mut renewed = w.device();
+        renewed.id = b.id;
+        let changed = w.change_key(&gone, &b, &renewed);
+        w.list(&changed, w.now);
+        assert!(installs(&w.soon(), w.hash(&changed)));
+        assert_eq!(w.outcome(from_b), Outcome::Refused);
+
+        // The same seal, signed with the new key, gets in together with the laptop's note. It
+        // replaces the same note as before, although the old key signed that one.
+        let (again, sealed) = w.note(&renewed, w.now);
+        assert_eq!(sealed.anchor.replaces, w.last_note(&b));
+        assert_ne!(sealed.anchor.replaces, 0);
+        let kt_seq = w.soon().kt_seq;
+        for ticket in [from_a, again] {
+            assert_eq!(w.outcome(ticket), Outcome::Shown { kt_seq });
+        }
+        let devices: Vec<_> = w.last().anchors.iter().map(|n| n.device).collect();
+        assert_eq!(devices.len(), 2);
+        assert!(!devices.contains(&c.id));
+    });
+}
+
+/// A renewal names the number of the last entry, so a note in between would end it.
+#[test]
+fn notes_wait_for_a_renewal_and_stay_valid() {
+    each(|mut w| {
+        let (a, b) = (w.a.clone(), w.b.clone());
+        let (note, sealed) = w.note(&b, w.now);
+        let tombstone = KtTombstone::for_account(LOG, 0, &w.last(), &a).unwrap();
+        let renewal = w.s.renew_label(w.account, tombstone, w.now + 1);
+        assert!(w.allowed(Step::Notes(vec![sealed.anchor.clone()])));
+        let v = w.soon();
+        assert_eq!(w.outcome(renewal), Outcome::Shown { kt_seq: v.kt_seq });
+        assert_eq!(w.outcome(note), Outcome::Queued);
+        let v = w.soon();
+        assert_eq!(v.anchors, [entered(&sealed.anchor, v.kt_seq)]);
+        assert_eq!(w.outcome(note), Outcome::Shown { kt_seq: v.kt_seq });
+        let entries = &w.s.page().unwrap().entries;
+        assert!(entries.contains_key(&kt_label(w.account, 1)));
+    });
+}
+
+/// In the same group the epoch has to rise, and the note has to name a page that was shown. An
+/// old page is fine, because a note may wait.
+#[test]
+fn note_over_an_outdated_epoch_is_refused() {
+    each(|mut w| {
+        let a = w.a.clone();
+        w.epoch = 5;
+        let first = w.sealed(&a);
+        assert!(w.note_enters(&a));
+        let newest = w.last().anchors[0].account_epoch;
+        assert_eq!(first.anchor.account_epoch + 1, newest);
+        let refused = |w: &mut World, edit: &dyn Fn(&mut SealAnchor)| {
+            let mut anchor = w.sealed(&a).anchor;
+            edit(&mut anchor);
+            let anchor = anchor.sign(LOG, &a).unwrap();
+            let ticket = w.s.publish_note(w.account, anchor, w.now);
+            w.outcome(ticket) == Outcome::Refused
+        };
+        assert!(refused(&mut w, &|n| n.account_epoch = newest - 1));
+        assert!(refused(&mut w, &|n| n.account_epoch = newest));
+        assert!(refused(&mut w, &|n| n.after_root = [9; 32]));
+        assert!(refused(&mut w, &|n| n.after_epoch -= 1));
+        assert!(refused(&mut w, &|n| n.after_epoch = 0));
+
+        // The page after this one is made, but not shown. Its root isn't public yet.
+        let early = w.sealed(&a);
+        let old_page = early.anchor.after_epoch;
+        let x = w.add(&w.g, &w.device(), &a);
+        w.list(&x, w.now);
+        let date = w.now + w.set.busy_interval;
+        assert!(w.make(date));
+        let made = w.s.last_made().unwrap();
+        let (number, root) = (made.number, made.root);
+        assert_eq!(number, old_page + 1);
+        let names_made = |n: &mut SealAnchor| (n.after_epoch, n.after_root) = (number, root);
+        assert!(refused(&mut w, &names_made));
+        w.sign(date);
+        // Once it is shown, the same page may be named.
+        let mut later = w.sealed(&a).anchor;
+        names_made(&mut later);
+        let later = later.sign(LOG, &a).unwrap();
+        let ticket = w.s.publish_note(w.account, later, w.now);
+        assert_ne!(w.outcome(ticket), Outcome::Refused);
+        w.nothing_on(w.now + w.set.quiet_interval);
+        for (kind, hash, bytes) in early.blobs.clone() {
+            assert!(w.s.upload(w.account, kind, hash, bytes));
+        }
+        let ticket = w.send_note(&early, w.now);
+        let v = w.soon();
+        assert_eq!(v.anchors, [entered(&early.anchor, v.kt_seq)]);
+        assert_eq!(w.outcome(ticket), Outcome::Shown { kt_seq: v.kt_seq });
+        assert!(old_page + 2 < w.s.page().unwrap().number);
     });
 }
 
@@ -943,7 +1140,7 @@ fn limit_for_seal_notes_never_holds_back_a_list_change_or_stop() {
         }
         let (ticket, sealed) = w.note(&a, w.now);
         w.nothing_on(w.now + w.set.quiet_interval);
-        assert!(w.allowed(Step::Note(sealed.anchor)));
+        assert!(w.allowed(Step::Notes(vec![sealed.anchor])));
         assert_eq!(w.outcome(ticket), Outcome::Queued);
         // Another device still has its own places.
         assert!(w.note_enters(&w.b.clone()));
@@ -956,7 +1153,6 @@ fn limit_for_seal_notes_never_holds_back_a_list_change_or_stop() {
         w.list(&x, w.now);
         assert!(installs(&w.soon(), w.hash(&x)));
         // A day after the page with the first note, one place is free again.
-        let (ticket, _) = w.note(&a, w.now);
         w.nothing_on(first + DAY - 1);
         let date = (first + DAY).max(w.now + w.set.busy_interval);
         w.page(date);
@@ -967,33 +1163,40 @@ fn limit_for_seal_notes_never_holds_back_a_list_change_or_stop() {
 #[test]
 fn reserved_place_stays_free_for_each_device_during_a_wait() {
     for mut set in SETTINGS {
-        // So that only the limit of the wait counts.
-        set.notes_per_day = 1000;
+        // The laptop uses up its day before the wait. During the wait that doesn't count.
+        set.notes_per_day = 1;
         let mut w = World::new(set);
-        let (a, b, c) = (w.a.clone(), w.b.clone(), w.c.clone());
-        // A note from before the wait doesn't count.
-        assert!(w.note_enters(&a));
+        let devices = [w.a.clone(), w.b.clone(), w.c.clone()];
+        assert!(w.note_enters(&devices[0]));
+        assert!(!w.note_enters(&devices[0]));
         let r = w.recover(&w.code);
         w.list(&r, w.now);
         assert!(waits(&w.soon(), w.hash(&r)));
-        // One device takes all it can.
-        let reserved = set.reserved_per_device;
-        for _ in 0..set.notes_per_wait - 2 * reserved {
-            assert!(w.note_enters(&a));
+        // The laptop's note from before gets the first place.
+        assert_eq!(w.soon().anchors.len(), 1);
+        for _ in 1..set.notes_per_wait {
+            assert!(w.note_enters(&devices[0]));
         }
-        let (_, sealed) = w.note(&a, w.now);
-        assert!(w.allowed(Step::Note(sealed.anchor)));
-        assert!(!w.note_enters(&a));
-        for other in [b, c] {
-            for _ in 0..reserved {
-                assert!(w.note_enters(&other));
+        // Whatever the laptop sends, the others keep their own places.
+        let mut left = vec![w.note(&devices[0], w.now)];
+        for other in &devices[1..] {
+            for _ in 0..set.notes_per_wait {
+                assert!(w.note_enters(other));
             }
-            assert!(!w.note_enters(&other));
+            left.push(w.note(other, w.now));
         }
-        // All places are used, but the Stop gets in. Then nothing waits, and notes are free.
-        w.stop(&r, &a, w.now);
+        w.nothing_on(w.now + set.quiet_interval);
+        for (ticket, sealed) in &left {
+            assert_eq!(w.outcome(*ticket), Outcome::Queued);
+            assert!(w.allowed(Step::Notes(vec![sealed.anchor.clone()])));
+        }
+        // All places are used, but the Stop gets in. A day later the rest does, in one entry.
+        w.stop(&r, &devices[0], w.now);
         assert!(is_stop_of(&w.soon(), w.hash(&r)));
-        assert!(w.note_enters(&a));
+        let kt_seq = w.page(w.now + DAY).kt_seq;
+        for (ticket, _) in left {
+            assert_eq!(w.outcome(ticket), Outcome::Shown { kt_seq });
+        }
     }
 }
 
@@ -1014,9 +1217,11 @@ fn list_is_stored_before_the_entry_that_names_it() {
         let second = w.add(&first, &w.device(), &w.a);
         w.list(&second, w.now);
         w.nothing_on(w.now + w.set.quiet_interval);
+        // Then both go into one entry, which names the second (spec/08, several lists in one
+        // entry). The log finds the first among the stored lists.
         w.list(&first, w.now);
-        assert!(installs(&w.soon(), w.hash(&first)));
         assert!(installs(&w.soon(), w.hash(&second)));
+        w.nothing_on(w.now + w.set.quiet_interval);
     });
 }
 
@@ -1034,11 +1239,12 @@ fn seals_and_share_are_stored_before_their_note_is_entered() {
             for i in (0..3).filter(|i| *i != missing) {
                 send(&mut w, i);
             }
-            assert!(w.allowed(Step::Note(sealed.anchor.clone())));
+            assert!(w.allowed(Step::Notes(vec![sealed.anchor.clone()])));
             w.nothing_on(w.now + w.set.quiet_interval);
             assert_eq!(w.outcome(ticket), Outcome::Queued);
             send(&mut w, missing);
-            assert_eq!(w.soon().anchors, std::slice::from_ref(&sealed.anchor));
+            let v = w.soon();
+            assert_eq!(v.anchors, [entered(&sealed.anchor, v.kt_seq)]);
         });
     }
     // A seal that doesn't match its hash isn't stored.
@@ -1093,32 +1299,35 @@ fn invalid_note_is_refused_and_never_blocks_deleting() {
         assert!(w.note_enters(&a));
 
         // All of them name Anna's old seal.
-        let (next, stranger) = (w.last().kt_seq + 1, w.device());
-        let names_old = |w: &World, kt_seq, by: &Device| {
-            let mut anchor = old.anchor.clone();
-            (anchor.kt_seq, anchor.account_epoch) = (kt_seq, w.epoch + 1);
+        let (last, stranger) = (w.last_note(&a), w.device());
+        let names_old = |w: &World, replaces, by: &Device| {
+            let mut anchor = SealAnchor {
+                account_epoch: w.epoch + 1,
+                replaces,
+                ..old.anchor.clone()
+            };
+            anchor.kt_seq = 0;
             anchor.sign(LOG, by).unwrap()
         };
-        let mut no_signature = names_old(&w, next, &a);
-        no_signature.signature = [0; 64];
-        let mut far = names_old(&w, u64::MAX, &a);
-        far.signature = [0; 64];
-        let mut used = names_old(&w, 1, &a);
-        used.signature = [0; 64];
+        let unsigned = |replaces| SealAnchor {
+            signature: [0; 64],
+            ..names_old(&w, replaces, &a)
+        };
         let mut older = old.anchor.clone();
-        older.kt_seq = next;
-        let mut other_group = names_old(&w, next, &a);
+        older.replaces = last;
+        let mut other_group = names_old(&w, last, &a);
         other_group.account_group = SpaceId([9; 32]);
         let invalid = [
-            ("no signature", no_signature),
-            ("no signature, number far ahead", far),
-            ("no signature, number already used", used),
-            ("a stranger", names_old(&w, next, &stranger)),
-            ("a removed device", names_old(&w, next, &c)),
+            ("no signature", unsigned(last)),
+            ("no signature, replaces a future note", unsigned(u64::MAX)),
+            ("no signature, replaces an older note", unsigned(0)),
+            ("a stranger", names_old(&w, 0, &stranger)),
+            ("a removed device", names_old(&w, 0, &c)),
             (
-                "a listed phone, number far ahead",
+                "a listed phone, replaces a future note",
                 names_old(&w, u64::MAX, &b),
             ),
+            ("replaces another device's note", names_old(&w, last, &b)),
             ("an older seal again", older.sign(LOG, &a).unwrap()),
             ("another group", other_group.sign(LOG, &a).unwrap()),
         ];
@@ -1134,22 +1343,18 @@ fn invalid_note_is_refused_and_never_blocks_deleting() {
         let (ticket, sealed) = w.note(&b, w.now);
         assert_eq!(w.outcome(ticket), Outcome::Queued);
         assert_eq!(w.send_note(&sealed, w.now), ticket);
-        assert_eq!(w.soon().kt_seq, next);
+        let kt_seq = w.soon().kt_seq;
         assert_eq!(w.send_note(&sealed, w.now), ticket);
-        assert_eq!(w.outcome(ticket), Outcome::Shown { kt_seq: next });
+        assert_eq!(w.outcome(ticket), Outcome::Shown { kt_seq });
 
-        // A note whose turn is only later is refused too, but the same bytes get in then.
-        // A day later, so that the daily limit doesn't count.
-        w.nothing_on(w.now + DAY);
-        let mut early = w.sealed(&a);
-        early.anchor.kt_seq += 1;
-        early.anchor = early.anchor.sign(LOG, &a).unwrap();
-        let refused = w.send_note(&early, w.now);
+        // A note of a device that isn't listed yet is refused too. Once it is, the same bytes
+        // get in.
+        let new = w.device();
+        let (refused, early) = w.note(&new, w.now);
         assert_eq!(w.outcome(refused), Outcome::Refused);
-        assert!(w.note_enters(&b));
-        for (kind, hash, bytes) in early.blobs.clone() {
-            assert!(w.s.upload(w.account, kind, hash, bytes));
-        }
+        let added = w.add(&without_c, &new, &a);
+        w.list(&added, w.now);
+        assert!(installs(&w.soon(), w.hash(&added)));
         let ticket = w.send_note(&early, w.now);
         w.soon();
         assert!(matches!(w.outcome(ticket), Outcome::Shown { .. }));
@@ -1335,21 +1540,22 @@ fn invalid_renewal_is_refused() {
 }
 
 /// **An open limit, not a goal.** A listed phone can use up all 16 renewals of an account for
-/// good. Each one makes the waiting seal notes sign again, but holds up no list change.
+/// good. Each one holds up the waiting seal notes by a page, but no list change.
 #[test]
 fn listed_phone_can_use_up_all_label_renewals() {
     each(|mut w| {
         let (phone, laptop) = (w.a.clone(), w.b.clone());
+        let (note, _) = w.note(&laptop, w.now);
         for epoch in 0..16 {
-            let (note, _) = w.note(&laptop, w.now);
             let tombstone = KtTombstone::for_account(LOG, epoch, &w.last(), &phone).unwrap();
             let ticket = w.s.renew_label(w.account, tombstone, w.now);
             w.soon();
             assert!(matches!(w.outcome(ticket), Outcome::Shown { .. }));
-            assert_eq!(w.outcome(note), Outcome::SignAgain);
+            assert_eq!(w.outcome(note), Outcome::Queued);
         }
         assert!(KtTombstone::for_account(LOG, 16, &w.last(), &phone).is_err());
-        assert!(w.note_enters(&laptop));
+        let kt_seq = w.soon().kt_seq;
+        assert_eq!(w.outcome(note), Outcome::Shown { kt_seq });
         let x = w.add(&w.g, &w.device(), &laptop);
         w.list(&x, w.now);
         assert!(installs(&w.soon(), w.hash(&x)));

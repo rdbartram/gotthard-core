@@ -7,7 +7,7 @@
 //! **Dates come from the caller, never from a clock.** The 72 hours and the 24 hours count from
 //! the dates of shown pages. The time of arrival only says what came first, or in time.
 //!
-//! **Stand-ins.** [`Directory`] is a plain map without proofs, and [`LogServer::sign_page`]
+//! **Stand-ins.** [`Directory`] is a plain map without proofs, [`Page::root`] a plain hash, and [`LogServer::sign_page`]
 //! only notes who signed. The real directory, its proofs and the signed checkpoints go in
 //! there. The tests for the order don't need them.
 //!
@@ -44,10 +44,8 @@ pub struct Settings {
     pub quiet_interval: u64,
     /// Seal notes per device in any 24 hours.
     pub notes_per_day: usize,
-    /// Seal notes of the whole account while one change waits.
+    /// Seal notes per device while one change waits. The daily limit doesn't count then.
     pub notes_per_wait: usize,
-    /// How many of those stay free for each listed device.
-    pub reserved_per_device: usize,
     pub witnesses: u8,
 }
 
@@ -65,7 +63,8 @@ pub enum Outcome {
     Shown {
         kt_seq: u64,
     },
-    /// Another entry took the number that the device signed.
+    /// A newer note of the same device is in, or another entry took the number that a renewal
+    /// names.
     SignAgain,
     /// It can't be entered. The same bytes are judged again if they are sent again.
     Refused,
@@ -87,7 +86,8 @@ pub enum Step {
     Wait(SignedRoster),
     Stop(PendingVetoMessage),
     Mature,
-    Note(SealAnchor),
+    /// At most one for each device.
+    Notes(Vec<SealAnchor>),
     Renew(KtTombstone),
 }
 
@@ -97,6 +97,8 @@ pub struct Page {
     pub number: u64,
     pub made: u64,
     pub entries: Entries,
+    /// The directory's root after this page, over all pages so far.
+    pub root: [u8; 32],
     signed: BTreeSet<Signer>,
     /// The date of the last witness.
     witnessed: u64,
@@ -179,8 +181,8 @@ pub struct LogServer {
     pages: Vec<Page>,
 }
 
-/// An entry that goes on the next page, with the ticket it answers.
-type Chosen = (Option<usize>, AccountKtValue);
+/// An entry that goes on the next page, with the tickets it answers.
+type Chosen = (Vec<usize>, AccountKtValue);
 
 impl LogServer {
     pub fn new(set: Settings) -> Self {
@@ -215,7 +217,9 @@ impl LogServer {
         self.queue(account, What::Stop(m), date)
     }
 
-    pub fn publish_note(&mut self, account: AccountId, anchor: SealAnchor, date: u64) -> u64 {
+    /// Queue a seal note. Its `kt_seq` isn't signed and doesn't count: the server sets it.
+    pub fn publish_note(&mut self, account: AccountId, mut anchor: SealAnchor, date: u64) -> u64 {
+        anchor.kt_seq = 0;
         self.queue(account, What::Note(anchor), date)
     }
 
@@ -302,6 +306,11 @@ impl LogServer {
         self.pages.iter().rev().find(|p| p.shown.is_some())
     }
 
+    /// The last page made, also if it isn't shown yet.
+    pub fn last_made(&self) -> Option<&Page> {
+        self.pages.last()
+    }
+
     pub fn saved(&self, account: AccountId, kt_seq: u64) -> Option<&SavedProof> {
         self.accounts.get(&account)?.saved.get(&kt_seq)
     }
@@ -336,7 +345,7 @@ impl LogServer {
         }
         let number = self.pages.len() as u64 + 1;
         let mut changes = Vec::new();
-        for (id, (item, value)) in next {
+        for (id, (tickets, value)) in next {
             let a = self.accounts.get_mut(&id)?;
             if let KtTransition::Relabelled(tombstone) = &value.transition {
                 let retired = KtEntry::Retired(tombstone.clone());
@@ -345,7 +354,7 @@ impl LogServer {
             }
             let wire = KtEntry::Account(value.clone()).encode().ok()?;
             changes.push((kt_label(id, a.label_epoch), wire));
-            if let Some(n) = item {
+            for n in tickets {
                 a.items[n].state = State::Entered(value.kt_seq);
             }
             a.entered.push((value, self.pages.len()));
@@ -355,15 +364,34 @@ impl LogServer {
             changes.push((QUIET_LABEL.to_vec(), number.to_be_bytes().to_vec()));
         }
         let entries = self.directory.publish(changes);
+        let entries = entries.expect("each label once");
         self.pages.push(Page {
             number,
             made: date,
-            entries: entries.expect("each label once"),
+            root: self.root_after(&entries),
+            entries,
             signed: BTreeSet::new(),
             witnessed: 0,
             shown: None,
         });
         Some(number)
+    }
+
+    /// Stand-in: a hash over the last root and the page's entries.
+    fn root_after(&self, entries: &Entries) -> [u8; 32] {
+        let mut bytes = self.pages.last().map_or(Vec::new(), |p| p.root.to_vec());
+        for part in entries.iter().flat_map(|(label, value)| [label, value]) {
+            bytes.extend((part.len() as u64).to_be_bytes());
+            bytes.extend(part);
+        }
+        let hash = self.crypto.crypto().hash(HashType::Sha2_256, &bytes);
+        hash.ok().and_then(|h| h.try_into().ok()).expect("SHA-256")
+    }
+
+    /// Whether the note names a page that was shown. Nobody can know the root of a later one.
+    fn names_page(&self, note: &SealAnchor) -> bool {
+        let mut shown = self.pages.iter().filter(|p| p.shown.is_some());
+        shown.any(|p| (p.number, p.root) == (note.after_epoch, note.after_root))
     }
 
     /// Sign the last page. With the last signature it is shown. False if this signature doesn't
@@ -441,23 +469,31 @@ impl LogServer {
                 What::Note(_) | What::Renew(_) => None,
             };
             if let Some(value) = value {
-                return Some((Some(n), value));
+                return Some((vec![n], value));
             }
         }
         if matured {
-            return Some((None, draft(Step::Mature)?));
+            return Some((Vec::new(), draft(Step::Mature)?));
         }
         let renewal = a.queued().find_map(|(n, i)| match &i.what {
-            What::Renew(t) => Some((Some(n), draft(Step::Renew(t.clone()))?)),
+            What::Renew(t) => Some((vec![n], draft(Step::Renew(t.clone()))?)),
             _ => None,
         });
+        // A renewal names the number of the last entry, so it can't wait. Notes can.
         renewal.or_else(|| {
-            a.queued().find_map(|(n, i)| match &i.what {
-                What::Note(note) if a.stored(note) && self.has_place(a, note.device, date) => {
-                    Some((Some(n), draft(Step::Note(note.clone()))?))
+            let mut ready = BTreeMap::new();
+            for (n, i) in a.queued() {
+                if let What::Note(note) = &i.what {
+                    if a.stored(note) && self.has_place(a, note.device, date) {
+                        ready.entry(note.device).or_insert((n, note.clone()));
+                    }
                 }
-                _ => None,
-            })
+            }
+            let (tickets, notes): (Vec<_>, Vec<_>) = ready.into_values().unzip();
+            if notes.is_empty() {
+                return None;
+            }
+            Some((tickets, draft(Step::Notes(notes))?))
         })
     }
 
@@ -481,11 +517,14 @@ impl LogServer {
         }
         let draft = |step: Step| a.draft(id, &step, self.crypto.crypto());
         if let Some(stop) = draft(Step::Stop(m.clone())) {
-            return Some((Some(n), stop));
+            return Some((vec![n], stop));
         }
         let is_it = |i: &Item| matches!(&i.what, What::List(r) if *r == m.proposal);
         let list = a.queued().find(|(_, i)| is_it(i)).map(|(n, _)| n);
-        Some((list, draft(Step::Wait(m.proposal.clone()))?))
+        Some((
+            list.into_iter().collect(),
+            draft(Step::Wait(m.proposal.clone()))?,
+        ))
     }
 
     /// True if, by the dates of the pages, the signer of this removal or every other device it
@@ -530,41 +569,26 @@ impl LogServer {
         })
     }
 
-    /// Whether the limits leave a place for another note of this device.
+    /// Whether the limits leave a place for another note of this device. They count notes, not
+    /// entries, and each device has its own (spec/08).
     fn has_place(&self, a: &Account, device: DeviceId, date: u64) -> bool {
-        let notes = || {
-            a.entered.iter().filter_map(|(v, page)| {
-                let new = v.anchors.iter().find(|n| n.kt_seq == v.kt_seq)?;
-                Some((new.device, v.kt_seq, self.pages[*page].shown?))
-            })
-        };
-        let today = notes().filter(|(d, _, shown)| *d == device && date - shown < 24 * 3600);
-        if today.count() >= self.set.notes_per_day {
-            return false;
+        let own = || a.notes().filter(|(n, _)| n.device == device);
+        if let Some(wait) = a.entered.last().and_then(|(v, _)| v.pending) {
+            let in_wait = own().filter(|(n, _)| n.kt_seq > wait.set_seq);
+            return in_wait.count() < self.set.notes_per_wait;
         }
-        let Some(wait) = a.entered.last().and_then(|(v, _)| v.pending) else {
-            return true;
-        };
-        let used = |by: DeviceId| {
-            let in_wait = notes().filter(|(d, seq, _)| *d == by && *seq > wait.set_seq);
-            in_wait.count()
-        };
-        let reserved = self.set.reserved_per_device;
-        if used(device) < reserved {
-            return true;
-        }
-        // Count each other device with at least its reserved places.
-        let current = a.current().into_iter();
-        let others = current
-            .flat_map(|r| &r.roster.devices)
-            .filter(|d| d.device != device);
-        let taken: usize = others.map(|d| used(d.device).max(reserved)).sum();
-        used(device) + taken < self.set.notes_per_wait
+        let shown = own().filter_map(|(_, page)| self.pages[page].shown);
+        let today = shown.filter(|shown| date - shown < 24 * 3600);
+        today.count() < self.set.notes_per_day
     }
 
     /// Queue a submission, or return the ticket it already has. A stopped change gets a new
     /// one: a removal may come back, but only if somebody sends it again.
     fn queue(&mut self, account: AccountId, what: What, received: u64) -> u64 {
+        let state = match &what {
+            What::Note(note) if !self.names_page(note) => State::Refused,
+            _ => State::Queued,
+        };
         let crypto = self.crypto.crypto();
         let a = self.accounts.entry(account).or_default();
         let stopped = matches!(&what, What::List(r) if a.stopped(r, crypto));
@@ -580,7 +604,7 @@ impl LogServer {
             a.items.push(Item {
                 received,
                 what,
-                state: State::Queued,
+                state,
             });
             a.tidy(account, crypto);
             a.items.len() - 1
@@ -665,14 +689,27 @@ impl Account {
         }
     }
 
-    /// Whether another entry took the number that the device signed. **The only place that
-    /// decides this.** A note signs the number of its own entry, a tombstone that of the entry
-    /// before.
+    /// Every note in the log with the page that brought it in.
+    fn notes(&self) -> impl DoubleEndedIterator<Item = (&SealAnchor, usize)> {
+        self.entered.iter().flat_map(|(v, page)| {
+            let new = v.anchors.iter().filter(|n| n.kt_seq == v.kt_seq);
+            new.map(|n| (n, *page))
+        })
+    }
+
+    /// Whether something else took the place. **The only place that decides this.** A note
+    /// names its device's last one, so only a newer note of the same device ends it, also if
+    /// the last one has left the entry. A tombstone names the entry before, so any entry does.
     fn overtaken(&self, what: &What) -> bool {
-        let last = self.entered.last().map_or(0, |(v, _)| v.kt_seq);
         match what {
-            What::Note(note) => note.kt_seq <= last,
-            What::Renew(tombstone) => tombstone.kt_seq < last,
+            What::Note(note) => {
+                let last = self.notes().rfind(|(n, _)| n.device == note.device);
+                last.is_some_and(|(n, _)| note.replaces < n.kt_seq)
+            }
+            What::Renew(tombstone) => {
+                let last = self.entered.last().map_or(0, |(v, _)| v.kt_seq);
+                tombstone.kt_seq < last
+            }
             What::List(_) | What::Stop(_) => false,
         }
     }
@@ -696,8 +733,10 @@ impl Account {
     }
 
     /// True for what the log can't take any more:
-    /// - a seal note or renewal that it doesn't take as the very next entry. Every entry uses
-    ///   up a number, so later it would be too late;
+    /// - a renewal that it doesn't take as the very next entry. Every entry uses up a number, so
+    ///   later it would be too late;
+    /// - a seal note that it doesn't take now. A note waits for limits, uploads and other
+    ///   entries, but not for the log's rules: its device has seen all that it names;
     /// - a change of an older list, and its Stop;
     /// - an invalid Stop of a change to the current list;
     /// - if nothing is waiting, a change to the current list that the log takes neither as
@@ -707,7 +746,7 @@ impl Account {
         let (r, stop) = match what {
             What::List(r) => (r, None),
             What::Stop(m) => (&m.proposal, Some(m)),
-            What::Note(n) => return !can(Step::Note(n.clone())),
+            What::Note(n) => return !can(Step::Notes(vec![n.clone()])),
             What::Renew(t) => return !can(Step::Renew(t.clone())),
         };
         let Some((last, _)) = self.entered.last() else {
@@ -808,10 +847,15 @@ impl Account {
                 v.transition = KtTransition::PendingVetoed(m.veto.clone());
                 v.pending = None;
             }
-            Step::Note(note) => {
+            Step::Notes(notes) => {
                 v.transition = KtTransition::AnchorPublished;
-                v.anchors.retain(|old| old.device != note.device);
-                v.anchors.push(note.clone());
+                for note in notes {
+                    v.anchors.retain(|old| old.device != note.device);
+                    v.anchors.push(SealAnchor {
+                        kt_seq: v.kt_seq,
+                        ..note.clone()
+                    });
+                }
                 v.anchors.sort_by_key(|n| n.device);
             }
             Step::Renew(tombstone) => v.transition = KtTransition::Relabelled(tombstone.clone()),

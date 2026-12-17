@@ -14,6 +14,7 @@ use gotthard_core::{
     store::{StateStore, ESCROW},
     AccountId, CoreError, RecoveryCode, SecurityEvent, VecSink,
 };
+use gotthard_testkit::AtOnce;
 use gotthard_testkit::{
     recovery_history_seal_blob_key, recovery_seal_blob_key, sample, Attack, DeliveryServer,
     HonestServer, InMemoryKeyStore, MaliciousServer, PublishRefusal, TestClient,
@@ -748,7 +749,7 @@ fn stolen_dropped_device_backdated_item_rejected_after_release() {
     let device = old.device.id;
     let account = old.device.account;
     let update = acct
-        .propose_released_removals(
+        .release_removals_at_once(
             &released,
             &entries,
             &[(device, early_hash)],
@@ -799,7 +800,7 @@ fn index_entries_not_reproducing_committed_root_give_empty_pre_loss_index() {
     let entries = f.entries.iter().filter(|e| e.space_epoch == 1);
     let version = f.acct.author_ref().roster_version;
     assert!(matches!(
-        f.acct.propose_released_removals(
+        f.acct.release_removals_at_once(
             &f.released,
             entries,
             &[],
@@ -819,7 +820,7 @@ fn post_loss_index_entry_with_old_epoch_label_rejected() {
     let after = f.entries.iter().max_by_key(|e| e.space_epoch).unwrap();
     assert_eq!(after.account_epoch, f.released.history_key().epoch);
     assert!(matches!(
-        f.acct.propose_released_removals(
+        f.acct.release_removals_at_once(
             &f.released,
             &f.entries,
             &[(f.old.device.id, f.late_hash)],
@@ -846,7 +847,7 @@ fn post_release_seal_ignores_index_entries_after_a_loss() {
     f.entries.insert(0, newer);
     let update = f
         .acct
-        .propose_released_removals(
+        .release_removals_at_once(
             &f.released,
             &f.entries,
             &[(f.old.device.id, f.early_hash)],
@@ -891,14 +892,8 @@ fn rebuild_candidate_budget_exhaustion_is_retryable() {
         });
     let mut events = VecSink::default();
     assert!(matches!(
-        f.acct.propose_released_removals(
-            &f.released,
-            flood,
-            &[],
-            f.done,
-            f.p.crypto(),
-            &mut events
-        ),
+        f.acct
+            .release_removals_at_once(&f.released, flood, &[], f.done, f.p.crypto(), &mut events),
         Err(CoreError::RemovalSealNotEscrowed)
     ));
     assert_eq!(consumed.get(), budget + 1);
@@ -921,7 +916,7 @@ fn rebuild_candidate_budget_exhaustion_is_retryable() {
         .chain(std::iter::once(checkpoint));
     let update = f
         .acct
-        .propose_released_removals(
+        .release_removals_at_once(
             &f.released,
             retry,
             &[(f.old.device.id, f.early_hash)],
@@ -1009,7 +1004,7 @@ fn check_late_backfill(mut f: IndexRelease) {
     let tip = f.acct.roster().history().last().unwrap().clone();
     let update = f
         .acct
-        .propose_released_removals(
+        .release_removals_at_once(
             &f.released,
             &f.entries,
             &[(id, f.early_hash)],
@@ -1050,7 +1045,7 @@ fn check_late_backfill(mut f: IndexRelease) {
     assert_eq!(f.acct.roster().effective(mature), &update.roster.roster);
     assert_eq!(
         f.acct
-            .propose_released_removals(&f.released, &f.entries, &[], mature, c, &mut sink)
+            .release_removals_at_once(&f.released, &f.entries, &[], mature, c, &mut sink)
             .err(),
         Some(CoreError::BackfillAllOmitted {
             omitted: [(id, BackfillOmission::AlreadySealed)].into(),

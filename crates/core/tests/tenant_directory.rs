@@ -8,6 +8,7 @@ use gotthard_core::{
     roster::*,
     AccountId, CoreError, SecurityEvent, TenantId,
 };
+use gotthard_testkit::AtOnce;
 use gotthard_testkit::{sample, HonestServer, TestClient};
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::OpenMlsProvider;
@@ -92,7 +93,7 @@ impl Setup {
         now: u64,
     ) -> Result<SignedRoster, CoreError> {
         let (account, crypto) = (&mut self.a.account, self.a.p.crypto());
-        account.enrol_tenant(
+        account.enrol_at_once(
             anchor,
             policy,
             set,
@@ -110,7 +111,7 @@ impl Setup {
         now: u64,
     ) -> Result<SignedRoster, CoreError> {
         let (account, crypto) = (&mut self.a.account, self.a.p.crypto());
-        account.propose_tenant_policy_update(
+        account.update_tenant_policy_at_once(
             anchor,
             policy,
             set,
@@ -359,7 +360,7 @@ fn proposing_device_sees_its_own_pending_change() {
     let mut sink = VecSink::default();
     let signed =
         f.a.account
-            .enrol_tenant(
+            .enrol_at_once(
                 &anchor,
                 &policy,
                 Some(&set),
@@ -377,7 +378,7 @@ fn proposing_device_sees_its_own_pending_change() {
     let mut sink = VecSink::default();
     let signed =
         f.a.account
-            .propose_tenant_policy_update(
+            .update_tenant_policy_at_once(
                 &anchor,
                 &policy,
                 Some(&newer),
@@ -405,7 +406,7 @@ fn second_change_while_one_is_pending_waits_without_a_false_alarm() {
     let crypto = f.a.p.crypto();
     let mut enrol = |policy: &SignedTenantPolicy, set: Option<&SignedTenantAdminSet>| {
         let account = &mut f.a.account;
-        account.enrol_tenant(&anchor, policy, set, sample(T + 1), crypto, &mut sink)
+        account.enrol_at_once(&anchor, policy, set, sample(T + 1), crypto, &mut sink)
     };
     let at = T + RECOVERY_DELAY_SECS;
     assert_eq!(

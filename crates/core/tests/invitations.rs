@@ -9,6 +9,7 @@ use gotthard_core::{
     store::StateStore,
     AccountId, AdmissionReason, CoreError, VecSink, GOTTHARD_SUITE,
 };
+use gotthard_testkit::AtOnce;
 use gotthard_testkit::{
     sample, snapshot_export, snapshot_inventory, HonestServer, InMemoryKeyStore, TestClient,
 };
@@ -909,7 +910,7 @@ fn a_spoiled_pairing_is_refused(attack: Attack) {
     let new = Device::generate(&p, d.device.account).unwrap();
     let offer = d.account.start_pairing(&d.p).unwrap();
     let sealed = seal_key_package(&p, &offer, &new.key_package(&p).unwrap()).unwrap();
-    let approval = d.account.approve_device(&d.p, &offer, &sealed, sample(T));
+    let approval = d.account.approve_at_once(&d.p, &offer, &sealed, sample(T));
     let approval = approval.unwrap();
     b.receive_roster(&mut server, approval.roster.clone(), sample(T))
         .unwrap();

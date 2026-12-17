@@ -69,7 +69,14 @@ impl Account {
     ) -> Result<(), CoreError> {
         let (owner, hash) = self.check_published_wrap(wrap, crypto)?;
         let mut index = self.index.lock().map_err(mls)?;
-        Arc::make_mut(&mut *index).record_wrap(owner, hash, wrap, crypto)
+        Arc::make_mut(&mut *index).record(owner, hash, crypto)?;
+        self.lineage.lock().map_err(mls)?.record(
+            wrap.space,
+            wrap.from_epoch..=wrap.to_epoch,
+            hash,
+            crate::history::lineage_index::Observation::Accepted,
+        );
+        Ok(())
     }
 
     pub(super) fn check_published_wrap(
@@ -310,7 +317,8 @@ impl Account {
         Ok(())
     }
 
-    /// Publish only complete manifests bound to the opened tier and its recovery edge.
+    /// Publish only complete manifests bound to the opened tier and its recovery edge. Publish the
+    /// signed change with them, then call [`Account::install_stored`].
     /// A device whose index cannot be rebuilt yet is omitted as
     /// [`BackfillOmission::IndexMissing`], so it does not hold back the others. If no
     /// device with a pre-loss index is complete, this returns
@@ -507,8 +515,7 @@ impl Account {
             return Err(CoreError::RecoveryNotYetEffective { at });
         }
         let roster = next.sign(&self.signer, SignerKind::Device)?;
-        self.roster
-            .apply_with_events(roster.clone(), now, crypto, sink)?;
+        self.check_own_change(&roster, now, crypto)?;
         Ok(RecoveryManifests {
             omitted,
             roster,
@@ -581,6 +588,7 @@ mod tests {
         let (proposal, old) = acct
             .propose_key_rotation(replacement.public_key(), now, p.crypto(), &mut NoopSink)
             .unwrap();
+        let proposal = acct.install_at_once(proposal, now, p.crypto());
         assert_eq!(old.count(), 1);
         let mature = TimeSample {
             wall_secs: now.wall_secs + crate::roster::RECOVERY_DELAY_SECS,

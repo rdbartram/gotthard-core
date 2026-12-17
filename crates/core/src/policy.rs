@@ -270,15 +270,21 @@ pub fn admit(
             let denied = AdmissionDenied(ExternalJoinNotAllowed);
             let (account, id) = identity_of(path.credential()).map_err(|_| denied.clone())?;
             let key = path.signature_key().as_slice();
-            let mut present = false;
+            // Replacing its own place, or nobody else's space. Otherwise a member has to
+            // add the device: some may not know yet that it was dropped. This asks only the
+            // group, no list and no clock, so every member decides alike.
+            let (mut replaces, mut alone) = (false, true);
             for m in group.members() {
                 let (owner, device) = identity_of(&m.credential)?;
-                present |= owner == account;
-                if removed.contains(&m.index) && (owner, device) != (account, id) {
-                    return Err(denied);
+                alone &= owner == account;
+                if removed.contains(&m.index) {
+                    if (owner, device) != (account, id) {
+                        return Err(denied);
+                    }
+                    replaces = true;
                 }
             }
-            if !present || !added.is_empty() {
+            if !(replaces || alone) || !added.is_empty() {
                 return Err(denied);
             }
             let view = dir.view(&account).ok_or_else(|| denied.clone())?;

@@ -1,15 +1,21 @@
 //! TLS section 4 of an authenticated device snapshot.
 use super::*;
 use crate::{
-    store::{bound, put, read},
+    store::{
+        bound,
+        lineage::{Membership, Own},
+        put, read,
+    },
     MAX_DEVICES_PER_ACCOUNT, MAX_GROUP_LEAVES, MAX_SNAPSHOT_BYTES,
 };
 
-// ID and epoch (40), clock with one boot (65), progress (40), latch and count (3).
-const MIN_GROUP_BYTES: usize = 148;
+// ID, membership and epoch (56), clock with one boot (65), progress (40), latch and count (3).
+const MIN_GROUP_BYTES: usize = 164;
 
 pub(crate) struct SavedGroup {
     pub(crate) id: SpaceId,
+    // All zeros for the account group, which has no list of its own.
+    pub(crate) membership: Membership,
     pub(crate) epoch: u64,
     state: Freshness,
 }
@@ -18,12 +24,13 @@ impl Freshness {
     pub(crate) fn encode_group(
         &self,
         out: &mut Vec<u8>,
-        id: SpaceId,
+        (id, membership): Own,
         epoch: u64,
         max_senders: usize,
     ) -> Result<(), CoreError> {
         bound(self.last_sent_at.len(), max_senders)?;
         put(out, &id)?;
+        put(out, &membership)?;
         put(out, &epoch)?;
         self.clock.encode_state(out)?;
         put(out, &self.last_progress)?;
@@ -42,6 +49,7 @@ impl Freshness {
 impl SavedGroup {
     fn read(bytes: &mut &[u8], max_senders: usize) -> Result<Self, CoreError> {
         let id = read(bytes)?;
+        let membership = read(bytes)?;
         let epoch = read(bytes)?;
         let clock = ElapsedClock::decode_state(bytes)?;
         let last_progress = read(bytes)?;
@@ -76,6 +84,7 @@ impl SavedGroup {
         }
         Ok(Self {
             id,
+            membership,
             epoch,
             state: Freshness {
                 clock,
@@ -127,6 +136,9 @@ impl FreshnessSection {
             return Err(CoreError::Codec);
         }
         let account = SavedGroup::read(&mut bytes, MAX_DEVICES_PER_ACCOUNT)?;
+        if account.membership != Membership::default() {
+            return Err(CoreError::Codec);
+        }
         let mut spaces = BTreeMap::new();
         let mut prev_space: Option<SpaceId> = None;
         // Each record is read in full from the bounded section before insertion.
@@ -134,6 +146,7 @@ impl FreshnessSection {
             let group = SavedGroup::read(&mut bytes, MAX_GROUP_LEAVES)?;
             let id = group.id;
             if id == account.id
+                || group.membership == Membership::default()
                 || prev_space.is_some_and(|prev| id <= prev)
                 || spaces.insert(id, group).is_some()
             {
@@ -152,14 +165,17 @@ impl FreshnessSection {
         let mut out = Self::start(self.spaces.len())?;
         self.account.state.encode_group(
             &mut out,
-            self.account.id,
+            (self.account.id, self.account.membership),
             self.account.epoch,
             MAX_DEVICES_PER_ACCOUNT,
         )?;
         for group in self.spaces.values() {
-            group
-                .state
-                .encode_group(&mut out, group.id, group.epoch, MAX_GROUP_LEAVES)?;
+            group.state.encode_group(
+                &mut out,
+                (group.id, group.membership),
+                group.epoch,
+                MAX_GROUP_LEAVES,
+            )?;
         }
         Ok(out)
     }

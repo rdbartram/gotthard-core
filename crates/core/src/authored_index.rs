@@ -19,7 +19,6 @@ struct AuthorLog {
 #[derive(Default, Clone)]
 pub(crate) struct AuthoredIndex {
     logs: BTreeMap<Author, AuthorLog>,
-    pub(crate) scoped: crate::history::lineage_index::ScopedHistory,
 }
 
 impl AuthoredIndex {
@@ -47,23 +46,6 @@ impl AuthoredIndex {
                 },
             );
         }
-        Ok(())
-    }
-
-    pub(crate) fn record_wrap(
-        &mut self,
-        author: Author,
-        hash: ObjectHash,
-        wrap: &crate::history::WrappedHistoryKey,
-        crypto: &impl OpenMlsCrypto,
-    ) -> Result<(), CoreError> {
-        self.record(author, hash, crypto)?;
-        self.scoped.record(
-            wrap.space,
-            wrap.from_epoch..=wrap.to_epoch,
-            hash,
-            crate::history::lineage_index::Observation::Accepted,
-        );
         Ok(())
     }
 
@@ -303,10 +285,7 @@ impl AuthoredIndex {
         checkpoints: &Checkpoints,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<Self, CoreError> {
-        let mut result = Self {
-            scoped: crate::history::lineage_index::ScopedHistory::without_checkpoint(),
-            ..Self::default()
-        };
+        let mut result = Self::default();
         for (&(account, author, generation), expected) in checkpoints {
             let key = PageCheckpoint {
                 generation,

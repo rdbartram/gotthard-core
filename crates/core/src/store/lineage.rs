@@ -1,19 +1,68 @@
 //! Snapshot section 8. Only authenticated terminal MLS groups anchor ancestry.
 use super::{bound, put, read, vector};
 use crate::{
-    history::bridge::{Lineage, LineageFields},
+    history::{
+        bridge::{Lineage, LineageFields},
+        lineage_index::{Observation, Observed},
+    },
     limits::{MAX_BRIDGE_DEPTH, MAX_LINEAGE_BYTES},
     CoreError, SpaceId, MAX_SNAPSHOT_BYTES, PROTOCOL_VERSION,
 };
-use openmls::prelude::{Ciphersuite, GroupId, MlsGroup, OpenMlsProvider, SignatureScheme};
-use std::collections::{BTreeMap, BTreeSet};
+use openmls::prelude::{Ciphersuite, MlsGroup, OpenMlsRand, SignatureScheme};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::RangeInclusive,
+    sync::Arc,
+};
 use tls_codec::VLByteSlice;
+
+/// Drawn by this device for each membership of its own and never shown to anyone. A member
+/// can copy everything in a group, including its ID, but not this. A new number says nothing
+/// about whether an older membership has ended.
+#[derive(
+    Clone,
+    Copy,
+    Default,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    tls_codec::TlsSerialize,
+    tls_codec::TlsDeserialize,
+    tls_codec::TlsSize,
+)]
+pub(crate) struct Membership([u8; 16]);
+
+impl Membership {
+    pub(crate) fn random(rand: &impl OpenMlsRand) -> Result<Self, CoreError> {
+        let number = rand.random_array();
+        Ok(Self(
+            number.map_err(|_| CoreError::Mls("randomness failed"))?,
+        ))
+    }
+}
+
+/// One membership of this device. Several can share a space ID.
+pub(crate) type Own = (SpaceId, Membership);
+
+fn same_space<T>(map: &BTreeMap<Own, T>, id: SpaceId) -> impl Iterator<Item = (&Own, &T)> {
+    map.range((id, Membership([0; 16]))..=(id, Membership([255; 16])))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Current {
+    epoch: u64,
+    // Missing when this device can't vouch for a complete list.
+    observed: Option<Arc<Observed>>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
     suite: u16,
     version: u16,
-    successor: Option<SpaceId>,
+    // "Replaced by", and which membership of this device was replaced.
+    successor: Option<(SpaceId, Membership)>,
     lineage: Option<Vec<u8>>,
 }
 
@@ -85,18 +134,17 @@ pub(crate) struct LineageTable {
     entries: BTreeMap<SpaceId, Entry>,
     // Rebuilt from this device's authenticated inventory. An unrelated group's
     // ancestry cannot retire a locally held space, even with matching evidence.
-    local_spaces: BTreeSet<SpaceId>,
-    // Last epoch held in each space this device was removed from. Rebuilt from
-    // the inactive MLS group after a restart, so section 8 does not carry it.
-    left_spaces: BTreeMap<SpaceId, u64>,
+    current: BTreeMap<Own, Current>,
+    // Last epoch held in each membership that ended by removal.
+    pub(crate) ended: BTreeMap<Own, u64>,
+    // Target ID of each accepted, unfinished upgrade, with its predecessor membership.
+    // Rebuilt from the frozen records after a restart. Not in section 8.
+    reserved_targets: BTreeMap<SpaceId, Own>,
     // The key is the authenticated group making the claim. Embedded ancestors
     // never enter the local transition map. Only checked hops confer history.
     // One entry per group joined. It goes on removal, retirement or restart.
     claims: BTreeMap<SpaceId, Vec<u8>>,
     pub(crate) opened: BTreeMap<SpaceId, u8>,
-    // A successor observed from its first content epoch starts a complete
-    // local inventory. After restart the authenticated live checkpoint supplies it.
-    pub(crate) fresh_scopes: BTreeSet<SpaceId>,
     pub(crate) accepted_welcomes: BTreeMap<SpaceId, [u8; 32]>,
 }
 
@@ -119,50 +167,14 @@ fn inline_lineage(bytes: &mut &[u8], id: SpaceId) -> Result<Vec<u8>, CoreError> 
     Ok(record.to_vec())
 }
 
-/// Find removals from before a restart for the spaces `group` claims.
-/// The device's own MLS storage decides. The claim only names what to look up.
-pub(crate) fn left_spaces(
-    group: &MlsGroup,
-    p: &impl OpenMlsProvider,
-) -> Result<Vec<(SpaceId, u64)>, CoreError> {
-    let mut left = Vec::new();
-    let mut bytes = group
-        .extensions()
-        .unknown(crate::space::LINEAGE)
-        .map(|e| e.0.as_slice());
-    while let Some(body) = bytes {
-        let claim = Lineage::decode_exact(body)?;
-        bytes = claim.prev_lineage;
-        let id = claim.fields.old_space;
-        // An unreadable group leaves the claim's read gate in place.
-        let stored = MlsGroup::load(p.storage(), &GroupId::from_slice(&id.0));
-        if let Ok(Some(old)) = stored {
-            if let (false, Some(last)) = (old.is_active(), old.epoch().as_u64().checked_sub(1)) {
-                left.push((id, last));
-            }
-        }
-    }
-    Ok(left)
-}
-
 impl LineageTable {
     pub(super) fn decode(
         bytes: &mut &[u8],
         inventory: &BTreeSet<SpaceId>,
     ) -> Result<Self, CoreError> {
         let mut entries = vector(bytes, MAX_SNAPSHOT_BYTES)?;
-        let edge_limit = inventory
-            .len()
-            .checked_mul(MAX_BRIDGE_DEPTH)
-            .ok_or(CoreError::Codec)?;
-        let limit = inventory
-            .len()
-            .checked_add(edge_limit)
-            .ok_or(CoreError::Codec)?;
         let mut table = Self::default();
-        let mut edges = 0;
         while !entries.is_empty() {
-            bound(table.entries.len() + 1, limit)?;
             let id = read(&mut entries)?;
             if table
                 .entries
@@ -180,12 +192,8 @@ impl LineageTable {
             let lineage = present(&mut entries)?
                 .then(|| inline_lineage(&mut entries, id))
                 .transpose()?;
-            if successor == Some(id) || successor.is_none() != inventory.contains(&id) {
+            if successor.is_some_and(|(next, _)| next == id || inventory.contains(&id)) {
                 return Err(CoreError::Codec);
-            }
-            if successor.is_some() {
-                edges += 1;
-                bound(edges, edge_limit)?;
             }
             table.entries.insert(
                 id,
@@ -198,7 +206,7 @@ impl LineageTable {
             );
         }
         for (&id, entry) in &table.entries {
-            if let Some(next) = entry.successor {
+            if let Some((next, _)) = entry.successor {
                 let body = table
                     .entries
                     .get(&next)
@@ -246,38 +254,51 @@ impl LineageTable {
         Ok(out)
     }
 
-    pub(crate) fn check_group(&self, group: &MlsGroup) -> Result<(), CoreError> {
-        let id = SpaceId::from_group_id(group.group_id())?;
-        crate::check_suite(group.ciphersuite())?;
-        let body = group
-            .extensions()
-            .unknown(crate::space::LINEAGE)
-            .map(|e| e.0.as_slice());
-        // An authenticated live successor can precede its first verified bridge.
-        if let Some(bytes) = body {
-            Lineage::decode_for(bytes, Some(id))?;
-        }
-        let mut cursor = body;
-        for _ in 0..self.opened.get(&id).copied().unwrap_or_default() {
-            cursor = Lineage::decode_exact(cursor.ok_or(CoreError::Codec)?)?.prev_lineage;
-        }
+    /// Whether a group with this ID and origin can be held and saved next to what this
+    /// device already knows. Joining asks before it stores anything.
+    pub(crate) fn check_origin(
+        &self,
+        id: SpaceId,
+        suite: Ciphersuite,
+        lineage: Option<&[u8]>,
+    ) -> Result<(), CoreError> {
+        crate::check_suite(suite)?;
         if self.entries.get(&id).is_some_and(|e| {
             e.successor.is_some()
-                || e.suite != u16::from(group.ciphersuite())
+                || e.suite != u16::from(suite)
                 || e.version != PROTOCOL_VERSION
-                || e.lineage.as_deref() != body
+                || e.lineage.as_deref() != lineage
         }) {
+            return Err(CoreError::SuccessorForkDetected);
+        }
+        // An authenticated live successor can precede its first verified bridge.
+        if let Some(bytes) = lineage {
+            Lineage::decode_for(bytes, Some(id))?;
+        }
+        Ok(())
+    }
+
+    /// An upgrade may only lead to a space that is new to this device.
+    pub(crate) fn check_unknown(&self, id: SpaceId) -> Result<(), CoreError> {
+        if self.entries.contains_key(&id)
+            || self.holds(id)
+            || same_space(&self.ended, id).next().is_some()
+        {
             return Err(CoreError::SuccessorForkDetected);
         }
         Ok(())
     }
 
-    pub(crate) fn record_successor(&mut self, group: &MlsGroup) -> Result<(), CoreError> {
+    pub(crate) fn check_group(&self, group: &MlsGroup) -> Result<(), CoreError> {
         let id = SpaceId::from_group_id(group.group_id())?;
-        let first = !self.entries.contains_key(&id);
-        self.install_edge(group)?;
-        if first {
-            self.fresh_scopes.insert(id);
+        let body = group
+            .extensions()
+            .unknown(crate::space::LINEAGE)
+            .map(|e| e.0.as_slice());
+        self.check_origin(id, group.ciphersuite(), body)?;
+        let mut cursor = body;
+        for _ in 0..self.opened.get(&id).copied().unwrap_or_default() {
+            cursor = Lineage::decode_exact(cursor.ok_or(CoreError::Codec)?)?.prev_lineage;
         }
         Ok(())
     }
@@ -296,7 +317,11 @@ impl LineageTable {
         Ok(())
     }
 
-    fn install_edge(&mut self, group: &MlsGroup) -> Result<(), CoreError> {
+    pub(crate) fn record_successor(
+        &mut self,
+        group: &MlsGroup,
+        replaced: Membership,
+    ) -> Result<(), CoreError> {
         let id = SpaceId::from_group_id(group.group_id())?;
         crate::check_suite(group.ciphersuite())?;
         let body = group
@@ -308,7 +333,7 @@ impl LineageTable {
         let old = Entry {
             suite: lineage.fields.old_suite,
             version: lineage.fields.old_protocol_version,
-            successor: Some(id),
+            successor: Some((id, replaced)),
             lineage: lineage.prev_lineage.map(<[u8]>::to_vec),
         };
         registered(old.version, old.suite)?;
@@ -322,21 +347,26 @@ impl LineageTable {
             if existing.suite != old.suite
                 || existing.version != old.version
                 || existing.lineage != old.lineage
-                || existing.successor.is_some_and(|s| s != id)
+                || existing.successor.is_some() && existing.successor != old.successor
             {
                 return Err(CoreError::SuccessorForkDetected);
             }
         }
         if self
-            .entries
+            .reserved_targets
             .get(&id)
-            .is_some_and(|existing| existing != &new)
+            .is_some_and(|&owner| owner != (parent, replaced))
         {
             return Err(CoreError::SuccessorForkDetected);
         }
+        // The same upgrade may be accepted again, for example after a lost save.
+        if self.entries.get(&parent) != Some(&old) || self.entries.get(&id) != Some(&new) {
+            self.check_unknown(id)?;
+        }
         self.observe_content_group(group)?;
-        self.forget_local_space(parent);
-        self.local_spaces.insert(id);
+        self.release_target((parent, replaced));
+        self.current.retain(|own, _| own.0 != parent);
+        self.forget_claim(parent);
         self.entries.insert(parent, old);
         self.entries.insert(id, new);
         Ok(())
@@ -361,6 +391,13 @@ impl LineageTable {
             }
         }
         if previous
+            .ended
+            .iter()
+            .any(|(own, last)| self.ended.get(own) != Some(last))
+        {
+            return Err(CoreError::SuccessorForkDetected);
+        }
+        if previous
             .accepted_welcomes
             .iter()
             .any(|(id, digest)| self.accepted_welcomes.get(id) != Some(digest))
@@ -371,41 +408,120 @@ impl LineageTable {
     }
 
     pub(crate) fn successor(&self, id: SpaceId) -> Option<SpaceId> {
-        self.entries.get(&id).and_then(|e| e.successor)
+        Some(self.entries.get(&id)?.successor?.0)
     }
 
-    /// Record local membership independently of inventory order. Stale handles
-    /// cannot undo a retirement that has already been accepted.
-    pub(crate) fn observe_local_space(&mut self, id: SpaceId) {
-        if self.successor(id).is_none() {
-            self.local_spaces.insert(id);
+    /// The membership an upgrade has replaced. A record of another one with the same
+    /// space ID has nothing to do with that upgrade.
+    pub(crate) fn replaced(&self, id: SpaceId) -> Option<Own> {
+        Some((id, self.entries.get(&id)?.successor?.1))
+    }
+
+    /// Note a membership this device holds, and its epoch. Stale handles cannot
+    /// undo a retirement or a removal.
+    pub(crate) fn hold(&mut self, own: Own, epoch: u64) {
+        if self.successor(own.0).is_none() && !self.ended.contains_key(&own) {
+            let current = self.current.entry(own).or_insert(Current {
+                epoch,
+                observed: None,
+            });
+            current.epoch = current.epoch.max(epoch);
         }
     }
 
-    pub(crate) fn forget_local_space(&mut self, id: SpaceId) {
-        self.local_spaces.remove(&id);
-        self.claims.remove(&id);
-        self.opened.remove(&id);
+    /// The account group has no membership number of its own. Hold it like a space, so that
+    /// another group's claim cannot close it.
+    pub(crate) fn hold_account(&mut self, id: SpaceId) {
+        self.hold((id, Membership([0; 16])), 0);
     }
 
-    /// Membership ended by removal. `last_epoch` is the last one held here.
-    pub(crate) fn leave_local_space(&mut self, id: SpaceId, last_epoch: u64) {
-        self.forget_local_space(id);
-        self.left_spaces.insert(id, last_epoch);
+    /// Hold a membership whose list is complete: it starts here or was saved.
+    /// This only adds. The app may still throw the new group away.
+    pub(crate) fn begin(&mut self, own: Own, epoch: u64, observed: Observed) {
+        self.hold(own, epoch);
+        if let Some(current) = self.current.get_mut(&own) {
+            current.observed.get_or_insert_with(|| Arc::new(observed));
+        }
     }
 
-    /// Add what [`left_spaces`] found, unless this table already knows better.
-    pub(crate) fn recall_left_spaces(&mut self, left: Vec<(SpaceId, u64)>) {
-        for (id, last) in left {
-            if !self.local_spaces.contains(&id) && self.successor(id).is_none() {
-                self.left_spaces.entry(id).or_insert(last);
+    pub(crate) fn observed(&self, own: Own) -> Option<&Observed> {
+        self.current.get(&own)?.observed.as_deref()
+    }
+
+    /// The only way into a list. A signed header names a space ID and an epoch, not
+    /// a membership, so a late object can come from another group with this ID. A
+    /// membership takes nothing from an epoch it hasn't reached.
+    pub(crate) fn record(
+        &mut self,
+        space: SpaceId,
+        epochs: RangeInclusive<u64>,
+        hash: [u8; 32],
+        state: Observation,
+    ) {
+        for (own, current) in &mut self.current {
+            if own.0 == space && *epochs.end() <= current.epoch {
+                if let Some(observed) = &mut current.observed {
+                    Arc::make_mut(observed).record(epochs.clone(), hash, state);
+                }
             }
         }
     }
 
-    #[cfg(test)]
+    fn forget_claim(&mut self, id: SpaceId) {
+        if !self.holds(id) {
+            self.claims.remove(&id);
+            self.opened.remove(&id);
+        }
+    }
+
+    /// Keep the target ID of an accepted upgrade of `predecessor` free until the
+    /// successor is installed or the upgrade is abandoned.
+    pub(crate) fn reserve_target(&mut self, target: SpaceId, predecessor: Own) {
+        self.reserved_targets.insert(target, predecessor);
+    }
+
+    pub(crate) fn release_target(&mut self, predecessor: Own) {
+        self.reserved_targets.retain(|_, old| *old != predecessor);
+    }
+
+    /// Whether an accepted upgrade owns this ID.
+    pub(crate) fn reserved(&self, id: SpaceId) -> bool {
+        self.reserved_targets.contains_key(&id)
+    }
+
+    /// Membership ended by removal. `last_epoch` is the last one held here.
+    pub(crate) fn leave(&mut self, own: Own, last_epoch: u64) {
+        self.current.remove(&own);
+        self.release_target(own);
+        self.forget_claim(own.0);
+        self.ended.insert(own, last_epoch);
+    }
+
+    /// A space without a successor must be saved as live, unless this device was
+    /// removed from it.
+    pub(super) fn check_inventory(
+        &self,
+        inventory: &BTreeMap<SpaceId, crate::freshness::SavedGroup>,
+        account: SpaceId,
+    ) -> Result<(), CoreError> {
+        let live = |id: &SpaceId| *id == account || inventory.contains_key(id);
+        let returned = |own: &Own| inventory.get(&own.0).is_some_and(|g| g.membership == own.1);
+        if self.ended.keys().any(returned)
+            || self.entries.iter().any(|(id, e)| {
+                e.successor.is_none() && !live(id) && same_space(&self.ended, *id).next().is_none()
+            })
+        {
+            return Err(CoreError::Codec);
+        }
+        let groups = inventory.len() + self.ended.len() + 1;
+        bound(
+            self.entries.len(),
+            groups.saturating_mul(MAX_BRIDGE_DEPTH + 1),
+        )
+    }
+
     pub(crate) fn holds(&self, id: SpaceId) -> bool {
-        self.local_spaces.contains(&id)
+        same_space(&self.current, id).next().is_some()
     }
 
     pub(crate) fn observe_content_group(&mut self, group: &MlsGroup) -> Result<(), CoreError> {
@@ -456,7 +572,7 @@ impl LineageTable {
         if self.successor(id).is_some() {
             return self.historical_context(id).map(Some);
         }
-        if !self.local_spaces.contains(&id) {
+        if !self.holds(id) {
             // A recovering reader may use independently archived history
             // before rejoining. An unheld ancestor needs an explicit path,
             // even before its bridge arrives. This never changes membership.
@@ -483,7 +599,7 @@ impl LineageTable {
         epoch: u64,
     ) -> Result<Option<HistoricalContext>, CoreError> {
         if self.successor(id).is_none()
-            && self.left_spaces.get(&id).is_some_and(|last| epoch <= *last)
+            && same_space(&self.ended, id).any(|(_, last)| epoch <= *last)
         {
             return Ok(None);
         }
@@ -498,7 +614,7 @@ impl LineageTable {
             .ok_or(CoreError::MigrationRejected)?;
         let retirement = e
             .successor
-            .and_then(|id| self.entries.get(&id))
+            .and_then(|(id, _)| self.entries.get(&id))
             .and_then(|e| e.lineage.clone())
             .ok_or(CoreError::MigrationRejected)?;
         Ok(HistoricalContext {

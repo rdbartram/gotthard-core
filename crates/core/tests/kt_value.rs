@@ -3,8 +3,8 @@ use gotthard_core::{
     device::Device,
     kt::{
         check_kt_history, check_kt_tenant_successor, kt_label, kt_label_tenant, AccountKtValue,
-        InstalledKt, KtEntry, KtHistory, KtTombstone, KtTransition, PendingKind, PendingKt,
-        SealAnchor, TenantKtValue, KT_DIRECTORY_ORIGIN as LOG,
+        EpochRoot, InstalledKt, KtEntry, KtHistory, KtTombstone, KtTransition, PendingKind,
+        PendingKt, SealAnchor, TenantKtValue, KT_DIRECTORY_ORIGIN as LOG,
     },
     roster::*,
     AccountId, CoreError, SpaceId, TenantId, MAX_HISTORY_WALK, MAX_KT_ANCHORS, MAX_KT_LABEL_EPOCH,
@@ -184,6 +184,9 @@ impl Setup {
             group_info_hash: [3; 32],
             history_seal_hash: [4; 32],
             predecessor: None,
+            replaces: 0,
+            after_epoch: kt_seq,
+            after_root: [5; 32],
             kt_seq,
             signature: [0; 64],
         }
@@ -266,6 +269,19 @@ impl Log<'_> {
         v
     }
 
+    /// The next anchor of `device`, in the next entry.
+    fn note(&self, device: &Device, group: u8, epoch: u64) -> SealAnchor {
+        let mut anchor = self.f.anchor(device, group, epoch, self.last().kt_seq + 1);
+        let own = |v: &AccountKtValue| v.anchors.iter().find(|a| a.device == device.id).cloned();
+        anchor.replaces = self
+            .values
+            .iter()
+            .rev()
+            .find_map(own)
+            .map_or(0, |a| a.kt_seq);
+        anchor.sign(LOG, device).unwrap()
+    }
+
     fn seal(&self, anchor: SealAnchor) -> AccountKtValue {
         let mut v = self.blank(KtTransition::AnchorPublished);
         v.anchors.retain(|a| a.device != anchor.device);
@@ -303,7 +319,7 @@ impl Log<'_> {
 fn full(f: &Setup) -> AccountKtValue {
     let mut log = f.log();
     log.push(log.seal(f.anchor(&f.a, 1, 5, 2)));
-    let mut moved = f.anchor(&f.a, 2, 1, 3);
+    let mut moved = log.note(&f.a, 2, 1);
     moved.predecessor = Some((SpaceId([1; 32]), 5));
     log.push(log.seal(moved.sign(LOG, &f.a).unwrap()));
     log.push(log.seal(f.anchor(&f.b, 1, 9, 4)));
@@ -566,7 +582,7 @@ fn installed_names_the_wait_until_the_next_list() {
     assert_eq!(log.last().installed, came);
 
     log.push(log.seal(f.anchor(&new, 1, 6, 5)));
-    let mut moved = f.anchor(&new, 2, 1, 6);
+    let mut moved = log.note(&new, 2, 1);
     moved.predecessor = Some((SpaceId([1; 32]), 6));
     log.push(log.seal(moved.sign(LOG, &new).unwrap()));
     let tombstone = KtTombstone::for_account(LOG, 0, log.last(), &new).unwrap();
@@ -944,6 +960,33 @@ fn what_may_overtake_a_waiting_change() {
     }
 }
 
+/// The company overtakes a stopped change or the person's own code recovery. Whoever checks the
+/// log needs that list too, although the server no longer delivers it with the device lists.
+#[test]
+fn an_overtaken_list_is_still_needed_to_check_the_log() {
+    let f = Setup::new();
+    let code = f.recover(&f.g, &f.device(), &f.code);
+    let device = f.edit(&f.g, |r| r.recovery_seal_key = vec![8; 1216]);
+    let company = f.recover(&f.g, &f.device(), &f.company);
+    for (rival, kind, stopped) in [
+        (&device, PendingKind::SensitiveDevice, true),
+        (&code, PendingKind::UserRecovery, false),
+    ] {
+        let mut log = f.log();
+        let set = log.set(rival, kind);
+        log.push(set);
+        if stopped {
+            let stop = log.stop(rival, &f.b);
+            log.push(stop);
+        }
+        let install = log.install(&company);
+        log.push(install);
+        assert_eq!(log.check_all(), Ok(()));
+        log.chain.retain(|r| r != rival);
+        assert_eq!(log.check_all(), Err(CoreError::RosterChainMissing));
+    }
+}
+
 /// spec/02: one Stop ends every recovery under that list, and a stopped change never waits
 /// again. The next list starts afresh.
 #[test]
@@ -1149,7 +1192,7 @@ fn accepting_a_logged_stop_would_part_device_and_log() {
     let later = f.add(&removal, &f.device(), &f.a);
     view.apply(later.clone(), at, crypto).unwrap();
     let next = log.install(&later);
-    assert_eq!(log.check(&next), Err(CoreError::RosterChainMissing));
+    assert_eq!(log.check(&next), REFUSED);
     // What the person does instead: sign a new removal.
     let mut fresh = f.without(&f.g, &[&f.b]);
     fresh.recovery_seal_key = vec![9; 1216];
@@ -1229,8 +1272,7 @@ fn everything_a_device_accepts_fits_into_the_log() {
             }
             let (signer, target) = (listed[pick(listed.len())], listed[pick(listed.len())]);
             if pick(5) == 0 {
-                let seq = log.last().kt_seq + 1;
-                log.push(log.seal(f.anchor(signer, 1, step as u64, seq)));
+                log.push(log.seal(log.note(signer, 1, step as u64)));
                 sealed += 1;
                 continue;
             }
@@ -1352,7 +1394,7 @@ fn a_full_log_never_blocks_a_removal() {
     let f = Setup::new();
     let mut log = f.log();
     for seq in 2..=MAX_HISTORY_WALK as u64 + 1 {
-        let v = log.seal(f.anchor(&f.b, 1, seq, seq));
+        let v = log.seal(log.note(&f.b, 1, seq));
         log.values.push(v);
     }
     let out = log.install(&f.remove(&f.g, &f.b, &f.a));
@@ -1360,6 +1402,119 @@ fn a_full_log_never_blocks_a_removal() {
 }
 
 /// Nobody can make the check fail by adding lists that no entry names.
+/// A stolen phone sends list after list. Anna's removal builds on the last one and still gets
+/// into the next entry.
+#[test]
+fn many_lists_in_a_row_fit_into_one_entry() {
+    let f = Setup::new();
+    let mut lists = vec![f.g.clone()];
+    for i in 0..100u8 {
+        let newest = lists.last().unwrap();
+        let mut empty = f.next(newest);
+        empty.recovery_seal_key = vec![1; 1216];
+        let signer = if i % 2 == 0 { &f.b } else { &f.a };
+        lists.push(empty.sign(signer.signer(), SignerKind::Device).unwrap());
+    }
+    let removal = f.remove(lists.last().unwrap(), &f.b, &f.a);
+    lists.push(removal.clone());
+
+    let mut one = f.log();
+    one.push(one.seal(f.anchor(&f.b, 1, 5, 2)));
+    let mut many = one.clone();
+    one.chain = lists.clone();
+    let entry = one.install(&removal);
+    assert_eq!(one.check(&entry), Ok(()));
+    for list in &lists[1..] {
+        let next = many.install(list);
+        many.values.push(next);
+    }
+    assert_eq!(many.check_all(), Ok(()));
+    let (a, b) = (entry.clone(), many.last());
+    assert_eq!((a.roster_hash, a.roster_version), (b.roster_hash, 101));
+
+    // Every list in between has to be shown.
+    for hidden in [1, 50, 100] {
+        let mut gap = one.clone();
+        gap.chain.remove(hidden);
+        assert_eq!(gap.check(&entry), Err(CoreError::RosterChainMissing));
+    }
+    // The history goes on from the last list.
+    one.push(entry);
+    let next = one.install(&f.add(&removal, &f.device(), &f.a));
+    one.push(next);
+}
+
+#[test]
+fn a_row_of_lists_keeps_the_rules_of_each_list() {
+    let f = Setup::new();
+    let same = |parent: &SignedRoster| f.edit(parent, |_| ());
+    let one = same(&f.g);
+    let check = |lists: &[&SignedRoster]| {
+        let mut log = f.log();
+        for list in lists {
+            log.know(list);
+        }
+        let next = log.install(lists.last().unwrap());
+        log.check(&next)
+    };
+    let two = same(&one);
+    assert_eq!(check(&[&one, &two]), Ok(()));
+    // One that has to wait, at the end, in the middle and at the start.
+    let waits = f.expire(&one, &f.c, &f.a);
+    assert_eq!(check(&[&one, &waits]), REFUSED);
+    assert_eq!(check(&[&one, &waits, &same(&waits)]), REFUSED);
+    let first = f.expire(&f.g, &f.c, &f.a);
+    assert_eq!(check(&[&first, &same(&first)]), REFUSED);
+    // The company's immediate recovery gets its own entry.
+    let recovery = f.recover(&f.g, &f.device(), &f.company);
+    assert_eq!(check(&[&recovery]), Ok(()));
+    let later = f.recover(&one, &f.device(), &f.company);
+    assert_eq!(check(&[&one, &later]), REFUSED);
+    let new = f.device();
+    let recovery = f.recover(&f.g, &new, &f.company);
+    let after = f.add(&recovery, &f.device(), &new);
+    assert_eq!(check(&[&recovery, &after]), REFUSED);
+    // A list signed by a device that an earlier one in the row removed.
+    let gone = f.remove(&f.g, &f.b, &f.a);
+    let mut by_gone = f.next(&gone);
+    by_gone.recovery_seal_key = vec![1; 1216];
+    let by_gone = by_gone.sign(f.b.signer(), SignerKind::Device).unwrap();
+    assert!(check(&[&gone, &by_gone]).is_err());
+    // A row that starts from an older list, not from the one in effect.
+    let mut log = f.log();
+    let installed = log.install(&one);
+    log.push(installed);
+    let other = f.remove(&f.g, &f.c, &f.a);
+    let end = same(&same(&other));
+    for list in [&other, &same(&other), &end] {
+        log.know(list);
+    }
+    let next = log.install(&end);
+    assert!(log.check(&next).is_err());
+}
+
+/// The first list has to be allowed to overtake the waiting change. The others follow it.
+#[test]
+fn a_row_of_lists_can_overtake_a_waiting_change() {
+    let f = Setup::new();
+    let mut log = f.log();
+    let waiting = f.recover(&f.g, &f.device(), &f.code);
+    let set = log.set(&waiting, PendingKind::UserRecovery);
+    log.push(set);
+    let removal = f.remove(&f.g, &f.b, &f.a);
+    let end = f.edit(&removal, |_| ());
+    let alone = log.clone().install(&removal);
+    log.know(&removal);
+    let row = log.install(&end);
+    assert_eq!(log.check(&row), log.check(&alone));
+    let addition = f.add(&f.g, &f.device(), &f.a);
+    let end = f.edit(&addition, |_| ());
+    let alone = log.clone().install(&addition);
+    log.know(&addition);
+    let row = log.install(&end);
+    assert_eq!(log.check(&row), log.check(&alone));
+}
+
 #[test]
 fn lists_that_no_entry_names_do_no_harm() {
     let f = Setup::new();
@@ -1423,7 +1578,7 @@ fn anchor_rules() {
     log.push(log.seal(f.anchor(&f.a, 1, 5, 2)));
     log.push(log.seal(f.anchor(&f.b, 1, 5, 3)));
     let with = |edit: &dyn Fn(&mut SealAnchor)| {
-        let mut a = f.anchor(&f.a, 1, 6, 4);
+        let mut a = log.note(&f.a, 1, 6);
         edit(&mut a);
         log.check(&log.seal(a.sign(LOG, &f.a).unwrap()))
     };
@@ -1431,6 +1586,8 @@ fn anchor_rules() {
     assert_eq!(with(&|_| {}), Ok(()));
     assert_eq!(with(&|a| a.account_epoch = 5), REFUSED);
     assert_eq!(with(&|a| a.kt_seq = 2), REFUSED);
+    assert_eq!(with(&|a| a.replaces = 0), REFUSED);
+    assert_eq!(with(&|a| a.replaces = 3), REFUSED, "another device's");
     assert_eq!(with(&|a| a.predecessor = Some(before)), REFUSED);
     let moved = |a: &mut SealAnchor, from| {
         a.account_group = SpaceId([2; 32]);
@@ -1444,19 +1601,24 @@ fn anchor_rules() {
 
     // The first anchor of a device replaces nothing.
     let mut first = f.anchor(&f.c, 2, 1, 4);
-    first.predecessor = Some(before);
-    assert_eq!(
-        log.check(&log.seal(first.sign(LOG, &f.c).unwrap())),
-        REFUSED
-    );
+    for (from, replaces, expected) in [
+        (None, 0, Ok(())),
+        (None, 2, REFUSED),
+        (Some(before), 0, REFUSED),
+    ] {
+        first.predecessor = from;
+        first.replaces = replaces;
+        first = first.sign(LOG, &f.c).unwrap();
+        assert_eq!(log.check(&log.seal(first.clone())), expected);
+    }
 
-    // One device at a time, and only its own.
-    let mut both = log.seal(f.anchor(&f.a, 1, 6, 4));
+    // Each device replaces only its own.
+    let mut both = log.seal(log.note(&f.a, 1, 6));
     both.anchors.retain(|a| a.device != f.b.id);
     assert_eq!(log.check(&both), REFUSED);
-    both.anchors.push(f.anchor(&f.b, 1, 6, 4));
+    both.anchors.push(log.note(&f.b, 1, 6));
     both.anchors.sort_by_key(|a| a.device);
-    assert_eq!(log.check(&both), REFUSED);
+    assert_eq!(log.check(&both), Ok(()));
     let none = log.blank(KtTransition::AnchorPublished);
     assert_eq!(log.check(&none), REFUSED);
 }
@@ -1468,11 +1630,14 @@ fn anchor_is_signed_by_its_device() {
     let good = f.anchor(&f.a, 1, 5, 2);
     let mut claimed = f.anchor(&f.b, 1, 5, 2);
     claimed.device = f.a.id;
-    let edits: [fn(&mut SealAnchor); 5] = [
+    let edits: [fn(&mut SealAnchor); 8] = [
         |a| a.group_info_hash[0] ^= 1,
         |a| a.history_seal_hash[0] ^= 1,
         |a| a.account_epoch += 1,
         |a| a.account_group = SpaceId([7; 32]),
+        |a| a.replaces += 1,
+        |a| a.after_epoch += 1,
+        |a| a.after_root[0] ^= 1,
         |a| a.signature[0] ^= 1,
     ];
     let mut bad = vec![claimed, f.anchor(&f.device(), 1, 5, 2)];
@@ -1509,8 +1674,8 @@ fn anchor_epoch_can_go_back_through_another_group() {
     let f = Setup::new();
     let mut log = f.log();
     log.push(log.seal(f.anchor(&f.a, 1, 10, 2)));
-    for (group, epoch, from, seq) in [(2, 1, (1, 10), 3), (1, 5, (2, 1), 4)] {
-        let mut anchor = f.anchor(&f.a, group, epoch, seq);
+    for (group, epoch, from) in [(2, 1, (1, 10)), (1, 5, (2, 1))] {
+        let mut anchor = log.note(&f.a, group, epoch);
         anchor.predecessor = Some((SpaceId([from.0; 32]), from.1));
         log.push(log.seal(anchor.sign(LOG, &f.a).unwrap()));
     }
@@ -1522,7 +1687,141 @@ fn the_same_seal_is_not_entered_twice() {
     let f = Setup::new();
     let mut log = f.log();
     log.push(log.seal(f.anchor(&f.a, 1, 10, 2)));
-    assert_eq!(log.check(&log.seal(f.anchor(&f.a, 1, 10, 3))), REFUSED);
+    assert_eq!(log.check(&log.seal(log.note(&f.a, 1, 10))), REFUSED);
+}
+
+/// Laptop and tablet sign at the same time, or the laptop goes offline: the same bytes count
+/// later too. Only the number of the entry is the log's own.
+#[test]
+fn a_waiting_anchor_still_counts_after_other_entries() {
+    let f = Setup::new();
+    let mut log = f.log();
+    log.push(log.seal(f.anchor(&f.a, 1, 5, 2)));
+    let mut waiting = log.note(&f.a, 1, 6);
+    log.push(log.seal(log.note(&f.b, 1, 6)));
+    let removed = log.install(&f.remove(&f.g, &f.c, &f.b));
+    log.push(removed);
+    assert_eq!(log.check(&log.seal(waiting.clone())), REFUSED);
+    waiting.kt_seq = log.last().kt_seq + 1;
+    log.push(log.seal(waiting));
+}
+
+#[test]
+fn an_old_anchor_never_counts_again() {
+    let f = Setup::new();
+    let mut log = f.log();
+    let again = |log: &Log, old: &SealAnchor| {
+        let mut a = old.clone();
+        a.kt_seq = log.last().kt_seq + 1;
+        log.check(&log.seal(a))
+    };
+    // Two for the same predecessor: whichever enters first ends the other.
+    let (first, rival) = (log.note(&f.a, 1, 5), log.note(&f.a, 1, 6));
+    log.push(log.seal(first.clone()));
+    assert_eq!(again(&log, &rival), REFUSED);
+    // Through another group and back, so that group and epoch would fit once more.
+    for (group, epoch, from) in [(2, 1, (1, 5)), (1, 4, (2, 1))] {
+        let mut a = log.note(&f.a, group, epoch);
+        a.predecessor = Some((SpaceId([from.0; 32]), from.1));
+        log.push(log.seal(a.sign(LOG, &f.a).unwrap()));
+        assert_eq!(again(&log, &first), REFUSED);
+        assert_eq!(again(&log, &rival), REFUSED);
+    }
+    // A new key for the same device starts no new count, even when its old anchor is gone.
+    let mut new = f.device();
+    new.id = f.a.id;
+    let rotated = f.edit(&f.g, |r| {
+        r.devices[0].signature_key = new.public_key().to_vec()
+    });
+    let v = log.install(&rotated);
+    log.push(v);
+    let mut v = log.install(&f.add(&rotated, &f.device(), &f.b));
+    v.anchors.clear();
+    log.push(v);
+    let mut fresh = log.note(&new, 1, 9);
+    assert_eq!(log.check(&log.seal(fresh.clone())), Ok(()));
+    fresh.replaces = 0;
+    let fresh = log.seal(fresh.sign(LOG, &new).unwrap());
+    assert_eq!(log.check(&fresh), REFUSED);
+}
+
+#[test]
+fn every_listed_device_can_seal_in_one_entry() {
+    let f = Setup::new();
+    let more: Vec<_> = (3..gotthard_core::MAX_DEVICES_PER_ACCOUNT)
+        .map(|_| f.device())
+        .collect();
+    let list = f.edit(&f.g, |r| r.devices.extend(more.iter().map(entry)));
+    let mut log = f.log();
+    let v = log.install(&list);
+    log.push(v);
+    let all = |log: &Log, epoch| {
+        let mut v = log.blank(KtTransition::AnchorPublished);
+        let devices = [&f.a, &f.b, &f.c].into_iter().chain(&more);
+        v.anchors = devices.map(|d| log.note(d, 1, epoch)).collect();
+        v.anchors.sort_by_key(|a| a.device);
+        v
+    };
+    let first = all(&log, 5);
+    assert_eq!(first.anchors.len(), gotthard_core::MAX_DEVICES_PER_ACCOUNT);
+    // One bad anchor spoils the entry, and nobody outside the list gets in.
+    let mut bad = first.clone();
+    bad.anchors[7].replaces = 1;
+    assert_eq!(log.check(&bad), Err(CoreError::KtAnchorInvalid));
+    let mut bad = first.clone();
+    bad.anchors.push(log.note(&f.device(), 1, 5));
+    bad.anchors.sort_by_key(|a| a.device);
+    assert_eq!(log.check(&bad), Err(CoreError::KtAnchorInvalid));
+    log.push(first);
+    log.push(all(&log, 6));
+}
+
+/// The server holds back the note for an old copy and enters it after the phone was removed.
+/// Who recovers must see the old copy's age, not the date of the entry.
+#[test]
+fn an_anchor_entered_late_looks_old() {
+    let f = Setup::new();
+    let mut log = f.log();
+    let (removal_epoch, late_epoch) = (20, 50);
+    let mut held = log.note(&f.a, 1, 5);
+    held.after_epoch = 8;
+    let mut held = held.sign(LOG, &f.a).unwrap();
+    let v = log.install(&f.remove(&f.g, &f.c, &f.a));
+    log.push(v);
+    held.kt_seq = log.last().kt_seq + 1;
+    log.push(log.seal(held));
+    let page = |akd_epoch, root| EpochRoot {
+        akd_epoch,
+        root: [root; 32],
+        logged_at: T,
+    };
+    let seen = log.last().anchors[0]
+        .sealed(late_epoch, &page(8, 5))
+        .unwrap();
+    assert_eq!(seen, 8..=50);
+    assert!(
+        *seen.start() < removal_epoch,
+        "may be from before the removal"
+    );
+    // Another page, and an epoch that didn't exist yet when the anchor was entered.
+    for (entered, page) in [(50, page(8, 6)), (50, page(9, 5)), (8, page(8, 5))] {
+        let refused = log.last().anchors[0].sealed(entered, &page);
+        assert_eq!(refused, Err(CoreError::KtAnchorInvalid));
+    }
+}
+
+/// A stolen phone can sign any number. Only its own anchor then proves nothing.
+#[test]
+fn an_anchor_from_the_future_stops_nobody() {
+    let f = Setup::new();
+    let mut log = f.log();
+    let mut future = log.note(&f.b, 1, 5);
+    future.after_epoch = u64::MAX;
+    log.push(log.seal(future.sign(LOG, &f.b).unwrap()));
+    let v = log.install(&f.remove(&f.g, &f.b, &f.a));
+    log.push(v);
+    log.push(log.seal(log.note(&f.a, 1, 6)));
+    assert_eq!(log.check_all(), Ok(()));
 }
 
 /// A recovery keeps the old devices' anchors, the list after it drops them.
@@ -1539,7 +1838,7 @@ fn recovery_keeps_the_anchors_of_the_list_before() {
     log.push(mature);
     assert_eq!(log.last().anchors.len(), 1);
     // A removed device can't publish any more.
-    let late = log.seal(f.anchor(&f.a, 1, 6, 5));
+    let late = log.seal(log.note(&f.a, 1, 6));
     assert_eq!(log.check(&late), Err(CoreError::KtAnchorInvalid));
     let added = f.add(&recovery, &f.device(), &new);
     let install = log.install(&added);
@@ -1548,6 +1847,69 @@ fn recovery_keeps_the_anchors_of_the_list_before() {
     kept.anchors = log.last().anchors.clone();
     assert_eq!(log.check(&kept), REFUSED);
     log.push(install);
+}
+
+#[test]
+fn recovered_device_names_the_group_it_continues() {
+    let f = Setup::new();
+    let mut log = f.log();
+    log.push(log.seal(f.anchor(&f.a, 1, 5, 2)));
+    log.push(log.seal(log.note(&f.a, 1, 6)));
+    log.push(log.seal(f.anchor(&f.b, 1, 7, 4)));
+    // A thief with `b` removes the others first, so their anchors leave the entry.
+    let alone = f.remove(&f.g, &f.a, &f.b);
+    let v = log.set(&alone, PendingKind::SensitiveDevice);
+    log.push(v);
+    let v = log.mature(&alone);
+    log.push(v);
+    let alone = f.remove(&alone, &f.c, &f.b);
+    let v = log.set(&alone, PendingKind::SensitiveDevice);
+    log.push(v);
+    let v = log.mature(&alone);
+    log.push(v);
+    let (new, late) = (f.device(), f.device());
+    let list = f.recover(&alone, &new, &f.code);
+    let v = log.set(&list, PendingKind::UserRecovery);
+    log.push(v);
+    let v = log.mature(&list);
+    log.push(v);
+    assert!(log.last().anchors.iter().all(|a| a.device == f.b.id));
+    let more = f.add(&list, &late, &new);
+    let v = log.install(&more);
+    log.push(v);
+
+    let with = |by: &Device, group, from| {
+        let mut a = log.note(by, group, 1);
+        a.predecessor = from;
+        log.check(&log.seal(a.sign(LOG, by).unwrap()))
+    };
+    let old = |epoch| Some((SpaceId([1; 32]), epoch));
+    assert_eq!(with(&new, 2, old(6)), Ok(()));
+    assert_eq!(with(&new, 2, old(7)), Ok(()));
+    assert_eq!(with(&new, 2, None), Ok(()));
+    assert_eq!(with(&new, 2, old(5)), REFUSED, "not the last one");
+    assert_eq!(with(&new, 2, old(9)), REFUSED, "nobody sealed it");
+    assert_eq!(with(&new, 2, Some((SpaceId([3; 32]), 6))), REFUSED);
+    assert_eq!(with(&new, 1, old(6)), REFUSED, "the same group");
+    assert_eq!(with(&late, 2, old(6)), REFUSED, "not from a recovery");
+
+    // The device renews its key before its first anchor is in the log.
+    let mut renewed = f.device();
+    renewed.id = new.id;
+    let mut next = f.next(&more);
+    next.devices[0].signature_key = renewed.public_key().to_vec();
+    let next = next.sign(new.signer(), SignerKind::Device).unwrap();
+    let v = log.install(&next);
+    log.push(v);
+    let with = |by: &Device, from| {
+        let mut a = log.note(by, 2, 1);
+        a.predecessor = from;
+        log.check(&log.seal(a.sign(LOG, by).unwrap()))
+    };
+    assert_eq!(with(&renewed, old(6)), Ok(()));
+    assert_eq!(with(&renewed, old(5)), REFUSED);
+    assert_eq!(with(&new, old(6)), Err(CoreError::KtAnchorInvalid));
+    assert_eq!(with(&late, old(6)), REFUSED, "still not from a recovery");
 }
 
 /// A device that changed its key keeps its old anchor for one list, like a removed one.

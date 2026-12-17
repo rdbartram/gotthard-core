@@ -5,6 +5,7 @@ use gotthard_core::{
     store::*,
     CoreError, SecurityEvent, TimeSample, VecSink,
 };
+use gotthard_testkit::AtOnce;
 use gotthard_testkit::{sample, HonestServer, InMemoryKeyStore, TestClient};
 use openmls_traits::OpenMlsProvider;
 use std::collections::BTreeSet;
@@ -346,7 +347,7 @@ fn approved_request_cannot_be_replayed_after_restore() {
     let new = Device::generate(&a.p, a.device.account).unwrap();
     let sealed = seal_key_package(&a.p, &approved, &new.key_package(&a.p).unwrap()).unwrap();
     a.account
-        .approve_device(&a.p, &approved, &sealed, at(1, 1, 1))
+        .approve_at_once(&a.p, &approved, &sealed, at(1, 1, 1))
         .unwrap();
     a.account.cancel_pairing(&cancelled).unwrap();
     let after = seal(&a, &mut store, Some(&before));
@@ -374,13 +375,13 @@ fn approved_request_cannot_be_replayed_after_restore() {
     for offer in [&approved, &cancelled] {
         let sealed = seal_key_package(&a.p, offer, &kp).unwrap();
         assert!(matches!(
-            restored.approve_device(&a.p, offer, &sealed, at(2, 2, 1)),
+            restored.approve_at_once(&a.p, offer, &sealed, at(2, 2, 1)),
             Err(CoreError::PairingCodeMismatch)
         ));
     }
     let sealed = seal_key_package(&a.p, &pending, &kp).unwrap();
     restored
-        .approve_device(&a.p, &pending, &sealed, at(2, 2, 1))
+        .approve_at_once(&a.p, &pending, &sealed, at(2, 2, 1))
         .unwrap();
 }
 

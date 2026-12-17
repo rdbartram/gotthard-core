@@ -81,6 +81,7 @@ struct ThreeMemberSpace {
     recipient: MemberDevice,
     joined: Space,
     directory: BTreeMap<AccountId, RosterView>,
+    _live: Vec<Account>,
 }
 impl ThreeMemberSpace {
     fn new() -> Self {
@@ -88,8 +89,11 @@ impl ThreeMemberSpace {
         let middle = MemberDevice::new(AccountId([2; 32]));
         let recipient = MemberDevice::new(AccountId([3; 32]));
         let mut directory = BTreeMap::new();
+        let mut live = Vec::new();
         for member in [&creator, &middle, &recipient] {
-            directory.insert(member.device.account, member.account().0.roster().clone());
+            let (mut account, _) = member.account();
+            directory.insert(member.device.account, account.roster().clone());
+            live.push(account);
         }
         let mut space =
             Space::create(&creator.provider, &creator.device, Default::default(), NOW).unwrap();
@@ -123,6 +127,7 @@ impl ThreeMemberSpace {
             recipient,
             joined,
             directory,
+            _live: live,
         }
     }
 }
@@ -135,6 +140,7 @@ fn agy01_short_update_path_parent_key_rejected_in_space_and_account() {
         recipient,
         mut joined,
         mut directory,
+        _live,
     } = ThreeMemberSpace::new();
     let msg = space
         .self_update(&creator.provider, &creator.device, &mut directory, NOW)
@@ -171,7 +177,7 @@ fn agy01_short_update_path_parent_key_rejected_in_space_and_account() {
         let offer = account.start_pairing(&a.provider).unwrap();
         let sealed = seal_key_package(&member.provider, &offer, &member.package()).unwrap();
         let approval = account
-            .approve_device(&a.provider, &offer, &sealed, NOW)
+            .approve_at_once(&a.provider, &offer, &sealed, NOW)
             .unwrap();
         chain.push(approval.roster);
         Account::join(
@@ -209,6 +215,7 @@ fn agy01_short_parent_node_in_ratchet_tree_rejected_without_panic() {
         mut space,
         recipient,
         mut directory,
+        _live,
         ..
     } = ThreeMemberSpace::new();
     // An honest path update populates both parents before GroupInfo export.
@@ -235,7 +242,8 @@ fn agy01_short_parent_node_in_ratchet_tree_rejected_without_panic() {
     decode_group_info(&info, crate::MAX_GROUP_LEAVES).unwrap();
 
     let d = MemberDevice::new(AccountId([5; 32]));
-    let mut roster = d.account().0.roster().clone();
+    let (mut account, _) = d.account();
+    let mut roster = account.roster().clone();
     let welcome = space
         .add_person(
             &creator.provider,

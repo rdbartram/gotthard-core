@@ -1,7 +1,7 @@
 //! Admission for native ReInit of the account group (spec/02, Account-group migration).
 //! Successor adoption and the fresh recovery seals are a separate step.
 use super::*;
-use crate::migration::{self, MigrateAuthority, MigrationHistory, Pending};
+use crate::migration::{self, check_unreserved, MigrateAuthority, MigrationHistory, Pending};
 
 /// Only a device in the local effective roster may commit the migration.
 struct EffectiveDevices(DeviceRoster);
@@ -183,6 +183,7 @@ impl Account {
         P::StorageProvider: AccountReceiveStorage<P>,
     {
         let own_device = self.own_device;
+        let table = self.lineage.clone();
         self.with_reinit_view(
             now,
             p.crypto(),
@@ -199,7 +200,10 @@ impl Account {
                     GroupId::from_slice(&target.0),
                     suite,
                     extensions,
-                    |old, _, _| check_members_effective(old, view),
+                    |old, _, proposal| {
+                        check_unreserved(&table, proposal)?;
+                        check_members_effective(old, view)
+                    },
                 )
             },
         )
@@ -218,6 +222,7 @@ impl Account {
     {
         let own_device = self.own_device;
         let own_key = self.signer.to_public_vec();
+        let table = self.lineage.clone();
         let result = self.with_reinit_view(
             now,
             p.crypto(),
@@ -230,7 +235,8 @@ impl Account {
                     devices,
                     MigrationHistory::account(),
                     group,
-                    |old, committer, _| {
+                    |old, committer, proposal| {
+                        check_unreserved(&table, proposal)?;
                         revoked = admit_winner(old, view, own_device, &own_key, committer, None)?;
                         Ok(())
                     },
@@ -254,6 +260,7 @@ impl Account {
     {
         let own_device = self.own_device;
         let own_key = self.signer.to_public_vec();
+        let table = self.lineage.clone();
         let mut deferred = None;
         let result = self.with_reinit_view(
             now,
@@ -268,7 +275,8 @@ impl Account {
                     MigrationHistory::account(),
                     group,
                     bytes,
-                    |old, committer, _, _| {
+                    |old, committer, proposal, _| {
+                        check_unreserved(&table, proposal)?;
                         revoked = admit_winner(
                             old,
                             view,

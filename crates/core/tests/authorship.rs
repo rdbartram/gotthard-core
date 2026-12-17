@@ -18,6 +18,7 @@ use gotthard_core::{
     AccountId, CoreError, DeviceId, SecurityEvent, SecurityEventSink, TimeSample, VecSink,
     GOTTHARD_SUITE, PROTOCOL_VERSION,
 };
+use gotthard_testkit::AtOnce;
 use gotthard_testkit::{sample, HonestServer, TestClient};
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::{crypto::OpenMlsCrypto, types::SignatureScheme, OpenMlsProvider};
@@ -1190,7 +1191,7 @@ fn old_key_rotation_coverage_requires_the_retiring_signer() {
         .unwrap();
     let (rotation, built) = old
         .account
-        .propose_key_rotation(
+        .rotate_key_at_once(
             replacement.public_key(),
             sample(200_000),
             crypto,

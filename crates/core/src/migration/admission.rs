@@ -78,13 +78,6 @@ impl<'a> MigrationHistory<'a> {
     )]
     pub(crate) fn space(account: &'a mut Account, space: &'a Space) -> Result<Self, CoreError> {
         let floor = account.lineage_floor(space)?;
-        if account
-            .frozen_lineages
-            .get(&space.id())
-            .is_some_and(|record| space.ordinary_won(record))
-        {
-            account.frozen_lineages.remove(&space.id());
-        }
         Ok(Self(Some(SpaceSource {
             source: space,
             account,
@@ -95,8 +88,30 @@ impl<'a> MigrationHistory<'a> {
         })))
     }
 
-    pub(super) fn table(&self) -> Option<super::SharedTable> {
-        self.0.as_ref().map(|s| s.account.lineage.clone())
+    pub(super) fn is_account(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub(super) fn table(&self) -> Option<(super::SharedTable, Membership)> {
+        let source = self.0.as_ref()?;
+        Some((source.account.lineage.clone(), source.source.own().1))
+    }
+
+    /// An upgrade can't lead to a space this device knows or to a reserved target.
+    /// Its ID would then have two origins, or one Welcome would block the other.
+    pub(super) fn check_target(&self, target: &GroupId) -> Result<(), CoreError> {
+        match &self.0 {
+            Some(source) => {
+                let id = SpaceId::from_group_id(target)?;
+                let table = source.account.lineage.lock().map_err(mls)?;
+                table.check_unknown(id)?;
+                if table.reserved(id) {
+                    return Err(CoreError::SuccessorForkDetected);
+                }
+                Ok(())
+            }
+            None => Ok(()),
+        }
     }
 
     fn source(&self, old: &MlsGroup) -> Result<Option<&SpaceSource<'_>>, CoreError> {
@@ -133,7 +148,7 @@ impl<'a> MigrationHistory<'a> {
         self.source(old)?
             .map(|s| {
                 s.account
-                    .build_lineage_at(s.space, s.floor, s.epoch, crypto)
+                    .build_lineage_at(s.source, s.floor, s.epoch, crypto)
                     .map(Arc::new)
             })
             .transpose()
@@ -147,7 +162,7 @@ impl<'a> MigrationHistory<'a> {
         crypto: &impl OpenMlsCrypto,
     ) -> Result<Option<Arc<LineageSeals>>, CoreError> {
         if let Some(source) = self.source(old)? {
-            if let Some(record) = source.account.frozen_lineages.get(&source.space) {
+            if let Some(record) = source.account.prepared(source.source) {
                 if record.old_authenticator != source.authenticator
                     || record.seals.cutoff() != source.epoch
                 {
@@ -168,8 +183,7 @@ impl<'a> MigrationHistory<'a> {
             .map(|s| {
                 let frozen = s
                     .account
-                    .frozen_lineages
-                    .get(&s.space)
+                    .prepared(s.source)
                     .ok_or(CoreError::AuthoredIndexMismatch)?;
                 if &frozen.proposal != proposal || frozen.old_authenticator != s.authenticator {
                     return Err(CoreError::SuccessorForkDetected);
@@ -195,9 +209,29 @@ impl<'a> MigrationHistory<'a> {
                 seals,
             };
             s.source.watch_transition(&record);
-            s.account.frozen_lineages.insert(s.space, record);
+            // Only an accepted ReInit fixes the target. A staged one can still lose.
+            if let (true, Ok(target)) = (
+                record.suspension.is_some(),
+                SpaceId::from_group_id(record.proposal.group_id()),
+            ) {
+                let mut table = s.account.lineage.lock().unwrap_or_else(|p| p.into_inner());
+                table.reserve_target(target, s.source.own());
+            }
+            s.account.frozen_lineages.insert(s.source.own(), record);
         }
     }
+}
+
+/// A reserved target belongs to an accepted upgrade, so it is never free for another.
+pub(crate) fn check_unreserved(
+    table: &super::SharedTable,
+    proposal: &ReInitProposal,
+) -> Result<(), CoreError> {
+    let target = SpaceId::from_group_id(proposal.group_id())?;
+    if table.lock().map_err(mls)?.reserved(target) {
+        return Err(CoreError::SuccessorForkDetected);
+    }
+    Ok(())
 }
 
 pub(super) fn bind_seals(

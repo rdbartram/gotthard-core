@@ -4,6 +4,7 @@ use gotthard_core::{
     space::{Space, SpaceRule},
     CoreError, SecurityEvent, VecSink, DEVICE_EXPIRY_SECS, SELF_UPDATE_SECS,
 };
+use gotthard_testkit::AtOnce;
 use gotthard_testkit::{sample, HonestServer, TestClient};
 use openmls::prelude::{tls_codec::Serialize, GroupId, MlsGroup, OpenMlsProvider};
 const T: u64 = 1_000;
@@ -89,7 +90,7 @@ fn propose_expiry_creates_pending_not_removal() {
     let now = sample(T + DEVICE_EXPIRY_SECS);
     let epoch = a.account.epoch();
     a.account
-        .propose_expiry(&a.p, b.device.id, now, &mut events)
+        .expire_at_once(&a.p, b.device.id, now, &mut events)
         .unwrap();
     assert_eq!(a.account.epoch(), epoch);
     assert!(a.account.roster().pending().is_some());
@@ -106,7 +107,7 @@ fn expiry_cancelled_by_activity_during_delay() {
     let at = T + DEVICE_EXPIRY_SECS;
     let proposal = a
         .account
-        .propose_expiry(&a.p, b.device.id, sample(at), &mut VecSink::default())
+        .expire_at_once(&a.p, b.device.id, sample(at), &mut VecSink::default())
         .unwrap();
     a.account.process(&a.p, &app(&b), sample(at + 1)).unwrap();
     assert!(a.account.roster().pending().is_none());
@@ -127,7 +128,7 @@ fn last_device_never_expired() {
     assert!(a.account.stale_devices(now).is_empty());
     assert!(a
         .account
-        .propose_expiry(&a.p, a.device.id, now, &mut VecSink::default())
+        .expire_at_once(&a.p, a.device.id, now, &mut VecSink::default())
         .is_err());
 }
 
@@ -139,7 +140,7 @@ fn self_expiry_broadcasts_veto_and_both_keep_the_parent() {
     let original = a.account.roster().history().last().unwrap().clone();
     let proposal = a
         .account
-        .propose_expiry(&a.p, b.device.id, at, &mut sink)
+        .expire_at_once(&a.p, b.device.id, at, &mut sink)
         .unwrap();
     // The first transport accepts the broadcast, then loses it before delivery.
     let RosterChange::BroadcastPendingVeto(message) = b
@@ -193,7 +194,7 @@ fn concurrent_vetoes_converge_and_only_a_late_veto_reports_a_fork() {
     let parent = a.account.roster().history().last().unwrap().clone();
     let proposal = a
         .account
-        .propose_expiry(&a.p, b.device.id, at, &mut sink)
+        .expire_at_once(&a.p, b.device.id, at, &mut sink)
         .unwrap();
     let mut early = c.account.roster().clone();
     c.account
@@ -303,7 +304,7 @@ fn snapshot_restores_vetoes_and_group_timers() {
     let at = sample(T + DEVICE_EXPIRY_SECS);
     let proposal = a
         .account
-        .propose_expiry(&a.p, b.device.id, at, &mut VecSink::default())
+        .expire_at_once(&a.p, b.device.id, at, &mut VecSink::default())
         .unwrap();
     a.account.process(&a.p, &app(&b), at).unwrap();
     let id = a.account.id();
@@ -352,7 +353,7 @@ fn owner_veto_signs_and_cancels_locally_once() {
     let mut sink = VecSink::default();
     let proposal = a
         .account
-        .propose_expiry(&a.p, b.device.id, at, &mut sink)
+        .expire_at_once(&a.p, b.device.id, at, &mut sink)
         .unwrap();
     let proposal_hash = proposal.hash(a.p.crypto()).unwrap();
     let view = a.account.roster();

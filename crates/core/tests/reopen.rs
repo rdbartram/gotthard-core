@@ -2,7 +2,7 @@
 //! The account must open again, and the removed device must stay without any authority
 //! (spec/02, Account group).
 use gotthard_core::{
-    account::{seal_key_package, Account},
+    account::{seal_key_package, Account, AccountEvent},
     device::Device,
     recovery::start_tenant_recovery,
     roster::{
@@ -10,11 +10,11 @@ use gotthard_core::{
         TenantHistoryRelease, NEW_DEVICE_COOL_OFF_SECS, RECOVERY_DELAY_SECS,
     },
     store::StateStore,
-    AdmissionReason, CoreError, VecSink, DEVICE_EXPIRY_SECS,
+    AdmissionReason, CoreError, DeviceId, VecSink, DEVICE_EXPIRY_SECS,
 };
 use gotthard_testkit::{
-    sample, snapshot_export, snapshot_inventory, DeliveryServer, HonestServer, InMemoryKeyStore,
-    TestClient,
+    sample, snapshot_export, snapshot_inventory, AtOnce, DeliveryServer, HonestServer,
+    InMemoryKeyStore, TestClient,
 };
 use openmls::prelude::{GroupId, MlsGroup};
 use openmls_libcrux_crypto::Provider;
@@ -112,12 +112,13 @@ fn child(parent: &SignedRoster, p: &Provider) -> DeviceRoster {
 }
 
 /// The removed phone gets nothing and is heard by nobody.
-fn phone_has_no_authority(laptop: &mut TestClient, from_phone: &[Vec<u8>], at: u64) {
+/// Its sign of life from before the removal is skipped and reported, not read.
+fn phone_has_no_authority(laptop: &mut TestClient, from_phone: &[(Vec<u8>, DeviceId)], at: u64) {
     let now = sample(at);
     let epoch = laptop.account.epoch();
-    for message in from_phone {
-        let refused = laptop.account.process(&laptop.p, message, now);
-        assert_eq!(refused.err(), Some(NOT_LISTED));
+    for (message, phone) in from_phone {
+        let skipped = laptop.account.process(&laptop.p, message, now);
+        assert_eq!(skipped, Ok(vec![AccountEvent::IgnoredUnlisted(*phone)]));
     }
     // A new group key would also go to the phone.
     let update = laptop.account.self_update(&laptop.p, now);
@@ -128,7 +129,7 @@ fn phone_has_no_authority(laptop: &mut TestClient, from_phone: &[Vec<u8>], at: u
     let package = seal_key_package(&p, &offer, &new.key_package(&p).unwrap()).unwrap();
     let added = laptop
         .account
-        .approve_device(&laptop.p, &offer, &package, now);
+        .approve_at_once(&laptop.p, &offer, &package, now);
     assert_eq!(added.err(), Some(NOT_LISTED));
     laptop.account.cancel_pairing(&offer).unwrap();
     assert_eq!(laptop.account.epoch(), epoch);
@@ -140,24 +141,32 @@ fn a_removal_that_took_effect_at_once_survives_a_restart() {
     let mut h = home();
     let now = sample(READY);
     // The phone hasn't heard of its removal and goes on sending.
-    let from_phone = [
-        h.phone.account.heartbeat(&h.phone.p, now).unwrap(),
-        h.phone.account.self_update(&h.phone.p, now).unwrap().commit,
-    ];
+    let hello = h.phone.account.heartbeat(&h.phone.p, now).unwrap();
+    let from_phone = [(hello, h.phone.device.id)];
     let list = remove_from_list(&mut h.laptop, &h.phone, READY);
     assert_eq!(tip(&mut h.laptop), list);
     phone_has_no_authority(&mut h.laptop, &from_phone, READY);
 
     reopen(&mut h.laptop).unwrap();
     assert_eq!(tip(&mut h.laptop), list);
-    phone_has_no_authority(&mut h.laptop, &from_phone, READY);
-    // Nor may another device keep the phone in the group.
-    let keeps_phone = h.tablet.account.self_update(&h.tablet.p, now).unwrap();
-    let refused = h
+    // The skipped message was read once and isn't taken again.
+    let again = h.laptop.account.process(&h.laptop.p, &from_phone[0].0, now);
+    assert!(again.is_err());
+    let hello = h.phone.account.heartbeat(&h.phone.p, now).unwrap();
+    phone_has_no_authority(&mut h.laptop, &[(hello, h.phone.device.id)], READY);
+    // The tablet doesn't have the new list yet. Its change fits the one before, so the laptop
+    // follows it. The phone stays until its own Remove, still without any authority.
+    let epoch = h.laptop.account.epoch();
+    let from_before = h.tablet.account.self_update(&h.tablet.p, now).unwrap();
+    let followed = h
         .laptop
         .account
-        .process(&h.laptop.p, &keeps_phone.commit, now);
-    assert_eq!(refused.err(), Some(NOT_LISTED));
+        .process(&h.laptop.p, &from_before.commit, now);
+    assert_eq!(followed, Ok(vec![]));
+    assert_eq!(h.laptop.account.epoch(), epoch + 1);
+    phone_has_no_authority(&mut h.laptop, &[], READY);
+    reopen(&mut h.laptop).unwrap();
+    phone_has_no_authority(&mut h.laptop, &[], READY);
 }
 
 #[test]

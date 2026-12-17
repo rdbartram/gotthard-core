@@ -121,6 +121,8 @@ A seal anchor, a tenant entry and a retired label are signed over the name of th
 
 A directory label is `kind: uint8 || id: 32 bytes || label_epoch: uint32`, big-endian, with `kind` 1 for an account and 2 for a tenant. `label_epoch` starts at 0.
 
+**Draft for Ryan.** `kind` 3 belongs to the directory itself, with 32 zero bytes as `id` and `label_epoch` 0. The server changes its value for a heartbeat epoch, because the directory makes no epoch without a change. The value is the number of that epoch as uint64. It isn't an entry: no device asks for it, and nothing follows from it.
+
 To retire a label, its owner leaves a type 3 entry there and continues under `label_epoch + 1`. The entry names the number of the last entry before it and is signed under `gotthard/v1/kt-retire` over the version, the log's name, the old label and its own fields. Who signs:
 
 - an account: one device in the current list. `signer` names it;
@@ -149,25 +151,43 @@ The server can't retire a label by itself. The next account entry carries the sa
 
 `KtHistory` takes the log's name, the account and the signed lists, and then one entry after another. `check_kt_history` does this for all entries at once. The check always starts at the first entry. Two neighbours alone can't show that a change was stopped earlier. A step that isn't allowed gives `KtRollback`. A field that the step doesn't mention must stay the same.
 
-**The number of entries and lists has no limit.** With one, a stolen device could fill the log with anchors until its own removal no longer fits. Nor could the limit be raised later, because older apps would keep refusing. The check keeps only the last entry and the lists in memory. A list over a size limit is ignored, like one that isn't there.
+**The number of entries and lists has no limit.** With one, a stolen device could fill the log with anchors until its own removal no longer fits. Nor could the limit be raised later, because older apps would keep refusing. The check keeps only the last entry, the lists and group, epoch and `kt_seq` of each device's last anchor in memory. A list over a size limit is ignored, like one that isn't there.
 
 **A device still has a limit.** Its snapshot refuses more than 4,096 lists ([07](07-state-store.md)). A stolen device that is still listed can use that up with empty changes. The log doesn't solve this.
 
 **The server limits what it stores** (its own task, not checked by the core):
 
-- at most 8 seal anchors per device and day. A device that has more keeps the newest and publishes it the next day;
+- **Draft for Ryan:** the limit counts anchors, not entries, and each device has its own. While a change waits, every listed device has one place, so at most 32 per wait. Outside a wait it is 8 per device and day. Otherwise a stolen phone could use up everybody's places;
+- no anchor whose `after_epoch` and `after_root` don't name a page that it has published;
 - **never** a list change, a wait, a Stop or a matured change. They are stored even if the day's anchors are used up.
 
 The first entry has `kt_seq = 1`, the account's version 0 list, no waiting change and no anchors. After that:
 
 | Step | Allowed if | Effect |
 |---|---|---|
-| 2 `RosterInstalled` | The list follows the current one and doesn't always have to wait. If a change is waiting, this one may overtake it, as in [02](02-device-group.md) | New list, `from_set_seq` empty, nothing waiting |
+| 2 `RosterInstalled` | The list follows the current one and doesn't always have to wait. It may be the last of [several in a row](#several-lists-in-one-entry). If a change is waiting, this one may overtake it, as in [02](02-device-group.md) | New list, `from_set_seq` empty, nothing waiting |
 | 3 `PendingSet` | Nothing is waiting, the change may wait, and no earlier Stop forbids it | `pending`, with `set_seq` = this entry |
 | 4 `PendingVetoed` | The veto verifies and names the waiting change, or it stops all recoveries and a recovery is waiting | Nothing waiting |
 | 5 `PendingMatured` | A change is waiting | That list, with `from_set_seq` = its `set_seq` |
-| 6 `AnchorPublished` | One device of the current list replaces its own anchor | That anchor |
+| 6 `AnchorPublished` | One or more devices of the current list, so at most 32, each replace their own anchor | Those anchors |
 | 7 `Relabelled` | The tombstone verifies against the entry before | Counts on under the new label |
+
+**Draft for Ryan: the order in which the server enters what waits** (a server rule, not checked by the core):
+
+1. An accepted removal and a recovery go first. The server leaves out every change and its Stop that aren't in the log yet and don't concern a recovery. It never enters such a stopped change later under the same list. Otherwise a stolen phone could push both back with one pair after another.
+2. Lists and anchors take turns, because they never share an entry. Otherwise constant empty changes would keep every anchor out.
+3. All anchors that are ready go into one entry.
+
+#### Several lists in one entry
+
+**Draft for Ryan.** The directory takes one entry per account and epoch. Example: a stolen phone sends 100 empty changes, and Anna's removal has to build on the last of them. With one list per entry, the removal would get into the log 100 epochs later. So the server enters the last list of the row, and the check goes through them all:
+
+- The entry names only the last list. Each list holds the hash of the one before, so the check finds the others itself. If one is missing, it gives `RosterChainMissing`.
+- Every list is checked as if it had its own entry. If a change is waiting, the first list must be allowed to overtake it. A list that always waits can't be in a row. The server enters the lists before it, and the wait in the next epoch. The same goes for a removal that has to wait because of the 24 hours.
+- A recovery gets its own entry, also an immediate one. Otherwise nobody would see in the log that the recovery was stopped under the list before it, and the anchors that it needs would be gone.
+- The server puts only lists into a row that the devices accept too. It leaves out every wait and Stop that isn't in the log yet and that a later list has ended, also if that is the only list. Nothing follows from them any more. Otherwise a stolen phone could hold up its own removal by starting and stopping one waiting change after another.
+- There is no limit per entry. A limit would only bring the delay back, and the check needs the same time for one entry with 100 lists as for 100 entries.
+- An app that shows people the changes to their own account shows every list in the row, not just the difference between the first and the last. Otherwise a device that was added and removed within one row would go unnoticed.
 
 **Always waits:** expiry; a recovery, unless the tenant's policy is `immediate`; changed recovery signers or seal keys; late removal data; a removal that keeps no device except the signer's own.
 
@@ -186,14 +206,49 @@ No device reads the log yet. Until then each device follows its own clock, and t
 
 ### Seal anchors
 
-With an anchor, a device says: "I sealed the GroupInfo with this hash, for this group at this epoch, and the person's history seal has this hash." It is signed under `gotthard/v1/seal-anchor` over the entry version, the log's name, the account and all its fields. Another signature gives `KtAnchorInvalid`.
+With an anchor, a device says: "I sealed the GroupInfo with this hash, for this group at this epoch, and the person's history seal has this hash." It is signed under `gotthard/v1/seal-anchor` over the entry version, the log's name, the account and all its fields except `kt_seq`. Another signature gives `KtAnchorInvalid`.
 
-- Its `kt_seq` is that of the entry that introduced it, so an old anchor can't be used again.
-- In the same group, its epoch must rise. In another group it must name the group and epoch of the anchor it replaces (`predecessor`). A first anchor has none.
+**Draft for Ryan.** Five fields tie an anchor to its place:
+
+| Field | Meaning | Signed |
+|---|---|---|
+| `predecessor` | Old group and epoch, if the group changed | Yes |
+| `replaces` | `kt_seq` of this device's own last anchor, 0 for its first. It goes on counting after a key change and after that anchor has left the entry | Yes |
+| `after_epoch` | Number of the newest directory epoch that the device had checked when it signed | Yes |
+| `after_root` | The directory's root in that epoch | Yes |
+| `kt_seq` | The entry that introduced the anchor. The log sets it, and the check compares it with the entry | No |
+
+- **An anchor can wait.** It stays valid when other entries go first, and the device can send the same bytes again after a crash. Once any newer anchor of the device is in the log, it never counts again.
+- **Several anchors may share an entry,** at most one per device, ascending by device. Each is judged by the entry before. One that isn't allowed makes the whole entry invalid.
+- In the same group, its epoch must rise. In another group it must name the group and epoch of the anchor it replaces (`predecessor`). A first anchor has none, with one exception.
+- **Draft for Ryan.** A device that a recovery brought in may name in its first anchor the old group that its new one continues. Group and epoch must be those of some device's last anchor. The device may have been removed since, because a thief can remove the others before the recovery. The old group must be another one than the anchor's own.
 - The epoch can still go back: from group 1 to group 2 and back to group 1. Only `kt_seq` says which anchor is newer.
-- If the answer to a new anchor gets lost, the device first looks for it in the log. The same seal isn't entered twice.
 - Each device replaces only its own. A huge epoch from a stolen device therefore doesn't lock the others out.
 - When a new list takes effect, the anchors of its devices and of the devices in the replaced list stay. The others go. So a recovery doesn't erase the anchors that it needs.
+
+**One anchor at a time (Draft for Ryan).** A device saves a new anchor before it sends it. Until the log shows that anchor, the device signs no other one and only sends the same bytes again. It may replace the waiting anchor only if the log that it has checked shows one of these:
+
+- **Its own key has changed.** The list in effect names the device with another key than the one that signed the anchor.
+- **The old group has moved on.** The anchor is the device's first after a recovery, and the group and epoch in its `predecessor` are no longer the last anchor of any device.
+
+The new anchor has the same `replaces`, so at most one of the two can ever count, even if the old one becomes valid again. A later epoch, a new group or a server that doesn't answer is no reason. The device keeps both until the log shows one of them.
+
+If the log shows an anchor with the device's own signature that it didn't save, the device reports it: somebody else has its key, or it was restored from an old copy.
+
+**The date of an entry says nothing about the age of a seal (Draft for Ryan).** The server can hold an anchor back and enter it weeks later. Example: Anna's laptop seals on 3 May, and on 10 May she removes her stolen phone. If the server enters the anchor only on 20 May, the copy must not look like one from after the removal. So whoever reads an anchor for a recovery takes its age from `after_epoch` and shows "sealed on 3 May or later" (`SealAnchor::sealed`). The reader needs the page of that epoch from the log that it follows.
+
+**An anchor can't be dated ahead.** Somebody who uses Anna's laptop for five minutes doesn't know the root of a later epoch yet. If `after_root` doesn't fit the page, or `after_epoch` isn't below the epoch of the entry, `sealed` gives `KtAnchorInvalid`. Then only this anchor proves nothing. The history stays valid, so a stolen phone can't block a recovery this way.
+
+**What a dishonest server can still do:**
+
+- hold an anchor back for as long as it likes. The device sees that it is missing, and can't sign a newer one until it is in the log;
+- enter it late. The copy then looks as old as it is, or older;
+- choose between two anchors with the same `replaces`, if a device signed two. An honest device does that only for one of the two reasons above, or if it lost its saved state. Then it finds an anchor in the log that it doesn't know, and reports it;
+- plan a quiet directory ahead. If nobody changes anything, it can work out the roots of the next heartbeat epochs and tell them to somebody who has a device's key. Every real change in between would have to be held back.
+
+Somebody who has a device's key can sign anchors for that device. They can't sign for another device.
+
+**A row of lists can drop an anchor at once.** If a list in the row removes a device and another one follows, the device's anchor is no longer in the new entry. It is still in the older ones, and a recovery has to look there.
 
 The core doesn't use anchors yet. A later S0b task decides how recovery compares them.
 
@@ -255,7 +310,7 @@ Every lookup and audit goes through `KtState::advance(new, consistency, crypto, 
 
 1. Refuses any `root` whose origin differs from `expected_origin` or that does not match the current `highest` and `trusted` checkpoint (`KtRollback`, `KtSplitView` — emitting `SecurityEvent::KtSplitView` — or `KtInclusion`).
 2. Refuses any leaf whose `logged_at > now.wall_secs + KT_MAX_FUTURE_SECS` (300 s) with `CoreError::KtLoggedAtInvalid` (**Draft for Ryan (S0b T6b)**).
-3. If `root.akd_epoch <= last_audit_ok.akd_epoch`, leaves `last_audit_ok` unchanged and returns `Ok(AuditOutcome::AlreadyCounted)`. The directory logs an empty heartbeat epoch at least every 6 hours so honest idle accounts advance `akd_epoch` and refresh cleanly.
+3. If `root.akd_epoch <= last_audit_ok.akd_epoch`, leaves `last_audit_ok` unchanged and returns `Ok(AuditOutcome::AlreadyCounted)`. The directory logs a heartbeat epoch at least every 6 hours, changing only its own entry ([Labels](#labels)), so honest idle accounts advance `akd_epoch` and refresh cleanly.
 4. **Future-dated cosignatures:** any external cosignature with `time > now.wall_secs + KT_MAX_FUTURE_SECS` is **ignored for freshness** (it still counts for quorum). If fewer than `time_externals_needed` non-future externals remain, `last_audit_ok` and any post-restore unchecked flag are left unchanged and `Ok(AuditOutcome::WitnessTimeAhead)` is returned so the caller knows why the timer did not refresh.
 5. **`evidence_time`:** `min(leaf.logged_at, time_externals_needed-th latest non-future external cosignature time)`. Records `last_audit_ok`, clears any post-restore unchecked flag, and returns `Ok(AuditOutcome::Refreshed)`.
 6. **Slow device clock (note for T17):** if the device's wall clock is more than 5 minutes behind real time, honest audits fail with `CoreError::KtLoggedAtInvalid` or return `AuditOutcome::WitnessTimeAhead`, which can eventually block `ApproveDevice` / `WidenRoster` after 48 h. T17 should prompt "Check this device's date and time" on those outcomes; correcting the clock clears the failure on the next audit.

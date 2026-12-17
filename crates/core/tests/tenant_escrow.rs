@@ -1426,8 +1426,16 @@ fn a_recovery_on_a_stopped_version_gets_no_old_messages() {
         for restarts in [false, true] {
             let mut s = server_with_shares(&f);
             publish(&f, &mut s, named, INSTALL).unwrap();
+            // After the Stop, the honest server refuses a second recovery with the code under the
+            // same version. So that one comes first here, and the devices' check still runs.
+            let sibling = parent != named;
+            if sibling {
+                publish(&f, &mut s, parent, INSTALL).unwrap();
+            }
             s.post_veto(&stop(&f, named, &f.a)).unwrap();
-            publish(&f, &mut s, parent, INSTALL + 1).unwrap();
+            if !sibling {
+                publish(&f, &mut s, parent, INSTALL + 1).unwrap();
+            }
             let mut theft = recoveries_on(&f, parent);
             theft[0] = theft[0]
                 .roster
@@ -2570,16 +2578,22 @@ fn a_list_built_on_an_admin_rescue_is_not_refused() {
             );
         }
 
-        // The person's own change waits, so the rescue can't take effect yet. The "no" to the
-        // old messages doesn't stop the rescue, so a list built on it isn't refused.
+        // The person's own change waits, so the rescue can't take effect yet. The server refuses
+        // it and keeps nothing, with or without the "no" to the old messages.
         let mut s = start(&own, early_no);
-        publish(&mut s, &rescue, INSTALL + 1).unwrap();
-        assert_eq!(publish(&mut s, &on_rescue, INSTALL + 2), Ok(()));
+        assert_eq!(
+            publish(&mut s, &rescue, INSTALL + 1),
+            Err(PublishRefusal::ChangeWaiting)
+        );
+        let early = publish(&mut s, &on_rescue, INSTALL + 2);
+        assert_eq!(early, Err(PublishRefusal::ParentMissing));
         assert_eq!(publish(&mut s, &on_own, INSTALL + 3), Ok(()));
-        assert!(has(&mut s, &on_rescue) && has(&mut s, &on_own));
-        // The phone stops the own change. Now the rescue takes effect, as on a device, and the
-        // thief's attempt is late.
+        assert!(!has(&mut s, &rescue) && has(&mut s, &on_own));
+        // The phone stops the own change. Now the same rescue takes effect, as on a device, and
+        // the thief's attempt is late.
         s.post_veto(&stop(&f, &own, &f.b)).unwrap();
+        publish(&mut s, &rescue, INSTALL + 4).unwrap();
+        publish(&mut s, &on_rescue, INSTALL + 4).unwrap();
         assert_eq!(
             publish(&mut s, &attempt, INSTALL + 4),
             Err(PublishRefusal::AlreadyTookEffect)

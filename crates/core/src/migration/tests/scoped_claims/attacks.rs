@@ -23,7 +23,7 @@ pub(super) fn restart(
 }
 
 /// A group with a chosen ID and extensions, made by `by`.
-fn group_with(
+pub(in crate::migration::tests) fn group_with(
     ext: Extensions<GroupContext>,
     id: SpaceId,
     by: &Actor,
@@ -55,7 +55,7 @@ fn group_with(
 }
 
 /// Add an outsider to the pair's space through an ordinary commit.
-fn add_member(
+pub(super) fn add_member(
     pair: &mut Pair,
     m: &Actor,
     ma: &mut Account,
@@ -82,7 +82,7 @@ fn add_member(
     Space::join(&m.p, &m.device, &commit.welcome.unwrap(), dir, NOW).unwrap()
 }
 
-fn rosters(
+pub(super) fn rosters(
     pair: &mut Pair,
     other: &Actor,
     account: &mut Account,
@@ -93,7 +93,7 @@ fn rosters(
     ])
 }
 
-fn delete_group(p: &Provider, id: SpaceId) {
+pub(super) fn delete_group(p: &Provider, id: SpaceId) {
     MlsGroup::load(p.storage(), &GroupId::from_slice(&id.0))
         .unwrap()
         .unwrap()
@@ -101,8 +101,8 @@ fn delete_group(p: &Provider, id: SpaceId) {
         .unwrap();
 }
 
-// Another member knows the accepted target ID and Lineage. Her own group with
-// both, and a bridge she signs, must leave the waiting space alone.
+// Another member knows the accepted Lineage. Her own group with it, and a bridge
+// she signs, must leave the waiting space alone. The target ID itself is reserved.
 #[test]
 fn insider_bridge_cannot_retire_a_waiting_space() {
     let mut pair = Pair::new(true);
@@ -116,7 +116,8 @@ fn insider_bridge_cannot_retire_a_waiting_space() {
         .unwrap();
     let (c, _waiting) = pair.suspend(&GroupId::from_slice(&target.0));
     let ext = c.proposal.extensions().clone();
-    let (group, welcome) = group_with(ext, target, &m, &[&pair.b, &pair.a]);
+    let claiming = SpaceId([43; 32]);
+    let (group, welcome) = group_with(ext, claiming, &m, &[&pair.b, &pair.a]);
     let fake = Space::join(&pair.b.p, &pair.b.device, &welcome, &mut dir, NOW).unwrap();
     bridge(
         &old,
@@ -130,13 +131,31 @@ fn insider_bridge_cannot_retire_a_waiting_space() {
     .unwrap();
 
     let check = |account: &Account| {
+        assert_eq!(
+            account.historical_context(s).err(),
+            Some(CoreError::MigrationRejected)
+        );
         let table = account.lineage.lock().unwrap();
         assert_eq!(table.successor(s), None);
         assert!(table.holds(s));
         assert!(table.content_context(s).unwrap().is_none());
-        assert!(table.context_via(target, s).is_ok());
+        assert!(table.context_via(claiming, s).is_ok());
     };
     check(&pair.receiver_account);
+    // The claim can be restored before the suspended predecessor. Capture
+    // must still preserve the accepted upgrade waiting for its Welcome.
+    let (waiting, live, provider) = restart(
+        &pair.receiver_account,
+        &pair.b.p,
+        &pair.b.device,
+        &[&fake, &pair.receiver_space],
+    )
+    .unwrap();
+    let snapshot = waiting
+        .snapshot_with_spaces(export_provider(&provider), &[&live[&claiming], &live[&s]])
+        .unwrap();
+    assert!(snapshot.holds_frozen(s));
+
     let (restored, spaces, _) = restart(
         &pair.receiver_account,
         &pair.b.p,
@@ -181,8 +200,7 @@ fn a_claim_cannot_block_reads_of_a_space_the_device_left() {
             &m,
             &[&l],
         );
-        let mut h =
-            claim_first.then(|| Space::join(&l.p, &l.device, &welcome, &mut dir, NOW).unwrap());
+        let mut h = claim_first.then(|| admit_claim(&l, &welcome, &mut dir));
         let version = pair.account.author_ref().roster_version;
         let commit = pair
             .sender_space
@@ -285,10 +303,16 @@ fn external_rejoin_registers_the_space() {
         .unwrap();
     delete_group(&pair.b.p, s);
     let table = &pair.receiver_account.lineage;
-    table.lock().unwrap().forget_local_space(s);
+    table
+        .lock()
+        .unwrap()
+        .leave(pair.receiver_space.own(), pair.receiver_space.epoch());
     assert!(!table.lock().unwrap().holds(s));
-    Space::rejoin_external(&pair.b.p, &pair.b.device, &info, &mut dir, NOW).unwrap();
+    let again = Space::rejoin_external(&pair.b.p, &pair.b.device, &info, &mut dir, NOW)
+        .unwrap()
+        .0;
     assert!(table.lock().unwrap().holds(s));
+    assert_ne!(again.own(), pair.receiver_space.own());
 }
 
 #[test]
@@ -345,14 +369,23 @@ fn a_second_successor_cannot_replace_the_first() {
     let mut dir = BTreeMap::from([(pair.a.device.account, pair.account.roster().clone())]);
     let (_, first) = hostile(&pair.alice, &pair.a, &pair.b, 177, &mut dir);
     let (_, second) = hostile(&pair.alice, &pair.a, &pair.b, 181, &mut dir);
-    let mut table = pair.receiver_account.lineage.lock().unwrap();
-    table.record_successor(first.mls_group()).unwrap();
-    let before = table.clone();
+    // The device joined both groups by invitation, so its own table accepts neither as an
+    // upgrade.
+    let mut own = pair.receiver_account.lineage.lock().unwrap().clone();
     assert_eq!(
-        table.record_successor(second.mls_group()),
+        own.record_successor(first.mls_group(), Default::default()),
         Err(CoreError::SuccessorForkDetected)
     );
-    assert_eq!(*table, before);
+    let mut table = crate::store::lineage::LineageTable::default();
+    table
+        .record_successor(first.mls_group(), Default::default())
+        .unwrap();
+    let before = table.clone();
+    assert_eq!(
+        table.record_successor(second.mls_group(), Default::default()),
+        Err(CoreError::SuccessorForkDetected)
+    );
+    assert_eq!(table, before);
     assert_eq!(table.successor(s), Some(first.id()));
 }
 
@@ -436,11 +469,15 @@ fn removal_takes_the_table_after_storage() {
 
 #[test]
 fn admission_takes_the_table_after_storage() {
-    let mut pair = Pair::new(true);
-    let mut dir = BTreeMap::from([(pair.a.device.account, pair.account.roster().clone())]);
-    let (_, s) = hostile(&pair.alice, &pair.a, &pair.b, 177, &mut dir);
+    let pair = Pair::new(true);
     let held = pair.b.p.storage().values.write().unwrap();
     table_stays_free(&pair.receiver_account.lineage, held, || {
-        Space::register_admission(s.mls_group(), &pair.b.device, &pair.b.p).unwrap();
+        Space::create(
+            &pair.b.p,
+            &pair.b.device,
+            crate::space::SpaceRule::default(),
+            NOW,
+        )
+        .unwrap();
     });
 }

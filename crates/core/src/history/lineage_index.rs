@@ -1,7 +1,7 @@
 //! Local, space-scoped evidence for the two retirement manifests (spec/01).
 use crate::{
-    authored_index::AuthoredIndex,
     frontier::{self, AccumulatorProof, FrontierAccumulator},
+    store::lineage::LineageTable,
     CoreError, SecurityEvent, SecurityEventSink, SpaceId,
 };
 use openmls_traits::crypto::OpenMlsCrypto;
@@ -14,62 +14,38 @@ use std::{
 type Hash = [u8; 32];
 const PAGE_HASHES: usize = 64;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Observation {
     Accepted,
     Held,
 }
 
-#[derive(Default, Clone)]
-pub(crate) struct ScopedHistory {
-    records: BTreeMap<SpaceId, BTreeMap<Hash, (RangeInclusive<u64>, Observation)>>,
-    restored_spaces: Option<std::collections::BTreeSet<SpaceId>>,
-}
+/// What this device accepted or held in one of its memberships.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Observed(BTreeMap<Hash, (RangeInclusive<u64>, Observation)>);
 
-impl ScopedHistory {
-    // The persisted authored index carries no space, reachability or hold evidence.
-    pub(crate) fn without_checkpoint() -> Self {
-        Self {
-            restored_spaces: Some(Default::default()),
-            ..Self::default()
-        }
+impl Observed {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
     }
 
-    pub(crate) fn start_scope(&mut self, space: SpaceId) {
-        if let Some(complete) = &mut self.restored_spaces {
-            complete.insert(space);
-        }
-    }
-
-    pub(crate) fn has_checkpoint(&self, space: SpaceId) -> bool {
-        self.restored_spaces
-            .as_ref()
-            .is_none_or(|ids| ids.contains(&space))
-    }
-
-    pub(crate) fn encode_space(&self, space: SpaceId, out: &mut Vec<u8>) -> Result<(), CoreError> {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), CoreError> {
         use crate::store::put;
         let mut rows = Vec::new();
-        if let Some(records) = self.records.get(&space) {
-            for (hash, (epochs, state)) in records {
-                put(&mut rows, hash)?;
-                put(&mut rows, epochs.start())?;
-                put(&mut rows, epochs.end())?;
-                put(&mut rows, &u8::from(matches!(state, Observation::Held)))?;
-            }
+        for (hash, (epochs, state)) in &self.0 {
+            put(&mut rows, hash)?;
+            put(&mut rows, epochs.start())?;
+            put(&mut rows, epochs.end())?;
+            put(&mut rows, &u8::from(matches!(state, Observation::Held)))?;
         }
         put(out, &tls_codec::VLByteSlice(&rows))
     }
 
-    pub(crate) fn decode_space(
-        &mut self,
-        space: SpaceId,
-        max_epoch: u64,
-        input: &mut &[u8],
-    ) -> Result<(), CoreError> {
+    pub(crate) fn decode(max_epoch: u64, input: &mut &[u8]) -> Result<Self, CoreError> {
         use crate::store::{read, vector};
         let mut rows = vector(input, crate::MAX_SNAPSHOT_BYTES)?;
-        let mut last = None;
+        let mut observed = Self::default();
         while !rows.is_empty() {
             let hash = read(&mut rows)?;
             let first: u64 = read(&mut rows)?;
@@ -79,34 +55,24 @@ impl ScopedHistory {
                 1 => Observation::Held,
                 _ => return Err(CoreError::Codec),
             };
-            if last.is_some_and(|previous| previous >= hash) || first > end || end > max_epoch {
+            if observed
+                .0
+                .last_key_value()
+                .is_some_and(|(last, _)| *last >= hash)
+                || first > end
+                || end > max_epoch
+            {
                 return Err(CoreError::Codec);
             }
-            last = Some(hash);
-            self.record(space, first..=end, hash, observation);
+            observed.record(first..=end, hash, observation);
         }
-        self.restored_spaces
-            .as_mut()
-            .ok_or(CoreError::Codec)?
-            .insert(space);
-        Ok(())
+        Ok(observed)
     }
 
-    pub(crate) fn record(
-        &mut self,
-        space: SpaceId,
-        epochs: RangeInclusive<u64>,
-        hash: Hash,
-        state: Observation,
-    ) {
+    pub(crate) fn record(&mut self, epochs: RangeInclusive<u64>, hash: Hash, state: Observation) {
         // A successful local read is permanent evidence. A later read can be
         // held without revoking this device's earlier acceptance.
-        let (_, observed) = self
-            .records
-            .entry(space)
-            .or_default()
-            .entry(hash)
-            .or_insert((epochs, state));
+        let (_, observed) = self.0.entry(hash).or_insert((epochs, state));
         if matches!(state, Observation::Accepted) {
             *observed = Observation::Accepted;
         }
@@ -120,20 +86,15 @@ impl ScopedHistory {
         cutoff: u64,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<LineageSeals, CoreError> {
-        if !self.has_checkpoint(space) {
-            return Err(CoreError::AuthoredIndexMismatch);
-        }
         let mut ordinary = ManifestBuilder::default();
         let mut held = ManifestBuilder::default();
-        if let Some(records) = self.records.get(&space) {
-            for (&hash, (epochs, status)) in records {
-                if floor <= *epochs.start() && *epochs.end() <= cutoff {
-                    match status {
-                        Observation::Accepted => &mut ordinary,
-                        Observation::Held => &mut held,
-                    }
-                    .append(hash, crypto)?;
+        for (&hash, (epochs, status)) in &self.0 {
+            if floor <= *epochs.start() && *epochs.end() <= cutoff {
+                match status {
+                    Observation::Accepted => &mut ordinary,
+                    Observation::Held => &mut held,
                 }
+                .append(hash, crypto)?;
             }
         }
         Ok(LineageSeals {
@@ -149,7 +110,7 @@ impl ScopedHistory {
 /// Handle to a device's authenticated index. Only the typed core read paths
 /// can record an observation, after checking its signed space and epoch.
 #[derive(Clone)]
-pub struct LineageObserver(pub(crate) Arc<Mutex<Arc<AuthoredIndex>>>);
+pub struct LineageObserver(pub(crate) Arc<Mutex<LineageTable>>);
 impl LineageObserver {
     pub(crate) fn record(
         &self,
@@ -158,12 +119,9 @@ impl LineageObserver {
         hash: Hash,
         status: Observation,
     ) -> Result<(), CoreError> {
-        let mut index = self
-            .0
+        self.0
             .lock()
-            .map_err(|_| CoreError::AuthoredIndexMismatch)?;
-        Arc::make_mut(&mut *index)
-            .scoped
+            .map_err(|_| CoreError::AuthoredIndexMismatch)?
             .record(space, epochs, hash, status);
         Ok(())
     }
