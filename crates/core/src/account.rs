@@ -57,6 +57,8 @@ pub struct Account {
     // R1 escrow request and released share (snapshot section 7, GOT-42 T9).
     pub(crate) escrow: Option<crate::recovery::EscrowState>,
     waiting_reinit: Option<reinit::WaitingReinit>,
+    /// `None` after a restore, until the app has called `hold_archive_for`.
+    archive_held_for: Option<BTreeSet<DeviceId>>,
 }
 
 pub struct AccountUpdate {
@@ -84,6 +86,10 @@ pub enum AccountEvent {
     AppliedDespiteVeto(u64),
     DeviceAdded(DeviceId),
     DeviceRemoved(DeviceId),
+    /// A message or proposal came from a device whose ID and key were on an earlier list but
+    /// aren't on the current one. It doesn't count for anything. The device may have sent it just
+    /// before it was removed, or a dishonest server let it through.
+    IgnoredUnlisted(DeviceId),
     Other,
 }
 
@@ -304,6 +310,7 @@ impl Account {
                 peer_index_roots: BTreeMap::new(),
                 escrow: None,
                 waiting_reinit: None,
+                archive_held_for: Some(BTreeSet::new()),
                 history,
             },
             first,
@@ -670,6 +677,7 @@ impl Account {
                 peer_index_roots: state.peers,
                 escrow: state.escrow.take(),
                 waiting_reinit: None,
+                archive_held_for: None,
                 history,
             },
             spaces,
@@ -1205,40 +1213,140 @@ impl Account {
             .group
             .member_at(self.group.own_leaf_index())
             .ok_or(CoreError::NotInRoster)?;
-        self.roster.effective(now);
-        let prev = HistoryKey::current(&self.group, self.id, p.crypto())?;
         // Not ours to replace or clear.
         if self.group.pending_commit().is_some() {
             return Err(mls(()));
         }
+        // A proposal from a device that isn't listed any more must not get into this change. MLS
+        // can only include all waiting proposals or none. Whoever made the others can try again.
+        let roster = self.roster.effective(now);
+        let all_listed = self.group.pending_proposals().all(|q| {
+            let Sender::Member(index) = *q.sender() else {
+                return false;
+            };
+            self.group
+                .member_at(index)
+                .is_some_and(|m| entry_for(&m.credential, &m.signature_key, roster).is_ok())
+        });
         let result = (|| {
             let bundle = self
                 .group
-                .self_update(p, self.signer.as_ref(), LeafNodeParameters::default())
+                .commit_builder()
+                .leaf_node_parameters(LeafNodeParameters::default())
+                .consume_proposal_store(all_listed)
+                .load_psks(p.storage())
+                .map_err(mls)?
+                .build(p.rand(), p.crypto(), self.signer.as_ref(), |_| true)
+                .map_err(mls)?
+                .stage_commit(p)
                 .map_err(mls)?;
             let staged = self.group.pending_commit().ok_or_else(|| mls(()))?;
             check_commit(&self.group, staged, &self.roster, &member)?;
-            let next = HistoryKey::from_staged(
-                staged,
-                self.id,
-                staged.group_context().epoch().as_u64(),
-                p.crypto(),
-            )?;
-            let message = AccountUpdate {
+            Ok(AccountUpdate {
                 commit: encode(bundle.commit())?,
-                history_wrap: wrap(&prev, &next, p, self.signer.as_ref(), self.author_ref())?,
-            };
-            let (removed, refreshed) = changes(&self.group, staged, true);
-            self.record_and_merge(&message.history_wrap, p)?;
-            self.history.insert(next);
-            self.activity.observe(now);
-            self.activity.reconcile(&self.group, &removed, refreshed);
-            Ok(message)
+                history_wrap: self.merge_own_commit(p, now)?,
+            })
         })();
         if result.is_err() {
             self.group.clear_pending_commit(p.storage()).map_err(mls)?;
         }
         result
+    }
+
+    /// Prepare the commit that takes every device out of the group whose removal is in effect.
+    /// It also makes a new group key. `None` if there is none to take out.
+    ///
+    /// Several devices may start this at the same moment, so nothing is merged yet. Save the
+    /// state and the bytes together, then send them. Call [`Self::merge_device_removals`] only
+    /// once the server has accepted this commit as the one for its epoch. If it delivers exactly
+    /// the saved bytes, that counts too ([`CoreError::OwnCommit`]). If it accepted another one,
+    /// [`Self::process`] that: it drops this commit. Until then the device can send the same
+    /// bytes again, but nothing else in this group.
+    pub fn stage_device_removals(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        now: TimeSample,
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        if self.has_waiting_reinit(now) {
+            return Err(CoreError::MigrationRejected);
+        }
+        // Not ours to replace: the server may already have accepted it.
+        if self.group.pending_commit().is_some() {
+            return Err(mls(()));
+        }
+        let own = self
+            .group
+            .member_at(self.group.own_leaf_index())
+            .ok_or(CoreError::NotInRoster)?;
+        let roster = self.roster.effective(now);
+        entry_for(&own.credential, &own.signature_key, roster)?;
+        let dropped: Vec<_> = self
+            .group
+            .members()
+            .filter(|m| entry_for(&m.credential, &m.signature_key, roster).is_err())
+            .map(|m| m.index)
+            .collect();
+        if dropped.is_empty() {
+            return Ok(None);
+        }
+        let result = (|| {
+            // Waiting proposals stay out. One may come from a device that others have already
+            // removed, and they would refuse the whole commit. Its sender can propose again.
+            let bundle = self
+                .group
+                .commit_builder()
+                .consume_proposal_store(false)
+                .propose_removals(dropped)
+                .load_psks(p.storage())
+                .map_err(mls)?
+                .build(p.rand(), p.crypto(), self.signer.as_ref(), |_| true)
+                .map_err(mls)?
+                .stage_commit(p)
+                .map_err(mls)?;
+            let staged = self.group.pending_commit().ok_or_else(|| mls(()))?;
+            check_commit(&self.group, staged, &self.roster, &own)?;
+            encode(bundle.commit())
+        })();
+        if result.is_err() {
+            self.group.clear_pending_commit(p.storage()).map_err(mls)?;
+        }
+        result.map(Some)
+    }
+
+    /// Merge the commit of [`Self::stage_device_removals`] after the server has accepted it.
+    /// Upload the returned wrap first, then new recovery copies.
+    pub fn merge_device_removals(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        now: TimeSample,
+    ) -> Result<WrappedHistoryKey, CoreError> {
+        // Checked when it was staged. A later list can only drop more devices, because a
+        // dropped one never returns, so there is no reason to refuse what the others accepted.
+        let staged = self.group.pending_commit().ok_or_else(|| mls(()))?;
+        if staged.remove_proposals().next().is_none() {
+            return Err(mls(()));
+        }
+        self.roster.effective(now);
+        self.merge_own_commit(p, now)
+    }
+
+    fn merge_own_commit(
+        &mut self,
+        p: &impl OpenMlsProvider,
+        now: TimeSample,
+    ) -> Result<WrappedHistoryKey, CoreError> {
+        let staged = self.group.pending_commit().ok_or_else(|| mls(()))?;
+        let prev = HistoryKey::current(&self.group, self.id, p.crypto())?;
+        let epoch = staged.group_context().epoch().as_u64();
+        let next = HistoryKey::from_staged(staged, self.id, epoch, p.crypto())?;
+        let history_wrap = wrap(&prev, &next, p, self.signer.as_ref(), self.author_ref())?;
+        let (removed, refreshed) = changes(&self.group, staged, true);
+        self.record_and_merge(&history_wrap, p)?;
+        self.history.insert(next);
+        self.activity.observe(now);
+        self.activity.reconcile(&self.group, &removed, refreshed);
+        self.freshness.forget_removed(removed);
+        Ok(history_wrap)
     }
 
     /// Index our wrap and merge together. No error can follow the merge.
@@ -1293,6 +1401,7 @@ impl Account {
             peer_index_roots: BTreeMap::new(),
             escrow: None,
             waiting_reinit: None,
+            archive_held_for: Some(BTreeSet::new()),
             history,
         }
     }
@@ -1501,6 +1610,12 @@ impl Account {
     /// Seal a space `HistoryKey` and its `GroupInfo` into a signed account archive entry
     /// under this account group's current history key (`H_acct(a)`), returning both the
     /// [`ArchiveEntry`] and its `ObjectHash` for authored-index recording.
+    ///
+    /// Gives [`CoreError::ArchiveOnHold`] while a device that may no longer read is still in the
+    /// device group. Ask [`Self::archive_waits_for`] first: it also sees a change whose 72
+    /// hours have just ended, even if this view hasn't installed it yet.
+    /// After a restore it gives [`CoreError::ArchiveHoldNotSet`] until the app has called
+    /// [`Self::hold_archive_for`].
     pub fn seal_archive_with_hash(
         &self,
         p: &impl OpenMlsProvider,
@@ -1522,6 +1637,7 @@ impl Account {
         {
             return Err(CoreError::NotInRoster);
         }
+        self.check_archive_readers()?;
         let author = AuthorRef {
             account: tip.account,
             device: self.own_device,
@@ -1886,6 +2002,7 @@ impl Account {
             peer_index_roots: BTreeMap::new(),
             escrow: None,
             waiting_reinit: None,
+            archive_held_for: Some(BTreeSet::new()),
             history,
         })
     }
@@ -1977,6 +2094,7 @@ impl Account {
         // Update live timers, history and the event sink only after commit succeeds.
         match effect {
             ReceiveEffect::Commit {
+                sender_listed,
                 removed,
                 refreshed,
                 key,
@@ -1984,7 +2102,9 @@ impl Account {
                 self.activity.received(sender, now);
                 self.activity.reconcile(&group, &removed, refreshed);
                 self.freshness.forget_removed(removed);
-                self.freshness.progress(now);
+                if sender_listed {
+                    self.freshness.progress(now);
+                }
                 if let Some(key) = key {
                     self.history.insert(key);
                 }
@@ -2021,13 +2141,14 @@ impl Account {
         {
             return Err(mls(()));
         }
+        let is_commit = message.content_type() == ContentType::Commit;
         let processed = crate::wire::process_message(&mut group, p, message).map_err(mls)?;
         let Sender::Member(sender) = *processed.sender() else {
             return Err(deny(AdmissionReason::ExternalJoinNotAllowed));
         };
         let roster = view.effective_with_events(now, p.crypto(), events);
         let member = group.member_at(sender).ok_or(CoreError::NotInRoster)?;
-        let id = entry_for(&member.credential, &member.signature_key, roster)?;
+        let listed = entry_for(&member.credential, &member.signature_key, roster);
         let mut result = Vec::new();
         let effect = match processed.into_content() {
             ProcessedMessageContent::StagedCommitMessage(commit) => {
@@ -2035,7 +2156,7 @@ impl Account {
                     return Err(CoreError::MigrationRejected);
                 }
                 crate::wire::check_staged_commit_tree(&commit, &group, p.crypto())?;
-                result = check_commit(&group, &commit, view, &member)?;
+                result = check_received_commit(&group, &commit, view, &member)?;
                 let key = if commit.self_removed() {
                     None
                 } else {
@@ -2051,46 +2172,74 @@ impl Account {
                 if let Some(version) = view.take_applied_despite_veto() {
                     result.push(AccountEvent::AppliedDespiteVeto(version));
                 }
-                if let Some(veto) = view.received(
-                    self.id,
-                    (id, &member.signature_key),
-                    Some(&self.signer),
-                    now,
-                    p.crypto(),
-                    events,
-                )? {
-                    result.push(AccountEvent::BroadcastPendingVeto(veto));
+                // A removed device's change is followed, but it is no sign of life and opposes
+                // nothing.
+                if let Ok(id) = listed {
+                    if let Some(veto) = view.received(
+                        self.id,
+                        (id, &member.signature_key),
+                        Some(&self.signer),
+                        now,
+                        p.crypto(),
+                        events,
+                    )? {
+                        result.push(AccountEvent::BroadcastPendingVeto(veto));
+                    }
                 }
                 ReceiveEffect::Commit {
+                    sender_listed: listed.is_ok(),
                     removed,
                     refreshed,
                     key,
                 }
             }
-            ProcessedMessageContent::ApplicationMessage(data) => {
-                if let Some(veto) = view.received(
-                    self.id,
-                    (id, &member.signature_key),
-                    Some(&self.signer),
-                    now,
-                    p.crypto(),
-                    events,
-                )? {
-                    result.push(AccountEvent::BroadcastPendingVeto(veto));
-                }
-                ReceiveEffect::Application(data.into_bytes())
+            // It can't be opened, and any member could have put our name on it.
+            ProcessedMessageContent::OwnPrivateMessage if is_commit => {
+                return Err(CoreError::OwnCommit);
             }
-            ProcessedMessageContent::ProposalMessage(q)
-                if matches!(q.proposal(), Proposal::Update(_)) =>
-            {
-                check_update(&group, &q)?;
-                if group.pending_proposals().any(|p| p.sender() == q.sender()) {
-                    return Err(CoreError::Codec);
+            // A removed device may have sent this while it was still listed. An error would keep
+            // this device from every later change of the group (spec/02).
+            content => {
+                let ignored = match listed {
+                    Ok(_) => None,
+                    Err(_) => Some(earlier_id(&member, view)?),
+                };
+                result.extend(ignored.map(AccountEvent::IgnoredUnlisted));
+                match content {
+                    ProcessedMessageContent::ApplicationMessage(data) if ignored.is_none() => {
+                        if let Some(veto) = view.received(
+                            self.id,
+                            (listed?, &member.signature_key),
+                            Some(&self.signer),
+                            now,
+                            p.crypto(),
+                            events,
+                        )? {
+                            result.push(AccountEvent::BroadcastPendingVeto(veto));
+                        }
+                        ReceiveEffect::Application(data.into_bytes())
+                    }
+                    // Kept also from a removed device: another device's change may include it, and
+                    // can't be applied without it. `self_update` leaves it out.
+                    ProcessedMessageContent::ProposalMessage(q)
+                        if matches!(q.proposal(), Proposal::Update(_)) =>
+                    {
+                        let again = group.pending_proposals().any(|p| p.sender() == q.sender());
+                        let fits = match check_update(&group, &q) {
+                            Ok(_) if again => Err(CoreError::Codec),
+                            other => other,
+                        };
+                        // Nobody includes one that doesn't fit, so a removed device's is dropped.
+                        if fits.is_ok() {
+                            group.store_pending_proposal(p.storage(), *q).map_err(mls)?;
+                        } else if ignored.is_none() {
+                            fits?;
+                        }
+                        ReceiveEffect::None
+                    }
+                    _ => ReceiveEffect::None,
                 }
-                group.store_pending_proposal(p.storage(), *q).map_err(mls)?;
-                ReceiveEffect::None
             }
-            _ => ReceiveEffect::None,
         };
         Ok(AdmittedMessage {
             group,
@@ -2110,6 +2259,7 @@ struct AdmittedMessage {
 
 enum ReceiveEffect {
     Commit {
+        sender_listed: bool,
         removed: Vec<LeafNodeIndex>,
         refreshed: bool,
         key: Option<HistoryKey>,
@@ -2130,6 +2280,16 @@ pub(crate) fn retained_id(member: &Member, view: &RosterView) -> Result<DeviceId
             }
         }
         other => other,
+    }
+}
+
+/// The ID of a device that isn't on the current list but was on an earlier one, with this key.
+fn earlier_id(member: &Member, view: &RosterView) -> Result<DeviceId, CoreError> {
+    let (account, id) = identity_of(&member.credential)?;
+    if account == view.tip().roster.account && view.was_listed(id, &member.signature_key) {
+        Ok(id)
+    } else {
+        Err(deny(AdmissionReason::KeyNotInRoster))
     }
 }
 
@@ -2156,7 +2316,66 @@ fn check_commit(
     view: &RosterView,
     sender: &Member,
 ) -> Result<Vec<AccountEvent>, CoreError> {
-    let roster = &view.tip().roster;
+    let retained = |m: &Member| retained_id(m, view);
+    check_commit_under(&view.tip().roster, retained, group, commit, view, sender)
+}
+
+/// [`check_commit`] for another device's change. It also counts if it fits an earlier list of
+/// this device's own chain, because the sender may have posted it before that list was replaced.
+/// Example: the laptop removes the phone while the phone or the tablet renews its keys. The
+/// server has already taken that change, so a laptop that refused it could never follow the
+/// group again. All of it has to fit the **same** list. Only a change that adds nobody may leave
+/// a device in the group that was removed before that list. It waits for its own Remove.
+///
+/// Devices with different lists never take different changes: what fits a list in one chain fits
+/// the same list in every longer one, and a device with a shorter chain waits.
+fn check_received_commit(
+    group: &MlsGroup,
+    commit: &StagedCommit,
+    view: &RosterView,
+    sender: &Member,
+) -> Result<Vec<AccountEvent>, CoreError> {
+    let lists: Vec<_> = view.history().map(|signed| &signed.roster).collect();
+    let under = |count: usize| {
+        let (Some(list), known) = (lists[..count].last(), &lists[..count]) else {
+            return Err(CoreError::RosterChainMissing);
+        };
+        let retained = |m: &Member| {
+            if commit.add_proposals().next().is_some() {
+                let (_, id) = identity_of(&m.credential)?;
+                if !view.removed_after_delay(id, &m.signature_key) {
+                    return entry_for(&m.credential, &m.signature_key, list);
+                }
+            }
+            let mut error = deny(AdmissionReason::KeyNotInRoster);
+            for list in known.iter().rev() {
+                match entry_for(&m.credential, &m.signature_key, list) {
+                    Ok(id) => return Ok(id),
+                    Err(err) => error = err,
+                }
+            }
+            Err(error)
+        };
+        check_commit_under(list, retained, group, commit, view, sender)
+    };
+    let current = under(lists.len());
+    if current != Err(deny(AdmissionReason::KeyNotInRoster)) {
+        return current;
+    }
+    (1..lists.len())
+        .rev()
+        .find_map(|count| under(count).ok())
+        .map_or(current, Ok)
+}
+
+fn check_commit_under(
+    roster: &DeviceRoster,
+    retained: impl Fn(&Member) -> Result<DeviceId, CoreError>,
+    group: &MlsGroup,
+    commit: &StagedCommit,
+    view: &RosterView,
+    sender: &Member,
+) -> Result<Vec<AccountEvent>, CoreError> {
     entry_for(&sender.credential, &sender.signature_key, roster)?;
     let cap = crate::MAX_DEVICES_PER_ACCOUNT;
     let adds = commit.add_proposals().take(cap + 1).count();
@@ -2197,10 +2416,10 @@ fn check_commit(
                 if account != roster.account {
                     return Err(deny(AdmissionReason::UnknownAccount));
                 }
-                if roster
-                    .devices
+                // Nobody takes out a device that is on the current list.
+                if [roster, &view.tip().roster]
                     .iter()
-                    .any(|d| d.device == id && d.signature_key == m.signature_key)
+                    .any(|list| crate::policy::listed(list, id, &m.signature_key))
                 {
                     return Err(CoreError::RemoveTargetStillEffective);
                 }
@@ -2212,7 +2431,7 @@ fn check_commit(
     }
     let mut ids = BTreeSet::new();
     for m in group.members().filter(|m| !removed.contains(&m.index)) {
-        if !ids.insert(retained_id(&m, view)?) {
+        if !ids.insert(retained(&m)?) {
             return Err(deny(AdmissionReason::IncompleteDeviceSet));
         }
     }

@@ -1,7 +1,8 @@
 //! Deterministic delivery faults. Writes always go to the honest store.
 //! Reads apply matching faults in order, leaving the original log intact.
 use crate::{
-    chunked_blob_key, item_blob_key, server::veto_key, DeliveryServer, HonestServer, PublishRefusal,
+    chunked_blob_key, item_blob_key, server::veto_key, DeliveryServer, HonestServer, Login,
+    PublishRefusal,
 };
 use gotthard_core::{
     chunked::{ChunkDescriptor, DESCRIPTOR_WIRE_LEN},
@@ -423,6 +424,15 @@ fn downgrade(raw: &mut Vec<u8>) -> bool {
 impl DeliveryServer for MaliciousServer {
     fn post(&mut self, group: [u8; 32], msg: Vec<u8>) -> u64 {
         self.inner.post(group, msg)
+    }
+
+    fn post_as(
+        &mut self,
+        login: &Login,
+        group: [u8; 32],
+        msg: Vec<u8>,
+    ) -> Result<u64, PublishRefusal> {
+        self.inner.post_as(login, group, msg)
     }
 
     fn fetch(&mut self, group: [u8; 32], since: u64) -> Vec<(u64, Vec<u8>)> {

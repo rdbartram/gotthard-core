@@ -595,6 +595,40 @@ fn losing_account_committer_follows_the_winner() {
     assert!(f.a.stored().pending_commit().is_some());
 }
 
+/// A has prepared the commit that takes C out. The server accepts B's move to a new group first.
+#[test]
+fn a_prepared_removal_loses_to_a_migration() {
+    let now = at(SETTLED);
+    for restarted in [false, true] {
+        let mut f = fixture();
+        let c = f.pair(NOW);
+        f.a.revoke(&c, now);
+        let wire = f.b.stage(5, now).unwrap();
+        let commit = f.a.account.stage_device_removals(&f.a.actor.p, now);
+        let commit = commit.unwrap().unwrap();
+        if restarted {
+            let group = f.a.stored();
+            f.a.reload(group, now);
+        }
+        assert_eq!(f.a.suspend_with_revoked(Some(&wire), now).len(), 1);
+        assert!(f.a.stored().pending_commit().is_none());
+        let (a, p) = (&mut f.a.account, &f.a.actor.p);
+        assert!(a.merge_device_removals(p, now).is_err(), "a late yes");
+        assert!(a.process(p, &commit, now).is_err());
+    }
+    // An own migration isn't a removal to merge, also not when it comes back.
+    let mut f = fixture();
+    let wire = f.a.stage(5, now).unwrap();
+    let back = f.a.account.process(&f.a.actor.p, &wire, now);
+    assert_eq!(back, Err(CoreError::OwnCommit));
+    assert!(f
+        .a
+        .account
+        .merge_device_removals(&f.a.actor.p, now)
+        .is_err());
+    f.a.confirm(now).unwrap();
+}
+
 #[test]
 fn revoked_device_neither_commits_nor_enters_the_successor() {
     let now = at(SETTLED);
@@ -1173,6 +1207,7 @@ fn settled_history_joiner_waits_out_committer_cool_off_without_stranding() {
     let mid = at(t_reinit + 10);
     let before = c.state();
     refused(c.account.self_update(&c.actor.p, mid));
+    refused(c.account.stage_device_removals(&c.actor.p, mid));
     assert_eq!(c.account.epoch(), epoch);
     assert_eq!(c.state(), before);
 

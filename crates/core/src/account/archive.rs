@@ -28,6 +28,51 @@ pub struct ArchiveIndexProof<'a> {
 }
 
 impl Account {
+    /// Devices that may no longer read, but are still in the device group: the list in effect
+    /// at `now` doesn't name them, or the app holds back for them
+    /// ([`Self::hold_archive_for`]). They can open everything saved under the group's current
+    /// key, so [`Self::seal_archive`] refuses until they are out (spec/02, "Account archive
+    /// entries"). The app keeps the entries and tells the person which device it waits for.
+    pub fn archive_waits_for(&self, now: TimeSample) -> Vec<DeviceId> {
+        self.unwanted_readers(self.roster.clone().effective(now))
+    }
+
+    /// Hold back for these devices too, as long as they are in the device group. Pass every own
+    /// device that was taken out of a space and isn't back in it, also when the list still
+    /// names it: this device may not have the newest list yet. Each call replaces the last one.
+    /// Not part of the snapshot: after a restore, nothing can be archived until the app has
+    /// called this once, with an empty set if there is nothing to wait for.
+    pub fn hold_archive_for(&mut self, devices: BTreeSet<DeviceId>) {
+        self.archive_held_for = Some(devices);
+    }
+
+    fn unwanted_readers(&self, list: &DeviceRoster) -> Vec<DeviceId> {
+        self.group
+            .members()
+            .filter_map(|m| {
+                let (_, device) = identity_of(&m.credential).ok()?;
+                if device == self.own_device {
+                    return None;
+                }
+                let held = self.archive_held_for.as_ref();
+                let wanted = crate::policy::listed(list, device, &m.signature_key)
+                    && !held.is_some_and(|h| h.contains(&device));
+                (!wanted).then_some(device)
+            })
+            .collect()
+    }
+
+    pub(super) fn check_archive_readers(&self) -> Result<(), CoreError> {
+        if self.archive_held_for.is_none() {
+            return Err(CoreError::ArchiveHoldNotSet);
+        }
+        if self.unwanted_readers(&self.roster.tip().roster).is_empty() {
+            Ok(())
+        } else {
+            Err(CoreError::ArchiveOnHold)
+        }
+    }
+
     pub(super) fn current_archive_binding(&self) -> Option<SpaceId> {
         self.group
             .extensions()

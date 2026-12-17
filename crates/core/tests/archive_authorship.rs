@@ -655,6 +655,9 @@ fn archive_entry_removed_device_fails_closed_including_recovery() {
     );
     server.post(alice2.account.id().0, acct_upd.commit);
 
+    // alice2 seals an archive entry. Once alice1 is removed, it would first have to leave the group.
+    let entry_by_alice2 = alice2.account.seal_archive(&alice2.p, &k_s, &gi_s).unwrap();
+
     // Wait past cool-off so alice2 and alice3 are established; alice2 revokes alice1 (immediate v3)
     // and refreshes the recovery seals so the GroupInfo is signed by alice2 (in v3).
     let t_revoke = sample(1_300 + gotthard_core::roster::NEW_DEVICE_COOL_OFF_SECS + 10);
@@ -707,9 +710,7 @@ fn archive_entry_removed_device_fails_closed_including_recovery() {
         fresh_seals.escrow.share.to_vec(),
     );
 
-    // alice2 (currently listed at v3) seals an archive entry and publishes it to the server
-    // (replacing alice1's pre-revocation epoch-0 and epoch-1 entries).
-    let entry_by_alice2 = alice2.account.seal_archive(&alice2.p, &k_s, &gi_s).unwrap();
+    // Publish alice2's entry (replacing alice1's pre-revocation epoch-0 and epoch-1 entries).
     server.put_blob(
         gotthard_testkit::archive_blob_key(account, space, 0),
         entry_by_alice2.tls_serialize_detached().unwrap(),

@@ -660,28 +660,20 @@ fn removal_is_entered_as_waiting_only_if_the_logs_dates_say_so() {
             assert_eq!(installs(&v, w.hash(&r)), !must_wait);
         });
     }
-    // If a device goes back to its old key, it starts again.
-    for (age, must_wait) in [(DAY - 1, true), (DAY, false)] {
-        each(|mut w| {
-            let b = w.b.clone();
-            w.nothing_on(START + DAY);
-            let mut renewed = w.device();
-            renewed.id = b.id;
-            let changed = w.change_key(&w.g, &b, &renewed);
-            w.list(&changed, w.now);
-            assert!(installs(&w.soon(), w.hash(&changed)));
-            let back = w.change_key(&changed, &renewed, &b);
-            w.list(&back, w.now);
-            assert!(installs(&w.soon(), w.hash(&back)));
-            let date = w.now + age;
-            let r = w.remove(&back, &[&w.c], &b);
-            w.list(&r, date);
-            assert!(w.allowed(Step::Install(r.clone())));
-            let v = w.page(date);
-            assert_eq!(waits(&v, w.hash(&r)), must_wait);
-            assert_eq!(installs(&v, w.hash(&r)), !must_wait);
-        });
-    }
+    // A device can't go back to its old key: that pair of ID and key stays retired (spec/02).
+    each(|mut w| {
+        let b = w.b.clone();
+        w.nothing_on(START + DAY);
+        let mut renewed = w.device();
+        renewed.id = b.id;
+        let changed = w.change_key(&w.g, &b, &renewed);
+        w.list(&changed, w.now);
+        assert!(installs(&w.soon(), w.hash(&changed)));
+        let back = w.change_key(&changed, &renewed, &b);
+        let ticket = w.list(&back, w.now);
+        w.nothing_on(w.now + w.set.busy_interval);
+        assert_eq!(w.outcome(ticket), Outcome::Refused);
+    });
     // Under its old ID, a removed device never returns at all.
     each(|mut w| {
         let gone = w.remove(&w.g, &[&w.b], &w.a);

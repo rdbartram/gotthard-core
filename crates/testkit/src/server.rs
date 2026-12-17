@@ -1,6 +1,7 @@
 //! In-memory delivery queues. Message cursors are exclusive and local to a group.
 use gotthard_core::{
     decode_exact,
+    device::Device,
     roster::{
         escrow_release_allowed, tenant_escrow_release_allowed, AdminApproval, EscrowApprovals,
         PendingVetoMessage, RecoverySignerKind, ReleaseDecision, RosterChange, RosterView,
@@ -40,10 +41,42 @@ pub enum PublishRefusal {
     /// at once, once any recovery there was stopped. The admin signs a new recovery on the next
     /// version. Like `AlreadyTookEffect`, this proves nothing to the sender.
     RecoveryStopped,
+    /// The device that is logged in isn't on its account's list in effect by the server's clock.
+    NotOnList,
+}
+
+/// Who is logged in when a message is posted. Group messages are encrypted, so this is all that
+/// the server knows about the sender. A real server has checked the key at login.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Login {
+    pub account: AccountId,
+    pub device: DeviceId,
+    pub key: Vec<u8>,
+}
+
+impl From<&Device> for Login {
+    fn from(device: &Device) -> Self {
+        Self {
+            account: device.account,
+            device: device.id,
+            key: device.public_key().to_vec(),
+        }
+    }
 }
 
 pub trait DeliveryServer {
+    /// Store a message without asking who sends it, as a dishonest server would.
     fn post(&mut self, group: [u8; 32], msg: Vec<u8>) -> u64;
+    /// Post a message as the device that is logged in. An honest server refuses it, in every
+    /// group, if that device isn't on its account's list in effect (spec/02).
+    fn post_as(
+        &mut self,
+        _login: &Login,
+        group: [u8; 32],
+        msg: Vec<u8>,
+    ) -> Result<u64, PublishRefusal> {
+        Ok(self.post(group, msg))
+    }
     fn fetch(&mut self, group: [u8; 32], since: u64) -> Vec<(u64, Vec<u8>)>;
     /// Store a blob. A late veto under `pending-veto/` is dropped, as [`Self::post_veto`] would.
     fn put_blob(&mut self, key: Vec<u8>, bytes: Vec<u8>);
@@ -570,6 +603,13 @@ impl InEffect {
 }
 
 impl HonestServer {
+    /// Damage one stored message of a group.
+    #[cfg(test)]
+    pub(crate) fn damage(&mut self, group: [u8; 32], position: u64) {
+        let log = self.messages.get_mut(&group).expect("the group exists");
+        log[position as usize] = vec![0xDE, 0xAD];
+    }
+
     /// Simulates a server that isn't updated yet and knows only `version_tag`. `None` is the
     /// update.
     pub fn set_roster_format(&mut self, version_tag: Option<u16>) {
@@ -996,6 +1036,27 @@ pub(crate) fn veto_key(message: &PendingVetoMessage) -> Vec<u8> {
 }
 
 impl DeliveryServer for HonestServer {
+    /// The server can't see which group belongs to whom, so the rule is the same for every one.
+    fn post_as(
+        &mut self,
+        login: &Login,
+        group: [u8; 32],
+        msg: Vec<u8>,
+    ) -> Result<u64, PublishRefusal> {
+        let listed = match self.in_effect.get(&login.account) {
+            Some(state) => state.view.history().last().is_some_and(|list| {
+                let mut devices = list.roster.devices.iter();
+                devices.any(|d| d.device == login.device && d.signature_key == login.key)
+            }),
+            // After [`Self::replace_rosters`] this is a dishonest server, which asks nothing.
+            None => self.rosters.contains_key(&login.account),
+        };
+        if !listed {
+            return Err(PublishRefusal::NotOnList);
+        }
+        Ok(self.post(group, msg))
+    }
+
     fn post(&mut self, group: [u8; 32], msg: Vec<u8>) -> u64 {
         let log = self.messages.entry(group).or_default();
         log.push(msg);

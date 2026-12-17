@@ -536,12 +536,13 @@ where
     let (pending, next) = transaction(p, |tx| {
         let mut g = current(tx, old)?;
         if let Some(staged) = g.pending_commit() {
-            let local = staged
-                .reinit_proposal()
-                .ok_or(CoreError::MigrationRejected)?;
             // A space must hold the matching frozen inventory. An account group has
-            // none, so its own pending ReInit simply loses to the winning commit.
-            history.confirmed(&g, local)?;
+            // none, so its own prepared commit simply loses to the winning one.
+            match staged.reinit_proposal() {
+                Some(local) => drop(history.confirmed(&g, local)?),
+                None if history.is_account() => {}
+                None => return Err(CoreError::MigrationRejected),
+            }
             g.clear_pending_commit(tx.storage()).map_err(mls)?;
         }
         // MLS authenticates the committer before the authority lookup. A denial

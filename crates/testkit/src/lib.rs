@@ -12,7 +12,7 @@ pub use client::{
     wrap_edge_prefix, ArchiveSearch, OldHistory, TestClient,
 };
 pub use malicious::{Attack, MaliciousServer};
-pub use server::{DeliveryServer, HonestServer, PublishRefusal};
+pub use server::{DeliveryServer, HonestServer, Login, PublishRefusal};
 
 /// Deterministic single-boot fixture with both clocks advancing together.
 /// Tests involving skew or reboots supply explicit samples instead.

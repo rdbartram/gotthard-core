@@ -95,6 +95,10 @@ impl<'a> MigrationHistory<'a> {
         })))
     }
 
+    pub(super) fn is_account(&self) -> bool {
+        self.0.is_none()
+    }
+
     pub(super) fn table(&self) -> Option<super::SharedTable> {
         self.0.as_ref().map(|s| s.account.lineage.clone())
     }

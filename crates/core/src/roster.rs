@@ -538,8 +538,18 @@ impl SignedRoster {
                 // Only the retiring key may name its successor under the same device ID
                 // (spec/02, removal seals). Otherwise a stolen device, a recovery code or the
                 // tenant could take over a listed device without removing it.
-                if kept.signature_key != old.signature_key && self.signer_key != old.signature_key {
-                    return Err(CoreError::DeviceIdReused);
+                if kept.signature_key != old.signature_key {
+                    // A pair of ID and key that was retired stays retired. Otherwise two devices
+                    // could disagree on whether the old place in the group may be taken out.
+                    let retired = ancestors.clone().any(|r| {
+                        let mut devices = r.roster.devices.iter();
+                        devices.any(|d| {
+                            d.device == kept.device && d.signature_key == kept.signature_key
+                        })
+                    });
+                    if retired || self.signer_key != old.signature_key {
+                        return Err(CoreError::DeviceIdReused);
+                    }
                 }
                 continue;
             }

@@ -1,4 +1,7 @@
 //! Honest fixtures for pairing and processing account-group delivery.
+mod archive_hold;
+#[cfg(test)]
+mod archive_order_tests;
 #[cfg(test)]
 mod archive_retry_tests;
 mod archive_watch;
@@ -6,12 +9,16 @@ mod archive_watch;
 mod backfill_tests;
 #[cfg(test)]
 mod index_withheld_tests;
+#[cfg(test)]
+mod remove_own_tests;
 mod reports;
+#[cfg(test)]
+mod unlisted_commit_tests;
 
 use self::archive_watch::ArchiveWatch;
 pub use self::archive_watch::{ArchiveSearch, OldHistory};
 use self::reports::{Report, ReportScan, SyncReports};
-use crate::{DeliveryServer, PublishRefusal};
+use crate::{DeliveryServer, Login, PublishRefusal};
 use gotthard_core::{
     account::{seal_key_package, Account, AccountEvent, BackfillOmission, PairingOffer},
     authorship::{
@@ -63,6 +70,7 @@ struct FullWalks {
 }
 
 pub struct TestClient {
+    archive_hold: std::cell::RefCell<archive_hold::ArchiveHold>,
     index_cursor: std::cell::RefCell<gotthard_core::account::IndexArchiveCursor>,
     full_walk: FullWalks,
     /// Number of those walks so far, for tests.
@@ -90,6 +98,9 @@ pub struct TestClient {
     /// Work error displaced by an owed report in the latest sync or veto-only sync.
     pub last_displaced_sync_error: Option<CoreError>,
     pub last_security_events: Vec<gotthard_core::SecurityEvent>,
+    /// The groups that the latest sync couldn't read to the end, each with the reason. The own
+    /// device group is among them under its group ID. The app names the group to the person.
+    pub group_errors: BTreeMap<[u8; 32], CoreError>,
     /// Proposals whose veto the server refused with "already took effect". The device still
     /// refuses them. The app must show this to the person, once for each proposal.
     pub already_took_effect: BTreeSet<[u8; 32]>,
@@ -129,6 +140,7 @@ impl SyncEvents {
                     self.events.push("AppliedDespiteVeto".into());
                 }
                 AccountEvent::BroadcastPendingVeto(_) => self.record_veto(),
+                AccountEvent::IgnoredUnlisted(_) => self.events.push("IgnoredUnlisted".into()),
                 AccountEvent::Other => {}
             }
         }
@@ -231,7 +243,29 @@ fn roster_refused(refusal: PublishRefusal) -> CoreError {
         PublishRefusal::DoesNotVerify | PublishRefusal::ChangeWaiting => CoreError::RosterFork,
         // As a device would answer the same recovery.
         PublishRefusal::RecoveryStopped => CoreError::RecoveryRateLimited,
+        PublishRefusal::NotOnList => CoreError::NotInRoster,
     }
+}
+
+/// Post as the device that is logged in. A refusal can also be a server that is a little behind
+/// this device. An app keeps the bytes and sends the same ones again.
+fn post_as(
+    s: &mut dyn DeliveryServer,
+    device: &Device,
+    group: SpaceId,
+    msg: Vec<u8>,
+) -> Result<u64, CoreError> {
+    s.post_as(&Login::from(device), group.0, msg)
+        .map_err(roster_refused)
+}
+
+/// Whether the message is for an epoch that this group has left behind. Another change was
+/// first, so this one can't count any more. The group ID and the epoch are readable by anyone.
+fn is_past(msg: &[u8], group: SpaceId, epoch: u64) -> bool {
+    decode_exact::<MlsMessageIn>(msg)
+        .ok()
+        .and_then(|msg| msg.try_into_protocol_message().ok())
+        .is_some_and(|msg| msg.group_id().as_slice() == group.0 && msg.epoch().as_u64() < epoch)
 }
 
 /// Ask before preparing a change to the device list. Afterwards this device or the server could
@@ -480,10 +514,12 @@ impl TestClient {
             full_walk: Default::default(),
             #[cfg(test)]
             full_walks: 0,
+            archive_hold: Default::default(),
             archived_space_keys: BTreeMap::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),
             last_displaced_sync_error: None,
+            group_errors: BTreeMap::new(),
             last_security_events: Vec::new(),
             already_took_effect: BTreeSet::new(),
             now,
@@ -589,7 +625,7 @@ impl TestClient {
             wrap_bytes,
         );
         self.publish_list(s, &approval.roster)?;
-        self.cursor = s.post(self.account.id().0, approval.commit);
+        self.cursor = self.post_to(s, self.account.id(), approval.commit)?;
         // Carry the delivery cursor as queue metadata alongside the paired response.
         s.send_welcome(
             device.id,
@@ -684,10 +720,12 @@ impl TestClient {
             full_walk: Default::default(),
             #[cfg(test)]
             full_walks: 0,
+            archive_hold: Default::default(),
             archived_space_keys: BTreeMap::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),
             last_displaced_sync_error: None,
+            group_errors: BTreeMap::new(),
             last_security_events: Vec::new(),
             already_took_effect: BTreeSet::new(),
             now,
@@ -796,7 +834,8 @@ impl TestClient {
                 | PublishRefusal::ParentMissing
                 | PublishRefusal::DoesNotVerify
                 | PublishRefusal::ChangeWaiting
-                | PublishRefusal::RecoveryStopped,
+                | PublishRefusal::RecoveryStopped
+                | PublishRefusal::NotOnList,
             ) => {}
         }
     }
@@ -941,6 +980,15 @@ impl TestClient {
         }
     }
 
+    fn post_to(
+        &self,
+        s: &mut dyn DeliveryServer,
+        group: SpaceId,
+        msg: Vec<u8>,
+    ) -> Result<u64, CoreError> {
+        post_as(s, &self.device, group, msg)
+    }
+
     fn sync_work(
         &mut self,
         s: &mut dyn DeliveryServer,
@@ -949,16 +997,41 @@ impl TestClient {
         batch: &mut SyncEvents,
     ) -> Result<(), CoreError> {
         self.now = now;
+        self.group_errors.clear();
         let mut deferred_err: Option<CoreError> = None;
         // Poll the veto channel up front without blocking queued work on a retained historical
         // conflict or persistent overflow veto (S2).
         self.poll_veto_blobs(s, now, sink, &mut deferred_err)?;
+        // A group that can't be read doesn't stop the others. Its own error comes first.
+        let own = self.sync_device_group(s, now, sink, batch, &mut deferred_err);
+        if let Err(err) = &own {
+            self.group_errors.insert(self.account.id().0, err.clone());
+        }
+        let others = self.sync_spaces(s, now, batch);
+        // What the spaces kept back is saved once they are read, also if the device group failed.
+        self.save_held_archives(s)?;
+        own?;
+        self.finish_retries(s, now, sink, others.err().or(deferred_err))
+    }
+
+    fn sync_device_group(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+        sink: &mut dyn gotthard_core::SecurityEventSink,
+        batch: &mut SyncEvents,
+        deferred_err: &mut Option<CoreError>,
+    ) -> Result<(), CoreError> {
         let rosters = s.rosters_for(self.device.account, self.device.id);
         let mut blocked: Option<CoreError> = None;
         for (seq, msg) in s.fetch(self.account.id().0, self.cursor) {
+            if is_past(&msg, self.account.id(), self.account.epoch()) {
+                self.cursor = seq;
+                continue;
+            }
             // Re-poll vetoes for the current parent before each queued commit so multi-commit
             // catch-up applies deferred vetoes as soon as their parent is installed (S1).
-            self.poll_veto_blobs(s, now, sink, &mut deferred_err)?;
+            self.poll_veto_blobs(s, now, sink, deferred_err)?;
             let _ = self
                 .account
                 .roster()
@@ -1087,7 +1160,16 @@ impl TestClient {
             } else if saw_vetoed {
                 return Err(CoreError::PendingVetoed);
             } else {
-                return Err(CoreError::RosterChainMissing);
+                // No new list belongs to this change, such as a key renewal.
+                let changes = self
+                    .receive_account_message_with_events(s, &msg, now, sink)
+                    .map_err(|_| CoreError::RosterChainMissing)?;
+                batch.account_changes(changes);
+                self.cursor = seq;
+                if self.account.current_history_key().is_some() {
+                    self.publish_account_recovery_state(s)?;
+                }
+                continue;
             };
             let old = std::mem::replace(self.account.roster(), view);
             let changes = match self.receive_account_message_with_events(s, &msg, now, sink) {
@@ -1121,7 +1203,7 @@ impl TestClient {
             }
         }
         // Poll vetoes again now that any newly installed commits have advanced the parent tip.
-        self.poll_veto_blobs(s, now, sink, &mut deferred_err)?;
+        self.poll_veto_blobs(s, now, sink, deferred_err)?;
         // Observe any published delayed proposals or self-targeted expiries at next_version
         // even when no account MLS commit is queued yet, forwarding security events and
         // preserving authenticated fork/veto outcomes (S3).
@@ -1220,56 +1302,94 @@ impl TestClient {
             batch.waiting = true;
             return Err(err);
         }
+        Ok(())
+    }
+
+    /// Join new spaces, then follow each one. The first error is returned at the end.
+    fn sync_spaces(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+        batch: &mut SyncEvents,
+    ) -> Result<(), CoreError> {
+        let mut result = Ok(());
         for welcome in s.take_welcomes(self.device.id) {
-            let own_roster = self.account.roster().clone();
-            let mut dir = Directory::new(s, &self.p, self.device.id, now);
-            dir.views.insert(self.device.account, own_roster);
-            let mut space = Space::join(&self.p, &self.device, &welcome, &mut dir, now)?;
-            if let Some(archived) = self.archived_space_keys.remove(&space.id()) {
-                space.history_mut().extend(archived.keys().cloned());
-            }
-            self.write_archive(s, &space)?;
-            record_membership(&mut self.historical_membership, &space)?;
-            self.spaces.insert(space.id(), space);
-            s.publish_key_package(self.device.id, bytes(&self.device.key_package(&self.p)?)?);
+            result = result.and(self.join_space(s, &welcome, now));
         }
         // Honest space queues, like account queues, carry one commit per epoch.
         let space_ids: Vec<SpaceId> = self.spaces.keys().copied().collect();
         for space_id in space_ids {
-            let since = self.spaces[&space_id].epoch();
-            for (_, msg) in s.fetch(space_id.0, since) {
-                let mut dir = Directory::new(s, &self.p, self.device.id, now);
-                dir.own = Some((self.device.account, self.account.roster()));
-                let space = self
-                    .spaces
-                    .get_mut(&space_id)
-                    .ok_or(CoreError::NotInRoster)?;
-                let epoch_before = space.epoch();
-                let changes = space.process(&self.p, &msg, &mut dir, now)?;
-                let epoch_after = space.epoch();
-                let has_key = space.current_history_key().is_some();
-                if epoch_after > epoch_before && has_key {
-                    let space = &self.spaces[&space_id];
-                    self.write_archive(s, space)?;
-                    record_membership(&mut self.historical_membership, space)?;
-                }
-                for event in changes {
-                    let name = match event {
-                        SpaceEvent::PersonAdded(_) => "PersonAdded",
-                        SpaceEvent::PersonRemoved(_) => "PersonRemoved",
-                        SpaceEvent::Application(_) => "Application",
-                        SpaceEvent::RuleChanged => "RuleChanged",
-                        SpaceEvent::BroadcastPendingVeto(message) => {
-                            self.broadcast_batch_veto(s, &message, batch)?;
-                            continue;
-                        }
-                        SpaceEvent::Other => "Other",
-                    };
-                    batch.events.push(name.into());
-                }
+            if let Err(err) = self.sync_space(s, space_id, now, batch) {
+                self.group_errors.insert(space_id.0, err.clone());
+                result = result.and(Err(err));
             }
         }
-        self.finish_retries(s, now, sink, deferred_err)
+        result
+    }
+
+    fn join_space(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        welcome: &[u8],
+        now: TimeSample,
+    ) -> Result<(), CoreError> {
+        let own_roster = self.account.roster().clone();
+        let mut dir = Directory::new(s, &self.p, self.device.id, now);
+        dir.views.insert(self.device.account, own_roster);
+        let mut space = Space::join(&self.p, &self.device, welcome, &mut dir, now)?;
+        if let Some(archived) = self.archived_space_keys.remove(&space.id()) {
+            space.history_mut().extend(archived.keys().cloned());
+        }
+        self.write_archive(s, &space)?;
+        record_membership(&mut self.historical_membership, &space)?;
+        self.spaces.insert(space.id(), space);
+        s.publish_key_package(self.device.id, bytes(&self.device.key_package(&self.p)?)?);
+        Ok(())
+    }
+
+    fn sync_space(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        space_id: SpaceId,
+        now: TimeSample,
+        batch: &mut SyncEvents,
+    ) -> Result<(), CoreError> {
+        let since = self.spaces[&space_id].epoch();
+        for (_, msg) in s.fetch(space_id.0, since) {
+            let mut dir = Directory::new(s, &self.p, self.device.id, now);
+            dir.own = Some((self.device.account, self.account.roster()));
+            let space = self
+                .spaces
+                .get_mut(&space_id)
+                .ok_or(CoreError::NotInRoster)?;
+            let epoch_before = space.epoch();
+            let devices_before = space.member_devices();
+            let changes = space.process(&self.p, &msg, &mut dir, now)?;
+            let epoch_after = space.epoch();
+            let has_key = space.current_history_key().is_some();
+            let devices = space.member_devices();
+            self.watch_own_devices(space_id, &devices_before, &devices);
+            if epoch_after > epoch_before && has_key {
+                let space = &self.spaces[&space_id];
+                self.write_archive(s, space)?;
+                record_membership(&mut self.historical_membership, space)?;
+            }
+            for event in changes {
+                let name = match event {
+                    SpaceEvent::PersonAdded(_) => "PersonAdded",
+                    SpaceEvent::PersonRemoved(_) => "PersonRemoved",
+                    SpaceEvent::Application(_) => "Application",
+                    SpaceEvent::RuleChanged => "RuleChanged",
+                    SpaceEvent::BroadcastPendingVeto(message) => {
+                        self.broadcast_batch_veto(s, &message, batch)?;
+                        continue;
+                    }
+                    SpaceEvent::Other => "Other",
+                };
+                batch.events.push(name.into());
+            }
+        }
+        Ok(())
     }
 
     fn finish_retries(
@@ -1286,6 +1406,33 @@ impl TestClient {
         deferred_err.map_or(Ok(()), Err).and(retry)
     }
 
+    /// Take the devices out of the account group whose removal is in effect. True if this device
+    /// did it. Messages that still wait go first, because another device may have done it already.
+    /// An app calls this in every sync. Here it is a call of its own, so that tests can look at
+    /// the time in between.
+    pub fn take_out_removed_devices(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+    ) -> Result<bool, CoreError> {
+        let group = self.account.id().0;
+        if !s.fetch(group, self.cursor).is_empty() {
+            return Ok(false);
+        }
+        let Some(commit) = self.account.stage_device_removals(&self.p, now)? else {
+            return Ok(false);
+        };
+        // The queue is empty, so this test server takes the commit as the one for its epoch.
+        self.now = now;
+        self.cursor = self.post_to(s, self.account.id(), commit)?;
+        let wrap = self.account.merge_device_removals(&self.p, now)?;
+        let wire = bytes(&wrap)?;
+        let key = wrap_blob_key(self.account.id(), wrap.to_epoch, &wire, self.p.crypto())?;
+        s.put_blob(key, wire);
+        self.publish_account_recovery_state(s)?;
+        Ok(true)
+    }
+
     /// Commit an account epoch and upload its immutable history tier, including
     /// the current accepted-object frontier. An earlier epoch's share stays immutable.
     pub fn checkpoint_history(
@@ -1295,7 +1442,7 @@ impl TestClient {
     ) -> Result<u64, CoreError> {
         self.now = now;
         let update = self.account.self_update(&self.p, now)?;
-        self.cursor = s.post(self.account.id().0, update.commit);
+        self.cursor = self.post_to(s, self.account.id(), update.commit)?;
         let wire = bytes(&update.history_wrap)?;
         s.put_blob(
             wrap_blob_key(
@@ -1513,11 +1660,9 @@ impl TestClient {
             return Ok(());
         };
         let group_info = space.export_group_info(&self.p, &self.device)?;
-        let entry = self.account.seal_archive(&self.p, key, &group_info)?;
-        s.put_blob(
-            archive_blob_key(self.device.account, space.id(), space.epoch()),
-            bytes(&entry)?,
-        );
+        let entry = (key.clone(), group_info);
+        self.archive_hold.borrow_mut().entries.push_back(entry);
+        self.save_held_archives(s)?;
         self.flush_index_archives(s)
     }
 
@@ -1604,7 +1749,7 @@ impl TestClient {
             );
         }
         self.archive_observed_space(s, id)?;
-        s.post(id.0, result.commit);
+        self.post_to(s, id, result.commit)?;
         for device in devices {
             s.send_welcome(device, welcome.clone())
         }
@@ -1636,7 +1781,7 @@ impl TestClient {
             );
         }
         self.archive_observed_space(s, id)?;
-        s.post(id.0, result.commit);
+        self.post_to(s, id, result.commit)?;
         Ok(())
     }
 
@@ -1665,7 +1810,7 @@ impl TestClient {
             );
         }
         self.archive_observed_space(s, id)?;
-        s.post(id.0, result.commit);
+        self.post_to(s, id, result.commit)?;
         Ok(())
     }
 
@@ -2334,7 +2479,7 @@ impl TestClient {
                 );
             }
             self.archive_observed_space(s, id)?;
-            s.post(id.0, result.commit);
+            self.post_to(s, id, result.commit)?;
             if let Some(welcome) = result.welcome {
                 for device in added_devices {
                     s.send_welcome(device, welcome.clone());
@@ -2514,7 +2659,7 @@ impl TestClient {
 
         let mut cursor = 0;
         for commit in commits {
-            cursor = s.post(account_grp.id().0, commit);
+            cursor = post_as(s, &device, account_grp.id(), commit)?;
         }
 
         // Publish signed wraps bridging the external join and lost-device removal commits.
@@ -2564,10 +2709,12 @@ impl TestClient {
             full_walk: Default::default(),
             #[cfg(test)]
             full_walks: 0,
+            archive_hold: Default::default(),
             archived_space_keys: BTreeMap::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),
             last_displaced_sync_error: None,
+            group_errors: BTreeMap::new(),
             last_security_events: Vec::new(),
             already_took_effect: BTreeSet::new(),
             now: complete,
@@ -2653,7 +2800,7 @@ impl TestClient {
                         client.account.record_accepted(receipt, client.p.crypto())?;
                     }
                 }
-                s.post(space_id.0, ext_commit);
+                client.post_to(s, space_id, ext_commit)?;
 
                 // Immediately remove dropped/lost leaves from the single-person space.
                 let mut own_view = client.account.roster().clone();
@@ -2675,7 +2822,7 @@ impl TestClient {
                             wrap_bytes,
                         );
                     }
-                    s.post(space_id.0, rm.commit);
+                    client.post_to(s, space_id, rm.commit)?;
                 }
                 client.write_archive(s, &space)?;
                 record_membership(&mut client.historical_membership, &space)?;
