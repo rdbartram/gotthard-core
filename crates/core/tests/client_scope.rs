@@ -11,7 +11,7 @@ use gotthard_core::{
     space::{HistoryAccess, Space, SpaceRule},
     AccountId,
     AdmissionReason::*,
-    CoreError::AdmissionDenied,
+    CoreError::{self, AdmissionDenied},
     ItemId, SpaceId,
 };
 use gotthard_testkit::{
@@ -53,6 +53,8 @@ struct World {
     b: TestClient,
     spaces: [SpaceId; 2],
     records: Vec<Record>,
+    /// Version-1 blobs served to B before A replaced them with version 2.
+    prior_served: usize,
     /// A's own key for the epoch the prior versions were sealed in, per space.
     prior_keys: Vec<HistoryKey>,
 }
@@ -81,8 +83,8 @@ fn world(rule: SpaceRule) -> World {
     }
     let mut b = a.add_own_device(&mut s, sample(T));
     let account = a.device.account;
-    // B lets itself in where A is alone (from the account archive). A adds it anywhere it
-    // is still missing; each Add takes one of B's key packages.
+    // A's sync_person sends a Welcome for each space. B processes it on sync
+    // and publishes a fresh key package for the next Add.
     b.sync(&mut s, sample(T)).unwrap();
     for &space in &spaces {
         a.sync(&mut s, sample(T)).unwrap();
@@ -95,15 +97,27 @@ fn world(rule: SpaceRule) -> World {
     }
     a.sync(&mut s, sample(T)).unwrap();
     assert!(spaces.iter().all(|id| b.spaces.contains_key(id)));
+    let mut prior_served = 0;
     for (i, &space) in spaces.iter().enumerate() {
         let key = a.spaces[&space].current_history_key().unwrap().clone();
         for (n, r) in records.iter_mut().filter(|r| r.space == space).enumerate() {
+            let blob = item_blob_key(space, r.item);
+            let prior = s.get_blob_for(&blob, b.device.id).unwrap();
+            assert_eq!(prior, r.prior);
+            let header = gotthard_core::decode_exact::<SealedItem>(&prior)
+                .unwrap()
+                .header;
+            assert_eq!(
+                (header.space, header.item, header.item_version),
+                (space, r.item, 1)
+            );
+            prior_served += 1;
             let sealed = a
                 .account
                 .seal_item(&key, r.item, 2, ContentType::Mail, &contact(i, n, 2), &a.p)
                 .unwrap();
             r.current = encode(&sealed);
-            s.put_blob(item_blob_key(space, r.item), r.current.clone());
+            s.put_blob(blob, r.current.clone());
         }
     }
     World {
@@ -112,6 +126,7 @@ fn world(rule: SpaceRule) -> World {
         b,
         spaces,
         records,
+        prior_served,
         prior_keys,
     }
 }
@@ -145,10 +160,15 @@ fn archive_keys(w: &mut World, space: SpaceId) -> Vec<HistoryKey> {
 
 /// Opens one stored version as `who`. The server keeps one blob per record, so the version
 /// to read is put in place first and the current one put back afterwards.
-fn open(s: &mut HonestServer, who: &mut TestClient, r: &Record, version: u32) -> Option<Vec<u8>> {
+fn open(
+    s: &mut HonestServer,
+    who: &mut TestClient,
+    r: &Record,
+    version: u32,
+) -> Result<Vec<u8>, CoreError> {
     let stored = if version == 1 { &r.prior } else { &r.current };
     s.put_blob(item_blob_key(r.space, r.item), stored.clone());
-    let read = who.read_item_version(s, r.space, r.item, version).ok();
+    let read = who.read_item_version(s, r.space, r.item, version);
     s.put_blob(item_blob_key(r.space, r.item), r.current.clone());
     read
 }
@@ -165,7 +185,7 @@ fn readable(w: &mut World, b: bool, space: Option<SpaceId>, version: u32) -> usi
     records
         .iter()
         .filter(|r| space.is_none_or(|id| r.space == id))
-        .filter(|r| open(s, who, r, version).is_some())
+        .filter(|r| open(s, who, r, version).is_ok())
         .count()
 }
 
@@ -224,8 +244,8 @@ fn list(clients: &mut [&mut TestClient]) -> Directory {
 }
 
 // Characterises current behaviour; target decided in GOT-54.
-/// Space 2 belongs to another person, Carol. Every way in that leaves B out is refused: an
-/// Add, a Welcome from an inviter whose B is missing, and an external join by A alone.
+/// Carol refuses an Add and a Welcome that omit B. In the external join case,
+/// B makes the commit and A refuses it because the roster also lists C.
 #[test]
 fn client_b_cannot_be_left_out_of_space_two() {
     let mut s = HonestServer::default();
@@ -303,30 +323,35 @@ fn client_b_reads_ten_current_records_in_space_one() {
 /// that sealed the prior versions from A's account archive. Under Deny no break is made for
 /// it (spec/01 "Adding a further device … is not a join").
 ///
-/// Differs from the expectation: the reference client (`TestClient::read_item_version`) does
-/// not feed archive keys into an ordinary read, so B's reads of prior versions through it fail
-/// today. That is a gap of the test client, not a boundary in the core: the key is in B's hands.
+/// B joined by Welcome and lacks membership evidence for A's account at epoch 0.
+/// The reference client checks the author before fetching history, so these reads
+/// return AuthorUnknown even though B can open the archive key. The recovery
+/// watch imports both membership and keys, but ordinary pairing skips that step.
 #[test]
 fn client_b_reaches_prior_versions_through_account_archive_or_wraps() {
     for rule in [ALLOW, DENY] {
         let mut w = world(rule);
         let label = format!("{:?}", rule.history_for_new_people);
+        let mut prior_reads = 0;
         for i in 0..2 {
             let space = w.spaces[i];
             let prior = w.prior_keys[i].clone();
+            assert_eq!(prior.epoch, 0, "{label}");
             let keys = archive_keys(&mut w, space);
             let found = keys.iter().find(|k| k.epoch == prior.epoch);
             let found = found.unwrap_or_else(|| panic!("{label}: no archive key for epoch"));
             assert!(found.as_bytes() == prior.as_bytes(), "{label}");
             for r in w.records.iter().filter(|r| r.space == space) {
                 assert_eq!(epoch_of(&r.prior), prior.epoch, "{label}");
+                assert_eq!(
+                    open(&mut w.s, &mut w.b, r, 1),
+                    Err(CoreError::AuthorUnknown),
+                    "{label}: space {i}, prior read {prior_reads}"
+                );
+                prior_reads += 1;
             }
         }
-        assert_eq!(
-            readable(&mut w, true, None, 1),
-            0,
-            "{label}: reference client"
-        );
+        assert_eq!(prior_reads, 2 * RECORDS, "{label}");
     }
 }
 
@@ -339,23 +364,31 @@ fn client_a_reads_twenty_current_and_twenty_prior() {
 }
 
 // Characterises current behaviour; target decided in GOT-54.
-/// What B receives (ciphertext on the server) and what it can use (keys that open it) are
-/// counted separately. B holds a usable key for every epoch with content in both spaces.
+/// The server serves one version per item at a time. Count each version while
+/// available to B, then check B's epoch keys independently in each space.
 #[test]
 fn client_b_keys_and_ciphertext_reach_both_spaces() {
     let mut w = world(DENY);
     for &space in &w.spaces {
         assert!(w.b.spaces.contains_key(&space), "B is a member of both");
     }
-    let mut received = 0;
+    assert_eq!(w.prior_served, 2 * RECORDS);
+    let mut current_served = 0;
     for r in &w.records {
-        received += [&r.prior, &r.current]
-            .iter()
-            .filter(|bytes| !bytes.is_empty())
-            .count();
-        assert!(w.s.get_blob(&item_blob_key(r.space, r.item)).is_some());
+        let blob = item_blob_key(r.space, r.item);
+        let current = w.s.get_blob_for(&blob, w.b.device.id).unwrap();
+        assert_eq!(current, r.current);
+        let header = gotthard_core::decode_exact::<SealedItem>(&current)
+            .unwrap()
+            .header;
+        assert_eq!(
+            (header.space, header.item, header.item_version),
+            (r.space, r.item, 2)
+        );
+        current_served += 1;
     }
-    assert_eq!(received, 4 * RECORDS);
+    assert_eq!(current_served, 2 * RECORDS);
+
     let spaces = w.spaces;
     for space in spaces {
         let sealed_at: BTreeSet<u64> = w
