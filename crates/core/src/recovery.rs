@@ -27,6 +27,7 @@ use tls_codec::{Serialize, TlsDeserialize, TlsSerialize, TlsSize, VLByteSlice, V
 use zeroize::{Zeroize, Zeroizing};
 
 mod escrow;
+pub(crate) use escrow::list_mismatch;
 pub use escrow::{
     check_escrow_usable, open_released_history_seal, open_released_history_seal_with_keypair,
     open_tenant_history_seal, EscrowRequest, EscrowState,
@@ -594,6 +595,32 @@ pub fn is_single_account_group_info(
         saw_any = true;
     }
     Ok(saw_any)
+}
+
+/// Whether the account group in an opened copy has a device that no list in `chain` names. The
+/// server is then not showing every list, and [`complete_recovery`] would refuse the copy after
+/// the wait. Ask this before publishing the recovery.
+pub fn copy_names_unlisted_device(
+    copy: &ImmediateOpened,
+    chain: &[SignedRoster],
+) -> Result<bool, CoreError> {
+    let gi = crate::wire::decode_group_info(&copy.group_info, crate::MAX_DEVICES_PER_ACCOUNT)?;
+    let tree = gi
+        .extensions()
+        .ratchet_tree()
+        .ok_or(CoreError::Codec)?
+        .ratchet_tree();
+    let listed = |device| {
+        chain
+            .iter()
+            .any(|list| list.roster.devices.iter().any(|d| d.device == device))
+    };
+    for leaf in crate::wire::ratchet_tree_leaves(tree)? {
+        if !listed(identity_of(leaf.credential)?.1) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Start account recovery with the printed recovery code (spec/02).

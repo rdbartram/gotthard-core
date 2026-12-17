@@ -310,6 +310,8 @@ The stored object is `struct { HistoryWrapAAD aad; opaque nonce[12]; opaque ciph
 
 In these cases the person gets no conflict warning if no account shows two keys in one walk. Old content simply does not open.
 
+**Draft for Ryan. In the account group every device wraps again.** After processing a commit of another of the person's devices, a device wraps the previous epoch's key once more under its own signature, and uploads that before its own list of messages and any recovery copy. Without this, a copy made before the committer's list arrived doesn't cover the committer's wrap. After the loss of every device, everything older would stay closed for good. It costs one wrap and one list entry per device and commit. A device doesn't do this while the device list in effect comes from a recovery, so that no recovered device gets older keys early ([Q2.14](02-device-group.md#open-questions)).
+
 **Draft for Ryan.** A current member who holds both known keys can upload a fresh wrap. If its account signed no other key for the edge, the true key moves into the first group, which repairs the second case unless 16 accounts still rank ahead of that member.
 
 ### The history rule: `Allow` or `Deny`

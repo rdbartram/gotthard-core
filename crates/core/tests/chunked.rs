@@ -17,7 +17,8 @@ use gotthard_core::{
     MAX_ITEM_BYTES, PROTOCOL_VERSION,
 };
 use gotthard_testkit::{
-    chunked_blob_key, sample, Attack, DeliveryServer, HonestServer, MaliciousServer, TestClient,
+    chunked_blob_key, sample, Attack, DeliveryServer, HonestServer, Login, MaliciousServer,
+    PublishRefusal, TestClient,
 };
 use openmls::prelude::Ciphersuite;
 use openmls_libcrux_crypto::Provider;
@@ -2026,6 +2027,26 @@ fn testkit_read_chunked_item_validates_descriptor_before_fetching_wraps() {
     impl<S: DeliveryServer> DeliveryServer for WrapCountingServer<S> {
         fn post(&mut self, group: [u8; 32], msg: Vec<u8>) -> u64 {
             self.inner.post(group, msg)
+        }
+        fn post_commit(&mut self, group: [u8; 32], epoch: u64, commit: Vec<u8>) -> Option<u64> {
+            self.inner.post_commit(group, epoch, commit)
+        }
+        fn post_as(
+            &mut self,
+            login: &Login,
+            group: [u8; 32],
+            msg: Vec<u8>,
+        ) -> Result<u64, PublishRefusal> {
+            self.inner.post_as(login, group, msg)
+        }
+        fn post_commit_as(
+            &mut self,
+            login: &Login,
+            group: [u8; 32],
+            epoch: u64,
+            commit: Vec<u8>,
+        ) -> Result<Option<u64>, PublishRefusal> {
+            self.inner.post_commit_as(login, group, epoch, commit)
         }
         fn fetch(&mut self, group: [u8; 32], since: u64) -> Vec<(u64, Vec<u8>)> {
             self.inner.fetch(group, since)

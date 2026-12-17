@@ -1,7 +1,9 @@
 //! R1 escrow: the recovering device's release request, its stored share (snapshot section 7)
 //! and the client gate (spec/02 "R1", spec/07 "Escrow", GOT-42 T9).
 use super::*;
+use crate::account::BackfillOmission;
 use crate::events::SecurityEvent;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A recovering device's request for the escrow share of one history-tier seal.
 ///
@@ -298,6 +300,48 @@ impl Account {
     }
 }
 
+/// The devices about which the opened copy and the newest list before `recovery` disagree. Empty
+/// if they agree or if the copy is certainly older, which the person hears as well.
+///
+/// A copy names every device of the list it was made from. A device ID never returns, so a copy
+/// that names a device missing from the newest list is certainly older, if the server showed
+/// the list that it was made from. Finding that list alone proves nothing: a device that is added
+/// and removed again leaves the same devices as before, and the server could hide the removal.
+pub(crate) fn list_mismatch(
+    view: &RosterView,
+    recovery: [u8; 32],
+    roots: &[IndexCommitment],
+    crypto: &impl OpenMlsCrypto,
+    sink: &mut dyn SecurityEventSink,
+) -> Result<BTreeMap<DeviceId, BackfillOmission>, CoreError> {
+    let copy: BTreeSet<_> = roots.iter().map(|root| root.device).collect();
+    let (mut newest, mut ever) = (BTreeSet::new(), BTreeSet::<DeviceId>::new());
+    let mut shown = false;
+    for row in view.history() {
+        if row.hash(crypto)? == recovery {
+            let older = shown && !copy.is_subset(&newest);
+            let account = row.roster.account;
+            if older {
+                sink.emit(SecurityEvent::OlderCopyUsed { account });
+            }
+            if copy == newest || older {
+                return Ok(BTreeMap::new());
+            }
+            sink.emit(SecurityEvent::DeviceListMismatch { account });
+            let reason = |device| match ever.contains(device) {
+                true => BackfillOmission::ListMismatch,
+                false => BackfillOmission::NotInList,
+            };
+            let devices = copy.symmetric_difference(&newest);
+            return Ok(devices.map(|device| (*device, reason(device))).collect());
+        }
+        newest = row.roster.devices.iter().map(|d| d.device).collect();
+        ever.extend(&newest);
+        shown |= copy == newest;
+    }
+    Err(CoreError::RemovalSealNotEscrowed)
+}
+
 /// Open the tenant seal's history tier with a released tenant share, behind the tenant gate
 /// (GOT-42 T11b, spec/03 "Client gate for the tenant history tier").
 ///
@@ -324,6 +368,9 @@ pub fn open_tenant_history_seal(
     view.check_tenant_history(request.account, request.roster_hash, now, approvals, crypto)?;
     let opened =
         open_history_seal_with_keypair(kp, share, seal, immediate, request.account, crypto)?;
+    // The admin hears of a mismatch. It does not withhold the key: an honest person can also lose
+    // every device right after adding one.
+    list_mismatch(view, request.roster_hash, &opened.1, crypto, sink)?;
     sink.emit(SecurityEvent::EscrowReleased {
         account: request.account,
         account_epoch: request.account_epoch,

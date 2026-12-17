@@ -366,6 +366,9 @@ fn queued_admin_recovery_keeps_its_deadline() {
         peer.sync(&mut l.server, sample(start)).unwrap();
         assert_eq!(peer.account.roster().pending(), None);
     }
+    // B and C may have made a commit for their copies after A's sync. The recovery starts
+    // from the newest epoch.
+    l.a.sync(&mut l.server, sample(start)).unwrap();
     let chain: Vec<_> = l.a.account.roster().history().cloned().collect();
     let p = Provider::new().unwrap();
     let fresh = Device::generate(&p, l.a.device.account).unwrap();

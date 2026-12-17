@@ -69,7 +69,9 @@ jobs:
             echo "crates/core/tests/history.rs not present yet (added in Task 10); skipping --release history check"
           fi
       - name: Release invitation tests (full)
-        run: cargo test --locked --release -p gotthard-core --test invitations --test invite_honest -- --ignored
+        run: |
+          cargo test --locked --release -p gotthard-core --test invitations --test invite_honest -- --ignored
+          cargo test --locked --release -p gotthard-core --test company_copy -- --ignored every_order
       - name: Compile cfg(fuzzing) code and fuzz targets
         env:
           RUSTFLAGS: "--cfg fuzzing"

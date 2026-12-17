@@ -2,7 +2,7 @@
 //! entry must not stop it, and a valid one that matters must never be skipped (spec/02).
 
 use gotthard_core::{
-    account::Account,
+    account::{Account, BackfillOmission},
     decode_exact,
     device::Device,
     recovery::{
@@ -15,11 +15,12 @@ use gotthard_core::{
         SignerKind, TenantAccountAccess, TenantHistoryRelease, TenantRecoveryPolicy,
         NEW_DEVICE_COOL_OFF_SECS, RECOVERY_DELAY_SECS,
     },
-    AccountId, CoreError, DeviceId, RecoveryCode, TimeSample, VecSink,
+    space::SpaceRule,
+    AccountId, CoreError, DeviceId, RecoveryCode, SecurityEvent, TimeSample, VecSink,
 };
 use gotthard_testkit::{
-    recovery_seal_blob_key, sample, Attack, DeliveryServer, HonestServer, MaliciousServer,
-    PublishRefusal, TestClient,
+    recovery_history_seal_blob_key, recovery_seal_blob_key, sample, Attack, DeliveryServer,
+    HonestServer, MaliciousServer, PublishRefusal, TestClient,
 };
 use openmls::prelude::{GroupId, MlsGroup};
 use openmls_libcrux_crypto::Provider;
@@ -68,6 +69,9 @@ fn fixture() -> Fixture {
         .unwrap();
     s.post(id.0, wire(&remove));
     laptop.sync(s, now).unwrap();
+    // A device makes new copies after its own commit. The watch posted its commit by hand above
+    // and made none, so without this line the newest copy is from before the removal.
+    laptop.checkpoint_history(s, now).unwrap();
     let chain: Vec<_> = laptop.account.roster().history().cloned().collect();
     assert_eq!(chain.len(), 4);
     assert!(!lists(chain.last().unwrap(), &phone.device));
@@ -104,6 +108,18 @@ impl Fixture {
         next.removals.clear();
         next.recovery_seal_key[0] ^= 1;
         next
+    }
+
+    /// The laptop removes the watch too. It is the last other device, so this waits 72 hours.
+    fn remove_watch(&mut self) {
+        let (s, laptop) = (&mut self.server, &mut self.laptop);
+        laptop
+            .revoke_device(s, self.watch.device.id, self.now)
+            .unwrap();
+        self.now = sample(self.now.wall_secs + RECOVERY_DELAY_SECS);
+        s.set_server_time(ServerTime(self.now.wall_secs));
+        let newest = laptop.account.roster().effective(self.now).clone();
+        assert_eq!((newest.version, newest.devices.len()), (4, 1));
     }
 
     fn tip(&self) -> &SignedRoster {
@@ -789,6 +805,109 @@ fn an_older_log_is_still_detected() {
         let got = kind(f.recover().map(|_| ()));
         assert_eq!(got, kind(Err(expected)), "{keep} of 4");
     }
+}
+
+/// The newest copy is from after the removal. The server then hides that list, or that list and
+/// one more. The copy has no entry for the phone, which the shown list still names.
+#[test]
+fn a_copy_that_is_newer_than_the_list_raises_the_alarm() {
+    for one_more in [false, true] {
+        let mut f = fixture();
+        if one_more {
+            f.remove_watch();
+        }
+        if one_more {
+            f.laptop.checkpoint_history(&mut f.server, f.now).unwrap();
+        }
+        let log = f.chain[..3].iter().map(wire).collect();
+        f.server.replace_rosters(f.account, log);
+        let (s, done) = (&mut f.server, sample(f.now.wall_secs + RECOVERY_DELAY_SECS));
+        let (mut new, _) =
+            TestClient::recover_before_backfill(s, &f.code, f.account, f.now, done).unwrap();
+        // On every sync, not only once.
+        for at in [done, sample(done.wall_secs + RECOVERY_DELAY_SECS)] {
+            let mut events = VecSink::default();
+            let told = new.sync_with_events(s, at, &mut events).map(|_| ());
+            assert_eq!(kind(told), kind(Err(CoreError::RemovalSealNotEscrowed)));
+            let alarm = |e: &SecurityEvent| matches!(e, SecurityEvent::DeviceListMismatch { .. });
+            assert!(events.0.iter().any(alarm));
+        }
+    }
+}
+
+/// The limit of that alarm. The laptop also removes the watch and is lost before it uploads a new
+/// copy. Until another device makes one, the newest copy fits the list from before the removal,
+/// so the server can hide the removal and nobody hears of it. Anna's new list still names only
+/// her new device, and the watch gets no proof.
+#[test]
+fn limit_a_removal_can_be_hidden_until_a_device_makes_a_copy_after_it() {
+    let mut f = fixture();
+    let watch = f.watch.device.id;
+    let log = f.server.rosters(f.account);
+    f.remove_watch();
+    f.server.replace_rosters(f.account, log);
+    let mut new = f.recover().unwrap();
+    assert_eq!(
+        new.backfill_omissions.get(&watch),
+        Some(&BackfillOmission::NotInCopy)
+    );
+    let newest = new.account.roster().history().last().unwrap().clone();
+    assert_eq!(newest.roster.devices.len(), 1);
+    assert!(lists(&newest, &new.device));
+}
+
+/// The copy names a device that no shown list has. Recovery stops before it publishes anything on
+/// top of the shortened list.
+#[test]
+fn a_copy_with_an_unlisted_device_stops_recovery_before_it_is_published() {
+    for keep in [1, 2] {
+        let mut f = fixture();
+        let log: Vec<_> = f.chain[..keep].iter().map(wire).collect();
+        f.server.replace_rosters(f.account, log.clone());
+        let stopped = Err(CoreError::AdmissionDenied(
+            gotthard_core::AdmissionReason::KeyNotInRoster,
+        ));
+        assert_eq!(kind(f.recover().map(|_| ())), kind(stopped));
+        assert_eq!(f.server.rosters(f.account), log);
+    }
+}
+
+/// The honest case that looks the same: the laptop adds a tablet, and both are lost before the
+/// new copy is stored. The app says so on every sync, and the old message still comes back.
+#[test]
+fn a_device_that_is_newer_than_the_copy_does_not_hold_back_the_others() {
+    let mut s = HonestServer::default();
+    let (mut laptop, code) = TestClient::first_device(&mut s, sample(10));
+    let space = laptop.create_space(&mut s, SpaceRule::default());
+    let old = laptop.post_item(&mut s, space, b"old");
+    laptop.checkpoint_history(&mut s, sample(11)).unwrap();
+    let account = laptop.device.account;
+    let copies = [
+        recovery_seal_blob_key(account),
+        recovery_history_seal_blob_key(account),
+    ]
+    .map(|name| (name.clone(), s.get_blob(&name).unwrap()));
+    let tablet = laptop.add_own_device(&mut s, sample(20)).device.id;
+    for (name, copy) in copies {
+        s.put_blob(name, copy);
+    }
+    drop(laptop);
+    let (start, done) = (sample(1_000), sample(1_000 + RECOVERY_DELAY_SECS));
+    let (mut new, _) =
+        TestClient::recover_before_backfill(&mut s, &code, account, start, done).unwrap();
+    // Every day, also while the new list waits for its 72 hours.
+    let days = (0..=4).map(|day| sample(done.wall_secs + day * 86_400));
+    for at in days {
+        let told = new.sync(&mut s, at).map(|_| ());
+        assert_eq!(kind(told), kind(Err(CoreError::RemovalSealNotEscrowed)));
+        assert_eq!(
+            new.backfill_omissions.get(&tablet),
+            Some(&BackfillOmission::ListMismatch)
+        );
+    }
+    // The tablet's list doesn't fit, so the release is kept for a better copy.
+    assert!(new.still_searching());
+    assert_eq!(new.read_item(&mut s, space, old).unwrap(), b"old");
 }
 
 #[test]

@@ -435,6 +435,20 @@ impl DeliveryServer for MaliciousServer {
         self.inner.post_as(login, group, msg)
     }
 
+    fn post_commit(&mut self, group: [u8; 32], epoch: u64, commit: Vec<u8>) -> Option<u64> {
+        self.inner.post_commit(group, epoch, commit)
+    }
+
+    fn post_commit_as(
+        &mut self,
+        login: &Login,
+        group: [u8; 32],
+        epoch: u64,
+        commit: Vec<u8>,
+    ) -> Result<Option<u64>, PublishRefusal> {
+        self.inner.post_commit_as(login, group, epoch, commit)
+    }
+
     fn fetch(&mut self, group: [u8; 32], since: u64) -> Vec<(u64, Vec<u8>)> {
         let mut messages = self.inner.fetch(group, since);
         for attack in &self.attacks {
@@ -793,6 +807,22 @@ mod tests {
     use gotthard_core::{
         history::ArchiveEntry, item::ItemHeader, GOTTHARD_SUITE, PROTOCOL_VERSION,
     };
+
+    /// The malicious server passes a commit on with its login, so the honest server's check
+    /// still runs: a device on no list is refused, and the epoch stays free for a listed one.
+    #[test]
+    fn a_commit_keeps_the_login_check() {
+        let mut s = MaliciousServer::default();
+        let (first, _) = crate::TestClient::first_device(&mut s, crate::sample(1_000));
+        let group = first.account.id().0;
+        let epoch = first.account.epoch();
+        let p = openmls_libcrux_crypto::Provider::new().unwrap();
+        let stranger = gotthard_core::device::Device::generate(&p, first.device.account).unwrap();
+        let refused = s.post_commit_as(&Login::from(&stranger), group, epoch, vec![1]);
+        assert_eq!(refused, Err(PublishRefusal::NotOnList));
+        let listed = s.post_commit_as(&Login::from(&first.device), group, epoch, vec![2]);
+        assert!(matches!(listed, Ok(Some(_))));
+    }
 
     #[test]
     fn a_wrap_substitution_matches_both_epochs_and_preserves_storage() {
