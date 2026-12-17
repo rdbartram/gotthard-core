@@ -213,10 +213,10 @@ impl Space {
         Ok(())
     }
 
-    /// A retired space keeps its successor after the app deletes its MLS state, and an
-    /// upgraded one keeps its origin. Refuse a group that contradicts this before it is
-    /// stored. Without a live account nothing would be recorded and the space could never
-    /// be upgraded.
+    /// A retired space keeps its successor after the app deletes its MLS state, an
+    /// upgraded one keeps its origin, and an accepted upgrade owns its target ID until
+    /// it ends. Refuse a group that contradicts this before it is stored. Without a
+    /// live account nothing would be recorded and the space could never be upgraded.
     fn check_admission(
         id: SpaceId,
         suite: Ciphersuite,
@@ -227,7 +227,50 @@ impl Space {
         let table = table.ok_or(CoreError::AccountRequired)?;
         let lineage = extensions.unknown(LINEAGE).map(|e| e.0.as_slice());
         let table = table.lock().map_err(mls)?;
+        if table.reserved(id) {
+            return Err(CoreError::SuccessorForkDetected);
+        }
         table.check_origin(id, suite, lineage)
+    }
+
+    /// Repeat the admission rules directly before a group is stored. The roster lookups
+    /// before it run app code, and an upgrade can take the ID meanwhile. OpenMLS
+    /// looks for an existing group only when it opens a Welcome.
+    fn check_still_free(
+        id: SpaceId,
+        suite: Ciphersuite,
+        extensions: &Extensions<GroupContext>,
+        device: &Device,
+        p: &impl OpenMlsProvider,
+    ) -> Result<(), CoreError> {
+        if MlsGroup::load(p.storage(), &GroupId::from_slice(&id.0))
+            .map_err(mls)?
+            .is_some()
+        {
+            return Err(mls(()));
+        }
+        Self::check_admission(id, suite, extensions, device)
+    }
+
+    /// A space still active here is upgraded through its own ReInit. Until then
+    /// refuse a group that names it as direct predecessor. The stored group
+    /// decides, because the account may not have listed it yet.
+    fn check_predecessor_upgraded(
+        next: &Extensions<GroupContext>,
+        p: &impl OpenMlsProvider,
+    ) -> Result<(), CoreError> {
+        let Some(body) = next.unknown(LINEAGE) else {
+            return Ok(());
+        };
+        let space = crate::history::bridge::Lineage::decode_exact(&body.0)?
+            .fields
+            .old_space;
+        let held = MlsGroup::load(p.storage(), &GroupId::from_slice(&space.0)).map_err(mls)?;
+        // Only a space can be upgraded into a space, so no account group matches.
+        if held.is_some_and(|g| g.is_active() && g.extensions().unknown(RULE).is_some()) {
+            return Err(CoreError::PredecessorUpgradePending { space });
+        }
+        Ok(())
     }
 
     /// Every admission is a membership of its own, with a list that starts here.
@@ -307,6 +350,11 @@ impl Space {
         if let Some(w) = self.watched.get_mut().unwrap_or_else(|p| p.into_inner()) {
             if w.epoch == epoch && w.authenticator == authenticator && self.group.is_active() {
                 w.ordinary_won = true;
+                // The upgrade of this parent lost, so its target is free again.
+                if let Some(shared) = self.local_table.upgrade() {
+                    let mut table = shared.lock().unwrap_or_else(|p| p.into_inner());
+                    table.release_target(self.own());
+                }
             }
         }
     }
@@ -768,7 +816,9 @@ impl Space {
         if !(own_place || alone) {
             return Err(denied);
         }
-        Self::check_no_account_ancestor(gi.group_context().extensions(), p)?;
+        let suite = gi.group_context().ciphersuite();
+        let extensions = gi.group_context().extensions().clone();
+        Self::check_no_account_ancestor(&extensions, p)?;
 
         let config = MlsGroupJoinConfig::builder()
             .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
@@ -783,7 +833,7 @@ impl Space {
                 provider: p,
                 storage,
             };
-            let (group, bundle) = MlsGroup::external_commit_builder()
+            let commit = MlsGroup::external_commit_builder()
                 .with_config(config)
                 // As in `wire::stage_welcome`: a silent member's expired package blocks nobody.
                 .skip_lifetime_validation()
@@ -793,9 +843,11 @@ impl Space {
                 .load_psks(p.storage())
                 .map_err(mls)?
                 .build(p.rand(), p.crypto(), device.signer(), |_| true)
-                .map_err(mls)?
-                .finalize(p)
                 .map_err(mls)?;
+            Self::check_still_free(id, suite, &extensions, device, p)?;
+            // Last, so that only an otherwise admissible group asks for a retry.
+            Self::check_predecessor_upgraded(&extensions, p)?;
+            let (group, bundle) = commit.finalize(p).map_err(mls)?;
 
             let commit = encode(bundle.commit())?;
             let space = Self::admitted(group, id, rule, device, now, p)?;
@@ -804,6 +856,16 @@ impl Space {
         Ok((space.register_admission()?, commit))
     }
 
+    /// Join from an invitation. A refusal stores no group and keeps the KeyPackage.
+    ///
+    /// Retry after [`CoreError::PredecessorUpgradePending`] once this device has
+    /// processed the upgrade of the named space. [`CoreError::SuccessorForkDetected`]
+    /// is final: the ID belongs to a retired space or to an upgrade that this device
+    /// has accepted, and only the migration path may store that upgrade's group.
+    ///
+    /// Make one call at a time for each device, also while `dir` looks up a roster.
+    /// The ID is checked again before the group is stored, but check and store are
+    /// two steps.
     pub fn join<P: OpenMlsProvider>(
         p: &P,
         device: &Device,
@@ -874,12 +936,13 @@ impl Space {
                 provider: p,
                 storage,
             };
+            Self::check_still_free(peek_id, suite, &extensions, device, p)?;
             let (staged, kp_guard) =
                 crate::wire::stage_welcome(p, welcome, crate::MAX_GROUP_LEAVES)?;
             let result = (|| {
                 let id = SpaceId::from_group_id(staged.group_context().group_id())?;
                 let context = staged.group_context();
-                Self::check_admission(id, context.ciphersuite(), context.extensions(), device)?;
+                Self::check_still_free(id, context.ciphersuite(), context.extensions(), device, p)?;
                 let rule = SpaceRule::read(context.extensions(), id)?;
                 if id != peek_id
                     || staged.own_leaf_index() != peek_own
@@ -894,7 +957,9 @@ impl Space {
                 }) {
                     return Err(AdmissionDenied(KeyNotInRoster));
                 }
-                Self::check_no_account_ancestor(staged.group_context().extensions(), p)?;
+                Self::check_no_account_ancestor(context.extensions(), p)?;
+                // Last, so that only an otherwise admissible group asks for a retry.
+                Self::check_predecessor_upgraded(context.extensions(), p)?;
                 let group = staged.into_group(p).map_err(mls)?;
                 Ok((id, rule, group))
             })();

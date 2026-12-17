@@ -250,6 +250,7 @@ fn restart(client: TestClient, now: TimeSample) -> TestClient {
         spaces: Default::default(),
         historical_membership: client.historical_membership,
         archived_space_keys: client.archived_space_keys,
+        deferred_welcomes: Vec::new(),
         personal_archive_epochs: client.personal_archive_epochs,
         removal_proofs: Default::default(),
         sync_reports: Default::default(),

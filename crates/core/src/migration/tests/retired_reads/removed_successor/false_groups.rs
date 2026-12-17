@@ -401,7 +401,16 @@ fn build_upgrade(pair: &mut Pair, made: &mut FalseGroup, theirs: &Space) -> Vec<
 
 /// Accept an upgrade that the false group's only other member proposes.
 fn accept_upgrade(pair: &mut Pair, made: &mut FalseGroup, space: &Space) -> (Pending, Space) {
-    let (message, theirs) = propose_upgrade(pair, made, SpaceId([85; 32]));
+    accept_upgrade_to(pair, made, space, SpaceId([85; 32]))
+}
+
+fn accept_upgrade_to(
+    pair: &mut Pair,
+    made: &mut FalseGroup,
+    space: &Space,
+    target: SpaceId,
+) -> (Pending, Space) {
+    let (message, theirs) = propose_upgrade(pair, made, target);
     (receive_upgrade(pair, space, &message).unwrap(), theirs)
 }
 
@@ -418,7 +427,7 @@ fn an_upgrade_accepted_in_a_false_group_does_not_keep_the_device_out() {
             leave_real(&mut pair, id);
             let (mut made, joined) = FalseGroup::join(&mut pair, id, epoch);
             let space = joined.unwrap();
-            accept_upgrade(&mut pair, &mut made, &space);
+            accept_upgrade_to(&mut pair, &mut made, &space, SpaceId([84; 32]));
             saves.save(&pair, &[&space]).unwrap();
             if restart {
                 saves.restart(&mut pair, &[id]);
@@ -569,9 +578,14 @@ fn old_content_stays_readable_next_to_records_from_false_groups() {
         saves.save(&pair, &[&pair.sender_space]).unwrap();
         leave_real(&mut pair, id);
         // Numbers are random, so several records make a wrong choice likely to show.
-        for _ in 0..3 {
+        for n in 0..3u8 {
             let (mut made, joined) = FalseGroup::join(&mut pair, id, 20);
-            accept_upgrade(&mut pair, &mut made, &joined.unwrap());
+            accept_upgrade_to(
+                &mut pair,
+                &mut made,
+                &joined.unwrap(),
+                SpaceId([80 + n; 32]),
+            );
             delete_group(&pair, id);
         }
         pair.sender_space = join_real(&mut pair).unwrap();

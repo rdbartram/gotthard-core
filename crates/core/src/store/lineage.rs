@@ -137,6 +137,9 @@ pub(crate) struct LineageTable {
     current: BTreeMap<Own, Current>,
     // Last epoch held in each membership that ended by removal.
     pub(crate) ended: BTreeMap<Own, u64>,
+    // Target ID of each accepted, unfinished upgrade, with its predecessor membership.
+    // Rebuilt from the frozen records after a restart. Not in section 8.
+    reserved_targets: BTreeMap<SpaceId, Own>,
     // The key is the authenticated group making the claim. Embedded ancestors
     // never enter the local transition map. Only checked hops confer history.
     // One entry per group joined. It goes on removal, retirement or restart.
@@ -349,11 +352,19 @@ impl LineageTable {
                 return Err(CoreError::SuccessorForkDetected);
             }
         }
+        if self
+            .reserved_targets
+            .get(&id)
+            .is_some_and(|&owner| owner != (parent, replaced))
+        {
+            return Err(CoreError::SuccessorForkDetected);
+        }
         // The same upgrade may be accepted again, for example after a lost save.
         if self.entries.get(&parent) != Some(&old) || self.entries.get(&id) != Some(&new) {
             self.check_unknown(id)?;
         }
         self.observe_content_group(group)?;
+        self.release_target((parent, replaced));
         self.current.retain(|own, _| own.0 != parent);
         self.forget_claim(parent);
         self.entries.insert(parent, old);
@@ -463,9 +474,25 @@ impl LineageTable {
         }
     }
 
+    /// Keep the target ID of an accepted upgrade of `predecessor` free until the
+    /// successor is installed or the upgrade is abandoned.
+    pub(crate) fn reserve_target(&mut self, target: SpaceId, predecessor: Own) {
+        self.reserved_targets.insert(target, predecessor);
+    }
+
+    pub(crate) fn release_target(&mut self, predecessor: Own) {
+        self.reserved_targets.retain(|_, old| *old != predecessor);
+    }
+
+    /// Whether an accepted upgrade owns this ID.
+    pub(crate) fn reserved(&self, id: SpaceId) -> bool {
+        self.reserved_targets.contains_key(&id)
+    }
+
     /// Membership ended by removal. `last_epoch` is the last one held here.
     pub(crate) fn leave(&mut self, own: Own, last_epoch: u64) {
         self.current.remove(&own);
+        self.release_target(own);
         self.forget_claim(own.0);
         self.ended.insert(own, last_epoch);
     }

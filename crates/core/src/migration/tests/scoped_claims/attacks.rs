@@ -55,7 +55,7 @@ pub(in crate::migration::tests) fn group_with(
 }
 
 /// Add an outsider to the pair's space through an ordinary commit.
-fn add_member(
+pub(super) fn add_member(
     pair: &mut Pair,
     m: &Actor,
     ma: &mut Account,
@@ -82,7 +82,7 @@ fn add_member(
     Space::join(&m.p, &m.device, &commit.welcome.unwrap(), dir, NOW).unwrap()
 }
 
-fn rosters(
+pub(super) fn rosters(
     pair: &mut Pair,
     other: &Actor,
     account: &mut Account,
@@ -101,8 +101,8 @@ pub(super) fn delete_group(p: &Provider, id: SpaceId) {
         .unwrap();
 }
 
-// Another member knows the accepted target ID and Lineage. Her own group with
-// both, and a bridge she signs, must leave the waiting space alone.
+// Another member knows the accepted Lineage. Her own group with it, and a bridge
+// she signs, must leave the waiting space alone. The target ID itself is reserved.
 #[test]
 fn insider_bridge_cannot_retire_a_waiting_space() {
     let mut pair = Pair::new(true);
@@ -116,7 +116,8 @@ fn insider_bridge_cannot_retire_a_waiting_space() {
         .unwrap();
     let (c, _waiting) = pair.suspend(&GroupId::from_slice(&target.0));
     let ext = c.proposal.extensions().clone();
-    let (group, welcome) = group_with(ext, target, &m, &[&pair.b, &pair.a]);
+    let claiming = SpaceId([43; 32]);
+    let (group, welcome) = group_with(ext, claiming, &m, &[&pair.b, &pair.a]);
     let fake = Space::join(&pair.b.p, &pair.b.device, &welcome, &mut dir, NOW).unwrap();
     bridge(
         &old,
@@ -130,11 +131,15 @@ fn insider_bridge_cannot_retire_a_waiting_space() {
     .unwrap();
 
     let check = |account: &Account| {
+        assert_eq!(
+            account.historical_context(s).err(),
+            Some(CoreError::MigrationRejected)
+        );
         let table = account.lineage.lock().unwrap();
         assert_eq!(table.successor(s), None);
         assert!(table.holds(s));
         assert!(table.content_context(s).unwrap().is_none());
-        assert!(table.context_via(target, s).is_ok());
+        assert!(table.context_via(claiming, s).is_ok());
     };
     check(&pair.receiver_account);
     // The claim can be restored before the suspended predecessor. Capture
@@ -147,7 +152,7 @@ fn insider_bridge_cannot_retire_a_waiting_space() {
     )
     .unwrap();
     let snapshot = waiting
-        .snapshot_with_spaces(export_provider(&provider), &[&live[&target], &live[&s]])
+        .snapshot_with_spaces(export_provider(&provider), &[&live[&claiming], &live[&s]])
         .unwrap();
     assert!(snapshot.holds_frozen(s));
 
@@ -195,8 +200,7 @@ fn a_claim_cannot_block_reads_of_a_space_the_device_left() {
             &m,
             &[&l],
         );
-        let mut h =
-            claim_first.then(|| Space::join(&l.p, &l.device, &welcome, &mut dir, NOW).unwrap());
+        let mut h = claim_first.then(|| admit_claim(&l, &welcome, &mut dir));
         let version = pair.account.author_ref().roster_version;
         let commit = pair
             .sender_space

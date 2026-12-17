@@ -49,14 +49,7 @@ fn join_unrelated(pair: &mut Pair, matching: bool) -> Space {
         pair.b.device.account,
         pair.receiver_account.roster().clone(),
     )]);
-    Space::join(
-        &pair.b.p,
-        &pair.b.device,
-        &encode(&welcome).unwrap(),
-        &mut dir,
-        NOW,
-    )
-    .unwrap()
+    super::scoped_claims::admit_claim(&pair.b, &encode(&welcome).unwrap(), &mut dir)
 }
 
 fn read_live(

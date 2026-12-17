@@ -97,13 +97,18 @@ impl<'a> MigrationHistory<'a> {
         Some((source.account.lineage.clone(), source.source.own().1))
     }
 
-    /// An upgrade can't lead to a space this device knows. Its ID would then have two
-    /// origins, and one of them could never be saved.
+    /// An upgrade can't lead to a space this device knows or to a reserved target.
+    /// Its ID would then have two origins, or one Welcome would block the other.
     pub(super) fn check_target(&self, target: &GroupId) -> Result<(), CoreError> {
         match &self.0 {
             Some(source) => {
+                let id = SpaceId::from_group_id(target)?;
                 let table = source.account.lineage.lock().map_err(mls)?;
-                table.check_unknown(SpaceId::from_group_id(target)?)
+                table.check_unknown(id)?;
+                if table.reserved(id) {
+                    return Err(CoreError::SuccessorForkDetected);
+                }
+                Ok(())
             }
             None => Ok(()),
         }
@@ -204,9 +209,29 @@ impl<'a> MigrationHistory<'a> {
                 seals,
             };
             s.source.watch_transition(&record);
+            // Only an accepted ReInit fixes the target. A staged one can still lose.
+            if let (true, Ok(target)) = (
+                record.suspension.is_some(),
+                SpaceId::from_group_id(record.proposal.group_id()),
+            ) {
+                let mut table = s.account.lineage.lock().unwrap_or_else(|p| p.into_inner());
+                table.reserve_target(target, s.source.own());
+            }
             s.account.frozen_lineages.insert(s.source.own(), record);
         }
     }
+}
+
+/// A reserved target belongs to an accepted upgrade, so it is never free for another.
+pub(crate) fn check_unreserved(
+    table: &super::SharedTable,
+    proposal: &ReInitProposal,
+) -> Result<(), CoreError> {
+    let target = SpaceId::from_group_id(proposal.group_id())?;
+    if table.lock().map_err(mls)?.reserved(target) {
+        return Err(CoreError::SuccessorForkDetected);
+    }
+    Ok(())
 }
 
 pub(super) fn bind_seals(

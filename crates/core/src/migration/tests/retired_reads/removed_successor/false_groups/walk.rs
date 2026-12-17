@@ -105,6 +105,7 @@ struct Walk<'a> {
     ended: BTreeSet<SpaceId>,
     closed: BTreeSet<SpaceId>,
     origins: BTreeMap<SpaceId, Option<Vec<u8>>>,
+    reserved: BTreeMap<SpaceId, SpaceId>,
 }
 
 fn lineage(ext: &Extensions<GroupContext>) -> Option<Vec<u8>> {
@@ -150,11 +151,14 @@ impl Walk<'_> {
             || self.ended.contains(&id)
             || self.closed.contains(&id)
             || self.origins.contains_key(&id)
+            || self.reserved.contains_key(&id)
     }
 
     /// Whether a group with this ID and origin contradicts what the device knows.
     fn contradicts(&self, id: SpaceId, ext: &Extensions<GroupContext>) -> bool {
-        self.closed.contains(&id) || self.origins.get(&id).is_some_and(|o| *o != lineage(ext))
+        self.closed.contains(&id)
+            || self.reserved.contains_key(&id)
+            || self.origins.get(&id).is_some_and(|o| *o != lineage(ext))
     }
 
     /// The group was upgraded to `next`.
@@ -359,6 +363,7 @@ impl Walk<'_> {
                     made.group.clear_pending_commit(made.p.storage()).unwrap();
                 } else {
                     received.unwrap();
+                    self.reserved.insert(target, space.id());
                     self.accepted = Some(theirs);
                     self.open = false;
                 }
@@ -373,6 +378,7 @@ impl Walk<'_> {
                 let group = loaded(&pair.a.p, &[id]).unwrap().pop().unwrap();
                 let mut pending = Pending::from_suspended(&pair.account, &group).unwrap();
                 pending.resume(&pair.a.p, &welcome, |_| Ok(())).unwrap();
+                self.reserved.retain(|_, old| *old != id);
                 let next = wrap(
                     &pair.a,
                     SpaceId::from_group_id(made.group.group_id()).unwrap(),
@@ -524,6 +530,7 @@ fn run(steps: Vec<(Step, bool)>, restart: bool, last: Step) {
         ended: BTreeSet::new(),
         closed: BTreeSet::new(),
         origins: BTreeMap::new(),
+        reserved: BTreeMap::new(),
     };
     walk.joined(space);
     for (step, save) in steps {

@@ -289,7 +289,9 @@ fn preparing_an_upgrade_to_a_known_space_is_refused() {
     saves.save(&pair, &[&other]).unwrap();
 }
 
-/// The device joins the real space between the upgrade and its invitation.
+/// Once an upgrade targeting `id` is accepted, its reservation refuses an ordinary
+/// join under `id`; even if a group under `id` were somehow held or ended, `resume`
+/// still refuses to take its place.
 #[test]
 fn an_accepted_upgrade_cannot_take_the_place_of_a_space_joined_meanwhile() {
     let (mut pair, id) = real_space();
@@ -305,6 +307,18 @@ fn an_accepted_upgrade_cannot_take_the_place_of_a_space_joined_meanwhile() {
     let (message, theirs) = propose_upgrade(&mut pair, &mut made, id);
     let mut pending = receive_upgrade(&mut pair, &other, &message).unwrap();
     let welcome = build_upgrade(&mut pair, &mut made, &theirs);
+    // The accepted upgrade reserves `id`, so joining the real space is refused.
+    assert_eq!(
+        join_real(&mut pair).err(),
+        Some(CoreError::SuccessorForkDetected)
+    );
+    undo_invitation(&mut pair);
+    // Defense in depth: even without the reservation, `resume` checks `check_unknown`.
+    pair.account
+        .lineage
+        .lock()
+        .unwrap()
+        .release_target(other.own());
     let mut real = join_real(&mut pair).unwrap();
     // While the real space is held, and after leaving it.
     assert!(pending.resume(&pair.a.p, &welcome, |_| Ok(())).is_err());
@@ -391,63 +405,99 @@ fn an_upgrade_to_an_unknown_real_space_closes_it() {
     saves.save(&pair, &[]).unwrap();
 }
 
-/// The person was offline during a real upgrade and joins the new space by invitation. The
-/// old one stays behind without a link to it, readable and saved.
+/// The person was offline during a real upgrade and receives an invitation to the
+/// successor. For a direct successor, an active predecessor must upgrade first and an
+/// accepted upgrade reserves the target; for a deeper ancestor (two hops ahead), the
+/// device joins the new space and the old one stays behind, readable and saved.
 #[test]
 fn a_space_left_behind_by_a_missed_upgrade_stays_readable() {
     let mut failed = Vec::new();
     for waiting in [false, true] {
-        for removed in [false, true] {
-            let (mut pair, id) = real_space();
-            let mut keys = keystore::InMemoryKeyStore::new().unwrap();
-            let mut saves = Saves::new(&mut keys, &pair);
-            let item = publish(&pair).item;
-            let mut history = crate::history::HistoryChain::new();
-            history.insert(pair.sender_space.current_history_key().unwrap().clone());
-            let space = take_real(&mut pair);
-            saves.save(&pair, &[&space]).unwrap();
+        let (mut pair, id) = real_space();
+        let mut keys = keystore::InMemoryKeyStore::new().unwrap();
+        let mut saves = Saves::new(&mut keys, &pair);
+        let item = publish(&pair).item;
+        let mut history = crate::history::HistoryChain::new();
+        history.insert(pair.sender_space.current_history_key().unwrap().clone());
+        let space = take_real(&mut pair);
+        saves.save(&pair, &[&space]).unwrap();
 
-            // Here the "false" group is the real one, seen from B's device.
-            let p = std::mem::replace(&mut pair.b.p, Provider::new().unwrap());
-            let group = loaded(&p, &[id]).unwrap().pop().unwrap();
-            let mut made = FalseGroup { p, group };
-            let tip = SpaceId([86; 32]);
-            let (message, theirs) = propose_upgrade(&mut pair, &mut made, tip);
-            let pending = waiting.then(|| receive_upgrade(&mut pair, &space, &message).unwrap());
-            let welcome = build_upgrade(&mut pair, &mut made, &theirs);
-            std::mem::swap(&mut pair.b.p, &mut made.p);
-            std::mem::swap(&mut pair.bob, &mut made.group);
-            undo_invitation(&mut pair);
-            let mut next = join_real(&mut pair).unwrap();
-            assert_eq!(next.id(), tip);
-            saves.save(&pair, &[&space, &next]).unwrap();
-            let mut held = vec![&space];
-            if removed {
-                let removal = remove_a(&mut pair);
-                pair.bob.merge_pending_commit(&pair.b.p).unwrap();
-                let mut dir = directory(&mut pair);
-                next.process(&pair.a.p, &removal, &mut dir, NOW).unwrap();
-                delete_group(&pair, tip);
-            } else {
-                held.push(&next);
-            }
-            let refused = match pending {
-                Some(mut pending) => pending.resume(&pair.a.p, &welcome, |_| Ok(())).map(|_| ()),
-                None => receive_upgrade(&mut pair, &space, &message).map(|_| ()),
-            };
-            assert_eq!(refused, Err(CoreError::SuccessorForkDetected));
-            if let Err(e) = open(&mut pair, &held, id, &item, &history) {
-                failed.push((waiting, removed, "before restart", e));
-            }
-            saves.save(&pair, &held).unwrap();
-            let ids: Vec<_> = held.iter().map(|s| s.id()).collect();
-            let restored = saves.restart(&mut pair, &ids);
-            held = restored.values().collect();
-            if let Err(e) = open(&mut pair, &held, id, &item, &history) {
-                failed.push((waiting, removed, "after restart", e));
-            }
-            saves.save(&pair, &held).unwrap();
+        // Here the "false" group is the real one, seen from B's device.
+        let p = std::mem::replace(&mut pair.b.p, Provider::new().unwrap());
+        let group = loaded(&p, &[id]).unwrap().pop().unwrap();
+        let mut made = FalseGroup { p, group };
+        let tip = SpaceId([86; 32]);
+        let (message, theirs) = propose_upgrade(&mut pair, &mut made, tip);
+        let _pending = waiting.then(|| receive_upgrade(&mut pair, &space, &message).unwrap());
+        let _welcome = build_upgrade(&mut pair, &mut made, &theirs);
+        std::mem::swap(&mut pair.b.p, &mut made.p);
+        std::mem::swap(&mut pair.bob, &mut made.group);
+        undo_invitation(&mut pair);
+        let expected = if waiting {
+            CoreError::SuccessorForkDetected
+        } else {
+            CoreError::PredecessorUpgradePending { space: id }
+        };
+        assert_eq!(join_real(&mut pair).err(), Some(expected));
+        if let Err(e) = open(&mut pair, &[&space], id, &item, &history) {
+            failed.push((waiting, false, "before restart", e));
         }
+        saves.save(&pair, &[&space]).unwrap();
+        let restored = saves.restart(&mut pair, &[id]);
+        let held: Vec<_> = restored.values().collect();
+        if let Err(e) = open(&mut pair, &held, id, &item, &history) {
+            failed.push((waiting, false, "after restart", e));
+        }
+        saves.save(&pair, &held).unwrap();
+    }
+    // Two hops ahead (`id -> mid -> tip`): `id` is a deeper ancestor, so joining `tip`
+    // succeeds while `id` stays behind without a link, readable and saved.
+    for removed in [false, true] {
+        let (mut pair, id) = real_space();
+        let mut keys = keystore::InMemoryKeyStore::new().unwrap();
+        let mut saves = Saves::new(&mut keys, &pair);
+        let item = publish(&pair).item;
+        let mut history = crate::history::HistoryChain::new();
+        history.insert(pair.sender_space.current_history_key().unwrap().clone());
+        let space = take_real(&mut pair);
+        saves.save(&pair, &[&space]).unwrap();
+
+        let p = std::mem::replace(&mut pair.b.p, Provider::new().unwrap());
+        let group = loaded(&p, &[id]).unwrap().pop().unwrap();
+        let mut made = FalseGroup { p, group };
+        let mid = SpaceId([86; 32]);
+        let (_, theirs) = propose_upgrade(&mut pair, &mut made, mid);
+        build_upgrade(&mut pair, &mut made, &theirs);
+        let tip = SpaceId([87; 32]);
+        let (_, theirs) = propose_upgrade(&mut pair, &mut made, tip);
+        build_upgrade(&mut pair, &mut made, &theirs);
+        std::mem::swap(&mut pair.b.p, &mut made.p);
+        std::mem::swap(&mut pair.bob, &mut made.group);
+        undo_invitation(&mut pair);
+        let mut next = join_real(&mut pair).unwrap();
+        assert_eq!(next.id(), tip);
+        saves.save(&pair, &[&space, &next]).unwrap();
+        let mut held = vec![&space];
+        if removed {
+            let removal = remove_a(&mut pair);
+            pair.bob.merge_pending_commit(&pair.b.p).unwrap();
+            let mut dir = directory(&mut pair);
+            next.process(&pair.a.p, &removal, &mut dir, NOW).unwrap();
+            delete_group(&pair, tip);
+        } else {
+            held.push(&next);
+        }
+        if let Err(e) = open(&mut pair, &held, id, &item, &history) {
+            failed.push((false, removed, "before restart (2-hop)", e));
+        }
+        saves.save(&pair, &held).unwrap();
+        let ids: Vec<_> = held.iter().map(|s| s.id()).collect();
+        let restored = saves.restart(&mut pair, &ids);
+        held = restored.values().collect();
+        if let Err(e) = open(&mut pair, &held, id, &item, &history) {
+            failed.push((false, removed, "after restart (2-hop)", e));
+        }
+        saves.save(&pair, &held).unwrap();
     }
     assert!(failed.is_empty(), "{failed:?}");
 }

@@ -70,6 +70,10 @@ pub enum CoreError {
     MigrationRejected,
     #[error("conflicting migration successor")]
     SuccessorForkDetected,
+    /// Retry the invitation after this device has processed the upgrade of `space`.
+    /// The refusal stored nothing and kept the KeyPackage (spec/01, Draft for Ryan).
+    #[error("the invitation replaces a space that is still active here: upgrade it first")]
+    PredecessorUpgradePending { space: crate::SpaceId },
     #[error("unsupported ciphersuite")]
     UnsupportedSuite,
     #[error("unsupported protocol version {0}")]

@@ -494,11 +494,13 @@ impl Account {
         let mut spaces = spaces.to_vec();
         spaces.sort_unstable_by_key(|space| space.id());
         for space in &spaces {
+            let frozen = self
+                .frozen_lineages
+                .get(&space.own())
+                .filter(|f| !space.ordinary_won(f));
             space.encode_freshness(
                 &mut freshness,
-                space
-                    .snapshot_epoch(self.frozen_lineages.get(&space.own()))?
-                    .0,
+                space.snapshot_epoch(frozen)?.0,
                 self.roster.tip().roster.account,
                 self.own_device,
             )?;
@@ -518,12 +520,16 @@ impl Account {
                         return Err(CoreError::Codec);
                     }
                     previous = Some(space.id());
+                    let frozen = self
+                        .frozen_lineages
+                        .get(&space.own())
+                        .filter(|f| !space.ordinary_won(f));
                     space.encode_activity(
                         out,
                         self.roster.tip().roster.account,
                         self.own_device,
                         self.signer.public(),
-                        space.snapshot_epoch(self.frozen_lineages.get(&space.own()))?,
+                        space.snapshot_epoch(frozen)?,
                     )?;
                 }
                 Ok(())
@@ -667,6 +673,13 @@ impl Account {
             spaces.insert(*space_id, space);
         }
         state.lineage.check_group(&group)?;
+        // A finished upgrade keeps its frozen record, but its target is in use.
+        for (own, record) in &state.frozen {
+            if record.suspension.is_some() && state.lineage.successor(own.0).is_none() {
+                let target = SpaceId::from_group_id(record.proposal.group_id())?;
+                state.lineage.reserve_target(target, *own);
+            }
+        }
         let lineage = device.bind_lineage(state.lineage);
         for space in spaces.values_mut() {
             space.local_table = Arc::downgrade(&lineage);

@@ -7,7 +7,9 @@ use crate::store::lineage::Membership;
 use crate::trial::{AccountReceiveStorage, ReceiveProvider};
 use crate::{limits, wire, CoreError, SpaceId};
 use admission::{authorize, bind_seals};
-pub(crate) use admission::{FrozenLineage, MigrateAuthority, MigrationHistory, Suspension};
+pub(crate) use admission::{
+    check_unreserved, FrozenLineage, MigrateAuthority, MigrationHistory, Suspension,
+};
 use openmls::prelude::*;
 use openmls_traits::{crypto::OpenMlsCrypto, OpenMlsProvider};
 use std::sync::Arc;
@@ -266,7 +268,7 @@ where
     Ok(wire)
 }
 
-type SharedTable = Arc<std::sync::Mutex<crate::store::lineage::LineageTable>>;
+pub(crate) type SharedTable = Arc<std::sync::Mutex<crate::store::lineage::LineageTable>>;
 
 struct BindingWrite<'a> {
     guard: std::sync::MutexGuard<'a, crate::store::lineage::LineageTable>,
@@ -481,6 +483,7 @@ where
             return Err(CoreError::MigrationRejected);
         }
         let proposal = check(tx, &g, staged, &sender)?.clone();
+        history.check_target(proposal.group_id())?;
         let seals = history.confirmed(&g, &proposal)?;
         admit(&g, &sender, &proposal)?;
         let pending = Pending::capture(&g, sender, proposal, seals, history.table());

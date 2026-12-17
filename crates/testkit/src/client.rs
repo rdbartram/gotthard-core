@@ -92,6 +92,8 @@ pub struct TestClient {
     /// Untrusted side-object proofs. Core verifies each against the effective roster.
     pub removal_proofs: RemovalProofs,
     archived_space_keys: BTreeMap<SpaceId, HistoryChain>,
+    /// Invitations to retry after this device has upgraded the space they replace.
+    deferred_welcomes: Vec<(SpaceId, Vec<u8>)>,
     sync_reports: SyncReports,
     /// Completed work from the most recent sync that returned an error. Cleared on success.
     pub last_sync_error_events: Vec<String>,
@@ -110,6 +112,11 @@ pub struct TestClient {
     pub account: Account,
     cursor: u64,
 }
+
+/// Strangers choose these invitations, so the list needs a limit.
+const MAX_DEFERRED_WELCOMES: usize = 16;
+/// Invitations that name one space must not push out those for another.
+const MAX_DEFERRED_PER_SPACE: usize = 4;
 
 #[derive(Default)]
 struct SyncEvents {
@@ -516,6 +523,7 @@ impl TestClient {
             full_walks: 0,
             archive_hold: Default::default(),
             archived_space_keys: BTreeMap::new(),
+            deferred_welcomes: Vec::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),
             last_displaced_sync_error: None,
@@ -766,6 +774,7 @@ impl TestClient {
             full_walks: 0,
             archive_hold: Default::default(),
             archived_space_keys: BTreeMap::new(),
+            deferred_welcomes: Vec::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),
             last_displaced_sync_error: None,
@@ -1357,8 +1366,17 @@ impl TestClient {
         batch: &mut SyncEvents,
     ) -> Result<(), CoreError> {
         let mut result = Ok(());
-        for welcome in s.take_welcomes(self.device.id) {
-            result = result.and(self.join_space(s, &welcome, now));
+        // Earlier refusals first. Errors in a new invitation must not lose them.
+        let waiting = std::mem::take(&mut self.deferred_welcomes);
+        let retries = waiting.len();
+        let welcomes = waiting
+            .into_iter()
+            .map(|(_, welcome)| welcome)
+            .chain(s.take_welcomes(self.device.id))
+            .enumerate();
+        for (i, welcome) in welcomes {
+            let retry = i < retries;
+            result = result.and(self.join_space(s, welcome, retry, now, batch));
         }
         // Honest space queues, like account queues, carry one commit per epoch.
         let space_ids: Vec<SpaceId> = self.spaces.keys().copied().collect();
@@ -1371,16 +1389,26 @@ impl TestClient {
         result
     }
 
+    /// A refused invitation is reported and kept for a retry, not returned as an error.
     fn join_space(
         &mut self,
         s: &mut dyn DeliveryServer,
-        welcome: &[u8],
+        welcome: Vec<u8>,
+        retry: bool,
         now: TimeSample,
+        batch: &mut SyncEvents,
     ) -> Result<(), CoreError> {
         let own_roster = self.account.roster().clone();
         let mut dir = Directory::new(s, &self.p, self.device.id, now);
         dir.views.insert(self.device.account, own_roster);
-        let mut space = Space::join(&self.p, &self.device, welcome, &mut dir, now)?;
+        let mut space = match Space::join(&self.p, &self.device, &welcome, &mut dir, now) {
+            Ok(space) => space,
+            Err(err) => {
+                let event = self.refused_invitation(s, welcome, err, retry)?;
+                batch.events.extend(event.map(Into::into));
+                return Ok(());
+            }
+        };
         if let Some(archived) = self.archived_space_keys.remove(&space.id()) {
             space.history_mut().extend(archived.keys().cloned());
         }
@@ -1434,6 +1462,43 @@ impl TestClient {
             }
         }
         Ok(())
+    }
+
+    /// An invitation that this device cannot accept now, or ever, must not end the
+    /// sync. Otherwise a stranger could keep a device from its other spaces.
+    /// Return the event to report, or the error if it is not such a refusal.
+    fn refused_invitation(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        welcome: Vec<u8>,
+        err: CoreError,
+        retry: bool,
+    ) -> Result<Option<&'static str>, CoreError> {
+        let event = match err {
+            CoreError::PredecessorUpgradePending { space } => {
+                let kept = &mut self.deferred_welcomes;
+                if kept.iter().any(|(_, w)| *w == welcome) {
+                    return Ok(None);
+                }
+                let same = kept.iter().filter(|(named, _)| *named == space).count();
+                if kept.len() < MAX_DEFERRED_WELCOMES && same < MAX_DEFERRED_PER_SPACE {
+                    kept.push((space, welcome));
+                    "InvitationDeferred"
+                } else {
+                    "InvitationRefused"
+                }
+            }
+            CoreError::SuccessorForkDetected => "InvitationRefused",
+            _ if retry => "InvitationRefused",
+            err => return Err(err),
+        };
+        if retry {
+            return Ok((event == "InvitationRefused").then_some(event));
+        }
+        // The server handed out one KeyPackage for this invitation. Replace it, or
+        // enough refusals would leave nothing for an honest one.
+        s.publish_key_package(self.device.id, bytes(&self.device.key_package(&self.p)?)?);
+        Ok(Some(event))
     }
 
     fn finish_retries(
@@ -2760,6 +2825,7 @@ impl TestClient {
             full_walks: 0,
             archive_hold: Default::default(),
             archived_space_keys: BTreeMap::new(),
+            deferred_welcomes: Vec::new(),
             sync_reports: SyncReports::default(),
             last_sync_error_events: Vec::new(),
             last_displaced_sync_error: None,
@@ -3439,6 +3505,189 @@ mod tests {
             Err(CoreError::PendingVetoed)
         );
         assert!(client.recovery_index.is_some());
+    }
+
+    /// Another account's group that claims to replace `old`, with `to` invited.
+    fn claim_on(
+        old: SpaceId,
+        id: SpaceId,
+        by: &mut TestClient,
+        to: &TestClient,
+        s: &mut HonestServer,
+    ) -> Vec<u8> {
+        use gotthard_core::history::bridge::{Lineage, LineageFields};
+        use openmls::prelude::{
+            Extension, ExtensionType, GroupId, MlsGroup, MlsGroupCreateConfig,
+            RequiredCapabilitiesExtension, UnknownExtension,
+        };
+        let donor = by.create_space(s, SpaceRule::default());
+        let donor = MlsGroup::load(by.p.storage(), &GroupId::from_slice(&donor.0))
+            .unwrap()
+            .unwrap();
+        let claim = Lineage {
+            fields: LineageFields {
+                old_space: old,
+                old_last_epoch: 1,
+                old_suite: u16::from(donor.ciphersuite()),
+                old_protocol_version: gotthard_core::PROTOCOL_VERSION,
+                old_epoch_authenticator: [1; 32],
+                old_key_commitment: [2; 32],
+                lineage_root: [3; 32],
+                lineage_count: 0,
+                held_root: [4; 32],
+                author_table_hash: [5; 32],
+            },
+            prev_lineage: None,
+        };
+        let mut ext = donor.extensions().clone();
+        let required = [0xf0a1, 0xf0a3].map(ExtensionType::Unknown);
+        ext.add_or_replace(Extension::RequiredCapabilities(
+            RequiredCapabilitiesExtension::new(&required, &[], &[]),
+        ))
+        .unwrap();
+        let body = UnknownExtension(claim.encode().unwrap());
+        ext.add_or_replace(Extension::Unknown(0xf0a3, body))
+            .unwrap();
+        let config = MlsGroupCreateConfig::builder()
+            .ciphersuite(donor.ciphersuite())
+            .capabilities(donor.own_leaf_node().unwrap().capabilities().clone())
+            .use_ratchet_tree_extension(true)
+            .with_group_context_extensions(ext)
+            .build();
+        let credential = openmls::prelude::CredentialWithKey {
+            credential: donor.own_leaf_node().unwrap().credential().clone(),
+            signature_key: donor.own_leaf_node().unwrap().signature_key().clone(),
+        };
+        let mut group = MlsGroup::new_with_group_id(
+            &by.p,
+            by.device.signer(),
+            &config,
+            GroupId::from_slice(&id.0),
+            credential,
+        )
+        .unwrap();
+        let raw = s.claim_key_package(to.device.id).unwrap();
+        let kp = decode_exact::<KeyPackageIn>(&raw)
+            .unwrap()
+            .validate(by.p.crypto(), ProtocolVersion::Mls10)
+            .unwrap();
+        let (_, welcome, _) = group.add_members(&by.p, by.device.signer(), &[kp]).unwrap();
+        bytes(&welcome).unwrap()
+    }
+
+    #[test]
+    fn a_claim_on_an_active_space_does_not_stop_the_sync() {
+        use openmls::prelude::{GroupId, MlsGroup};
+        let now = sample(1000);
+        let mut s = HonestServer::default();
+        let (mut a, _) = TestClient::first_device(&mut s, now);
+        let (mut mallory, _) = TestClient::first_device(&mut s, now);
+        let (mut friend, _) = TestClient::first_device(&mut s, now);
+        let old = a.create_space(&mut s, SpaceRule::default());
+        let target = SpaceId([42; 32]);
+        let claim = claim_on(old, target, &mut mallory, &a, &mut s);
+        s.send_welcome(a.device.id, claim.clone());
+        s.send_welcome(a.device.id, claim);
+
+        assert_eq!(a.sync(&mut s, now).unwrap(), ["InvitationDeferred"]);
+        assert!(!a.spaces.contains_key(&target));
+        // The refusal replaced the used KeyPackage, so a friend can still invite.
+        let honest = friend.create_space(&mut s, SpaceRule::default());
+        friend.add_person(&mut s, honest, a.device.account).unwrap();
+        assert!(a.sync(&mut s, now).unwrap().is_empty());
+        assert!(a.spaces.contains_key(&honest));
+        assert_eq!(a.deferred_welcomes.len(), 1);
+
+        // A broken invitation ends the sync as before, but keeps the waiting one.
+        s.send_welcome(a.device.id, vec![0]);
+        assert!(a.sync(&mut s, now).is_err());
+        assert_eq!(a.deferred_welcomes.len(), 1);
+
+        // It is accepted as soon as the old space is no longer active here.
+        MlsGroup::load(a.p.storage(), &GroupId::from_slice(&old.0))
+            .unwrap()
+            .unwrap()
+            .delete(a.p.storage())
+            .unwrap();
+        a.spaces.remove(&old);
+        a.sync(&mut s, now).unwrap();
+        assert!(a.spaces.contains_key(&target));
+        assert!(a.deferred_welcomes.is_empty());
+    }
+
+    #[test]
+    fn refused_invitations_are_bounded_and_final_ones_are_dropped() {
+        let mut s = HonestServer::default();
+        let (mut a, _) = TestClient::first_device(&mut s, sample(1000));
+        let later = |i: usize| CoreError::PredecessorUpgradePending {
+            space: SpaceId([(i / MAX_DEFERRED_PER_SPACE) as u8; 32]),
+        };
+        let never = CoreError::SuccessorForkDetected;
+        let refused = Ok(Some("InvitationRefused"));
+        assert_eq!(
+            a.refused_invitation(&mut s, vec![99], never, false),
+            refused
+        );
+        assert!(a.deferred_welcomes.is_empty());
+        for i in 0..MAX_DEFERRED_WELCOMES as u8 {
+            assert_eq!(
+                a.refused_invitation(&mut s, vec![i], later(i.into()), false),
+                Ok(Some("InvitationDeferred"))
+            );
+        }
+        assert_eq!(
+            a.refused_invitation(&mut s, vec![50], later(50), false),
+            refused
+        );
+        assert_eq!(a.deferred_welcomes.len(), MAX_DEFERRED_WELCOMES);
+        // Each refusal published one KeyPackage, next to the first one.
+        let published = std::iter::from_fn(|| s.claim_key_package(a.device.id)).count();
+        assert_eq!(published, MAX_DEFERRED_WELCOMES + 3);
+
+        let other = CoreError::Codec;
+        assert_eq!(
+            a.refused_invitation(&mut s, vec![51], other.clone(), true),
+            refused
+        );
+        assert_eq!(
+            a.refused_invitation(&mut s, vec![51], other.clone(), false),
+            Err(other)
+        );
+    }
+
+    // Invitations that name one space must leave room for the other spaces.
+    #[test]
+    fn one_named_space_cannot_fill_the_retry_list() {
+        let mut s = HonestServer::default();
+        let (mut a, _) = TestClient::first_device(&mut s, sample(1000));
+        let naming = |n| CoreError::PredecessorUpgradePending {
+            space: SpaceId([n; 32]),
+        };
+        let deferred = Ok(Some("InvitationDeferred"));
+        for i in 0..16 {
+            let expected = if i < 4 {
+                deferred.clone()
+            } else {
+                Ok(Some("InvitationRefused"))
+            };
+            assert_eq!(
+                a.refused_invitation(&mut s, vec![i], naming(1), false),
+                expected
+            );
+        }
+        assert_eq!(
+            a.refused_invitation(&mut s, vec![99], naming(2), false),
+            deferred
+        );
+        // A retry that is still too early keeps its place.
+        for (_, welcome) in std::mem::take(&mut a.deferred_welcomes) {
+            let space = if welcome == [99] { 2 } else { 1 };
+            assert_eq!(
+                a.refused_invitation(&mut s, welcome, naming(space), true),
+                Ok(None)
+            );
+        }
+        assert_eq!(a.deferred_welcomes.len(), 5);
     }
 
     #[test]
