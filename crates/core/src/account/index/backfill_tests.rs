@@ -1,4 +1,5 @@
 use super::*;
+use crate::frontier::RemovalManifestPage;
 use crate::roster::{RemovalSeal, RECOVERY_DELAY_SECS};
 use openmls_libcrux_crypto::Provider;
 
@@ -8,6 +9,9 @@ struct Fixture {
     owner: Device,
     recovery: SignatureKeyPair,
     now: TimeSample,
+    /// What each added device wrote: one object, with its list.
+    entries: Vec<ArchiveEntry>,
+    roots: BTreeMap<DeviceId, IndexCommitment>,
 }
 
 impl Fixture {
@@ -36,6 +40,8 @@ impl Fixture {
             owner,
             recovery,
             now,
+            entries: Vec::new(),
+            roots: BTreeMap::new(),
         }
     }
     fn next(&self) -> DeviceRoster {
@@ -59,6 +65,52 @@ impl Fixture {
             self.account.roster.apply(signed, self.now, self.p.crypto()),
             Ok(RosterChange::Applied)
         );
+        let crypto = self.p.crypto();
+        let (account, hash) = (self.owner.account, [self.entries.len() as u8 + 1; 32]);
+        let mut after = FrontierAccumulator::default();
+        after.append(hash, crypto).unwrap();
+        let root = IndexCommitment {
+            device: d.id,
+            count: 1,
+            root: after.root(crypto).unwrap(),
+        };
+        self.roots.insert(d.id, root);
+        let list = AuthoredIndexArchive {
+            device: d.id,
+            before: Default::default(),
+            pages: vec![RemovalManifestPage {
+                account,
+                device: d.id,
+                first_index: 0,
+                hashes: vec![hash],
+            }],
+            after,
+        };
+        let (entry, _) = seal_archive_payload(
+            &self.p,
+            account,
+            self.account.current_archive_binding(),
+            self.account.current_history_key().unwrap(),
+            INDEX_SPACE,
+            1,
+            &encode(&list).unwrap(),
+            d.signer(),
+            crate::authorship::AuthorRef {
+                device: d.id,
+                ..self.account.author_ref()
+            },
+        )
+        .unwrap();
+        self.entries.push(entry);
+    }
+    fn nothing(&self, device: DeviceId) -> IndexCommitment {
+        IndexCommitment {
+            device,
+            count: 0,
+            root: FrontierAccumulator::default()
+                .root(self.p.crypto())
+                .unwrap(),
+        }
     }
     fn settle(&mut self) {
         self.now.wall_secs += RECOVERY_DELAY_SECS;
@@ -68,6 +120,12 @@ impl Fixture {
     }
     fn recover(&mut self, drops: &[DeviceId]) -> ReleasedIndex {
         let mut r = self.next();
+        // Like every real copy, name each listed device.
+        let name = |d: &RosterEntry| match self.roots.get(&d.device) {
+            Some(root) => root.clone(),
+            None => self.nothing(d.device),
+        };
+        let roots = r.devices.iter().map(name).collect();
         r.removals = r
             .devices
             .iter()
@@ -83,12 +141,11 @@ impl Fixture {
             .apply(signed, self.now, self.p.crypto())
             .unwrap();
         self.settle();
-        // Isolate publisher selection with empty pre-loss indexes. The escrow
-        // integration suite covers the gated construction and nonempty proofs.
+        // The escrow integration suite covers the gated construction.
         ReleasedIndex {
             recovery,
             key: self.account.current_history_key().unwrap().clone(),
-            roots: vec![],
+            roots,
         }
     }
     fn propose(
@@ -106,7 +163,7 @@ impl Fixture {
         let crypto = self.p.crypto();
         let update = self.account.propose_released_removals(
             released,
-            std::iter::empty::<ArchiveEntry>(),
+            &self.entries,
             &[],
             self.now,
             crypto,
@@ -130,7 +187,7 @@ fn signing_the_missing_proofs_changes_nothing() {
         .account
         .propose_released_removals(
             &release,
-            std::iter::empty::<ArchiveEntry>(),
+            &f.entries,
             &[],
             f.now,
             f.p.crypto(),
@@ -161,6 +218,41 @@ fn second_release_uses_the_second_recovery_only() {
     let proposal = f.propose(&release, &mut Default::default()).unwrap();
     assert_eq!(proposal.roster.removals.len(), 1);
     assert_eq!(proposal.roster.removals[0].device, b.id);
+}
+
+/// The first list for a device is final, so an empty one would close its messages for good.
+#[test]
+fn a_device_that_the_copy_does_not_cover_gets_no_list() {
+    let mut f = Fixture::new();
+    let a = Device::generate(&f.p, f.owner.account).unwrap();
+    let b = Device::generate(&f.p, f.owner.account).unwrap();
+    let c = Device::generate(&f.p, f.owner.account).unwrap();
+    f.add(&a);
+    f.add(&c);
+    let d = Device::generate(&f.p, f.owner.account).unwrap();
+    f.add(&d);
+    let earlier = f.recover(&[a.id]);
+    f.add(&b);
+    let mut release = f.recover(&[b.id, c.id, d.id]);
+    release.roots = earlier.roots;
+    // The copy was made before its maker had seen a list of `a` or `d`. An earlier recovery
+    // removed `a`, this one removes `d`. `b` is newer than the copy.
+    for root in &mut release.roots {
+        if [a.id, d.id].contains(&root.device) {
+            *root = f.nothing(root.device);
+        }
+    }
+    let update = f.publish(&release, &mut Default::default()).unwrap();
+    let listed: Vec<_> = update.manifests.iter().map(|(id, _)| *id).collect();
+    assert_eq!(listed, [c.id]);
+    assert_eq!(
+        update.omitted,
+        BTreeMap::from([
+            (a.id, BackfillOmission::NotInCopy),
+            (b.id, BackfillOmission::NotInCopy),
+            (d.id, BackfillOmission::NotInCopy),
+        ])
+    );
 }
 
 #[test]
@@ -284,5 +376,152 @@ fn pending_device_change_is_retryable_without_a_fork() {
     assert_eq!(
         f.propose(&release, &mut events).unwrap().roster.prev,
         pending.hash(f.p.crypto()).unwrap()
+    );
+}
+
+/// A copy names the devices of the list it was made from. The log removes `z` before it adds
+/// `b`, and then this recovery removes `a` and `b`.
+#[test]
+fn a_copy_and_a_list_that_contradict_each_other_raise_the_alarm() {
+    use BackfillOmission::{ListMismatch, NotInList};
+    for (copy, doubtful, listed) in [
+        ("ab", "", "ab"),
+        // Made before `b` was added, or after a removal of `b` that nobody showed.
+        ("a", "b", "a"),
+        ("b", "a", "b"),
+        ("", "ab", ""),
+        // Names a device that the log never showed.
+        ("abx", "x", "ab"),
+        ("ax", "bx", "a"),
+        // Names `z`, which the newest list lacks, and fits a list from before that.
+        ("az", "", "az"),
+        ("z", "", "z"),
+        // Names `z`, but no list with these devices was shown.
+        ("abz", "", "abz"),
+    ] {
+        let mut f = Fixture::new();
+        let [z, a, b, x] = [0; 4].map(|_| Device::generate(&f.p, f.owner.account).unwrap());
+        f.add(&z);
+        f.add(&a);
+        f.recover(&[z.id]);
+        f.add(&b);
+        let mut release = f.recover(&[a.id, b.id]);
+        let names = [('z', &z), ('a', &a), ('b', &b), ('x', &x)];
+        let chosen = |which: &str| -> Vec<DeviceId> {
+            let mut ids: Vec<_> = names
+                .iter()
+                .filter(|(name, _)| which.contains(*name))
+                .map(|(_, device)| device.id)
+                .collect();
+            ids.sort();
+            ids
+        };
+        let named = |id: &DeviceId| f.roots.get(id).cloned().unwrap_or_else(|| f.nothing(*id));
+        release.roots = [f.owner.id]
+            .iter()
+            .chain(&chosen(copy))
+            .map(named)
+            .collect();
+
+        let mut events = crate::VecSink::default();
+        let (omitted, lists) = match f.publish(&release, &mut events) {
+            Ok(update) => (
+                update.omitted,
+                update.manifests.iter().map(|(id, _)| *id).collect(),
+            ),
+            Err(CoreError::BackfillAllOmitted { omitted }) => (omitted, vec![]),
+            Err(err) => panic!("copy {copy:?}: {err:?}"),
+        };
+        let told: Vec<_> = omitted
+            .into_iter()
+            .filter(|(_, reason)| matches!(reason, ListMismatch | NotInList))
+            .map(|(id, reason)| {
+                assert_eq!(reason == NotInList, id == x.id);
+                id
+            })
+            .collect();
+        assert_eq!(told, chosen(doubtful), "copy {copy:?}");
+        // The alarm doesn't hold back the list of any device that the copy proves.
+        assert_eq!(lists, chosen(listed), "copy {copy:?}");
+        let alarm =
+            |e: &crate::SecurityEvent| matches!(e, crate::SecurityEvent::DeviceListMismatch { .. });
+        assert_eq!(
+            events.0.iter().any(alarm),
+            !["ab", "az", "z"].contains(&copy),
+            "copy {copy:?}"
+        );
+        let older =
+            |e: &crate::SecurityEvent| matches!(e, crate::SecurityEvent::OlderCopyUsed { .. });
+        assert_eq!(
+            events.0.iter().any(older),
+            ["az", "z"].contains(&copy),
+            "copy {copy:?}"
+        );
+    }
+}
+
+#[test]
+fn required_objects_are_checked_when_every_device_is_omitted() {
+    let mut f = Fixture::new();
+    let a = Device::generate(&f.p, f.owner.account).unwrap();
+    f.add(&a);
+    let mut release = f.recover(&[a.id]);
+    for root in &mut release.roots {
+        *root = f.nothing(root.device);
+    }
+    let mut ask = |required: &[(DeviceId, [u8; 32])]| {
+        f.account
+            .propose_released_removals(
+                &release,
+                &f.entries,
+                required,
+                f.now,
+                f.p.crypto(),
+                &mut crate::VecSink::default(),
+            )
+            .map(|_| ())
+    };
+    let omitted = BTreeMap::from([(a.id, BackfillOmission::NotInCopy)]);
+    assert_eq!(ask(&[]), Err(CoreError::BackfillAllOmitted { omitted }));
+    assert_eq!(
+        ask(&[(a.id, [1; 32])]),
+        Err(CoreError::RemovalSealNotEscrowed)
+    );
+}
+
+/// `NotInCopy` is not the last word. The copy named `b` with no objects yet.
+#[test]
+fn a_better_copy_that_arrives_later_still_counts() {
+    let mut f = Fixture::new();
+    let a = Device::generate(&f.p, f.owner.account).unwrap();
+    let b = Device::generate(&f.p, f.owner.account).unwrap();
+    f.add(&a);
+    f.add(&b);
+    let better = f.recover(&[a.id, b.id]);
+    let empty = f.nothing(b.id);
+    let first = ReleasedIndex {
+        recovery: better.recovery,
+        key: better.key.clone(),
+        roots: better
+            .roots
+            .iter()
+            .map(|root| match root.device == b.id {
+                true => empty.clone(),
+                false => root.clone(),
+            })
+            .collect(),
+    };
+    let update = f.publish(&first, &mut Default::default()).unwrap();
+    assert_eq!(update.manifests[0].0, a.id);
+    assert_eq!(
+        update.omitted,
+        BTreeMap::from([(b.id, BackfillOmission::NotInCopy)])
+    );
+    f.settle();
+    let update = f.publish(&better, &mut Default::default()).unwrap();
+    assert_eq!(update.manifests[0].0, b.id);
+    assert_eq!(
+        update.omitted,
+        BTreeMap::from([(a.id, BackfillOmission::AlreadySealed)])
     );
 }

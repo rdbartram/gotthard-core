@@ -673,7 +673,7 @@ pub(crate) fn wrap_info_and_aad(
 ///
 /// Requires `older.space == newer.space` and `newer.epoch == older.epoch + 1`, and refuses
 /// [unconfirmed](HistoryKey::is_unconfirmed) keys so that nobody repeats a false key in good faith.
-// TODO(m1): no wrap-repair path exists yet; any future Q1.2 wrap-repair helper must
+// TODO(m1): only the account group has a repair path. A Q1.2 repair helper for spaces must
 // refuse Deny break edges computed by receivers.
 pub fn wrap(
     older: &HistoryKey,

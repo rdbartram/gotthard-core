@@ -77,6 +77,19 @@ pub trait DeliveryServer {
     ) -> Result<u64, PublishRefusal> {
         Ok(self.post(group, msg))
     }
+    /// Post a commit made in `epoch`. `None` if another one has already won that epoch.
+    /// No default, so that a server around another one can't bypass its check by accident.
+    fn post_commit(&mut self, group: [u8; 32], epoch: u64, commit: Vec<u8>) -> Option<u64>;
+    /// Post a commit made in `epoch` as the device that is logged in. An honest server checks
+    /// the login first (`NotOnList`), then the epoch (`Ok(None)` if another commit won it). No
+    /// default, so that a server around another one can't skip either check by accident.
+    fn post_commit_as(
+        &mut self,
+        login: &Login,
+        group: [u8; 32],
+        epoch: u64,
+        commit: Vec<u8>,
+    ) -> Result<Option<u64>, PublishRefusal>;
     fn fetch(&mut self, group: [u8; 32], since: u64) -> Vec<(u64, Vec<u8>)>;
     /// Store a blob. A late veto under `pending-veto/` is dropped, as [`Self::post_veto`] would.
     fn put_blob(&mut self, key: Vec<u8>, bytes: Vec<u8>);
@@ -150,6 +163,8 @@ pub struct HonestServer {
     #[cfg(test)]
     pub(crate) listed_only: Option<Vec<u8>>,
     messages: BTreeMap<[u8; 32], Vec<Vec<u8>>>,
+    // Epochs whose commit has been accepted.
+    won: BTreeSet<([u8; 32], u64)>,
     blobs: BTreeMap<Vec<u8>, Vec<u8>>,
     welcomes: BTreeMap<DeviceId, Vec<Vec<u8>>>,
     rosters: BTreeMap<AccountId, Vec<Vec<u8>>>,
@@ -169,6 +184,8 @@ pub struct HonestServer {
     // The only roster format this server knows, if not the current one.
     roster_format: Option<u16>,
     now: ServerTime,
+    // Writes of recovery copies and key shares that still arrive, if a test cuts the device off.
+    copy_writes_left: Option<usize>,
 }
 
 /// Which version of an account is in effect by the server's clock. The server uses it only to
@@ -610,6 +627,24 @@ impl HonestServer {
         log[position as usize] = vec![0xDE, 0xAD];
     }
 
+    /// The uploading device is lost after `writes` more writes of a recovery copy or a key share.
+    /// Later ones don't arrive. `None` lets everything through again.
+    pub fn lose_device_after_copy_writes(&mut self, writes: Option<usize>) {
+        self.copy_writes_left = writes;
+    }
+
+    /// False if a test has cut the device off before this write of a copy or a share.
+    fn copy_write_arrives(&mut self) -> bool {
+        match &mut self.copy_writes_left {
+            None => true,
+            Some(0) => false,
+            Some(left) => {
+                *left -= 1;
+                true
+            }
+        }
+    }
+
     /// Simulates a server that isn't updated yet and knows only `version_tag`. `None` is the
     /// update.
     pub fn set_roster_format(&mut self, version_tag: Option<u16>) {
@@ -1035,14 +1070,9 @@ pub(crate) fn veto_key(message: &PendingVetoMessage) -> Vec<u8> {
     .into_bytes()
 }
 
-impl DeliveryServer for HonestServer {
-    /// The server can't see which group belongs to whom, so the rule is the same for every one.
-    fn post_as(
-        &mut self,
-        login: &Login,
-        group: [u8; 32],
-        msg: Vec<u8>,
-    ) -> Result<u64, PublishRefusal> {
+impl HonestServer {
+    /// The device that is logged in must be on its account's list in effect (spec/02).
+    fn check_login(&self, login: &Login) -> Result<(), PublishRefusal> {
         let listed = match self.in_effect.get(&login.account) {
             Some(state) => state.view.history().last().is_some_and(|list| {
                 let mut devices = list.roster.devices.iter();
@@ -1051,16 +1081,47 @@ impl DeliveryServer for HonestServer {
             // After [`Self::replace_rosters`] this is a dishonest server, which asks nothing.
             None => self.rosters.contains_key(&login.account),
         };
-        if !listed {
-            return Err(PublishRefusal::NotOnList);
+        if listed {
+            Ok(())
+        } else {
+            Err(PublishRefusal::NotOnList)
         }
+    }
+}
+
+impl DeliveryServer for HonestServer {
+    /// The server can't see which group belongs to whom, so the rule is the same for every one.
+    fn post_as(
+        &mut self,
+        login: &Login,
+        group: [u8; 32],
+        msg: Vec<u8>,
+    ) -> Result<u64, PublishRefusal> {
+        self.check_login(login)?;
         Ok(self.post(group, msg))
+    }
+
+    fn post_commit_as(
+        &mut self,
+        login: &Login,
+        group: [u8; 32],
+        epoch: u64,
+        commit: Vec<u8>,
+    ) -> Result<Option<u64>, PublishRefusal> {
+        self.check_login(login)?;
+        Ok(self.post_commit(group, epoch, commit))
     }
 
     fn post(&mut self, group: [u8; 32], msg: Vec<u8>) -> u64 {
         let log = self.messages.entry(group).or_default();
         log.push(msg);
         log.len() as u64
+    }
+
+    fn post_commit(&mut self, group: [u8; 32], epoch: u64, commit: Vec<u8>) -> Option<u64> {
+        self.won
+            .insert((group, epoch))
+            .then(|| self.post(group, commit))
     }
 
     fn fetch(&mut self, group: [u8; 32], since: u64) -> Vec<(u64, Vec<u8>)> {
@@ -1075,6 +1136,10 @@ impl DeliveryServer for HonestServer {
     }
 
     fn put_blob(&mut self, key: Vec<u8>, bytes: Vec<u8>) {
+        let copy = [&b"recovery_seal"[..], b"tenant_seal"];
+        if copy.iter().any(|p| key.starts_with(p)) && !self.copy_write_arrives() {
+            return;
+        }
         if key.starts_with(b"pending-veto/") {
             match decode_exact::<PendingVetoMessage>(&bytes) {
                 Ok(message) => drop(self.accept_veto(key, bytes, &message)),
@@ -1173,12 +1238,18 @@ impl DeliveryServer for HonestServer {
     }
 
     fn escrow_upload(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>) {
+        if !self.copy_write_arrives() {
+            return;
+        }
         // First write wins: a stolen device must not be able to replace the share for a seal
         // and so block a later recovery.
         self.escrow.entry((account, account_epoch)).or_insert(share);
     }
 
     fn tenant_escrow_upload(&mut self, account: AccountId, account_epoch: u64, share: Vec<u8>) {
+        if !self.copy_write_arrives() {
+            return;
+        }
         self.tenant_escrow
             .entry((account, account_epoch))
             .or_insert(share);

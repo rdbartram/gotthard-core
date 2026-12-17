@@ -5,7 +5,7 @@ use crate::{
     authorship::{ciphertext_hash, verify_object_or_hold, AuthorVerification, SignedKind},
     frontier::{FrontierAccumulator, RemovalManifest},
     history::{archive_info_and_aad, decrypt_archive_payload, seal_archive_payload},
-    recovery::IndexCommitment,
+    recovery::{list_mismatch, IndexCommitment},
 };
 use zeroize::Zeroizing;
 
@@ -26,12 +26,14 @@ pub struct IndexArchiveCursor {
 /// For restart, protect the pre-open escrow request, share and matching
 /// encrypted tiers. Keep the code used for this recovery separate from the
 /// share and tiers. The newly issued code cannot reopen them. Retry through
-/// the local release gate. Once the backfill takes effect or returns
-/// `BackfillAllOmitted`, stop publishing and delete the request, share, tiers
+/// the local release gate. Once every dropped device has a list, either because
+/// the backfill took effect or because `BackfillAllOmitted` names only
+/// [`BackfillOmission::AlreadySealed`], stop publishing and delete the request, share, tiers
 /// and any stored copy of the old code. The search for old history needs only
 /// the released epoch and this device's first wrap above it. Save those two
 /// before publishing, not only when deleting the rest.
-/// While [`BackfillOmission::IndexMissing`] remains, publication is not finished.
+/// While any other reason remains, publication is not finished: a missing index can still
+/// arrive, and another copy can cover the other devices.
 pub struct ReleasedIndex {
     pub(crate) recovery: [u8; 32],
     pub(crate) roots: Vec<IndexCommitment>,
@@ -51,6 +53,16 @@ pub enum BackfillOmission {
     /// Its committed index could not be rebuilt from what was delivered. Not final:
     /// keep the release and publish again once this backfill is effective.
     IndexMissing,
+    /// The opened copy commits to no object of this device, for example because the device is
+    /// newer than the copy. Nothing is signed for it, so another copy can still cover it.
+    NotInCopy,
+    /// The opened copy and the newest device list disagree about this device, and nothing proves
+    /// that the copy is older. Tell the user, and keep the release. An honest person can see this
+    /// too, after losing every device right after adding one.
+    ListMismatch,
+    /// The opened copy names this device, and no list that the server showed does. The server is
+    /// not showing every list. Ask the user before you publish the proposal.
+    NotInList,
 }
 
 pub struct RecoveryManifests {
@@ -226,10 +238,7 @@ impl Account {
                 s.device == signer.device
                     && s.signature_key == signer.signature_key
                     && s.authored_root.is_none()
-            }) || !release
-                .roots
-                .iter()
-                .any(|r| r.device == signer.device && entry.space_epoch <= r.count)
+            }) || !release.roots.iter().any(|r| r.device == signer.device)
             {
                 return Err(CoreError::RemovalSealNotEscrowed);
             }
@@ -252,6 +261,37 @@ impl Account {
             object_hash: verified.object_hash,
             delta,
         })
+    }
+
+    /// One entry for a backfill. `None` if it is not usable: never a reason to stop.
+    fn backfill_delta(
+        &mut self,
+        entry: &ArchiveEntry,
+        released: &ReleasedIndex,
+        removals: &[crate::roster::RemovalSeal],
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<Option<SignedDelta>, CoreError> {
+        match self.verified_index_delta(
+            entry,
+            Some((released, removals)),
+            now,
+            crypto,
+            &mut NoopSink,
+        ) {
+            Ok(delta) => Ok(Some(delta)),
+            Err(
+                CoreError::Codec
+                | CoreError::HistoryWrapInvalid
+                | CoreError::AuthorUnknown
+                | CoreError::AuthorSignatureInvalid
+                | CoreError::RemovalSealNotEscrowed
+                | CoreError::HistoryGap { .. }
+                | CoreError::UnsupportedVersion(_)
+                | CoreError::LimitExceeded { .. },
+            ) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// Observe a peer's self-signed cumulative index while its signing key is listed.
@@ -319,6 +359,10 @@ impl Account {
 
     /// Publish only complete manifests bound to the opened tier and its recovery edge. Publish the
     /// signed change with them, then call [`Account::install_stored`].
+    /// A device that an earlier recovery removed is included if the opened tier commits to its
+    /// index and no list for it has been published since. A device for which the tier commits to
+    /// no object gets no list, not even an empty one, and is omitted as
+    /// [`BackfillOmission::NotInCopy`]: the first list is final.
     /// A device whose index cannot be rebuilt yet is omitted as
     /// [`BackfillOmission::IndexMissing`], so it does not hold back the others. If no
     /// device with a pre-loss index is complete, this returns
@@ -342,45 +386,74 @@ impl Account {
         // Only settled, verified versions can connect the opened tier to our tip.
         // Never publish a drop twice. A dropped device ID can't return (spec/02).
         let mut omitted = BTreeMap::new();
-        let (recovery, dropped) = {
+        let dropped = {
             let mut chain = self.roster.history();
-            let recovery = loop {
+            // Drops by this recovery and by earlier ones that still have no list.
+            let mut dropped = BTreeMap::new();
+            loop {
                 let row = chain.next().ok_or(CoreError::RemovalSealNotEscrowed)?;
+                for seal in &row.roster.removals {
+                    if seal.authored_root.is_none() {
+                        dropped.insert(seal.device, seal.clone());
+                    } else {
+                        dropped.remove(&seal.device);
+                    }
+                }
                 if row.signer_kind == SignerKind::Recovery && row.hash(crypto)? == released.recovery
                 {
-                    break row;
+                    if row.roster.removals.is_empty() {
+                        return Err(CoreError::RemovalSealNotEscrowed);
+                    }
+                    break;
                 }
-            };
-            let mut dropped: BTreeSet<_> =
-                recovery.roster.removals.iter().map(|s| s.device).collect();
-            if dropped.is_empty() {
-                return Err(CoreError::RemovalSealNotEscrowed);
             }
             for row in chain {
                 for seal in &row.roster.removals {
-                    if dropped.remove(&seal.device) {
+                    if dropped.remove(&seal.device).is_some() {
                         omitted.insert(seal.device, BackfillOmission::AlreadySealed);
                     }
                 }
             }
+            // The first list is final, so never sign an empty one for a device that this
+            // copy doesn't know. Another copy may still cover it.
+            dropped.retain(|device, _| {
+                let covered = released
+                    .roots
+                    .iter()
+                    .any(|root| root.device == *device && root.count > 0);
+                if !covered {
+                    omitted.insert(*device, BackfillOmission::NotInCopy);
+                }
+                covered
+            });
+            let mismatch = list_mismatch(
+                &self.roster,
+                released.recovery,
+                &released.roots,
+                crypto,
+                sink,
+            )?;
+            for (device, reason) in mismatch {
+                if !dropped.contains_key(&device) {
+                    omitted.insert(device, reason);
+                }
+            }
             if dropped.is_empty() {
+                // No list can cover a required object.
+                if !required.is_empty() {
+                    return Err(CoreError::RemovalSealNotEscrowed);
+                }
                 return Err(CoreError::BackfillAllOmitted { omitted });
             }
-            (recovery, dropped)
+            dropped
         };
         let mut next = parent.roster.clone();
         next.prev = parent.hash(crypto)?;
-        next.removals = recovery
-            .roster
-            .removals
-            .iter()
-            .filter(|seal| dropped.contains(&seal.device))
-            .cloned()
-            .collect();
+        next.removals = dropped.values().cloned().collect();
         let mut budgets: BTreeMap<_, _> = released
             .roots
             .iter()
-            .filter(|r| r.count != 0 && dropped.contains(&r.device))
+            .filter(|r| r.count != 0 && dropped.contains_key(&r.device))
             .map(|r| {
                 (
                     r.device,
@@ -392,8 +465,10 @@ impl Account {
             })
             .collect();
         let mut candidates = BTreeMap::<DeviceId, Vec<SignedDelta>>::new();
-        for entry in entries {
-            let entry = entry.borrow();
+        // Entries that run past the commitment, the nearest first.
+        let mut longer = BTreeMap::<DeviceId, BTreeMap<(u64, usize), E>>::new();
+        for (position, item) in entries.into_iter().enumerate() {
+            let entry: &ArchiveEntry = item.borrow();
             if entry.space != INDEX_SPACE
                 || entry.author.account != next.account
                 || entry.space_epoch == 0
@@ -404,6 +479,15 @@ impl Account {
                 continue;
             };
             if entry.space_epoch > *count {
+                // The device may have written more than the copy's maker had seen. Such an entry
+                // is opened only if no chain ends at the commitment. Keep those nearest to it.
+                if entry.account_epoch == released.key.epoch {
+                    let kept: &mut BTreeMap<_, _> = longer.entry(entry.author.device).or_default();
+                    kept.insert((entry.space_epoch, position), item);
+                    if kept.len() > crate::MAX_HISTORY_WALK {
+                        kept.pop_last();
+                    }
+                }
                 continue;
             }
             // Charge before signature verification or AEAD, including duplicates
@@ -418,62 +502,57 @@ impl Account {
                 continue;
             };
             *remaining = left;
-            match self.verified_index_delta(
-                entry,
-                Some((released, &next.removals)),
-                now,
-                crypto,
-                &mut NoopSink,
-            ) {
-                Ok(delta) => candidates
+            let delta = self.backfill_delta(entry, released, &next.removals, now, crypto)?;
+            if let Some(delta) = delta {
+                candidates
                     .entry(delta.delta.device)
                     .or_default()
-                    .push(delta),
-                Err(
-                    CoreError::Codec
-                    | CoreError::HistoryWrapInvalid
-                    | CoreError::AuthorUnknown
-                    | CoreError::AuthorSignatureInvalid
-                    | CoreError::RemovalSealNotEscrowed
-                    | CoreError::HistoryGap { .. }
-                    | CoreError::UnsupportedVersion(_)
-                    | CoreError::LimitExceeded { .. },
-                ) => continue,
+                    .push(delta);
+            }
+        }
+        let mut rebuilt = BTreeMap::new();
+        for device in dropped.keys() {
+            let commitment = released
+                .roots
+                .iter()
+                .find(|root| root.device == *device)
+                .ok_or(CoreError::RemovalSealNotEscrowed)?;
+            let mut deltas = candidates.remove(device).unwrap_or_default();
+            let mut manifest = rebuild(commitment, &deltas, crypto);
+            if matches!(manifest, Err(CoreError::RemovalSealNotEscrowed)) {
+                for item in longer.remove(device).unwrap_or_default().into_values() {
+                    let entry = item.borrow();
+                    deltas.extend(self.backfill_delta(
+                        entry,
+                        released,
+                        &next.removals,
+                        now,
+                        crypto,
+                    )?);
+                }
+                manifest = rebuild(commitment, &deltas, crypto);
+            }
+            match manifest {
+                Ok(manifest) => {
+                    rebuilt.insert(*device, manifest);
+                }
+                Err(CoreError::RemovalSealNotEscrowed) => (),
                 Err(err) => return Err(err),
             }
         }
         let mut manifests = Vec::new();
         let mut missing = BTreeSet::new();
         for seal in &mut next.removals {
-            let manifest = match released
-                .roots
-                .iter()
-                .find(|root| root.device == seal.device)
-            {
-                Some(commitment) if commitment.count > 0 => match rebuild(
-                    commitment,
-                    candidates
-                        .get(&seal.device)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]),
-                    crypto,
-                ) {
-                    Ok(manifest) => manifest,
-                    Err(CoreError::RemovalSealNotEscrowed) => {
-                        missing.insert(seal.device);
-                        continue;
-                    }
-                    Err(err) => return Err(err),
-                },
-                _ => crate::frontier::build(&[], crypto)?,
+            let Some(manifest) = rebuilt.remove(&seal.device) else {
+                missing.insert(seal.device);
+                continue;
             };
             seal.authored_count = manifest.count();
             seal.authored_root = Some(manifest.root());
             manifests.push((seal.device, manifest));
         }
         if !missing.is_empty() {
-            // Empty lists alone restore nothing, and their delay would hold up the rest.
-            if manifests.iter().all(|(_, manifest)| manifest.count() == 0) {
+            if manifests.is_empty() {
                 return Err(CoreError::RemovalSealNotEscrowed);
             }
             next.removals.retain(|seal| !missing.contains(&seal.device));

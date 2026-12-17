@@ -1,30 +1,34 @@
 //! A person joins a company and then loses every device, before or after a device has sealed
 //! the old messages to the company as well (spec/03 "Tenant seal upload").
 use gotthard_core::{
-    account::Account,
+    account::{Account, BackfillOmission, ReleasedIndex},
+    authorship::{AuthorDirectory, AuthorStatus, RemovalSealRef, VerifiedAuthor},
     decode_exact,
     device::Device,
+    frontier::{self, AccumulatorProof, RemovalManifest},
     generate_recovery_key,
     history::{wrap, ArchiveEntry, HistoryKey},
     recovery::{
-        complete_recovery, observe_recovery, observe_tenant_recovery, open_immediate_seal,
-        open_immediate_seal_with_keypair, open_tenant_history_seal, start_recovery,
-        start_tenant_recovery, EscrowRequest, ImmediateOpened, RecoverySeal,
+        complete_recovery, observe_recovery, observe_tenant_recovery, open_history_seal,
+        open_history_seal_with_keypair, open_immediate_seal, open_immediate_seal_with_keypair,
+        open_tenant_history_seal, start_recovery, start_tenant_recovery, EscrowRequest,
+        ImmediateOpened, RecoverySeal,
     },
     roster::{
-        PendingVeto, PendingVetoMessage, ReleaseDecision, RosterChange, RosterView, ServerTime,
-        SignedRoster, SignedTenantPolicy, SignerKind, TenantAccountAccess, TenantEnrolmentAnchor,
-        TenantHistoryRelease, TenantRecoveryPolicy, RECOVERY_DELAY_SECS,
+        PendingVeto, PendingVetoMessage, RecoverySignerKind, ReleaseDecision, RosterChange,
+        RosterView, ServerTime, SignedRoster, SignedTenantPolicy, SignerKind, TenantAccountAccess,
+        TenantEnrolmentAnchor, TenantHistoryRelease, TenantRecoveryPolicy, RECOVERY_DELAY_SECS,
     },
     space::SpaceRule,
-    AccountId, CoreError, ItemId, RecoveryCode, SecurityEvent, SpaceId, TenantId, VecSink,
+    AccountId, AdmissionReason, CoreError, DeviceId, ItemId, RecoveryCode, SecurityEvent,
+    SecurityEventSink, SpaceId, TenantId, TimeSample, VecSink,
 };
 use gotthard_testkit::{
     archive_blob_key, recovery_history_seal_blob_key, recovery_seal_blob_key, sample,
     tenant_history_seal_blob_key, tenant_seal_blob_key, wrap_blob_key, DeliveryServer,
-    HonestServer, PublishRefusal, TestClient,
+    HonestServer, OldHistory, PublishRefusal, TestClient,
 };
-use openmls::prelude::HpkeKeyPair;
+use openmls::prelude::{GroupId, HpkeKeyPair, MlsGroup, OpenMlsCrypto};
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::OpenMlsProvider;
 
@@ -73,10 +77,26 @@ fn seal_at(s: &mut HonestServer, key: &[u8]) -> Option<RecoverySeal> {
     s.get_blob(key).map(|raw| decode_exact(&raw).unwrap())
 }
 
-/// Anna writes a message, saves a copy for her printed code and joins a company.
-fn joined() -> (Lost, TestClient) {
+/// Anna writes a message, saves a copy for her printed code and joins a company. Joining has
+/// taken effect, but no device of hers has been online since.
+fn joined_but_offline() -> (Lost, TestClient) {
     let mut s = HonestServer::default();
-    let (mut anna, code) = TestClient::first_device(&mut s, sample(10));
+    let (anna, code) = TestClient::first_device(&mut s, sample(10));
+    join_company(s, anna, code)
+}
+
+/// As above, and Anna's device has been online since.
+fn joined() -> (Lost, TestClient) {
+    let (mut l, mut anna) = joined_but_offline();
+    anna.sync(&mut l.s, sample(JOINED)).unwrap();
+    (l, anna)
+}
+
+fn join_company(
+    mut s: HonestServer,
+    mut anna: TestClient,
+    code: RecoveryCode,
+) -> (Lost, TestClient) {
     let account = anna.device.account;
     let space = anna.create_space(&mut s, SpaceRule::default());
     let old = anna.post_item(&mut s, space, OLD);
@@ -114,7 +134,6 @@ fn joined() -> (Lost, TestClient) {
         .install_stored(&roster, sample(JOIN), anna.p.crypto(), &mut sink)
         .unwrap();
     s.set_server_time(ServerTime(JOINED));
-    anna.sync(&mut s, sample(JOINED)).unwrap();
     let tip = anna.account.roster().effective(sample(JOINED));
     assert!(tip.tenant_seal_key.is_some());
 
@@ -281,9 +300,7 @@ impl Lost {
 
 #[test]
 fn without_a_company_copy_the_company_changes_the_device_list_and_nothing_more() {
-    let (mut l, mut anna) = joined();
-    // Joining takes effect without an account commit, so a sync uploads no copy.
-    anna.sync(&mut l.s, sample(LOSS - 1)).unwrap();
+    let (mut l, anna) = joined_but_offline();
     drop(anna);
     assert!(l.company_copy().is_none());
 
@@ -301,7 +318,7 @@ fn without_a_company_copy_the_company_changes_the_device_list_and_nothing_more()
 
 #[test]
 fn without_a_company_copy_the_printed_code_alone_brings_the_old_messages_back() {
-    let (mut l, anna) = joined();
+    let (mut l, anna) = joined_but_offline();
     drop(anna);
     let (mut anna, _) = l.recover_with_code(LOSS).unwrap();
     assert_eq!(anna.read_item(&mut l.s, l.space, l.old).unwrap(), OLD);
@@ -311,7 +328,7 @@ fn without_a_company_copy_the_printed_code_alone_brings_the_old_messages_back() 
 
 #[test]
 fn after_a_company_recovery_the_printed_code_opens_the_account_but_no_old_messages() {
-    let (mut l, anna) = joined();
+    let (mut l, anna) = joined_but_offline();
     drop(anna);
     let mut new = l.company_recovers(LOSS);
     let copy = l.code_copy();
@@ -325,7 +342,7 @@ fn after_a_company_recovery_the_printed_code_opens_the_account_but_no_old_messag
 #[test]
 #[ignore = "finding F1: the code's copy is signed by a device that the company recovery removed, so recovery with the code stops with KeyNotInRoster"]
 fn the_printed_code_still_works_after_a_company_recovery() {
-    let (mut l, anna) = joined();
+    let (mut l, anna) = joined_but_offline();
     drop(anna);
     l.company_recovers(LOSS);
     let (mut anna, _) = l.recover_with_code(LOSS + 10).unwrap();
@@ -335,7 +352,7 @@ fn the_printed_code_still_works_after_a_company_recovery() {
 #[test]
 #[ignore = "finding F1: the new device's copies replace the old ones and don't reach back before the loss, so reading the old message stops with NotInRoster. If the repair is to keep the old copies, this test must keep them too"]
 fn the_printed_code_still_works_after_the_new_device_uploaded_its_copies() {
-    let (mut l, anna) = joined();
+    let (mut l, anna) = joined_but_offline();
     drop(anna);
     let mut new = l.company_recovers(LOSS);
     let copy = l.code_copy();
@@ -357,15 +374,30 @@ fn recovered_with_company_copy() -> (Lost, NewDevice, Account) {
 fn recovered_after(
     before: impl FnOnce(&mut Lost, &TestClient, &[SignedRoster]),
 ) -> (Lost, NewDevice, Account) {
-    let (mut l, mut anna) = joined();
-    let epoch = anna
-        .checkpoint_history(&mut l.s, sample(JOINED + 10))
-        .unwrap();
+    let (l, anna) = joined();
+    let (l, new, account, events) = company_recovers_to_the_end(l, anna, before);
+    assert!(!events.iter().any(mismatch));
+    (l, new, account)
+}
+
+fn mismatch(event: &SecurityEvent) -> bool {
+    matches!(event, SecurityEvent::DeviceListMismatch { .. })
+}
+
+/// Also returns what the admin hears when the old key opens.
+fn company_recovers_to_the_end(
+    mut l: Lost,
+    anna: TestClient,
+    before: impl FnOnce(&mut Lost, &TestClient, &[SignedRoster]),
+) -> (Lost, NewDevice, Account, Vec<SecurityEvent>) {
+    let epoch = anna.account.epoch();
     let group = anna.account.id();
     let old_keys: Vec<HistoryKey> = (0..=epoch)
-        .map(|e| {
-            let key = anna.account.history().get(group, e).unwrap();
-            HistoryKey::from_bytes(group, e, key.as_bytes().try_into().unwrap())
+        .filter_map(|e| {
+            // A commit that a test posts by hand comes without a wrap, so its key is missing.
+            let key = anna.account.history().get(group, e)?;
+            let key = key.as_bytes().try_into().unwrap();
+            Some(HistoryKey::from_bytes(group, e, key))
         })
         .collect();
     let in_effect = chain(&mut l.s, l.account);
@@ -393,6 +425,7 @@ fn recovered_after(
     let (share_epoch, share) = released.unwrap();
     assert_eq!(share_epoch, epoch);
     let seal = seal_at(&mut l.s, &tenant_history_seal_blob_key(l.account)).unwrap();
+    let mut heard = VecSink::default();
     let (key, _) = open_tenant_history_seal(
         &l.company.seal,
         &share.try_into().unwrap(),
@@ -403,13 +436,13 @@ fn recovered_after(
         sample(done),
         None,
         crypto,
-        &mut VecSink::default(),
+        &mut heard,
     )
     .unwrap();
     // The admin holds Anna's real key. Walking back from it gives the earlier ones.
     assert_eq!(key.as_bytes(), old_keys.last().unwrap().as_bytes());
     account.history_mut().extend(old_keys);
-    (l, new, account)
+    (l, new, account, heard.0)
 }
 
 #[test]
@@ -426,6 +459,116 @@ fn with_a_company_copy_the_account_comes_back_and_the_admin_gets_the_old_key() {
 fn with_a_company_copy_the_old_messages_come_back() {
     let (mut l, new, mut account) = recovered_with_company_copy();
     l.open_old_archive(&new, &mut account).unwrap();
+}
+
+/// `by` commits the MLS Remove that matches the removal of `gone`.
+fn post_removal(s: &mut HonestServer, by: &TestClient, gone: &Device) {
+    let id = by.account.id();
+    let mut group = MlsGroup::load(by.p.storage(), &GroupId::from_slice(&id.0))
+        .unwrap()
+        .unwrap();
+    let leaf = group
+        .members()
+        .find(|m| m.signature_key == gone.public_key())
+        .unwrap()
+        .index;
+    let (remove, _, _) = group
+        .remove_members(&by.p, by.device.signer(), &[leaf])
+        .unwrap();
+    s.post(id.0, bytes(&remove));
+}
+
+/// Two everyday orders after which the printed code must work at once. The laptop adds a tablet,
+/// and the phone syncs. Or the laptop also takes the phone out again, and the tablet syncs.
+/// If the syncing device uploaded copies too, they wouldn't fit the laptop's share.
+#[test]
+fn the_code_works_right_after_pairing_and_right_after_a_removal() {
+    for removed in [false, true] {
+        let mut s = HonestServer::default();
+        let (mut laptop, code) = TestClient::first_device(&mut s, sample(10));
+        let space = laptop.create_space(&mut s, SpaceRule::default());
+        let old = laptop.post_item(&mut s, space, OLD);
+        let mut phone = laptop.add_own_device(&mut s, sample(11));
+        let mut watch = laptop.add_own_device(&mut s, sample(11));
+        let mut tablet = laptop.add_own_device(&mut s, sample(12));
+        phone.sync(&mut s, sample(13)).unwrap();
+        let mut at = 14;
+        if removed {
+            at = 2 * RECOVERY_DELAY_SECS;
+            s.set_server_time(ServerTime(at));
+            let id = phone.device.id;
+            laptop.revoke_device(&mut s, id, sample(at)).unwrap();
+            watch.sync(&mut s, sample(at)).unwrap();
+            // The test client can't do this itself yet, so the watch does it by hand.
+            post_removal(&mut s, &watch, &phone.device);
+            laptop.sync(&mut s, sample(at)).unwrap();
+            laptop.checkpoint_history(&mut s, sample(at)).unwrap();
+            tablet.sync(&mut s, sample(at + 1)).unwrap();
+        }
+        let account = laptop.device.account;
+        drop((laptop, phone, watch, tablet));
+        let (start, done) = (sample(at + 10), at + 10 + RECOVERY_DELAY_SECS);
+        let (mut anna, _) =
+            TestClient::recover(&mut s, &code, account, start, sample(done)).unwrap();
+        let told = anna.sync(&mut s, sample(done + RECOVERY_DELAY_SECS));
+        // After the removal the watch was not online again, so its own list is still missing.
+        let missing = Err(CoreError::RemovalSealNotEscrowed);
+        assert_eq!(told.map(drop), if removed { missing } else { Ok(()) });
+        // The commit by hand has no history wrap. The laptop and the tablet made one each.
+        assert_eq!(anna.read_item(&mut s, space, old).unwrap(), OLD);
+    }
+}
+
+/// Anna removes her phone, and the laptop then makes a company copy. She loses everything, and
+/// the server hides the list with the removal. The copy that the admin opens shows it.
+#[test]
+fn the_admin_hears_that_the_server_hid_a_removal() {
+    for hidden in [false, true] {
+        let mut s = HonestServer::default();
+        let (mut laptop, code) = TestClient::first_device(&mut s, sample(10));
+        let phone = laptop.add_own_device(&mut s, sample(11));
+        let mut tablet = laptop.add_own_device(&mut s, sample(12));
+        laptop.sync(&mut s, sample(13)).unwrap();
+        let (mut l, mut laptop) = join_company(s, laptop, code);
+        laptop.sync(&mut l.s, sample(JOINED)).unwrap();
+        tablet.sync(&mut l.s, sample(JOINED)).unwrap();
+        let shown = l.s.rosters(l.account);
+
+        let at = JOINED + 500;
+        l.s.set_server_time(ServerTime(at));
+        laptop
+            .revoke_device(&mut l.s, phone.device.id, sample(at))
+            .unwrap();
+        post_removal(&mut l.s, &tablet, &phone.device);
+        laptop.sync(&mut l.s, sample(at)).unwrap();
+        laptop.checkpoint_history(&mut l.s, sample(at)).unwrap();
+        assert_eq!(l.s.rosters(l.account).len(), shown.len() + 1);
+        if hidden {
+            l.s.replace_rosters(l.account, shown);
+        }
+        drop((phone, tablet));
+        let (.., events) = company_recovers_to_the_end(l, laptop, |_, _, _| ());
+        assert_eq!(events.iter().any(mismatch), hidden);
+    }
+}
+
+/// The company recovered Anna's account, and the new device made copies for her printed code.
+/// The server then hides the company's recovery. The newest copy names a device that the shown
+/// list lacks, so the printed code doesn't get as far as the old messages.
+#[test]
+fn hiding_a_company_recovery_stops_the_printed_code() {
+    let (mut l, anna) = joined_but_offline();
+    drop(anna);
+    let shown = l.s.rosters(l.account);
+    let mut new = l.company_recovers(LOSS);
+    let copy = l.code_copy();
+    let mut account = l.join(&mut new, &copy, LOSS);
+    l.upload_code_copies(&new, &mut account);
+    l.s.replace_rosters(l.account, shown);
+    assert_eq!(
+        l.recover_with_code(LOSS + 10).map(|_| ()).err(),
+        Some(CoreError::AdmissionDenied(AdmissionReason::KeyNotInRoster))
+    );
 }
 
 // c) Messages written after the newest copy.
@@ -452,11 +595,673 @@ fn messages_after_the_newest_copy_stay_closed() {
 }
 
 #[test]
-#[ignore = "finding F3: after the last sync the app gets no event or omission, although messages after the newest copy are lost. This accepts any event: ask for the right one once it exists"]
 fn the_app_hears_that_messages_after_the_newest_copy_are_missing() {
     let (mut l, _) = lost_after_the_newest_copy();
-    let (anna, events) = l.recover_with_code(LOSS).unwrap();
-    assert!(!events.is_empty() || !anna.backfill_omissions.is_empty());
+    let (anna, _) = l.recover_with_code(LOSS).unwrap();
+    // The archive entry of the next space epoch. Every later sync says so again.
+    let missing = OldHistory::LookingForMore { unopened: 1 };
+    assert_eq!(anna.old_history(), missing);
+}
+
+/// The limit of that count: a message in the copy's own space epoch has no archive entry, so
+/// the app learns that it is closed only when it reads it.
+#[test]
+fn a_late_message_in_the_same_space_epoch_is_noticed_only_on_reading() {
+    let (mut l, mut anna) = joined();
+    let late = anna.post_item(&mut l.s, l.space, b"same space epoch");
+    drop(anna);
+    let (mut anna, _) = l.recover_with_code(LOSS).unwrap();
+    let nothing_listed = OldHistory::LookingForMore { unopened: 0 };
+    assert_eq!(anna.old_history(), nothing_listed);
+    assert_eq!(
+        anna.read_item(&mut l.s, l.space, late),
+        Err(CoreError::AuthorNotCovered)
+    );
+}
+
+// d) The company copy is made when joining takes effect.
+
+#[test]
+fn the_first_sync_after_joining_makes_the_company_copy_once() {
+    let (mut l, mut anna) = joined_but_offline();
+    assert!(l.company_copy().is_none());
+    anna.sync(&mut l.s, sample(JOINED)).unwrap();
+    let epoch = anna.account.epoch();
+    assert_eq!(l.company_copy().unwrap().account_epoch, epoch);
+    // Once is enough.
+    anna.sync(&mut l.s, sample(JOINED + 1)).unwrap();
+    assert_eq!(anna.account.epoch(), epoch);
+    // The copy for the printed code still works too.
+    drop(anna);
+    let (mut anna, _) = l.recover_with_code(LOSS).unwrap();
+    assert_eq!(anna.read_item(&mut l.s, l.space, l.old).unwrap(), OLD);
+}
+
+#[test]
+fn both_copies_open_when_two_devices_were_online_after_joining() {
+    let mut s = HonestServer::default();
+    let (mut phone, code) = TestClient::first_device(&mut s, sample(10));
+    let mut laptop = phone.add_own_device(&mut s, sample(11));
+    laptop.sync(&mut s, sample(12)).unwrap();
+    let (mut l, mut phone) = join_company(s, phone, code);
+    laptop.sync(&mut l.s, sample(JOIN)).unwrap();
+    for at in [JOINED, JOINED + 1] {
+        phone.sync(&mut l.s, sample(at)).unwrap();
+        laptop.sync(&mut l.s, sample(at)).unwrap();
+    }
+    assert_eq!(phone.account.epoch(), laptop.account.epoch());
+    let epoch = phone.account.epoch();
+    drop((phone, laptop));
+
+    // Both tiers and the stored share of the company copy belong together.
+    let copy = l.company_copy().unwrap();
+    assert_eq!(copy.account_epoch, epoch);
+    let (share_epoch, share) = l.s.latest_tenant_escrow_share(l.account).unwrap();
+    assert_eq!(share_epoch, epoch);
+    let seal = seal_at(&mut l.s, &tenant_history_seal_blob_key(l.account)).unwrap();
+    open_history_seal_with_keypair(
+        &l.company.seal,
+        &share.try_into().unwrap(),
+        &seal,
+        &copy,
+        l.account,
+        l.company.p.crypto(),
+    )
+    .unwrap();
+
+    let (mut anna, _) = l.recover_with_code(LOSS).unwrap();
+    assert_eq!(anna.read_item(&mut l.s, l.space, l.old).unwrap(), OLD);
+}
+
+/// Both parts of the printed code's copy open with the share that the server kept.
+fn code_copy_opens(
+    s: &mut HonestServer,
+    code: &RecoveryCode,
+    account: AccountId,
+) -> Result<u64, CoreError> {
+    let p = Provider::new().unwrap();
+    let now = seal_at(s, &recovery_seal_blob_key(account)).unwrap();
+    let later = seal_at(s, &recovery_history_seal_blob_key(account)).unwrap();
+    let opened = open_immediate_seal(code, &now, account, p.crypto())?;
+    let epoch = opened.account_epoch;
+    let share = s.stored_escrow_share(account, epoch).unwrap();
+    let share = share.try_into().unwrap();
+    open_history_seal(code, &share, &later, &opened, account, p.crypto())?;
+    Ok(epoch)
+}
+
+impl Lost {
+    fn both_copies_open(&mut self) -> Result<(u64, u64), CoreError> {
+        let code = code_copy_opens(&mut self.s, &self.code, self.account)?;
+        let now = seal_at(&mut self.s, &tenant_seal_blob_key(self.account)).unwrap();
+        let later = seal_at(&mut self.s, &tenant_history_seal_blob_key(self.account)).unwrap();
+        let (kp, crypto) = (&self.company.seal, self.company.p.crypto());
+        let opened = open_immediate_seal_with_keypair(kp, &now, self.account, crypto)?;
+        let (epoch, share) = self.s.latest_tenant_escrow_share(self.account).unwrap();
+        let share = share.try_into().unwrap();
+        open_history_seal_with_keypair(kp, &share, &later, &opened, self.account, crypto)?;
+        Ok((code, epoch))
+    }
+}
+
+/// Phone and laptop, both in the company, both up to date, and both have made a company copy.
+fn two_joined() -> (Lost, TestClient, TestClient) {
+    let mut s = HonestServer::default();
+    let (mut phone, code) = TestClient::first_device(&mut s, sample(10));
+    let mut laptop = phone.add_own_device(&mut s, sample(11));
+    laptop.sync(&mut s, sample(12)).unwrap();
+    let (mut l, mut phone) = join_company(s, phone, code);
+    laptop.sync(&mut l.s, sample(JOIN)).unwrap();
+    phone.sync(&mut l.s, sample(JOINED)).unwrap();
+    laptop.sync(&mut l.s, sample(JOINED)).unwrap();
+    phone.sync(&mut l.s, sample(JOINED)).unwrap();
+    assert_eq!(phone.account.epoch(), laptop.account.epoch());
+    (l, phone, laptop)
+}
+
+/// Only the device that made a commit uploads copies for it. A laptop that catches up on two
+/// commits passes through the first one, and must not replace the copy of the second.
+#[test]
+fn a_device_that_catches_up_leaves_both_copies_alone() {
+    let (mut l, mut phone, mut laptop) = two_joined();
+    for at in [1, 2] {
+        phone
+            .checkpoint_history(&mut l.s, sample(JOINED + at))
+            .unwrap();
+    }
+    let epoch = phone.account.epoch();
+    assert_eq!(l.both_copies_open(), Ok((epoch, epoch)));
+    laptop.sync(&mut l.s, sample(JOINED + 3)).unwrap();
+    assert_eq!(laptop.account.epoch(), epoch);
+    assert_eq!(l.both_copies_open(), Ok((epoch, epoch)));
+    drop((phone, laptop));
+    let (mut anna, _) = l.recover_with_code(LOSS).unwrap();
+    assert_eq!(anna.read_item(&mut l.s, l.space, l.old).unwrap(), OLD);
+}
+
+/// Every order of `steps` steps. In a step, one device syncs, or syncs and commits. The copy for
+/// the printed code opens after each step.
+fn every_order(devices: usize, steps: u32) {
+    let choices = 2 * devices;
+    for order in 0..choices.pow(steps) {
+        let mut s = HonestServer::default();
+        let (first, code) = TestClient::first_device(&mut s, sample(10));
+        let account = first.device.account;
+        let mut own = vec![first];
+        for at in 11..10 + devices as u64 {
+            let new = own[0].add_own_device(&mut s, sample(at));
+            for other in &mut own[1..] {
+                other.sync(&mut s, sample(at)).unwrap();
+            }
+            own.push(new);
+        }
+        let order: Vec<_> = (0..steps)
+            .map(|i| order / choices.pow(i) % choices)
+            .collect();
+        for (at, step) in (20..).zip(&order) {
+            let device = &mut own[step % devices];
+            device.sync(&mut s, sample(at)).unwrap();
+            if *step >= devices {
+                device.checkpoint_history(&mut s, sample(at)).unwrap();
+            }
+            let opened = code_copy_opens(&mut s, &code, account);
+            assert!(opened.is_ok(), "{order:?} at {at}: {opened:?}");
+        }
+    }
+}
+
+#[test]
+fn the_copy_opens_after_every_order_of_syncs_and_commits() {
+    every_order(2, 3);
+}
+
+#[test]
+#[ignore = "full run, in the release step of scripts/ci-local.sh"]
+fn the_copy_opens_after_every_order_of_syncs_and_commits_full() {
+    every_order(3, 4);
+}
+
+/// Phone and laptop commit at the same moment. The server takes the phone's. The laptop uploads
+/// nothing, because its copy would lead to a group that nobody else is in.
+#[test]
+fn of_two_commits_at_the_same_moment_only_the_accepted_one_gets_copies() {
+    let (mut l, mut phone, mut laptop) = two_joined();
+    let now = sample(JOINED + 1);
+    phone.checkpoint_history(&mut l.s, now).unwrap();
+    let epoch = phone.account.epoch();
+    let refused = laptop.checkpoint_history(&mut l.s, now);
+    assert_eq!(
+        refused,
+        Err(CoreError::Mls("another commit won this account epoch"))
+    );
+    assert_eq!(l.both_copies_open(), Ok((epoch, epoch)));
+    assert_eq!(phone.sync(&mut l.s, sample(JOINED + 2)), Ok(vec![]));
+    drop((phone, laptop));
+    // The copy leads into the phone's group.
+    let (s, done) = (&mut l.s, LOSS + RECOVERY_DELAY_SECS);
+    let (mut anna, _) =
+        TestClient::recover(s, &l.code, l.account, sample(LOSS), sample(done)).unwrap();
+    assert_eq!(anna.sync(s, sample(done)), Ok(vec![]));
+    assert!(anna.account.epoch() > epoch);
+}
+
+/// The server has accepted the laptop's commit, and then the laptop is lost with the copies for
+/// it. The copies before that commit still open, with the code and for the company.
+#[test]
+fn a_device_lost_before_its_upload_leaves_the_older_copies_valid() {
+    let (mut l, mut anna) = joined();
+    let epoch = anna.account.epoch();
+    anna.commit_epoch(&mut l.s, sample(JOINED + 1)).unwrap();
+    assert_eq!(anna.account.epoch(), epoch + 1);
+    drop(anna);
+    assert_eq!(l.both_copies_open(), Ok((epoch, epoch)));
+    let (mut anna, _) = l.recover_with_code(LOSS).unwrap();
+    assert_eq!(anna.read_item(&mut l.s, l.space, l.old).unwrap(), OLD);
+}
+
+/// As above, but Anna still has her phone. After an hour it makes the missing copies itself.
+#[test]
+fn another_device_replaces_missing_copies_once() {
+    let (mut l, mut phone, mut laptop) = two_joined();
+    let epoch = phone.account.epoch();
+    laptop.commit_epoch(&mut l.s, sample(JOINED + 1)).unwrap();
+    drop(laptop);
+    let first = JOINED + 2;
+    phone.sync(&mut l.s, sample(first)).unwrap();
+    phone.sync(&mut l.s, sample(first + 3599)).unwrap();
+    assert_eq!(phone.account.epoch(), epoch + 1);
+    assert_eq!(l.both_copies_open(), Ok((epoch, epoch)));
+    for at in [3600, 3601, 2 * 3600, 3 * 3600] {
+        phone.sync(&mut l.s, sample(first + at)).unwrap();
+        assert_eq!(phone.account.epoch(), epoch + 2);
+        assert_eq!(l.both_copies_open(), Ok((epoch + 2, epoch + 2)));
+    }
+}
+
+/// The laptop is lost in the middle of its uploads, after any of them. A copy only counts as
+/// stored once its label is, so the phone always sees what is missing and steps in after an hour.
+#[test]
+fn a_device_lost_between_its_uploads_is_replaced_after_an_hour() {
+    // The code's copy, its share, the company's copy and its share: six writes in all.
+    for arrived in 1..6 {
+        let (mut l, mut phone, mut laptop) = two_joined();
+        let epoch = phone.account.epoch();
+        l.s.lose_device_after_copy_writes(Some(arrived));
+        laptop
+            .checkpoint_history(&mut l.s, sample(JOINED + 1))
+            .unwrap();
+        l.s.lose_device_after_copy_writes(None);
+        drop(laptop);
+        let first = JOINED + 2;
+        phone.sync(&mut l.s, sample(first)).unwrap();
+        phone.sync(&mut l.s, sample(first + 3600)).unwrap();
+        assert_eq!(phone.account.epoch(), epoch + 2, "after {arrived} writes");
+        assert_eq!(l.both_copies_open(), Ok((epoch + 2, epoch + 2)));
+    }
+    // Without a company there are three writes.
+    for arrived in 1..3 {
+        let mut s = HonestServer::default();
+        let (mut phone, code) = TestClient::first_device(&mut s, sample(10));
+        let mut laptop = phone.add_own_device(&mut s, sample(11));
+        laptop.sync(&mut s, sample(12)).unwrap();
+        phone.sync(&mut s, sample(13)).unwrap();
+        let epoch = phone.account.epoch();
+        s.lose_device_after_copy_writes(Some(arrived));
+        laptop.checkpoint_history(&mut s, sample(20)).unwrap();
+        s.lose_device_after_copy_writes(None);
+        drop(laptop);
+        phone.sync(&mut s, sample(30)).unwrap();
+        phone.sync(&mut s, sample(30 + 3600)).unwrap();
+        let account = phone.device.account;
+        assert_eq!(code_copy_opens(&mut s, &code, account), Ok(epoch + 2));
+    }
+}
+
+/// Anna has a phone, a laptop and a tablet. The laptop is lost after the first of its three copy
+/// writes, so the phone has to step in after an hour.
+fn three_devices_one_lost() -> (HonestServer, TestClient, TestClient, u64) {
+    let mut s = HonestServer::default();
+    let (mut phone, _code) = TestClient::first_device(&mut s, sample(10));
+    let mut laptop = phone.add_own_device(&mut s, sample(11));
+    let mut tablet = phone.add_own_device(&mut s, sample(11));
+    for device in [&mut laptop, &mut tablet, &mut phone] {
+        device.sync(&mut s, sample(12)).unwrap();
+    }
+    let epoch = phone.account.epoch();
+    s.lose_device_after_copy_writes(Some(1));
+    laptop.checkpoint_history(&mut s, sample(20)).unwrap();
+    s.lose_device_after_copy_writes(None);
+    (s, phone, tablet, epoch)
+}
+
+fn at(wall_secs: u64, mono_secs: u64) -> TimeSample {
+    TimeSample {
+        wall_secs,
+        mono_secs,
+        ..sample(0)
+    }
+}
+
+/// After the phone has stepped in, the next missing copy costs a full hour again.
+#[test]
+fn after_stepping_in_the_next_wait_is_a_full_hour() {
+    let (mut s, mut phone, mut tablet, epoch) = three_devices_one_lost();
+    phone.sync(&mut s, sample(30)).unwrap();
+    phone.sync(&mut s, sample(30 + 3600)).unwrap();
+    assert_eq!(phone.account.epoch(), epoch + 2);
+    // The tablet commits next, and is lost in the middle of its uploads too.
+    tablet.sync(&mut s, sample(3631)).unwrap();
+    s.lose_device_after_copy_writes(Some(1));
+    tablet.checkpoint_history(&mut s, sample(3632)).unwrap();
+    s.lose_device_after_copy_writes(None);
+    drop(tablet);
+    for t in [3640, 3640 + 3599] {
+        phone.sync(&mut s, sample(t)).unwrap();
+        assert_eq!(phone.account.epoch(), epoch + 3, "at {t}");
+    }
+    phone.sync(&mut s, sample(3640 + 3600)).unwrap();
+    assert_eq!(phone.account.epoch(), epoch + 4);
+}
+
+/// The hour counts on both clocks. Setting the wall clock ahead doesn't shorten it, and neither
+/// does a monotonic clock that runs ahead of a wall clock held back.
+#[test]
+fn the_hour_counts_on_both_clocks() {
+    for (later_wall, later_mono) in [(30 + 3600, 40), (40, 30 + 3600)] {
+        let (mut s, mut phone, _tablet, epoch) = three_devices_one_lost();
+        phone.sync(&mut s, at(30, 30)).unwrap();
+        phone.sync(&mut s, at(later_wall, later_mono)).unwrap();
+        assert_eq!(
+            phone.account.epoch(),
+            epoch + 1,
+            "{later_wall} {later_mono}"
+        );
+        phone.sync(&mut s, at(30 + 3600, 30 + 3600)).unwrap();
+        assert_eq!(phone.account.epoch(), epoch + 2);
+    }
+}
+
+/// A thief has Anna's phone, which is still listed. It commits every 50 minutes and never uploads
+/// copies. The laptop's hour still runs out, so the copies keep up with the group.
+#[test]
+fn a_listed_phone_that_keeps_committing_does_not_put_off_the_hour() {
+    let (mut l, mut thief, mut laptop) = two_joined();
+    let start = laptop.account.epoch();
+    for i in 0..60 {
+        let at = sample(JOINED + 10 + i * 3000);
+        // The thief syncs only after the laptop has committed. By then the laptop's copies are
+        // stored, so the thief never steps in itself.
+        if laptop.account.epoch() > thief.account.epoch() {
+            thief.sync(&mut l.s, at).unwrap();
+        }
+        thief.commit_epoch(&mut l.s, at).unwrap();
+        laptop.sync(&mut l.s, at).unwrap();
+    }
+    // 50 hours and 60 commits by the thief. The laptop has stepped in about every 100 minutes,
+    // so the copies are at most a few epochs behind.
+    let (code, company) = l.both_copies_open().unwrap();
+    let now = laptop.account.epoch();
+    assert!(
+        code > start + 40 && code + 3 >= now,
+        "copy {code}, group {now}"
+    );
+    assert_eq!(code, company);
+}
+
+/// Somebody keeps storing junk with an old label after each commit. Two devices that answer each
+/// other make one commit an hour between them, not one per sync.
+#[test]
+fn junk_in_place_of_a_copy_causes_one_commit_an_hour_at_most() {
+    let (mut l, mut phone, mut laptop) = two_joined();
+    let name = recovery_seal_blob_key(l.account);
+    let mut junk = seal_at(&mut l.s, &name).unwrap();
+    junk.account_epoch = 0;
+    junk.ciphertext = vec![0; 64];
+    let before = phone.account.epoch();
+    for minutes in (10..=300).step_by(10) {
+        let now = sample(JOINED + minutes * 60);
+        for device in [&mut phone, &mut laptop] {
+            l.s.put_blob(name.clone(), bytes(&junk));
+            device.sync(&mut l.s, now).unwrap();
+        }
+        let commits = phone.account.epoch() - before;
+        assert!(commits <= minutes / 60, "{commits} in {minutes} minutes");
+    }
+    assert!(phone.account.epoch() > before);
+}
+
+/// A device that has uploaded the copies for the current epoch itself doesn't look at the label.
+#[test]
+fn a_device_alone_does_not_answer_junk() {
+    let (mut l, mut anna) = joined();
+    let name = recovery_seal_blob_key(l.account);
+    let mut junk = seal_at(&mut l.s, &name).unwrap();
+    junk.account_epoch = 0;
+    l.s.put_blob(name, bytes(&junk));
+    let epoch = anna.account.epoch();
+    for hours in 1..=3 {
+        anna.sync(&mut l.s, sample(JOINED + hours * 3600)).unwrap();
+    }
+    assert_eq!(anna.account.epoch(), epoch);
+}
+
+/// A false label can't keep a device from uploading the copy for its own commit.
+#[test]
+fn junk_labelled_with_the_next_epoch_is_replaced_by_the_next_commit() {
+    let (mut l, mut anna) = joined();
+    let next = anna.account.epoch() + 1;
+    for name in [
+        recovery_seal_blob_key(l.account),
+        tenant_seal_blob_key(l.account),
+    ] {
+        let mut junk = seal_at(&mut l.s, &name).unwrap();
+        junk.account_epoch = next;
+        junk.ciphertext = vec![0; 64];
+        l.s.put_blob(name, bytes(&junk));
+    }
+    anna.checkpoint_history(&mut l.s, sample(JOINED + 1))
+        .unwrap();
+    assert_eq!(l.both_copies_open(), Ok((next, next)));
+}
+
+/// The laptop joins a company. The phone sees that later, so its own 72 hours are still running
+/// when it makes a commit. It can't accept the laptop's newest list of messages yet, and its
+/// copy names an older one. The old message comes back all the same.
+#[test]
+fn a_phone_that_is_late_with_a_change_does_not_cost_the_old_messages() {
+    let mut s = HonestServer::default();
+    let (mut laptop, code) = TestClient::first_device(&mut s, sample(10));
+    let mut phone = laptop.add_own_device(&mut s, sample(11));
+    laptop.sync(&mut s, sample(12)).unwrap();
+    let (mut l, mut laptop) = join_company(s, laptop, code);
+    phone.sync(&mut l.s, sample(JOIN + 500)).unwrap();
+    laptop.sync(&mut l.s, sample(JOINED)).unwrap();
+    phone.sync(&mut l.s, sample(JOINED + 1)).unwrap();
+    phone
+        .checkpoint_history(&mut l.s, sample(JOINED + 2))
+        .unwrap();
+    laptop.sync(&mut l.s, sample(JOINED + 3)).unwrap();
+    drop((laptop, phone));
+    let (mut anna, _) = l.recover_with_code(LOSS).unwrap();
+    assert_eq!(anna.read_item(&mut l.s, l.space, l.old).unwrap(), OLD);
+}
+
+// e) What helps once the company has acted without a copy.
+
+/// The state after finding F1: the company recovered the account, the new device uploaded its
+/// copies, and Anna uses her printed code afterwards. Her device enters with the newest copy.
+/// The first copy is kept here by the test. No server has to keep it yet, so this doesn't
+/// bring anything back for a real app.
+struct AfterF1 {
+    l: Lost,
+    account: Account,
+    p: Provider,
+    released: ReleasedIndex,
+    /// Walking back from the released key gives this one.
+    first_key: HistoryKey,
+    phone: DeviceId,
+    company_device: DeviceId,
+    done: u64,
+}
+
+fn code_after_company_recovery_with_the_first_copy() -> AfterF1 {
+    let (mut l, anna) = joined_but_offline();
+    let phone = anna.device.id;
+    let first_key = anna.account.history().get(anna.account.id(), 0).unwrap();
+    let first_key = first_key.clone();
+    drop(anna);
+    let history = seal_at(&mut l.s, &recovery_history_seal_blob_key(l.account)).unwrap();
+    let first = l.code_copy();
+    let mut new = l.company_recovers(LOSS);
+    let mut account = l.join(&mut new, &first, LOSS);
+    l.upload_code_copies(&new, &mut account);
+    let newest = l.code_copy();
+
+    let (at, done) = (LOSS + 10, LOSS + 10 + RECOVERY_DELAY_SECS);
+    let p = Provider::new().unwrap();
+    let device = Device::generate(&p, l.account).unwrap();
+    let chain = chain(&mut l.s, l.account);
+    let (proposal, _) = start_recovery(&p, &l.code, &chain, &device, sample(at)).unwrap();
+    l.s.set_server_time(ServerTime(at));
+    l.s.publish_roster(l.account, bytes(&proposal)).unwrap();
+    let mut sink = VecSink::default();
+    let mut view =
+        observe_recovery(&chain, proposal.clone(), sample(at), p.crypto(), &mut sink).unwrap();
+    let (mut account, _) = complete_recovery(
+        &p,
+        &device,
+        &mut view,
+        &[],
+        &newest.group_info,
+        newest.account_group,
+        newest.account_epoch,
+        sample(done),
+    )
+    .unwrap();
+    let request = EscrowRequest::for_recovery(l.account, &first, &proposal, p.crypto()).unwrap();
+    account.begin_escrow(request).unwrap();
+    l.s.set_server_time(ServerTime(done));
+    let share =
+        l.s.escrow_release(l.account, request.account_epoch, request.roster_hash)
+            .unwrap();
+    account
+        .store_released_share(request.account_epoch, &share.try_into().unwrap())
+        .unwrap();
+    let released = account
+        .open_escrowed_index(
+            &l.code,
+            &history,
+            &first,
+            sample(done),
+            p.crypto(),
+            &mut sink,
+        )
+        .unwrap();
+    AfterF1 {
+        l,
+        account,
+        p,
+        released,
+        first_key,
+        phone,
+        company_device: new.device.id,
+        done,
+    }
+}
+
+#[test]
+fn the_first_copy_vouches_for_a_phone_that_an_earlier_recovery_removed() {
+    let mut f = code_after_company_recovery_with_the_first_copy();
+    let index: Vec<ArchiveEntry> =
+        f.l.s
+            .list_blobs(b"authored-index/")
+            .iter()
+            .map(|name| decode_exact(&f.l.s.get_blob(name).unwrap()).unwrap())
+            .collect();
+    let mut sink = VecSink::default();
+    let update = f
+        .account
+        .propose_released_removals(
+            &f.released,
+            &index,
+            &[],
+            sample(f.done),
+            f.p.crypto(),
+            &mut sink,
+        )
+        .unwrap();
+    // Stored on the server first, then in effect here (store-first).
+    let crypto = f.p.crypto();
+    f.account
+        .install_stored(&update.roster, sample(f.done), crypto, &mut sink)
+        .unwrap();
+    let covered: Vec<_> = update.manifests.iter().map(|(d, _)| *d).collect();
+    assert_eq!(covered, [f.phone]);
+    // The first copy is older than the company's device. An empty list would close that
+    // device's messages for good, so it is left out and named.
+    assert_eq!(
+        update.omitted,
+        [(f.company_device, BackfillOmission::NotInCopy)].into()
+    );
+
+    let raw =
+        f.l.s
+            .get_blob(&archive_blob_key(f.l.account, f.l.space, 0))
+            .unwrap();
+    let entry: ArchiveEntry = decode_exact(&raw).unwrap();
+    f.account
+        .history_mut()
+        .extend(vec![f.released.history_key().clone(), f.first_key.clone()]);
+    let mut proofs = Manifests(&update.manifests);
+    let mut open = |at| {
+        let (now, crypto) = (sample(at), f.p.crypto());
+        f.account
+            .open_archived_space_with_proof_source(&entry, &mut proofs, now, crypto, &mut sink)
+            .map(|(key, _)| key.epoch)
+    };
+    // The proof waits 72 hours like any other, and can be stopped until then.
+    assert_eq!(open(f.done), Err(CoreError::AuthorRemovedUnsealed));
+    assert_eq!(open(f.done + RECOVERY_DELAY_SECS), Ok(0));
+}
+
+/// Proofs from the lists that the new device has just published.
+struct Manifests<'a>(&'a [(DeviceId, RemovalManifest)]);
+
+impl AuthorDirectory for Manifests<'_> {
+    fn status(
+        &mut self,
+        _: AccountId,
+        _: DeviceId,
+        _: u64,
+        _: TimeSample,
+        _: &impl OpenMlsCrypto,
+        _: &mut dyn SecurityEventSink,
+    ) -> AuthorStatus {
+        AuthorStatus::Unknown
+    }
+
+    fn fetch_removal_proof(
+        &mut self,
+        author: &VerifiedAuthor,
+        _: &RemovalSealRef,
+    ) -> Option<AccumulatorProof> {
+        let (device, list) = self.0.iter().find(|(d, _)| *d == author.device)?;
+        let place = list
+            .pages(author.account, *device)
+            .flat_map(|page| page.hashes)
+            .position(|hash| hash == author.object_hash)?;
+        frontier::prove(list, place as u64, Provider::new().ok()?.crypto()).ok()
+    }
+}
+
+/// spec/03 step 6: after a recovery the person prints a new code. In finding F1 the old code is
+/// the only thing that opens the copy with the old messages, and it stops working here.
+#[test]
+fn a_new_code_after_a_company_recovery_closes_the_last_way_to_the_old_messages() {
+    let (mut l, anna) = joined_but_offline();
+    drop(anna);
+    let first = seal_at(&mut l.s, &recovery_seal_blob_key(l.account)).unwrap();
+    let mut new = l.company_recovers(LOSS);
+    let copy = l.code_copy();
+    let account = l.join(&mut new, &copy, LOSS);
+    let crypto = new.p.crypto();
+
+    // Before: the old code can still start a recovery.
+    let other = Device::generate(&new.p, l.account).unwrap();
+    let start = |code: &RecoveryCode, chain: &[SignedRoster], at| {
+        start_recovery(&new.p, code, chain, &other, sample(at)).map(|_| ())
+    };
+    let before = chain(&mut l.s, l.account);
+    assert_eq!(start(&l.code, &before, LOSS + 1), Ok(()));
+
+    // Anna's new device replaces the code. That waits 72 hours.
+    let (new_code, public) = generate_recovery_key(&new.p).unwrap();
+    let tip = new.recovery.clone();
+    let mut next = tip.roster.clone();
+    next.version += 1;
+    next.prev = tip.hash(crypto).unwrap();
+    next.removals.clear();
+    let signer = next
+        .recovery_signers
+        .iter_mut()
+        .find(|signer| signer.kind == RecoverySignerKind::UserRecovery)
+        .unwrap();
+    signer.signature_key = public;
+    next.recovery_seal_key = new_code.seal_keypair(l.account, crypto).unwrap().public;
+    let next = next.sign(new.device.signer(), SignerKind::Device).unwrap();
+    l.s.publish_roster(l.account, bytes(&next)).unwrap();
+    let after = chain(&mut l.s, l.account);
+    let later = LOSS + 2 * RECOVERY_DELAY_SECS;
+
+    assert_eq!(
+        start(&l.code, &after, later),
+        Err(CoreError::RecoveryKeyMismatch)
+    );
+    // The new code can recover the account, but doesn't open the old copy.
+    assert_eq!(start(&new_code, &after, later), Ok(()));
+    let opened = open_immediate_seal(&new_code, &first, l.account, crypto);
+    assert_eq!(opened.err(), Some(CoreError::RecoveryKeyMismatch));
+    drop(account);
 }
 
 // d) Another change was there first.

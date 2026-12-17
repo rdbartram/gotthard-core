@@ -10,6 +10,8 @@ mod backfill_tests;
 #[cfg(test)]
 mod index_withheld_tests;
 #[cfg(test)]
+mod pairing_after_removal_tests;
+#[cfg(test)]
 mod remove_own_tests;
 mod reports;
 #[cfg(test)]
@@ -39,8 +41,9 @@ use gotthard_core::{
     item::{open_item_with_receipt, ContentType, SealedItem},
     policy::RosterDirectory,
     recovery::{
-        complete_recovery, is_single_account_group_info, observe_recovery, open_immediate_seal,
-        start_recovery, EscrowRequest, RecoverySeal, ESCROW_SHARE_LEN,
+        complete_recovery, copy_names_unlisted_device, is_single_account_group_info,
+        observe_recovery, open_immediate_seal, start_recovery, EscrowRequest, RecoverySeal,
+        ESCROW_SHARE_LEN,
     },
     roster::{PendingVetoMessage, RosterChange, RosterView, ServerTime, SignedRoster},
     space::{Space, SpaceEvent, SpaceRule},
@@ -54,6 +57,10 @@ use openmls::prelude::{
 use openmls_libcrux_crypto::Provider;
 
 use std::collections::{BTreeMap, BTreeSet};
+
+/// How long another device's copies may be missing before this one makes a commit for them.
+const COPY_WAIT_SECS: u64 = 3600;
+const LOST_EPOCH: CoreError = CoreError::Mls("another commit won this account epoch");
 
 /// What limits the search from the device's own keys, see [`HistoryChain::full_walk`].
 #[derive(Default)]
@@ -83,6 +90,14 @@ pub struct TestClient {
     /// Set once the backfill has settled and the old history is being opened.
     archive_watch: Option<ArchiveWatch>,
     recovery_backfill: Option<[u8; 32]>,
+    /// The seal key of the printed code for which this device last uploaded a copy.
+    code_copy_for: Vec<u8>,
+    /// The company's seal key for which this device last uploaded a company copy.
+    company_copy_for: Option<Vec<u8>>,
+    /// The account epoch for which this device last uploaded its copies.
+    copies_for: Option<u64>,
+    /// An epoch whose copies another device still owes, and when this device first noticed.
+    copies_missing: Option<(u64, TimeSample)>,
     /// Omitted devices from the latest proposal or final all-omitted result.
     pub backfill_omissions: BTreeMap<DeviceId, BackfillOmission>,
     personal_archive_epochs: BTreeSet<(SpaceId, u64)>,
@@ -515,6 +530,10 @@ impl TestClient {
             first_wrap: None,
             archive_watch: None,
             recovery_backfill: None,
+            code_copy_for: Vec::new(),
+            company_copy_for: None,
+            copies_for: None,
+            copies_missing: None,
             backfill_omissions: BTreeMap::new(),
             personal_archive_epochs: BTreeSet::new(),
             index_cursor: Default::default(),
@@ -648,6 +667,7 @@ impl TestClient {
     ) -> Result<Self, CoreError> {
         check_server_format(s)?;
         // Simulate the QR scan. This is the only out-of-band transfer.
+        let epoch = self.account.epoch();
         let offer = self.account.start_pairing(&self.p)?;
         let scanned = PairingOffer::from_bytes(&offer.to_bytes())?;
         let p = provider()?;
@@ -677,7 +697,7 @@ impl TestClient {
             )?,
             wrap_bytes,
         );
-        self.cursor = self.post_to(s, self.account.id(), approval.commit)?;
+        self.cursor = self.post_commit_to(s, epoch, approval.commit)?;
         // Carry the delivery cursor as queue metadata alongside the paired response.
         s.send_welcome(
             device.id,
@@ -766,6 +786,10 @@ impl TestClient {
             first_wrap: None,
             archive_watch: None,
             recovery_backfill: None,
+            code_copy_for: self.code_copy_for.clone(),
+            company_copy_for: self.company_copy_for.clone(),
+            copies_for: None,
+            copies_missing: None,
             backfill_omissions: BTreeMap::new(),
             personal_archive_epochs: BTreeSet::new(),
             index_cursor: Default::default(),
@@ -1042,6 +1066,20 @@ impl TestClient {
         post_as(s, &self.device, group, msg)
     }
 
+    /// Post a commit to the account group, made in `epoch`, as this device. The honest server
+    /// checks the login and that no other commit won the epoch.
+    fn post_commit_to(
+        &self,
+        s: &mut dyn DeliveryServer,
+        epoch: u64,
+        commit: Vec<u8>,
+    ) -> Result<u64, CoreError> {
+        let login = Login::from(&self.device);
+        s.post_commit_as(&login, self.account.id().0, epoch, commit)
+            .map_err(roster_refused)?
+            .ok_or(LOST_EPOCH)
+    }
+
     fn sync_work(
         &mut self,
         s: &mut dyn DeliveryServer,
@@ -1096,7 +1134,7 @@ impl TestClient {
                 batch.account_changes(changes);
                 self.cursor = seq;
                 if self.account.current_history_key().is_some() {
-                    self.publish_account_recovery_state(s)?;
+                    self.after_other_commit(s)?;
                 }
                 continue;
             }
@@ -1190,6 +1228,20 @@ impl TestClient {
                     }
                 }
             }
+            if chosen.is_none() && auto_veto.is_none() {
+                // A commit that changes no device needs no new list, such as the one that
+                // another own device makes for a fresh copy. Any other is refused here.
+                let mut events = VecSink::default();
+                if let Ok(changes) =
+                    self.receive_account_message_with_events(s, &msg, now, &mut events)
+                {
+                    forward_events(events.0, sink);
+                    batch.account_changes(changes);
+                    self.cursor = seq;
+                    self.after_other_commit(s)?;
+                    continue;
+                }
+            }
             let (view, conflict_hash, chosen_events) = if let Some(selected) = chosen {
                 selected
             } else if let Some(view) = auto_veto {
@@ -1213,16 +1265,8 @@ impl TestClient {
             } else if saw_vetoed {
                 return Err(CoreError::PendingVetoed);
             } else {
-                // No new list belongs to this change, such as a key renewal.
-                let changes = self
-                    .receive_account_message_with_events(s, &msg, now, sink)
-                    .map_err(|_| CoreError::RosterChainMissing)?;
-                batch.account_changes(changes);
-                self.cursor = seq;
-                if self.account.current_history_key().is_some() {
-                    self.publish_account_recovery_state(s)?;
-                }
-                continue;
+                // A commit without a new list was tried above, such as a key renewal.
+                return Err(CoreError::RosterChainMissing);
             };
             let old = std::mem::replace(self.account.roster(), view);
             let changes = match self.receive_account_message_with_events(s, &msg, now, sink) {
@@ -1252,7 +1296,7 @@ impl TestClient {
             batch.account_changes(changes);
             self.cursor = seq;
             if self.account.current_history_key().is_some() {
-                self.publish_account_recovery_state(s)?;
+                self.after_other_commit(s)?;
             }
         }
         // Poll vetoes again now that any newly installed commits have advanced the parent tip.
@@ -1511,6 +1555,8 @@ impl TestClient {
         // Complete retry work, preserving the earliest error for this sync.
         let retry = self
             .retry_pending_vetoes(s)
+            .and_then(|()| self.make_new_copies(s, now))
+            .and_then(|()| self.replace_missing_copies(s, now))
             .and_then(|()| self.restore_released_history(s, now, sink));
         deferred_err.map_or(Ok(()), Err).and(retry)
     }
@@ -1528,18 +1574,148 @@ impl TestClient {
         if !s.fetch(group, self.cursor).is_empty() {
             return Ok(false);
         }
+        let epoch = self.account.epoch();
         let Some(commit) = self.account.stage_device_removals(&self.p, now)? else {
             return Ok(false);
         };
-        // The queue is empty, so this test server takes the commit as the one for its epoch.
         self.now = now;
-        self.cursor = self.post_to(s, self.account.id(), commit)?;
+        self.cursor = self.post_commit_to(s, epoch, commit)?;
         let wrap = self.account.merge_device_removals(&self.p, now)?;
         let wire = bytes(&wrap)?;
         let key = wrap_blob_key(self.account.id(), wrap.to_epoch, &wire, self.p.crypto())?;
         s.put_blob(key, wire);
         self.publish_account_recovery_state(s)?;
         Ok(true)
+    }
+
+    /// Once a new printed code counts, or joining a company has taken effect, seal to the new key
+    /// at once instead of at the next ordinary commit. It takes a new account epoch, because the
+    /// server keeps one share per epoch. Every sync tries again until this has worked.
+    fn make_new_copies(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+    ) -> Result<(), CoreError> {
+        let tip = self.account.roster().effective(now);
+        if tip.tenant_seal_key.is_none() {
+            // Anna may join the same company again later. That needs a new copy.
+            self.company_copy_for = None;
+        }
+        let code_done = tip.recovery_seal_key == self.code_copy_for;
+        let company_done = tip.tenant_seal_key == self.company_copy_for;
+        if (code_done && company_done) || !self.account.members_match_roster(now) {
+            return Ok(());
+        }
+        self.commit_for_copies(s, now)
+    }
+
+    /// A commit only for copies is useless while the server's log doesn't show the code in
+    /// effect: no copy would be sealed. The app warns Anna instead (`code_not_logged`).
+    fn commit_for_copies(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+    ) -> Result<(), CoreError> {
+        if self.code_not_logged(s, now) {
+            return Ok(());
+        }
+        self.checkpoint_history(s, now).map(|_| ())
+    }
+
+    /// True if the server's log doesn't name the code in effect. The app tells Anna that the
+    /// server doesn't show her new code, and to keep her old sheet and a device.
+    pub fn code_not_logged(&mut self, s: &mut dyn DeliveryServer, now: TimeSample) -> bool {
+        let key = self
+            .account
+            .roster()
+            .effective(now)
+            .recovery_seal_key
+            .clone();
+        !self.logged_code(s, &key)
+    }
+
+    /// True once the app may tell the person to destroy the sheet with the replaced code: the
+    /// copy for the code in effect is stored, and every listed device has signed a history wrap
+    /// under a list that names that code. A device that hasn't may still replace the copy with
+    /// one for the old code (spec/03 step 6). A real app reads this from history wraps whose signatures
+    /// it has checked.
+    pub fn old_code_may_go(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+    ) -> Result<bool, CoreError> {
+        let tip = self.account.roster().effective(now).clone();
+        let key = tip.recovery_seal_key;
+        if self.account.roster().pending().is_some()
+            || self.code_copy_for != key
+            || !self.copy_stored(s, &recovery_seal_blob_key(self.device.account))
+        {
+            return Ok(false);
+        }
+        let mut since = 0;
+        for list in self.account.roster().history() {
+            if list.roster.recovery_seal_key != key {
+                since = list.roster.version + 1;
+            }
+        }
+        let wraps = load_wraps(s, self.account.id())?;
+        Ok(tip.devices.iter().all(|entry| {
+            since == 0
+                || wraps.iter().any(|wrap| {
+                    wrap.to_epoch <= self.account.epoch()
+                        && wrap.author.device == entry.device
+                        && wrap.author.roster_version >= since
+                })
+        }))
+    }
+
+    /// True if the stored copy is labelled for the current account epoch. The label is unsigned,
+    /// so this is only a hint.
+    fn copy_stored(&self, s: &mut dyn DeliveryServer, name: &[u8]) -> bool {
+        s.get_blob(name)
+            .and_then(|raw| decode_exact::<RecoverySeal>(&raw).ok())
+            .is_some_and(|seal| {
+                seal.account_group == self.account.id()
+                    && seal.account_epoch >= self.account.epoch()
+            })
+    }
+
+    /// If another device's commit was accepted but its copies never arrived, for example because
+    /// that device was lost, make them with a commit of our own. The stored label is unsigned, so
+    /// it only starts a wait of an hour: whoever falsifies it gets one commit an hour at most.
+    fn replace_missing_copies(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+    ) -> Result<(), CoreError> {
+        let epoch = self.account.epoch();
+        let mut names = vec![recovery_seal_blob_key(self.device.account)];
+        if self
+            .account
+            .roster()
+            .effective(now)
+            .tenant_seal_key
+            .is_some()
+        {
+            names.push(tenant_seal_blob_key(self.device.account));
+        }
+        let stored = names.iter().all(|name| self.copy_stored(s, name));
+        if stored || self.copies_for == Some(epoch) || !self.account.members_match_roster(now) {
+            self.copies_missing = None;
+            return Ok(());
+        }
+        // The wait goes on across new epochs. Otherwise a listed device that commits again and
+        // again without copies would put it off for good.
+        let (_, since) = *self.copies_missing.insert(
+            self.copies_missing
+                .map_or((epoch, now), |(_, since)| (epoch, since)),
+        );
+        if now.wall_secs.saturating_sub(since.wall_secs) < COPY_WAIT_SECS
+            || now.mono_secs.saturating_sub(since.mono_secs) < COPY_WAIT_SECS
+        {
+            return Ok(());
+        }
+        self.commit_for_copies(s, now)
     }
 
     /// Commit an account epoch and upload its immutable history tier, including
@@ -1549,9 +1725,26 @@ impl TestClient {
         s: &mut dyn DeliveryServer,
         now: TimeSample,
     ) -> Result<u64, CoreError> {
+        // The wrap after another device's commit may be lost, if the app stopped before it was
+        // uploaded. Make it again before every copy: at most one more wrap per copy.
+        self.upload_rewrap(s)?;
+        self.commit_epoch(s, now)?;
+        self.publish_account_recovery_state(s)
+    }
+
+    /// The first half of [`Self::checkpoint_history`]: the server has accepted the commit, but no
+    /// copy for it is stored yet. A test can lose the device here. If another commit won the
+    /// epoch, this fails and nothing may be uploaded: such a copy leads to a group that nobody
+    /// else is in.
+    pub fn commit_epoch(
+        &mut self,
+        s: &mut dyn DeliveryServer,
+        now: TimeSample,
+    ) -> Result<(), CoreError> {
         self.now = now;
+        let epoch = self.account.epoch();
         let update = self.account.self_update(&self.p, now)?;
-        self.cursor = self.post_to(s, self.account.id(), update.commit)?;
+        self.cursor = self.post_commit_to(s, epoch, update.commit)?;
         let wire = bytes(&update.history_wrap)?;
         s.put_blob(
             wrap_blob_key(
@@ -1562,7 +1755,7 @@ impl TestClient {
             )?,
             wire,
         );
-        self.publish_account_recovery_state(s)
+        Ok(())
     }
 
     fn restore_released_history(
@@ -1601,15 +1794,16 @@ impl TestClient {
         if let Some(expected) = self.recovery_backfill {
             if let Some((pending, _)) = view.pending() {
                 if pending.hash(crypto)? == expected {
-                    return Ok(false);
+                    // Also while the proposal waits, the person hears about the mismatch.
+                    return self.check_mismatch().map(|()| false);
                 }
             }
             // A veto or intervening change can displace our proposal. Only a settled
-            // match without a missing index consumes the release, otherwise try again.
+            // match with a list for every device consumes the release, otherwise try again.
             let incomplete = self
                 .backfill_omissions
                 .values()
-                .any(|reason| *reason == BackfillOmission::IndexMissing);
+                .any(|reason| *reason != BackfillOmission::AlreadySealed);
             for row in view.history() {
                 if !incomplete && row.hash(crypto)? == expected {
                     self.recovery_index = None;
@@ -1634,6 +1828,11 @@ impl TestClient {
             ) {
                 Ok(update) => {
                     self.backfill_omissions = update.omitted;
+                    let unlisted = |reason| reason == &BackfillOmission::NotInList;
+                    if self.backfill_omissions.values().any(unlisted) {
+                        // An app asks the person here. Asking again gives the same proposal.
+                        return self.check_mismatch().map(|()| false);
+                    }
                     for (device, manifest) in &update.manifests {
                         crate::server::publish_removal_manifest(
                             s,
@@ -1645,18 +1844,38 @@ impl TestClient {
                     self.recovery_backfill = Some(update.roster.hash(self.p.crypto())?);
                     self.publish_list(s, &update.roster)?;
                     self.install_own(s, &update.roster, now, sink)?;
-                    return Ok(false);
+                    return self.check_mismatch().map(|()| false);
                 }
                 Err(CoreError::BackfillAllOmitted { omitted }) => {
-                    // Publication is final even if history still needs a proof.
+                    // Publication is final once every device has a list, even if history still
+                    // needs a proof. Another copy can still cover the other devices.
+                    let sealed = |reason| reason == &BackfillOmission::AlreadySealed;
+                    if omitted.values().all(sealed) {
+                        self.recovery_index = None;
+                    }
                     self.backfill_omissions = omitted;
-                    self.recovery_index = None;
                     self.recovery_backfill = None;
                 }
                 Err(err) => return Err(err),
             }
         }
-        Ok(true)
+        self.check_mismatch().map(|()| true)
+    }
+
+    /// True while the release is kept, because a list is still missing or doesn't fit. The search
+    /// for a better copy goes on.
+    pub fn still_searching(&self) -> bool {
+        self.recovery_index.is_some()
+    }
+
+    /// The lists that the copy proves are out. Tell the person about the rest on every sync.
+    fn check_mismatch(&self) -> Result<(), CoreError> {
+        use BackfillOmission::{ListMismatch, NotInList};
+        let mismatch = |reason: &_| matches!(reason, ListMismatch | NotInList);
+        if self.backfill_omissions.values().any(mismatch) {
+            return Err(CoreError::RemovalSealNotEscrowed);
+        }
+        Ok(())
     }
 
     /// Keep an authenticated archived key with the membership its GroupInfo shows.
@@ -1694,10 +1913,35 @@ impl TestClient {
     }
 
     /// Upload both seal tiers and the escrow share; returns the sealed account epoch.
+    /// Only for the device that made the commit of the current epoch, once the server has
+    /// accepted it. The server keeps the first share of an epoch, so a second device's copy would
+    /// not open.
     fn publish_account_recovery_state(
         &mut self,
         s: &mut dyn DeliveryServer,
     ) -> Result<u64, CoreError> {
+        self.share_index(s)?;
+        self.upload_copies(s)
+    }
+
+    /// Another device's commit is processed. Our copies must not depend on its list arriving, so
+    /// sign the step to the previous key ourselves too.
+    fn after_other_commit(&mut self, s: &mut dyn DeliveryServer) -> Result<(), CoreError> {
+        self.upload_rewrap(s)?;
+        self.share_index(s)
+    }
+
+    fn upload_rewrap(&mut self, s: &mut dyn DeliveryServer) -> Result<(), CoreError> {
+        if let Some(wrap) = self.account.rewrap_previous_epoch(&self.p)? {
+            let wire = bytes(&wrap)?;
+            let name = wrap_blob_key(self.account.id(), wrap.to_epoch, &wire, self.p.crypto())?;
+            s.put_blob(name, wire);
+        }
+        Ok(())
+    }
+
+    /// Every device does this in every epoch, so that the newest copy can vouch for its messages.
+    fn share_index(&mut self, s: &mut dyn DeliveryServer) -> Result<(), CoreError> {
         // Include a complete checkpoint encrypted under this tier's own H_acct.
         // A recovering reader cannot open older wraps until it proves their coverage.
         *self.index_cursor.borrow_mut() = Default::default();
@@ -1726,11 +1970,28 @@ impl TestClient {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The copy with the label goes last, after its other tier and its key share. Another device
+    /// reads only the label, so a label for this epoch means that all of it has arrived. If this
+    /// device is lost before, the old label stays, and another device steps in after an hour.
+    fn logged_code(&mut self, s: &mut dyn DeliveryServer, code_key: &[u8]) -> bool {
+        s.rosters(self.device.account).iter().any(|wire| {
+            decode_exact::<SignedRoster>(wire)
+                .is_ok_and(|list| list.roster.recovery_seal_key == code_key)
+        })
+    }
+
+    fn upload_copies(&mut self, s: &mut dyn DeliveryServer) -> Result<u64, CoreError> {
+        let tip = self.account.roster().effective(self.now);
+        let (code_key, company_key) = (tip.recovery_seal_key.clone(), tip.tenant_seal_key.clone());
+        // Seal only to a code that the server's log shows. Otherwise the stored copy stays, and
+        // the code that it was sealed to still opens it.
+        if !self.logged_code(s, &code_key) {
+            return Ok(self.account.epoch());
+        }
         let seals = self.account.seal_recovery(&self.p)?;
-        s.put_blob(
-            recovery_seal_blob_key(self.device.account),
-            bytes(&seals.immediate)?,
-        );
         s.put_blob(
             recovery_history_seal_blob_key(self.device.account),
             bytes(&seals.history)?,
@@ -1740,12 +2001,13 @@ impl TestClient {
             seals.escrow.account_epoch,
             seals.escrow.share.to_vec(),
         );
+        s.put_blob(
+            recovery_seal_blob_key(self.device.account),
+            bytes(&seals.immediate)?,
+        );
+        self.code_copy_for = code_key;
         // The tenant seal, when tenant recovery is on, with its own share (T11 m3).
         if let Some(tenant) = self.account.seal_tenant_recovery(&self.p)? {
-            s.put_blob(
-                tenant_seal_blob_key(self.device.account),
-                bytes(&tenant.immediate)?,
-            );
             s.put_blob(
                 tenant_history_seal_blob_key(self.device.account),
                 bytes(&tenant.history)?,
@@ -1755,7 +2017,14 @@ impl TestClient {
                 tenant.escrow.account_epoch,
                 tenant.escrow.share.to_vec(),
             );
+            s.put_blob(
+                tenant_seal_blob_key(self.device.account),
+                bytes(&tenant.immediate)?,
+            );
+            self.company_copy_for = company_key;
         }
+        self.copies_for = Some(seals.escrow.account_epoch);
+        self.copies_missing = None;
         Ok(seals.escrow.account_epoch)
     }
 
@@ -2612,8 +2881,21 @@ impl TestClient {
         start: TimeSample,
         complete: TimeSample,
     ) -> Result<(Self, RecoveryCode), CoreError> {
-        let (mut client, new_code) =
-            Self::recover_before_backfill(s, code, account, start, complete)?;
+        Self::recover_with_old_code(s, code, None, account, start, complete)
+    }
+
+    /// As [`Self::recover`], for a person who also has the code that `code` replaced. `code`
+    /// signs the recovery. `old` is used only if `code` doesn't open the stored copy, because no
+    /// device has sealed one to it yet (spec/03 step 6).
+    pub fn recover_with_old_code(
+        s: &mut dyn DeliveryServer,
+        code: &RecoveryCode,
+        old: Option<&RecoveryCode>,
+        account: AccountId,
+        start: TimeSample,
+        complete: TimeSample,
+    ) -> Result<(Self, RecoveryCode), CoreError> {
+        let (mut client, new_code) = Self::recover_account(s, code, old, account, start, complete)?;
         let mut sink = VecSink::default();
         client.restore_released_history(s, complete, &mut sink)?;
         client.last_security_events.extend(sink.0);
@@ -2625,6 +2907,17 @@ impl TestClient {
     pub fn recover_before_backfill(
         s: &mut dyn DeliveryServer,
         code: &RecoveryCode,
+        account: AccountId,
+        start: TimeSample,
+        complete: TimeSample,
+    ) -> Result<(Self, RecoveryCode), CoreError> {
+        Self::recover_account(s, code, None, account, start, complete)
+    }
+
+    fn recover_account(
+        s: &mut dyn DeliveryServer,
+        code: &RecoveryCode,
+        old: Option<&RecoveryCode>,
         account: AccountId,
         start: TimeSample,
         complete: TimeSample,
@@ -2644,7 +2937,17 @@ impl TestClient {
             .get_blob(&recovery_seal_blob_key(account))
             .ok_or(CoreError::Codec)?;
         let seal: RecoverySeal = decode_exact(&raw_seal)?;
-        let immediate = open_immediate_seal(code, &seal, account, p.crypto())?;
+        let mut opener = code;
+        let mut opened = open_immediate_seal(code, &seal, account, p.crypto());
+        if let (Err(CoreError::RecoveryKeyMismatch), Some(old)) = (&opened, old) {
+            opener = old;
+            opened = open_immediate_seal(old, &seal, account, p.crypto());
+        }
+        let immediate = opened?;
+        // Before anything is published on top of a list that isn't the newest one.
+        if copy_names_unlisted_device(&immediate, &initial_chain)? {
+            return Err(CoreError::AdmissionDenied(AdmissionReason::KeyNotInRoster));
+        }
         let acct_gi = immediate.group_info.clone();
         // The escrow request binds the share to this immediate tier and this recovery roster.
         let request = EscrowRequest::for_recovery(account, &immediate, &proposal, p.crypto())?;
@@ -2695,7 +2998,7 @@ impl TestClient {
         // Client gate: the share is used only once this device's own view shows the recovery
         // roster as effective on both clocks; emits EscrowReleased.
         let released = account_grp.open_escrowed_index(
-            code,
+            opener,
             &history_seal,
             &immediate,
             complete,
@@ -2817,6 +3120,10 @@ impl TestClient {
             first_wrap: None,
             archive_watch: None,
             recovery_backfill: None,
+            code_copy_for: Vec::new(),
+            company_copy_for: None,
+            copies_for: None,
+            copies_missing: None,
             backfill_omissions: BTreeMap::new(),
             personal_archive_epochs: BTreeSet::new(),
             index_cursor: Default::default(),
@@ -3227,7 +3534,9 @@ mod tests {
         use gotthard_core::roster::{RemovalSeal, RosterEntry, SignerKind, RECOVERY_DELAY_SECS};
         let mut s = HonestServer::default();
         let (mut old, code) = TestClient::first_device(&mut s, sample(10));
-        let other = old.add_own_device(&mut s, sample(20));
+        let mut other = old.add_own_device(&mut s, sample(20));
+        other.checkpoint_history(&mut s, sample(21)).unwrap();
+        old.sync(&mut s, sample(22)).unwrap();
         let account = old.device.account;
         let done = sample(50000 + RECOVERY_DELAY_SECS);
         let (mut client, _) =
@@ -3447,7 +3756,8 @@ mod tests {
     #[test]
     fn sync_does_not_publish_our_pending_backfill_twice() {
         let mut s = HonestServer::default();
-        let (old, code) = TestClient::first_device(&mut s, sample(10));
+        let (mut old, code) = TestClient::first_device(&mut s, sample(10));
+        old.checkpoint_history(&mut s, sample(11)).unwrap();
         let account = old.device.account;
         let done = sample(50000 + gotthard_core::roster::RECOVERY_DELAY_SECS);
         let (mut client, _) =
@@ -3462,7 +3772,8 @@ mod tests {
     fn backfill_release_survives_until_effective() {
         use gotthard_core::roster::RECOVERY_DELAY_SECS;
         let mut s = HonestServer::default();
-        let (old, code) = TestClient::first_device(&mut s, sample(10));
+        let (mut old, code) = TestClient::first_device(&mut s, sample(10));
+        old.checkpoint_history(&mut s, sample(11)).unwrap();
         let done = sample(50000 + RECOVERY_DELAY_SECS);
         let (mut client, _) =
             TestClient::recover(&mut s, &code, old.device.account, sample(50000), done).unwrap();
@@ -3480,7 +3791,8 @@ mod tests {
     #[test]
     fn deferred_error_precedes_cancelled_backfill_and_release_stays_available() {
         let mut s = HonestServer::default();
-        let (old, code) = TestClient::first_device(&mut s, sample(10));
+        let (mut old, code) = TestClient::first_device(&mut s, sample(10));
+        old.checkpoint_history(&mut s, sample(11)).unwrap();
         let done = sample(50000 + gotthard_core::roster::RECOVERY_DELAY_SECS);
         let (mut client, _) =
             TestClient::recover(&mut s, &code, old.device.account, sample(50000), done).unwrap();

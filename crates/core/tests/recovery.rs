@@ -364,7 +364,8 @@ fn recovery_with_wrong_code_fails_with_key_mismatch() {
 #[test]
 fn recovery_rotates_code_and_old_code_no_longer_binds() {
     let mut server = HonestServer::default();
-    let (alice, old_code) = TestClient::first_device(&mut server, sample(10));
+    let (mut alice, old_code) = TestClient::first_device(&mut server, sample(10));
+    alice.checkpoint_history(&mut server, sample(11)).unwrap();
     let account = alice.device.account;
     drop(alice);
 

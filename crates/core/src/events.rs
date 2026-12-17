@@ -88,6 +88,13 @@ pub enum SecurityEvent {
         account: AccountId,
         device: DeviceId,
     },
+    /// After a recovery, the opened copy is certainly older than the newest device list: it names a
+    /// device that was removed since. A newer copy may open more, so go on looking for one.
+    OlderCopyUsed { account: AccountId },
+    /// After a recovery, the opened copy and the newest device list that the server showed name
+    /// different devices, and nothing proves that the copy is older. Either a device was added
+    /// shortly before the loss, or the server does not show the newest list.
+    DeviceListMismatch { account: AccountId },
     /// A known device ID now has a different signature key; treat it as a new device.
     DeviceKeyChanged {
         account: AccountId,

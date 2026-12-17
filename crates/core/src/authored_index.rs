@@ -436,8 +436,31 @@ impl AuthoredIndex {
     }
 }
 
+/// The root after the first `count` hashes of the author, if `delta` contains that point.
+fn root_at(
+    delta: &AuthoredIndexArchive,
+    count: u64,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<Option<ObjectHash>, CoreError> {
+    let mut state = delta.before.clone();
+    for hash in delta.pages.iter().flat_map(|page| &page.hashes) {
+        if state.count() >= count {
+            break;
+        }
+        state.append(*hash, crypto)?;
+    }
+    if state.count() != count {
+        return Ok(None);
+    }
+    state.root(crypto).map(Some)
+}
+
 /// Counts topologically order the graph. Cache one complete predecessor per
 /// endpoint, so alternative batch boundaries never trigger repeated searches.
+///
+/// If no chain ends at the commitment, a delta that runs past it may be cut there. Its leading
+/// hashes count only if they give exactly the committed root, so the commitment itself proves
+/// them. Nothing after the cut enters the manifest.
 pub(crate) fn rebuild(
     commitment: &crate::recovery::IndexCommitment,
     entries: &[SignedDelta],
@@ -446,9 +469,15 @@ pub(crate) fn rebuild(
     let empty = (0, FrontierAccumulator::default().root(crypto)?);
     let target = (commitment.count, commitment.root);
     let mut edges = Vec::new();
+    let mut longer = Vec::new();
     for entry in entries {
         let delta = &entry.delta;
-        if delta.device == commitment.device && delta.after.count() <= commitment.count {
+        if delta.device != commitment.device {
+            continue;
+        }
+        if delta.after.count() > commitment.count {
+            longer.push((entry.object_hash, delta));
+        } else {
             let before = (delta.before.count(), delta.before.root(crypto)?);
             let after = (delta.after.count(), delta.after.root(crypto)?);
             edges.push((after, entry.object_hash, before, delta));
@@ -461,6 +490,18 @@ pub(crate) fn rebuild(
             reachable.entry(after).or_insert((before, delta));
         }
     }
+    if !reachable.contains_key(&target) {
+        longer.sort_unstable_by_key(|(hash, _)| *hash);
+        for (_, delta) in longer {
+            let before = (delta.before.count(), delta.before.root(crypto)?);
+            if (before == empty || reachable.contains_key(&before))
+                && root_at(delta, commitment.count, crypto)? == Some(commitment.root)
+            {
+                reachable.insert(target, (before, delta));
+                break;
+            }
+        }
+    }
     let mut state = target;
     let mut chain = Vec::new();
     while state != empty {
@@ -470,12 +511,14 @@ pub(crate) fn rebuild(
         chain.push(*delta);
         state = *before;
     }
-    let hashes = chain
+    let mut hashes = chain
         .into_iter()
         .rev()
         .flat_map(|delta| &delta.pages)
         .flat_map(|page| page.hashes.iter().copied())
         .collect::<Vec<_>>();
+    // Only the last delta can run past the commitment.
+    hashes.truncate(usize::try_from(commitment.count).map_err(|_| CoreError::Codec)?);
     let manifest = frontier::build(&hashes, crypto).map_err(|err| match err {
         CoreError::Codec => CoreError::RemovalSealNotEscrowed,
         other => other,
@@ -571,6 +614,78 @@ mod tests {
             rebuild(&commitment, &[entry(1, 3, 0)], crypto),
             Err(CoreError::RemovalSealNotEscrowed)
         ));
+    }
+
+    /// The copy names the first three entries. The device's own piece runs on to the fifth.
+    #[test]
+    fn a_longer_piece_counts_up_to_the_commitment_only() {
+        let p = openmls_libcrux_crypto::Provider::default();
+        let crypto = p.crypto();
+        let account = AccountId([1; 32]);
+        let device = DeviceId([2; 16]);
+        let piece = |device, start: usize, hashes: &[u8]| {
+            let hashes: Vec<_> = hashes.iter().map(|h| [*h; 32]).collect();
+            let mut states = vec![FrontierAccumulator::default()];
+            for hash in &hashes {
+                let mut state = states.last().unwrap().clone();
+                state.append(*hash, crypto).unwrap();
+                states.push(state);
+            }
+            let delta = AuthoredIndexArchive {
+                device,
+                before: states[start].clone(),
+                after: states[hashes.len()].clone(),
+                pages: vec![frontier::RemovalManifestPage {
+                    account,
+                    device,
+                    first_index: start as u64,
+                    hashes: hashes[start..].to_vec(),
+                }],
+            };
+            assert!(delta.valid_transition(account, device, crypto).unwrap());
+            SignedDelta {
+                object_hash: [start as u8; 32],
+                delta,
+            }
+        };
+        let three = piece(device, 0, &[1, 2, 3]).delta.after;
+        let commitment = crate::recovery::IndexCommitment {
+            device,
+            count: 3,
+            root: three.root(crypto).unwrap(),
+        };
+        let read = |pieces: &[SignedDelta]| {
+            let manifest = rebuild(&commitment, pieces, crypto)?;
+            let page = manifest.pages(account, device).next().unwrap();
+            Ok(page.hashes.iter().map(|hash| hash[0]).collect::<Vec<_>>())
+        };
+        let refused = Err(CoreError::RemovalSealNotEscrowed);
+        assert_eq!(
+            read(&[piece(device, 0, &[1, 2, 3, 4, 5])]),
+            Ok(vec![1, 2, 3])
+        );
+        // In two pieces, in either order.
+        let (first, second) = ([1, 2], [1, 2, 3, 4, 5]);
+        let both = || [piece(device, 0, &first), piece(device, 2, &second)];
+        assert_eq!(read(&both()), Ok(vec![1, 2, 3]));
+        let [a, b] = both();
+        assert_eq!(read(&[b, a]), Ok(vec![1, 2, 3]));
+        // The longer piece alone has no beginning.
+        assert_eq!(read(&[piece(device, 2, &second)]), refused);
+        // One changed entry before the end of the commitment, or two swapped ones.
+        for changed in [[9, 2, 3, 4, 5], [1, 2, 9, 4, 5], [2, 1, 3, 4, 5]] {
+            assert_eq!(read(&[piece(device, 0, &changed)]), refused);
+        }
+        // A false beginning does not get in the way of the true one.
+        let mixed = [
+            piece(device, 0, &[9, 2, 3, 4, 5]),
+            piece(device, 0, &[1, 2, 3, 4]),
+        ];
+        assert_eq!(read(&mixed), Ok(vec![1, 2, 3]));
+        // Shorter than the commitment, or from another device.
+        assert_eq!(read(&[piece(device, 0, &[1, 2])]), refused);
+        let other = DeviceId([3; 16]);
+        assert_eq!(read(&[piece(other, 0, &[1, 2, 3, 4])]), refused);
     }
 
     #[test]

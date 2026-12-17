@@ -17,8 +17,8 @@ use crate::{
         DeviceRoster, RecoverySigner, RecoverySignerKind, RosterChange, RosterEntry, RosterView,
         SignedRoster, SignedTenantAdminSet, SignedTenantPolicy, SignerKind, TenantEnrolmentAnchor,
     },
-    AccountId, AdmissionReason, CoreError, DeviceId, SecurityEventSink, SpaceId, TimeSample,
-    GOTTHARD_SUITE, PROTOCOL_VERSION,
+    AccountId, AdmissionReason, CoreError, DeviceId, RecoveryCode, SecurityEventSink, SpaceId,
+    TimeSample, GOTTHARD_SUITE, PROTOCOL_VERSION,
 };
 use crate::{
     events::NoopSink,
@@ -1125,7 +1125,7 @@ impl Account {
     ) -> Result<SignedRoster, CoreError> {
         let current = self.roster.effective_with_events(now, crypto, sink);
         let next = anchor.enrol(current, policy, set, crypto)?;
-        self.sign_tenant_change(next, now, crypto)
+        self.sign_sensitive_change(next, now, crypto)
     }
 
     /// Change the tenant policy, the admin set or both, under the keys already enrolled;
@@ -1143,10 +1143,52 @@ impl Account {
     ) -> Result<SignedRoster, CoreError> {
         let current = self.roster.effective_with_events(now, crypto, sink);
         let next = anchor.update(current, policy, set, crypto)?;
-        self.sign_tenant_change(next, now, crypto)
+        self.sign_sensitive_change(next, now, crypto)
     }
 
-    fn sign_tenant_change(
+    /// Replace the printed recovery code (spec/03 step 6). `code` and its public key come from
+    /// [`crate::generate_recovery_key`]; only public keys enter the device list. The change is
+    /// sensitive: 72 hours, and any device can veto it.
+    ///
+    /// During the 72 hours neither code alone starts a recovery: the old one is no longer the
+    /// list's newest, and the new one doesn't count yet (spec/03 step 6). A recovery started with
+    /// both codes waits for the change to take effect. After a Stop, the old code is the newest
+    /// again, but no code brings the person back: not the old one, not the new one, not both,
+    /// and not after later changes either (`RosterFork`). This lasts until the restored-list
+    /// repair (F4), so the person must keep a device. With only one sheet there is no way back
+    /// during the 72 hours, and with only the old sheet none afterwards either.
+    ///
+    /// The new code opens only a copy that was sealed to it, so once the change has taken effect
+    /// the app must commit an account epoch and upload both tiers at once, trying again until
+    /// that has worked. Until then the person must keep a device.
+    ///
+    /// Publish the signed change, then call [`Self::install_stored`].
+    ///
+    /// Retry with the same code, as with [`Self::enrol_tenant`]. A public key that is not the
+    /// code's, or the code already in effect, gives `RecoveryKeyMismatch`.
+    pub fn propose_new_recovery_code(
+        &mut self,
+        code: &RecoveryCode,
+        code_key: &[u8],
+        now: TimeSample,
+        crypto: &impl OpenMlsCrypto,
+        sink: &mut dyn SecurityEventSink,
+    ) -> Result<SignedRoster, CoreError> {
+        // A list with a key that no printed code opens would lock the person out.
+        code.bind(code_key, crypto)?;
+        let mut next = self.roster.effective_with_events(now, crypto, sink).clone();
+        let signer = next
+            .recovery_signers
+            .iter_mut()
+            .find(|signer| signer.kind == RecoverySignerKind::UserRecovery)
+            .filter(|signer| signer.signature_key != code_key)
+            .ok_or(CoreError::RecoveryKeyMismatch)?;
+        signer.signature_key = code_key.to_vec();
+        next.recovery_seal_key = code.seal_keypair(next.account, crypto)?.public;
+        self.sign_sensitive_change(next, now, crypto)
+    }
+
+    fn sign_sensitive_change(
         &mut self,
         mut next: DeviceRoster,
         now: TimeSample,
@@ -1396,6 +1438,41 @@ impl Account {
     /// Install recovered account history keys before opening archives from older epochs.
     pub fn history_mut(&mut self) -> &mut HistoryChain {
         &mut self.history
+    }
+
+    /// Wrap the key of the previous account epoch once more, signed by this device (Q1.2). Call
+    /// it after processing another device's commit, and upload the wrap before this device's own
+    /// index and any recovery seal. Call it again before sealing copies, because the first wrap
+    /// may never have reached the server if the app stopped in between.
+    ///
+    /// A recovery seal commits to each device's index. If the committer's index has not arrived
+    /// yet, the seal does not cover the committer's wrap, and after a total loss everything older
+    /// stays closed. Our own wrap is in our own index, so our seal always covers it.
+    ///
+    /// `None` if this device does not know both keys, or while the roster in effect comes from a
+    /// recovery: a recovered device must not get older keys early (Q2.14).
+    pub fn rewrap_previous_epoch(
+        &self,
+        p: &impl OpenMlsProvider,
+    ) -> Result<Option<WrappedHistoryKey>, CoreError> {
+        if self.roster.tip().signer_kind == SignerKind::Recovery {
+            return Ok(None);
+        }
+        let known = |epoch| {
+            self.history
+                .get(self.id, epoch)
+                .filter(|key| !key.is_unconfirmed())
+        };
+        let Some(older) = self.epoch().checked_sub(1).and_then(known) else {
+            return Ok(None);
+        };
+        let Some(newer) = known(self.epoch()) else {
+            return Ok(None);
+        };
+        let author = self.checked_author_ref()?;
+        let wrap = wrap(older, newer, p, self.signer.as_ref(), author)?;
+        self.record_published_wrap(&wrap, p.crypto())?;
+        Ok(Some(wrap))
     }
 
     pub(crate) fn from_recovered(
