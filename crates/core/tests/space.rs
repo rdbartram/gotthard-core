@@ -12,6 +12,9 @@ use gotthard_testkit::{HonestServer, TestClient};
 use openmls::prelude::{tls_codec::Serialize, GroupId, MlsGroup, OpenMlsProvider};
 use std::collections::BTreeMap;
 
+#[path = "support/live_account.rs"]
+mod live_account;
+
 const T: u64 = 100_000;
 const DENY: SpaceRule = SpaceRule {
     history_for_new_people: HistoryAccess::Deny,
@@ -276,7 +279,19 @@ fn test_clients_deliver_welcomes_through_server() {
 }
 
 fn external(a: &TestClient, x: &Space, b: &TestClient) -> Vec<u8> {
-    use openmls::prelude::{LeafNodeParameters, MlsMessageBodyIn, MlsMessageIn};
+    external_taking(a, x, b, None)
+}
+/// `b` joins from outside and throws `victim` out in the same commit.
+fn external_taking(
+    a: &TestClient,
+    x: &Space,
+    b: &TestClient,
+    victim: Option<&TestClient>,
+) -> Vec<u8> {
+    use openmls::prelude::{
+        tls_codec::Deserialize, LeafNodeParameters, MlsMessageBodyIn, MlsMessageIn, Proposal,
+        RemoveProposal,
+    };
     let raw = MlsGroup::load(a.p.storage(), &GroupId::from_slice(&x.id().0))
         .unwrap()
         .unwrap();
@@ -301,10 +316,18 @@ fn external(a: &TestClient, x: &Space, b: &TestClient) -> Vec<u8> {
     let params = LeafNodeParameters::builder()
         .with_capabilities(caps)
         .build();
+    let removal = victim.map(|v| {
+        let key = v.device.public_key();
+        let leaf = raw.members().find(|m| m.signature_key == key).unwrap();
+        let index = leaf.index.u32().to_be_bytes();
+        let remove = RemoveProposal::tls_deserialize_exact(index).unwrap();
+        Proposal::Remove(Box::new(remove))
+    });
     let (_, bundle) = MlsGroup::external_commit_builder()
         .build_group(&b.p, gi, b.device.credential_with_key())
         .unwrap()
         .leaf_node_parameters(params)
+        .add_proposals(removal)
         .load_psks(b.p.storage())
         .unwrap()
         .build(b.p.rand(), b.p.crypto(), b.device.signer(), |_| true)
@@ -362,6 +385,7 @@ fn sync_replaces_a_dropped_device_in_one_commit() {
     .unwrap();
     let now = T + RECOVERY_DELAY_SECS;
     let kp = replacement.key_package(&p).unwrap();
+    let _live = live_account::live_account(&replacement);
     let sync = x
         .sync_person(
             &a.p,
@@ -841,39 +865,152 @@ fn swap_key(
 
 #[test]
 fn swapped_key_cannot_join_by_external_commit() {
-    // The laptop is in the roster but not yet in the space, so only the key decides.
+    // Only this person is in the space, and the laptop not yet, so only the key decides.
     let mut s = HonestServer::default();
-    let mut a = client();
-    let mut x = create(&a);
     let mut phone = TestClient::first_device(&mut s, sample(T)).0;
-    let tablet = phone.add_own_device(&mut s, sample(T));
-    let kps = [&phone, &tablet].map(|m| m.device.key_package(&m.p).unwrap());
-    x.add_person(
-        &a.p,
-        &a.device,
-        a.account.author_ref().roster_version,
-        phone.account.roster(),
-        kps.into(),
-        sample(T),
-    )
-    .unwrap();
+    let mut x = create(&phone);
     let laptop = phone.add_own_device(&mut s, sample(T));
-    let mut dir = directory(&mut a, &mut phone);
+    let mut dir = Directory::from([(phone.device.account, phone.account.roster().clone())]);
     let now = sample(T + RECOVERY_DELAY_SECS);
     let view = dir.get_mut(&phone.device.account).unwrap();
     view.effective(sample(T));
     let (thief, swap) = swap_key(&phone, &laptop, view, now);
-    let msg = external(&a, &x, &thief);
+    let msg = external(&phone, &x, &thief);
     assert_eq!(
-        (swap, x.process(&a.p, &msg, &mut dir, now).map(|_| ())),
+        (swap, x.process(&phone.p, &msg, &mut dir, now).map(|_| ())),
         (
             Err(gotthard_core::CoreError::DeviceIdReused),
             Err(AdmissionDenied(ExternalJoinNotAllowed))
         )
     );
     // The real laptop still can.
-    let msg = external(&a, &x, &laptop);
-    x.process(&a.p, &msg, &mut dir, now).unwrap();
+    let msg = external(&phone, &x, &laptop);
+    x.process(&phone.p, &msg, &mut dir, now).unwrap();
+}
+
+/// What `joiner` sends when it lets itself in through the core, with `a`'s view of the space.
+fn rejoin(
+    a: &TestClient,
+    x: &Space,
+    joiner: &TestClient,
+    dir: &mut Directory,
+) -> Result<(Space, Vec<u8>), gotthard_core::CoreError> {
+    let info = x.export_group_info(&a.p, &a.device).unwrap();
+    Space::rejoin_external(&joiner.p, &joiner.device, &info, dir, sample(T))
+}
+
+/// Anna's laptop takes her stolen phone out. Bob doesn't have her new device list yet, so for
+/// him the phone still counts. It must not come back in by itself.
+#[test]
+fn removed_device_cannot_return_to_a_shared_space_by_itself() {
+    let (bob, mut x, laptop, y, phone, mut dir) = two_devices();
+    let removal = partial(&laptop, &y, &phone);
+    x.process(&bob.p, &removal, &mut dir, sample(T)).unwrap();
+    // An honest device doesn't even try, and stores nothing.
+    let id = GroupId::from_slice(&x.id().0);
+    let stored = || MlsGroup::load(phone.p.storage(), &id).unwrap();
+    assert_eq!(
+        rejoin(&bob, &x, &phone, &mut dir).err(),
+        Some(AdmissionDenied(ExternalJoinNotAllowed))
+    );
+    assert!(stored().is_none());
+    let epoch = x.epoch();
+    let msg = external(&bob, &x, &phone);
+    assert_eq!(
+        x.process(&bob.p, &msg, &mut dir, sample(T)),
+        Err(AdmissionDenied(ExternalJoinNotAllowed))
+    );
+    assert_eq!(x.epoch(), epoch);
+    stored().unwrap().delete(phone.p.storage()).unwrap();
+    // A member can add it again.
+    let kp = phone.device.key_package(&phone.p).unwrap();
+    let mut view = dir[&phone.device.account].clone();
+    let version = bob.account.author_ref().roster_version;
+    let welcome = x
+        .sync_person(&bob.p, &bob.device, version, &mut view, vec![kp], sample(T))
+        .unwrap()
+        .unwrap()
+        .welcome
+        .unwrap();
+    assert_eq!(join(&phone, &welcome, &mut dir).epoch(), x.epoch());
+}
+
+/// A device whose state is damaged replaces its own place, also in a shared space.
+#[test]
+fn device_can_replace_its_own_place_in_a_shared_space() {
+    let (bob, mut x, _, _, phone, mut dir) = two_devices();
+    let members = x.member_devices().len();
+    let (again, commit) = rejoin(&bob, &x, &phone, &mut dir).unwrap();
+    x.process(&bob.p, &commit, &mut dir, sample(T)).unwrap();
+    assert_eq!(x.epoch_authenticator(), again.epoch_authenticator());
+    assert_eq!(x.member_devices().len(), members);
+}
+
+/// Replacing a place counts only for the device's own, not for that of another
+/// device of the same person or of someone else.
+#[test]
+fn device_cannot_take_the_place_of_another() {
+    let mut s = HonestServer::default();
+    let (mut bob, mut carol, mut dave) = (client(), client(), client());
+    let mut laptop = TestClient::first_device(&mut s, sample(T)).0;
+    let mut x = create(&bob);
+    let version = bob.account.author_ref().roster_version;
+    for m in [&mut dave, &mut laptop, &mut carol] {
+        let kps = vec![m.device.key_package(&m.p).unwrap()];
+        let person = m.account.roster();
+        x.add_person(&bob.p, &bob.device, version, person, kps, sample(T))
+            .unwrap();
+    }
+    // Dave's empty place takes the phone. OpenMLS can't build a commit that puts it on the
+    // very leaf it removes.
+    x.remove_person(&bob.p, &bob.device, version, dave.device.account)
+        .unwrap();
+    let phone = laptop.add_own_device(&mut s, sample(T));
+    let mut dir = directory(&mut bob, &mut laptop);
+    dir.insert(carol.device.account, carol.account.roster().clone());
+    let epoch = x.epoch();
+    for victim in [&laptop, &carol] {
+        let msg = external_taking(&bob, &x, &phone, Some(victim));
+        assert_eq!(
+            x.process(&bob.p, &msg, &mut dir, sample(T)),
+            Err(AdmissionDenied(ExternalJoinNotAllowed))
+        );
+        assert_eq!(x.epoch(), epoch);
+        raw(&phone, &x).delete(phone.p.storage()).unwrap();
+    }
+}
+
+/// One other person in the space is enough to need a member.
+#[test]
+fn new_device_lets_itself_in_only_where_its_person_is_alone() {
+    let mut s = HonestServer::default();
+    let mut anna = TestClient::first_device(&mut s, sample(T)).0;
+    let mut bob = client();
+    let (alone, mut shared) = (create(&anna), create(&anna));
+    shared
+        .add_person(
+            &anna.p,
+            &anna.device,
+            anna.account.author_ref().roster_version,
+            bob.account.roster(),
+            vec![bob.device.key_package(&bob.p).unwrap()],
+            sample(T),
+        )
+        .unwrap();
+    let laptop = anna.add_own_device(&mut s, sample(T));
+    let mut dir = directory(&mut anna, &mut bob);
+    assert_eq!(
+        rejoin(&anna, &shared, &laptop, &mut dir).err(),
+        Some(AdmissionDenied(ExternalJoinNotAllowed))
+    );
+    let epoch = shared.epoch();
+    let msg = external(&anna, &shared, &laptop);
+    assert_eq!(
+        shared.process(&anna.p, &msg, &mut dir, sample(T)),
+        Err(AdmissionDenied(ExternalJoinNotAllowed))
+    );
+    assert_eq!(shared.epoch(), epoch);
+    rejoin(&anna, &alone, &laptop, &mut dir).unwrap();
 }
 
 #[test]

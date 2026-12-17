@@ -91,11 +91,12 @@ pub(crate) type LocalTable = std::sync::Weak<std::sync::Mutex<crate::store::line
 /// This device's identity and signing key.
 ///
 /// Create or restore the [`Account`](crate::account::Account) before creating or
-/// joining spaces with the same `Device`. Admissions register with the account
-/// bound last. A space admitted earlier stays unregistered, and another group's
-/// claim can block its reads, until it is listed in
-/// [`content_read_authority`](crate::account::Account::content_read_authority).
+/// joining spaces with the same `Device`, and keep it alive. Without it an admission
+/// is refused. Admissions register with the account bound last.
 /// Keep one live `Account` per `Device`: a second one takes over registration.
+/// If the second one is dropped, the next admission is refused although the first is alive.
+/// If it stays, spaces joined since then can't be upgraded after a restart. So a trial
+/// restore needs its own `Device`.
 pub struct Device {
     // Admissions through this device register with its current account. A
     // restored account replaces this link without retaining the previous one.
@@ -135,6 +136,17 @@ impl Device {
             lineage: Default::default(),
             signer: Arc::new(signer),
         })
+    }
+
+    /// The same device for a second, trial restore that must not take over registration.
+    #[cfg(test)]
+    pub(crate) fn twin(&self) -> Self {
+        Self {
+            id: self.id,
+            account: self.account,
+            lineage: Default::default(),
+            signer: self.signer.clone(),
+        }
     }
 
     #[cfg(test)]

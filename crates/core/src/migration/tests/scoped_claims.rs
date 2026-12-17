@@ -14,11 +14,15 @@ use std::collections::BTreeMap;
 
 mod account_claims;
 mod attacks;
+pub(super) use attacks::group_with;
 
 fn wrap(g: MlsGroup, d: &Actor) -> Space {
+    wrap_in(g, &d.device, &d.p)
+}
+fn wrap_in(g: MlsGroup, device: &Device, p: &Provider) -> Space {
     let id = SpaceId::from_group_id(g.group_id()).unwrap();
     let rule = crate::space::SpaceRule::read(g.extensions(), id).unwrap();
-    Space::from_admitted_group(g, id, rule, &d.device, NOW, &d.p).unwrap()
+    Space::from_admitted_group(g, id, rule, device, NOW, p).unwrap()
 }
 // hostile group claiming `old`, created by `by`, inviting `victim`
 fn hostile(
@@ -73,7 +77,7 @@ fn hostile(
 fn late() -> (Actor, Account) {
     person(63)
 }
-fn person(n: u8) -> (Actor, Account) {
+pub(super) fn person(n: u8) -> (Actor, Account) {
     let l = Actor::new(AccountId([n; 32]));
     let (code, pk) = crate::generate_recovery_key(&l.p).unwrap();
     let seal = code
@@ -168,7 +172,7 @@ fn save(account: &Account, p: &Provider, dev: &Device, live: &[&Space]) -> Resul
         import_storage(&q, b, i)
     })?;
     let ids: Vec<_> = live.iter().map(|s| s.id()).collect();
-    Account::from_restored_with_spaces(&q, dev, account.id(), state, &ids).map(|_| ())
+    Account::from_restored_with_spaces(&q, &dev.twin(), account.id(), state, &ids).map(|_| ())
 }
 
 fn order(with_bridge: bool) {
@@ -508,9 +512,13 @@ fn missed_welcome_then_readmitted() {
             assert!(table.holds(s2.id()));
         };
         check(&pair.receiver_account);
+        // Without S the save works, and S stays closed until its Welcome comes.
+        let (without, _, _) =
+            attacks::restart(&pair.receiver_account, &pair.b.p, &pair.b.device, &[&s2]).unwrap();
+        assert!(without.frozen(s).unwrap().suspension.is_some());
         assert_eq!(
-            save(&pair.receiver_account, &pair.b.p, &pair.b.device, &[&s2]),
-            Err(CoreError::Codec)
+            without.historical_context(s).err(),
+            Some(CoreError::MigrationRejected)
         );
         let (restored, spaces, _) = attacks::restart(
             &pair.receiver_account,
@@ -522,6 +530,82 @@ fn missed_welcome_then_readmitted() {
         check(&restored);
         assert!(!spaces[&s].mls_group().is_active());
         assert!(spaces[&s2.id()].mls_group().is_active());
+    }
+}
+
+/// Without the device's live account an invitation is refused before anything is stored,
+/// and it can still be accepted once the account is there.
+#[test]
+fn an_invitation_waits_for_the_devices_live_account() {
+    let (l, mut la) = person(63);
+    let (m, mut ma) = person(64);
+    let mut roster = la.roster().clone();
+    let mut dir = BTreeMap::from([
+        (l.device.account, roster.clone()),
+        (m.device.account, ma.roster().clone()),
+    ]);
+    let mut space = Space::create(&m.p, &m.device, Default::default(), NOW).unwrap();
+    let version = ma.author_ref().roster_version;
+    let package = vec![l.device.key_package(&l.p).unwrap()];
+    let welcome = space
+        .add_person(&m.p, &m.device, version, &mut roster, package, NOW)
+        .unwrap()
+        .welcome
+        .unwrap();
+    drop(la);
+    let refused = Space::join(&l.p, &l.device, &welcome, &mut dir, NOW);
+    assert_eq!(refused.err(), Some(CoreError::AccountRequired));
+    let gid = GroupId::from_slice(&space.id().0);
+    assert!(MlsGroup::load(l.p.storage(), &gid).unwrap().is_none());
+    let (code, key) = crate::generate_recovery_key(&l.p).unwrap();
+    let seal = code.seal_keypair(l.device.account, l.p.crypto()).unwrap();
+    let _live = Account::create(&l.p, &l.device, key, seal.public, NOW).unwrap();
+    Space::join(&l.p, &l.device, &welcome, &mut dir, NOW).unwrap();
+}
+
+/// The app decides which spaces it saves. If it leaves out one with an accepted upgrade,
+/// the Welcome still finishes the upgrade as long as the old group is in its MLS storage.
+/// Without that group the invitation is lost, and somebody has to invite the device again.
+#[test]
+fn an_accepted_upgrade_left_out_of_a_save_needs_the_old_group() {
+    for deleted in [false, true] {
+        let mut pair = Pair::new(true);
+        let s = pair.receiver_space.id();
+        let (committer, _) = pair.suspend(&GroupId::from_slice(&[42; 32]));
+        let (mut new, welcome) = pair.build(&committer).unwrap();
+        let device = &pair.b.device;
+        if deleted {
+            attacks::delete_group(&pair.b.p, s);
+        }
+        let (account, _, q) =
+            attacks::restart(&pair.receiver_account, &pair.b.p, device, &[]).unwrap();
+        assert!(account.frozen(s).unwrap().suspension.is_some());
+        let left = MlsGroup::load(q.storage(), &GroupId::from_slice(&s.0)).unwrap();
+        assert_eq!(left.is_none(), deleted);
+        if let Some(old) = left {
+            let mut pending = Pending::from_suspended(&account, &old).unwrap();
+            let joined = pending.resume(&q, &welcome, |_| Ok(())).unwrap();
+            let joined = wrap_in(joined.unwrap(), device, &q);
+            save(&account, &q, device, &[&joined]).unwrap();
+            assert_eq!(
+                account.lineage.lock().unwrap().successor(s),
+                Some(joined.id())
+            );
+            continue;
+        }
+        let mut dir = BTreeMap::from([(pair.a.device.account, pair.account.roster().clone())]);
+        assert!(Space::join(&q, device, &welcome, &mut dir, NOW).is_err());
+        let old = new
+            .members()
+            .find(|m| m.signature_key == device.public_key())
+            .unwrap();
+        let (p, signer) = (&pair.a.p, pair.a.device.signer());
+        new.remove_members(p, signer, &[old.index]).unwrap();
+        new.merge_pending_commit(p).unwrap();
+        let package = device.key_package(&q).unwrap();
+        let (_, again, _) = new.add_members(p, signer, &[package]).unwrap();
+        let joined = Space::join(&q, device, &encode(&again).unwrap(), &mut dir, NOW).unwrap();
+        save(&account, &q, device, &[&joined]).unwrap();
     }
 }
 

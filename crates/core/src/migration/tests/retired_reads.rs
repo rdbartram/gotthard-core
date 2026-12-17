@@ -1101,3 +1101,4 @@ fn release_attestation_checks_recovery_parent_and_same_account_signer() {
 
 mod archive_entries;
 mod history_sources;
+mod removed_successor;

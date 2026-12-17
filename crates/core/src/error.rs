@@ -88,6 +88,9 @@ pub enum CoreError {
     RosterChainMissing,
     #[error("device not in roster")]
     NotInRoster,
+    /// Create or restore the account before this device's first space.
+    #[error("device has no live account")]
+    AccountRequired,
     #[error("pairing code mismatch")]
     PairingCodeMismatch,
     #[error("admission denied: {0}")]

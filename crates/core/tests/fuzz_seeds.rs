@@ -200,6 +200,9 @@ fn kt_entry_seeds() -> [(&'static str, Vec<u8>); 3] {
         group_info_hash: [0x33; 32],
         history_seal_hash: [0x44; 32],
         predecessor,
+        replaces: 0,
+        after_epoch: 8,
+        after_root: [9; 32],
         kt_seq: 2,
         signature: [0x55; 64],
     };

@@ -1,5 +1,6 @@
 //! Shared MLS groups. The history rule travels in the authenticated GroupContext.
 use crate::freshness::Freshness;
+use crate::store::lineage::{Membership, Own};
 use crate::trial::{AccountReceiveStorage, ReceiveProvider, Trial};
 use crate::{
     device::{identity_of, Device},
@@ -150,6 +151,7 @@ pub struct Space {
     activity: GroupActivity,
     group: MlsGroup,
     id: SpaceId,
+    membership: Membership,
     rule: SpaceRule,
     history: HistoryChain,
     pending_history_key: Option<HistoryKey>,
@@ -191,17 +193,6 @@ fn same_members(expected: &[Member], mut actual: impl Iterator<Item = Member>) -
 }
 
 impl Space {
-    /// A retired space keeps its successor after the app deletes its MLS
-    /// state. Refuse its ID before a new group with that ID is stored.
-    fn check_not_retired(id: SpaceId, device: &Device) -> Result<(), CoreError> {
-        if let Some(shared) = device.local_table().upgrade() {
-            if shared.lock().map_err(mls)?.successor(id).is_some() {
-                return Err(CoreError::SuccessorForkDetected);
-            }
-        }
-        Ok(())
-    }
-
     /// An account group is never upgraded into a space. Refuse a space that
     /// names one held here as an ancestor, at any depth. The stored group
     /// decides: only a space carries a rule.
@@ -222,42 +213,47 @@ impl Space {
         Ok(())
     }
 
-    fn prepare_admission(
-        group: &MlsGroup,
+    /// A retired space keeps its successor after the app deletes its MLS state, and an
+    /// upgraded one keeps its origin. Refuse a group that contradicts this before it is
+    /// stored. Without a live account nothing would be recorded and the space could never
+    /// be upgraded.
+    fn check_admission(
+        id: SpaceId,
+        suite: Ciphersuite,
+        extensions: &Extensions<GroupContext>,
         device: &Device,
-        p: &impl OpenMlsProvider,
-    ) -> Result<Vec<(SpaceId, u64)>, CoreError> {
-        Self::check_local_member(group, device.account, device.id, device.public_key())?;
-        let id = SpaceId::from_group_id(group.group_id())?;
-        if let Some(body) = group.extensions().unknown(LINEAGE) {
-            crate::history::bridge::Lineage::decode_for(&body.0, Some(id))?;
-        }
-        crate::store::lineage::left_spaces(group, p)
+    ) -> Result<(), CoreError> {
+        let table = device.local_table().upgrade();
+        let table = table.ok_or(CoreError::AccountRequired)?;
+        let lineage = extensions.unknown(LINEAGE).map(|e| e.0.as_slice());
+        let table = table.lock().map_err(mls)?;
+        table.check_origin(id, suite, lineage)
     }
 
-    fn record_admission(
-        group: &MlsGroup,
-        device: &Device,
-        left: Vec<(SpaceId, u64)>,
-    ) -> Result<(), CoreError> {
-        if let Some(shared) = device.local_table().upgrade() {
+    /// Every admission is a membership of its own, with a list that starts here.
+    fn register_admission(self) -> Result<Self, CoreError> {
+        if let Some(shared) = self.local_table.upgrade() {
             let mut table = shared.lock().map_err(mls)?;
-            table.observe_content_group(group)?;
-            table.observe_local_space(SpaceId::from_group_id(group.group_id())?);
-            table.recall_left_spaces(left);
+            table.observe_content_group(&self.group)?;
+            table.begin(self.own(), self.epoch(), Default::default());
         }
-        Ok(())
+        Ok(self)
     }
 
-    pub(crate) fn register_admission(
-        group: &MlsGroup,
-        device: &Device,
-        p: &impl OpenMlsProvider,
-    ) -> Result<(), CoreError> {
-        let left = Self::prepare_admission(group, device, p)?;
-        Self::record_admission(group, device, left)
+    pub(crate) fn own(&self) -> Own {
+        (self.id, self.membership)
     }
 
+    /// The table follows the epoch, so it knows what this membership has reached.
+    fn note_epoch(&self) {
+        if let Some(shared) = self.local_table.upgrade() {
+            let mut table = shared.lock().unwrap_or_else(|p| p.into_inner());
+            table.hold(self.own(), self.epoch());
+        }
+    }
+
+    /// The device needs its live [`Account`](crate::account::Account) first, as it does
+    /// for joining. Otherwise this returns [`CoreError::AccountRequired`].
     pub fn create(
         p: &impl OpenMlsProvider,
         device: &Device,
@@ -265,12 +261,14 @@ impl Space {
         now: TimeSample,
     ) -> Result<Self, CoreError> {
         let id = SpaceId::random(p.rand())?;
+        let extensions = rule.extensions()?;
+        Self::check_admission(id, GOTTHARD_SUITE, &extensions, device)?;
         let config = MlsGroupCreateConfig::builder()
             .ciphersuite(GOTTHARD_SUITE)
             .capabilities(capabilities())
             .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
             .use_ratchet_tree_extension(true)
-            .with_group_context_extensions(rule.extensions()?)
+            .with_group_context_extensions(extensions)
             .build();
         let group = MlsGroup::new_with_group_id(
             p,
@@ -280,24 +278,7 @@ impl Space {
             device.credential_with_key(),
         )
         .map_err(mls)?;
-        let h0 = HistoryKey::current(&group, id, p.crypto())?;
-        let mut history = HistoryChain::new();
-        history.insert(h0);
-        Self::register_admission(&group, device, p)?;
-        Ok(Self {
-            freshness: Freshness::new(now),
-            watched: Default::default(),
-            lineage_floor: Some(0),
-            own_account: device.account,
-            local_table: device.local_table(),
-            signer: device.shared_signer(),
-            activity: GroupActivity::new(&group, now),
-            group,
-            id,
-            rule,
-            history,
-            pending_history_key: None,
-        })
+        Self::from_admitted_group(group, id, rule, device, now, p)
     }
 
     pub(crate) fn watch_transition(&self, frozen: &crate::migration::FrozenLineage) {
@@ -399,7 +380,7 @@ impl Space {
             return Err(CoreError::NotInRoster);
         }
         self.freshness
-            .encode_group(out, self.id, epoch, crate::MAX_GROUP_LEAVES)
+            .encode_group(out, self.own(), epoch, crate::MAX_GROUP_LEAVES)
     }
 
     pub(crate) fn from_saved_group(
@@ -409,7 +390,7 @@ impl Space {
         timers: crate::maintenance::SavedActivity,
         frozen: Option<&crate::migration::FrozenLineage>,
     ) -> Result<Self, CoreError> {
-        let id = saved.id;
+        let (id, membership) = (saved.id, saved.membership);
         let group = MlsGroup::load(p.storage(), &GroupId::from_slice(&id.0))
             .map_err(mls)?
             .ok_or(CoreError::Codec)?;
@@ -430,6 +411,7 @@ impl Space {
             activity: timers.bind(&group)?,
             watched: Default::default(),
             lineage_floor: None,
+            membership,
             own_account: device.account,
             group,
             id,
@@ -666,9 +648,10 @@ impl Space {
     /// Rejoin a space by MLS external commit from an archived `GroupInfo` (spec/02).
     ///
     /// Requires `device` to be in `dir`'s effective roster for `device.account` at `now`,
-    /// `device.account` to already have a leaf in the archived group's ratchet tree,
-    /// and the `GroupInfo` signer leaf to be in the current effective roster
-    /// (non-signer leaves are authenticated against the trusted roster history).
+    /// the archived group to hold this very device or nobody but its person (otherwise a
+    /// member has to add it, `ExternalJoinNotAllowed`), and the `GroupInfo` signer leaf to be
+    /// in the current effective roster (non-signer leaves are authenticated against the
+    /// trusted roster history).
     pub fn rejoin_external<P: OpenMlsProvider>(
         p: &P,
         device: &Device,
@@ -741,7 +724,8 @@ impl Space {
         {
             return Err(denied);
         }
-        Self::check_not_retired(id, device)?;
+        let context = gi.group_context();
+        Self::check_admission(id, context.ciphersuite(), context.extensions(), device)?;
         let view = dir.view(&device.account).ok_or_else(|| denied.clone())?;
         let effective = view.effective(now);
         if effective.account != device.account || !listed(effective, device.id, device.public_key())
@@ -760,7 +744,7 @@ impl Space {
         // installed by Recovery, its immediate predecessor), and non-signer
         // leaves against the trusted roster history.
         let mut seen = BTreeSet::<(AccountId, DeviceId)>::new();
-        let mut account_present = false;
+        let (mut own_place, mut alone) = (false, true);
         let mut saw_signer = false;
         for leaf in crate::wire::ratchet_tree_leaves(tree)? {
             let (owner, device_id) = identity_of(leaf.credential)?;
@@ -782,14 +766,14 @@ impl Space {
             } else {
                 check_archived_leaf(view, owner, device_id, leaf.signature_key, now)?;
             }
-            if owner == device.account {
-                account_present = true;
-            }
+            alone &= owner == device.account;
+            own_place |= (owner, device_id) == (device.account, device.id)
+                && leaf.signature_key == device.public_key();
         }
         if !saw_signer {
             return Err(CoreError::Codec);
         }
-        if !account_present {
+        if !(own_place || alone) {
             return Err(denied);
         }
         Self::check_no_account_ancestor(gi.group_context().extensions(), p)?;
@@ -802,51 +786,30 @@ impl Space {
             .with_capabilities(capabilities())
             .build();
         // An error leaves nothing stored, so the caller can try again.
-        let (group, commit, history, left) =
-            p.storage().with_account_transaction(p, |storage| {
-                let p = &ReceiveProvider {
-                    provider: p,
-                    storage,
-                };
-                let (group, bundle) = MlsGroup::external_commit_builder()
-                    .with_config(config)
-                    // As in `wire::stage_welcome`: a silent member's expired package blocks nobody.
-                    .skip_lifetime_validation()
-                    .build_group(p, gi, device.credential_with_key())
-                    .map_err(mls)?
-                    .leaf_node_parameters(params)
-                    .load_psks(p.storage())
-                    .map_err(mls)?
-                    .build(p.rand(), p.crypto(), device.signer(), |_| true)
-                    .map_err(mls)?
-                    .finalize(p)
-                    .map_err(mls)?;
+        let (space, commit) = p.storage().with_account_transaction(p, |storage| {
+            let p = &ReceiveProvider {
+                provider: p,
+                storage,
+            };
+            let (group, bundle) = MlsGroup::external_commit_builder()
+                .with_config(config)
+                // As in `wire::stage_welcome`: a silent member's expired package blocks nobody.
+                .skip_lifetime_validation()
+                .build_group(p, gi, device.credential_with_key())
+                .map_err(mls)?
+                .leaf_node_parameters(params)
+                .load_psks(p.storage())
+                .map_err(mls)?
+                .build(p.rand(), p.crypto(), device.signer(), |_| true)
+                .map_err(mls)?
+                .finalize(p)
+                .map_err(mls)?;
 
-                let commit = encode(bundle.commit())?;
-                let h = HistoryKey::current(&group, id, p.crypto())?;
-                let mut history = HistoryChain::new();
-                history.insert(h);
-                let left = Self::prepare_admission(&group, device, p)?;
-                Ok((group, commit, history, left))
-            })?;
-        Self::record_admission(&group, device, left)?;
-        Ok((
-            Self {
-                freshness: Freshness::new(now),
-                activity: GroupActivity::new(&group, now),
-                watched: Default::default(),
-                lineage_floor: Some(group.epoch().as_u64()),
-                own_account: device.account,
-                local_table: device.local_table(),
-                signer: device.shared_signer(),
-                group,
-                id,
-                rule,
-                history,
-                pending_history_key: None,
-            },
-            commit,
-        ))
+            let commit = encode(bundle.commit())?;
+            let space = Self::admitted(group, id, rule, device, now, p)?;
+            Ok((space, commit))
+        })?;
+        Ok((space.register_admission()?, commit))
     }
 
     pub fn join<P: OpenMlsProvider>(
@@ -872,19 +835,16 @@ impl Space {
             let (staged, kp_guard) =
                 crate::wire::stage_welcome(p, welcome, crate::MAX_GROUP_LEAVES)?;
             let id = SpaceId::from_group_id(staged.group_context().group_id());
-            let rule = id
-                .as_ref()
-                .ok()
-                .map(|id| SpaceRule::read(staged.group_context().extensions(), *id));
             let own_leaf = staged.own_leaf_index();
             let members: Vec<Member> = staged.members().collect();
+            let context = staged.group_context();
+            let (suite, extensions) = (context.ciphersuite(), context.extensions().clone());
             kp_guard.restore()?;
             let id = id?;
-            rule.transpose()?;
-            peeked = Some((id, own_leaf, members));
+            peeked = Some((id, suite, extensions, own_leaf, members));
             Err(CoreError::Mls(PEEK_ABORT))
         });
-        let (peek_id, peek_own, peek_members) = match (peek_err, peeked) {
+        let (peek_id, suite, extensions, peek_own, peek_members) = match (peek_err, peeked) {
             (Err(CoreError::Mls(PEEK_ABORT)), Some(data)) => data,
             (Err(err), _) => return Err(err),
             (Ok(()), _) => return Err(CoreError::Mls("welcome peek transaction committed")),
@@ -893,7 +853,8 @@ impl Space {
         // Check membership against the caller's directory outside any storage
         // transaction so directory implementations that read MLS storage or
         // query the network cannot deadlock or hold the storage lock across I/O.
-        Self::check_not_retired(peek_id, device)?;
+        Self::check_admission(peek_id, suite, &extensions, device)?;
+        SpaceRule::read(&extensions, peek_id)?;
         let mut devices = BTreeMap::<AccountId, BTreeSet<DeviceId>>::new();
         let mut own = false;
         for m in &peek_members {
@@ -916,7 +877,7 @@ impl Space {
         // Pass 2: perform the real join in a second transaction without calling
         // `dir`, verifying the invitation still produces the exact members that
         // `dir` approved before consuming the key package and committing.
-        let (space, left) = p.storage().with_account_transaction(p, |storage| {
+        let space = p.storage().with_account_transaction(p, |storage| {
             let p = &ReceiveProvider {
                 provider: p,
                 storage,
@@ -925,8 +886,9 @@ impl Space {
                 crate::wire::stage_welcome(p, welcome, crate::MAX_GROUP_LEAVES)?;
             let result = (|| {
                 let id = SpaceId::from_group_id(staged.group_context().group_id())?;
-                Self::check_not_retired(id, device)?;
-                let rule = SpaceRule::read(staged.group_context().extensions(), id)?;
+                let context = staged.group_context();
+                Self::check_admission(id, context.ciphersuite(), context.extensions(), device)?;
+                let rule = SpaceRule::read(context.extensions(), id)?;
                 if id != peek_id
                     || staged.own_leaf_index() != peek_own
                     || !same_members(&peek_members, staged.members())
@@ -954,15 +916,25 @@ impl Space {
                     return Err(err);
                 }
             };
-            let space = Self::from_admitted_group(group, id, rule, device, now, p)?;
-            let left = Self::prepare_admission(&space.group, device, p)?;
-            Ok((space, left))
+            Self::admitted(group, id, rule, device, now, p)
         })?;
-        Self::record_admission(&space.group, device, left)?;
-        Ok(space)
+        space.register_admission()
     }
 
     pub(crate) fn from_admitted_group(
+        group: MlsGroup,
+        id: SpaceId,
+        rule: SpaceRule,
+        device: &Device,
+        now: TimeSample,
+        p: &impl OpenMlsProvider,
+    ) -> Result<Self, CoreError> {
+        Self::admitted(group, id, rule, device, now, p)?.register_admission()
+    }
+
+    /// Inside a storage transaction. Call [`Self::register_admission`] only after the commit,
+    /// so that a failed one leaves no membership in the table.
+    fn admitted(
         group: MlsGroup,
         id: SpaceId,
         rule: SpaceRule,
@@ -976,6 +948,7 @@ impl Space {
         history.insert(h);
         Ok(Self {
             freshness: Freshness::new(now),
+            membership: Membership::random(p.rand())?,
             watched: Default::default(),
             lineage_floor: Some(group.epoch().as_u64()),
             own_account: device.account,
@@ -1300,6 +1273,7 @@ impl Space {
         self.rule = rule;
         self.pending_history_key = None;
         self.history.insert(key);
+        self.note_epoch();
         Ok(())
     }
 
@@ -1438,9 +1412,10 @@ impl Space {
                         shared
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .leave_local_space(self.id, parent.0);
+                            .leave(self.own(), parent.0);
                     }
                 }
+                self.note_epoch();
                 if ordinary {
                     self.observe_ordinary_merge(parent.0, &parent.1);
                 }
@@ -1637,11 +1612,39 @@ mod rule_tests {
 mod tests {
     use super::*;
 
+    const START: TimeSample = TimeSample {
+        wall_secs: 1,
+        mono_secs: 0,
+        boot_id: [1; 16],
+    };
+
+    fn live_account(device: &Device) -> crate::account::Account {
+        let p = Provider::new().unwrap();
+        let (code, key) = crate::generate_recovery_key(&p).unwrap();
+        let seal = code.seal_keypair(device.account, p.crypto()).unwrap();
+        let created = crate::account::Account::create(&p, device, key, seal.public, START);
+        created.unwrap().0
+    }
+
+    /// Without one the space could be used but never upgraded, so refuse it at the start.
+    #[test]
+    fn a_space_needs_the_devices_live_account() {
+        let p = Provider::new().unwrap();
+        let device = Device::generate(&p, AccountId::random(p.rand()).unwrap()).unwrap();
+        let create = || Space::create(&p, &device, SpaceRule::default(), START);
+        assert_eq!(create().err(), Some(CoreError::AccountRequired));
+        let account = live_account(&device);
+        create().unwrap();
+        drop(account);
+        assert_eq!(create().err(), Some(CoreError::AccountRequired));
+    }
+
     #[test]
     fn merge_pending_commit_epoch_mismatch_does_not_merge() {
         let p = Provider::new().unwrap();
         let account = AccountId::random(p.rand()).unwrap();
         let device = Device::generate(&p, account).unwrap();
+        let _live = live_account(&device);
         let now = TimeSample {
             wall_secs: 1,
             mono_secs: 0,
@@ -1668,6 +1671,7 @@ mod tests {
         let p = Provider::new().unwrap();
         let account = AccountId::random(p.rand()).unwrap();
         let device = Device::generate(&p, account).unwrap();
+        let _live = live_account(&device);
         let now = TimeSample {
             wall_secs: 1,
             mono_secs: 0,
@@ -1767,6 +1771,7 @@ mod tests {
         let p = Provider::new().unwrap();
         let a_id = AccountId::random(p.rand()).unwrap();
         let dev_a = Device::generate(&p, a_id).unwrap();
+        let _live = live_account(&dev_a);
         let space = Space::create(&p, &dev_a, SpaceRule::default(), now).unwrap();
         let members: Vec<Member> = space.group.members().collect();
         assert_eq!(members.len(), 1);

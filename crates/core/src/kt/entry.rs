@@ -4,7 +4,7 @@
 //! An entry holds no time, because whoever writes it could invent one. The time comes from the
 //! checkpoints that the witnesses signed. The entry says **in which entry** the current list
 //! took effect and began to wait.
-use super::checkpoint::valid_key_name;
+use super::checkpoint::{valid_key_name, EpochRoot};
 use crate::device::{Device, SignatureKeyPair};
 use crate::roster::{
     append, domain, PendingVeto, SignedRoster, SignedTenantPolicy, TenantEnrolmentAnchor, SEAL_LEN,
@@ -14,7 +14,7 @@ use crate::{
     labels, AccountId, CoreError, DeviceId, SpaceId, TenantId, MAX_KT_ANCHORS, MAX_KT_LABEL_EPOCH,
 };
 use openmls_traits::{crypto::OpenMlsCrypto, signatures::Signer, types::SignatureScheme};
-use std::io::Read;
+use std::{io::Read, ops::RangeInclusive};
 use tls_codec::{Deserialize, Error, TlsDeserialize, TlsSerialize, TlsSize, VLByteSlice};
 
 /// First field of every entry and part of every signature in one. An app that doesn't know a
@@ -85,7 +85,7 @@ pub enum KtTransition {
     /// The waiting change took effect.
     #[tls_codec(discriminant = 5)]
     PendingMatured,
-    /// One device replaced its own seal anchor.
+    /// One or more devices each replaced their own seal anchor.
     #[tls_codec(discriminant = 6)]
     AnchorPublished,
     /// First entry under a new label, with the tombstone left under the old one.
@@ -105,7 +105,17 @@ pub struct SealAnchor {
     pub history_seal_hash: [u8; 32],
     /// Group and epoch of the anchor this one replaces, if the group changed.
     pub predecessor: Option<(SpaceId, u64)>,
-    /// The entry that introduced this anchor, so an old one can't be used again.
+    /// `kt_seq` of this device's anchor before this one, 0 for its first. So an old anchor
+    /// can't be used again, and one that waits stays valid when other entries go first.
+    pub replaces: u64,
+    /// Number of the newest directory epoch that the device had checked when it signed. An
+    /// anchor may enter the log much later, so only this bounds its age ([`Self::sealed`]).
+    pub after_epoch: u64,
+    /// The directory's root in that epoch. Nobody can name it before the epoch exists, so a
+    /// date in the future doesn't count.
+    pub after_root: [u8; 32],
+    /// The entry that introduced this anchor. The log sets it and the signature doesn't cover
+    /// it: [`super::KtHistory`] compares it with the entry.
     pub kt_seq: u64,
     pub signature: [u8; 64],
 }
@@ -225,7 +235,9 @@ impl SealAnchor {
         append(&mut bytes, &self.group_info_hash)?;
         append(&mut bytes, &self.history_seal_hash)?;
         append(&mut bytes, &self.predecessor)?;
-        append(&mut bytes, &self.kt_seq)?;
+        append(&mut bytes, &self.replaces)?;
+        append(&mut bytes, &self.after_epoch)?;
+        append(&mut bytes, &self.after_root)?;
         Ok(bytes)
     }
 
@@ -234,6 +246,26 @@ impl SealAnchor {
         self.device = device.id;
         self.signature = sign(device.signer(), &self.input(log, device.account)?)?;
         Ok(self)
+    }
+
+    /// Between which directory epochs the device sealed. `entered` is the epoch of the entry
+    /// that introduced this anchor, `named` the page of `after_epoch` in the log that the device
+    /// follows. The first number is the one to show a person: a server can hold an anchor back,
+    /// so the date of its entry makes an old copy look new.
+    ///
+    /// `KtAnchorInvalid` means that only this anchor proves nothing. The history stays valid.
+    pub fn sealed(
+        &self,
+        entered: u64,
+        named: &EpochRoot,
+    ) -> Result<RangeInclusive<u64>, CoreError> {
+        // The device can't have checked the epoch that its anchor was still waiting for.
+        if self.after_epoch >= entered
+            || (named.akd_epoch, named.root) != (self.after_epoch, self.after_root)
+        {
+            return Err(CoreError::KtAnchorInvalid);
+        }
+        Ok(self.after_epoch..=entered)
     }
 
     /// Verify under the key that the account's list names for `device`.
@@ -453,7 +485,7 @@ impl Deserialize for AccountKtValue {
 }
 
 /// With a predecessor. Without one an anchor is 40 bytes shorter.
-const MAX_ANCHOR_BYTES: usize = 16 + 32 + 8 + 32 + 32 + 1 + 32 + 8 + 8 + 64;
+const MAX_ANCHOR_BYTES: usize = 16 + 32 + 8 + 32 + 32 + 1 + 32 + 8 + 3 * 8 + 32 + 64;
 
 fn anchors(r: &mut impl Read) -> Result<Vec<SealAnchor>, Error> {
     let bytes = bounded_length(r, MAX_KT_ANCHORS * MAX_ANCHOR_BYTES)?;

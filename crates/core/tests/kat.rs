@@ -1996,13 +1996,17 @@ fn kt_entry_cases(v: &mut Vectors) {
         group_info_hash: p.draw(),
         history_seal_hash: p.draw(),
         predecessor: None,
+        replaces: 0,
+        after_epoch: 8,
+        after_root: [9; 32],
         kt_seq: 2,
         signature: [0; 64],
     };
     let mut signed_input = domain(labels::SEAL_ANCHOR);
     signed_input.extend_from_slice(&account.0);
     let unsigned = wire(&anchor);
-    signed_input.extend_from_slice(&unsigned[..unsigned.len() - 64]);
+    // `kt_seq` (8 bytes) and the signature itself aren't signed.
+    signed_input.extend_from_slice(&unsigned[..unsigned.len() - 8 - 64]);
     anchor.signature = id.signer.sign(&signed_input).unwrap().try_into().unwrap();
     assert_eq!(
         anchor.verify(LOG, account, id.signer.public(), crypto),

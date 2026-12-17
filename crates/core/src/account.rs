@@ -2,6 +2,7 @@
 use crate::authorship::{AuthorDirectory, RemovalProofs};
 use crate::device::SignatureKeyPair;
 use crate::freshness::Freshness;
+use crate::store::lineage::Own;
 pub use crate::trial::AccountReceiveStorage;
 use crate::trial::ReceiveProvider;
 use crate::{
@@ -41,7 +42,7 @@ use pairing::{welcome_hash, Confirmation};
 
 pub struct Account {
     pub(crate) lineage: Arc<Mutex<crate::store::lineage::LineageTable>>,
-    pub(crate) frozen_lineages: BTreeMap<SpaceId, crate::migration::FrozenLineage>,
+    pub(crate) frozen_lineages: BTreeMap<Own, crate::migration::FrozenLineage>,
     index: Arc<Mutex<Arc<crate::authored_index::AuthoredIndex>>>,
     peer_index_roots: crate::authored_index::PeerRoots,
     freshness: Freshness,
@@ -434,9 +435,9 @@ impl Account {
         space: SpaceId,
     ) -> Result<Option<&crate::history::lineage_index::LineageSeals>, CoreError> {
         self.historical_context(space)?;
-        Ok(self
-            .frozen_lineages
-            .get(&space)
+        let replaced = self.lineage.lock().map_err(mls)?.replaced(space);
+        Ok(replaced
+            .and_then(|own| self.frozen_lineages.get(&own))
             .map(|record| record.seals.as_ref()))
     }
 
@@ -471,6 +472,11 @@ impl Account {
     }
 
     /// Capture the account and every space in the platform's quiesced MLS export.
+    ///
+    /// The app may leave a space out, and then doesn't have it after a restart. If that
+    /// space has an accepted upgrade whose Welcome is still missing, keep its group in
+    /// the MLS storage. Once the group is deleted, the invitation is lost and somebody
+    /// has to invite the device again.
     pub fn snapshot_with_spaces(
         &self,
         storage: Vec<u8>,
@@ -480,7 +486,7 @@ impl Account {
         let mut freshness = crate::freshness::FreshnessSection::start(spaces.len())?;
         self.freshness.encode_group(
             &mut freshness,
-            self.id,
+            (self.id, Default::default()),
             self.epoch(),
             crate::MAX_DEVICES_PER_ACCOUNT,
         )?;
@@ -490,7 +496,7 @@ impl Account {
             space.encode_freshness(
                 &mut freshness,
                 space
-                    .snapshot_epoch(self.frozen_lineages.get(&space.id()))?
+                    .snapshot_epoch(self.frozen_lineages.get(&space.own()))?
                     .0,
                 self.roster.tip().roster.account,
                 self.own_device,
@@ -516,14 +522,14 @@ impl Account {
                         self.roster.tip().roster.account,
                         self.own_device,
                         self.signer.public(),
-                        space.snapshot_epoch(self.frozen_lineages.get(&space.id()))?,
+                        space.snapshot_epoch(self.frozen_lineages.get(&space.own()))?,
                     )?;
                 }
                 Ok(())
             },
             self.escrow.as_ref(),
         )?;
-        snapshot.index = self.lineage_checkpoint()?;
+        snapshot.index = self.index.lock().map_err(mls)?.clone();
         snapshot.sections[5].1 = crate::authored_index::encode_checkpoints(
             &snapshot.index.checkpoints(),
             &self.peer_index_roots,
@@ -535,27 +541,32 @@ impl Account {
             .opened
             .retain(|id, _| spaces.binary_search_by_key(id, |s| s.id()).is_ok());
         snapshot.opened.clone_from(&table.opened);
+        snapshot.ended.clone_from(&table.ended);
         table.check_group(&self.group)?;
         for space in &spaces {
             table.check_group(space.mls_group())?;
         }
         snapshot.sections[7].1 = table.encode()?;
         snapshot.frozen = self.frozen_lineages.clone();
+        // A removal ends what was only prepared in the same membership.
+        snapshot
+            .frozen
+            .retain(|own, record| record.suspension.is_some() || !table.ended.contains_key(own));
         for space in &spaces {
             if snapshot
                 .frozen
-                .get(&space.id())
+                .get(&space.own())
                 .is_some_and(|f| space.ordinary_won(f))
             {
-                snapshot.frozen.remove(&space.id());
+                snapshot.frozen.remove(&space.own());
             }
         }
         let evidence = crate::store::evidence::Evidence::capture(
             spaces.into_iter(),
-            &snapshot.index.scoped,
+            &table,
             &snapshot.frozen,
         )?;
-        evidence.append(&table, &snapshot.index.scoped, &mut snapshot.sections[7].1)?;
+        evidence.append(&table, &mut snapshot.sections[7].1)?;
         Ok(snapshot)
     }
 
@@ -632,25 +643,24 @@ impl Account {
         for space_id in space_ids {
             let record = saved.spaces.remove(space_id).ok_or(CoreError::Codec)?;
             let timers = state.activity.remove(space_id).ok_or(CoreError::Codec)?;
+            let own = (*space_id, record.membership);
             let mut space = crate::space::Space::from_saved_group(
                 p,
                 device,
                 record,
                 timers,
-                state.frozen.get(space_id),
+                state.frozen.get(&own),
             )?;
             state.lineage.check_group(space.mls_group())?;
             state.lineage.observe_content_group(space.mls_group())?;
-            state.lineage.observe_local_space(*space_id);
-            let left = crate::store::lineage::left_spaces(space.mls_group(), p)?;
-            state.lineage.recall_left_spaces(left);
-            if let Some((floor, auth)) = state.floors.remove(space_id) {
+            state.lineage.hold(own, space.epoch());
+            if let Some((floor, auth)) = state.floors.remove(&own) {
                 if space.epoch_authenticator() != auth {
                     return Err(CoreError::AuthoredIndexMismatch);
                 }
                 space.lineage_floor = Some(floor);
             }
-            if let Some(record) = state.frozen.get(space_id) {
+            if let Some(record) = state.frozen.get(&own) {
                 space.watch_transition(record);
             }
             spaces.insert(*space_id, space);
@@ -751,7 +761,7 @@ impl Account {
         events: &'a mut dyn SecurityEventSink,
     ) -> crate::history::lineage_index::LineageSink<'a> {
         crate::history::lineage_index::LineageSink {
-            index: crate::history::lineage_index::LineageObserver(self.index.clone()),
+            index: crate::history::lineage_index::LineageObserver(self.lineage.clone()),
             events,
         }
     }
@@ -762,12 +772,7 @@ impl Account {
         space: &crate::space::Space,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<crate::history::lineage_index::LineageSeals, CoreError> {
-        self.build_lineage_at(
-            space.id(),
-            self.lineage_floor(space)?,
-            space.epoch(),
-            crypto,
-        )
+        self.build_lineage_at(space, self.lineage_floor(space)?, space.epoch(), crypto)
     }
 
     pub(crate) fn local_signature_key(&self) -> &[u8] {
@@ -782,31 +787,44 @@ impl Account {
         )
     }
 
-    fn lineage_checkpoint(&self) -> Result<Arc<crate::authored_index::AuthoredIndex>, CoreError> {
-        let table = self.lineage.lock().map_err(mls)?;
-        let mut index = self.index.lock().map_err(mls)?;
-        for &space in &table.fresh_scopes {
-            if !index.scoped.has_checkpoint(space) {
-                Arc::make_mut(&mut *index).scoped.start_scope(space);
-            }
-        }
-        Ok(index.clone())
+    #[cfg(test)]
+    pub(crate) fn frozen(&self, id: SpaceId) -> Option<&crate::migration::FrozenLineage> {
+        self.frozen_lineages
+            .values()
+            .find(|f| f.seals.space() == id)
+    }
+
+    /// The upgrade prepared in this membership. One that an ordinary commit has beaten no
+    /// longer counts, but its record stays until a new attempt succeeds: if this device is
+    /// removed before that, only the record explains the older save.
+    pub(crate) fn prepared(
+        &self,
+        space: &crate::space::Space,
+    ) -> Option<&crate::migration::FrozenLineage> {
+        let record = self.frozen_lineages.get(&space.own())?;
+        (!space.ordinary_won(record)).then_some(record)
     }
 
     pub(crate) fn build_lineage_at(
         &self,
-        space: SpaceId,
+        space: &crate::space::Space,
         floor: u64,
         epoch: u64,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<crate::history::lineage_index::LineageSeals, CoreError> {
-        if self.frozen_lineages.contains_key(&space) {
+        if self.prepared(space).is_some() {
             return Err(CoreError::MigrationRejected);
         }
-        let checkpoint = self.lineage_checkpoint()?;
-        checkpoint
-            .scoped
-            .freeze(space, floor, self.own_device, epoch, crypto)
+        let own = space.own();
+        let table = self.lineage.lock().map_err(mls)?;
+        let observed = table.observed(own);
+        observed.ok_or(CoreError::AuthoredIndexMismatch)?.freeze(
+            own.0,
+            floor,
+            self.own_device,
+            epoch,
+            crypto,
+        )
     }
 
     fn record_output(
@@ -821,7 +839,7 @@ impl Account {
         let index = Arc::make_mut(&mut *locked);
         index.record(owner, hash, crypto)?;
         if let Some((space, epochs)) = scope {
-            index.scoped.record(
+            self.lineage.lock().map_err(mls)?.record(
                 space,
                 epochs,
                 hash,
@@ -1358,7 +1376,7 @@ impl Account {
         let (owner, hash) = self.check_published_wrap(wrap, p.crypto())?;
         let mut index = self.index.lock().map_err(mls)?;
         let mut next = index.clone();
-        Arc::make_mut(&mut next).record_wrap(owner, hash, wrap, p.crypto())?;
+        Arc::make_mut(&mut next).record(owner, hash, p.crypto())?;
         self.group.merge_pending_commit(p).map_err(mls)?;
         *index = next;
         Ok(())

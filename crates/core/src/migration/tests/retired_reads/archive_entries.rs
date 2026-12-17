@@ -47,7 +47,7 @@ fn retire_account_group_to(pair: &mut Pair, id: SpaceId) -> MlsGroup {
         .lineage
         .lock()
         .unwrap()
-        .record_successor(&successor)
+        .record_successor(&successor, Default::default())
         .unwrap();
     successor
 }
@@ -359,7 +359,7 @@ fn check_escrowed_archive(mut pair: Pair, intervening_add: bool) {
                 .lineage
                 .lock()
                 .unwrap()
-                .record_successor(&successor)
+                .record_successor(&successor, Default::default())
                 .unwrap();
             installed_successor = Some(successor);
         }

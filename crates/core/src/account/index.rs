@@ -69,7 +69,14 @@ impl Account {
     ) -> Result<(), CoreError> {
         let (owner, hash) = self.check_published_wrap(wrap, crypto)?;
         let mut index = self.index.lock().map_err(mls)?;
-        Arc::make_mut(&mut *index).record_wrap(owner, hash, wrap, crypto)
+        Arc::make_mut(&mut *index).record(owner, hash, crypto)?;
+        self.lineage.lock().map_err(mls)?.record(
+            wrap.space,
+            wrap.from_epoch..=wrap.to_epoch,
+            hash,
+            crate::history::lineage_index::Observation::Accepted,
+        );
+        Ok(())
     }
 
     pub(super) fn check_published_wrap(

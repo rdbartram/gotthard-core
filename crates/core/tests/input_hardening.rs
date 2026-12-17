@@ -41,6 +41,9 @@ use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+#[path = "support/live_account.rs"]
+mod live_account;
+
 const T: u64 = 100_000;
 // AGY-01 / RUSTSEC-2026-0331, two layers (GOT-41 T1 r1, I1): the end-to-end tests below send
 // real signed messages with a 1-byte parent key through the public paths; the unit tests in
@@ -762,6 +765,7 @@ fn agy04_rejoin_external_rejects_unauthenticated_leaf_and_existing_group_id() {
     //    and exports a self-signed GroupInfo with a brand-new GroupId.
     let attacker_p = Provider::default();
     let attacker_dev = Device::generate(&attacker_p, alice.device.account).unwrap();
+    let _live = live_account::live_account(&attacker_dev);
     let forged_new_space = Space::create(&attacker_p, &attacker_dev, allow(), sample(T)).unwrap();
     let forged_new_gi = forged_new_space
         .export_group_info(&attacker_p, &attacker_dev)
@@ -1175,6 +1179,7 @@ fn agy12_small_order_ed25519_keys_rejected() {
 
     // 3. A GroupInfo ratchet tree containing a leaf with the identity Ed25519 key
     //    is rejected at decode_group_info (check_ratchet_tree) with CoreError::Codec.
+    let _live = live_account::live_account(&real_dev);
     let space = Space::create(&p, &real_dev, allow(), sample(T)).unwrap();
     let gi_bytes = space.export_group_info(&p, &real_dev).unwrap();
     // Replace real_dev.public_key() (32 bytes) inside the serialized GroupInfo's
@@ -1639,6 +1644,7 @@ fn m1_recovery_group_info_binding_rejects_substitutions() {
         ))
     );
     // Sanity check: matching (space1_id, 0) succeeds.
+    let _live = live_account::live_account(&d_new);
     let (rejoined, _) = Space::rejoin_external_for_recovery(
         &p_new,
         &d_new,

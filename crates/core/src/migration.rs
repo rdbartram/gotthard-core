@@ -3,6 +3,7 @@
 
 mod admission;
 use crate::history::lineage_index::LineageSeals;
+use crate::store::lineage::Membership;
 use crate::trial::{AccountReceiveStorage, ReceiveProvider};
 use crate::{limits, wire, CoreError, SpaceId};
 use admission::{authorize, bind_seals};
@@ -223,6 +224,7 @@ where
         }
         crate::check_suite(suite)?;
         available(tx, &target)?;
+        history.check_target(&target)?;
         let sender = g
             .member_at(g.own_leaf_index())
             .ok_or(CoreError::NotInRoster)?;
@@ -281,7 +283,7 @@ impl BindingWrite<'_> {
 
 /// The resumption PSK remains in the suspended group's MLS storage.
 pub(crate) struct Pending {
-    table: Option<SharedTable>,
+    table: Option<(SharedTable, Membership)>,
     local_seals: Option<Arc<LineageSeals>>,
     proposal: ReInitProposal,
     predecessor: GroupId,
@@ -302,12 +304,12 @@ impl Pending {
         group: &MlsGroup,
         digest: Option<&[u8]>,
     ) -> Result<Option<BindingWrite<'_>>, CoreError> {
-        let Some(table) = &self.table else {
+        let Some((table, replaced)) = &self.table else {
             return Ok(None);
         };
         let guard = table.lock().map_err(mls)?;
         let mut next = guard.clone();
-        next.record_successor(group)?;
+        next.record_successor(group, *replaced)?;
         if let Some(digest) = digest {
             next.accepted_welcomes.insert(
                 SpaceId::from_group_id(&self.predecessor)?,
@@ -336,7 +338,7 @@ impl Pending {
         committer: Member,
         proposal: ReInitProposal,
         local_seals: Option<Arc<LineageSeals>>,
-        table: Option<SharedTable>,
+        table: Option<(SharedTable, Membership)>,
     ) -> Self {
         Self {
             table,
@@ -373,21 +375,20 @@ impl Pending {
         group: &MlsGroup,
     ) -> Result<Self, CoreError> {
         let id = SpaceId::from_group_id(group.group_id())?;
-        let frozen = account
+        let (own, frozen) = account
             .frozen_lineages
-            .get(&id)
+            .iter()
+            .find(|(_, frozen)| frozen.matches_suspension(group))
             .ok_or(CoreError::MigrationRejected)?;
         let stamp = frozen.suspension.ok_or(CoreError::MigrationRejected)?;
-        if !frozen.matches_suspension(group)
-            || account.lineage.lock().map_err(mls)?.successor(id).is_some()
-        {
+        if account.lineage.lock().map_err(mls)?.successor(id).is_some() {
             return Err(CoreError::MigrationRejected);
         }
         let committer = group
             .member_at(stamp.committer)
             .ok_or(CoreError::NotInRoster)?;
         Ok(Self {
-            table: Some(account.lineage.clone()),
+            table: Some((account.lineage.clone(), own.1)),
             local_seals: Some(frozen.seals.clone()),
             proposal: frozen.proposal.clone(),
             predecessor: group.group_id().clone(),
@@ -557,6 +558,7 @@ where
         };
         authorize(authority, &g, &sender)?;
         let proposal = check(tx, &g, &staged, &sender)?.clone();
+        history.check_target(proposal.group_id())?;
         let seals = history.receiver_seals(&g, tx.crypto())?;
         admit(&g, &sender, &proposal, seals.as_deref())?;
         let pending = Pending::capture(&g, sender, proposal, seals, history.table());

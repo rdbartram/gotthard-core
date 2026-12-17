@@ -14,7 +14,7 @@ use crate::{
 };
 use crate::{maintenance::SavedActivity, SpaceId};
 pub use lineage::HistoricalContext;
-use lineage::LineageTable;
+use lineage::{LineageTable, Own};
 use openmls::prelude::{OpenMlsCrypto, OpenMlsProvider, OpenMlsRand};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -221,7 +221,8 @@ pub(crate) fn vector<'a>(input: &mut &'a [u8], max: usize) -> Result<&'a [u8], C
 /// Plaintext sections. Never log or persist these bytes outside the envelope.
 pub struct DeviceSnapshot {
     pub(crate) opened: BTreeMap<SpaceId, u8>,
-    pub(crate) frozen: BTreeMap<SpaceId, crate::migration::FrozenLineage>,
+    pub(crate) ended: BTreeMap<Own, u64>,
+    pub(crate) frozen: BTreeMap<Own, crate::migration::FrozenLineage>,
     pub(crate) index: Arc<AuthoredIndex>,
     pub sections: Vec<(u16, Vec<u8>)>,
 }
@@ -234,8 +235,8 @@ impl Drop for DeviceSnapshot {
 }
 
 pub struct RestoredState {
-    pub(crate) floors: BTreeMap<SpaceId, (u64, [u8; 32])>,
-    pub(crate) frozen: BTreeMap<SpaceId, crate::migration::FrozenLineage>,
+    pub(crate) floors: BTreeMap<Own, (u64, [u8; 32])>,
+    pub(crate) frozen: BTreeMap<Own, crate::migration::FrozenLineage>,
     pub(crate) lineage: LineageTable,
     pub(crate) index: AuthoredIndex,
     pub(crate) peers: crate::authored_index::PeerRoots,
@@ -257,11 +258,17 @@ impl RestoredState {
 }
 
 impl DeviceSnapshot {
+    #[cfg(test)]
+    pub(crate) fn holds_frozen(&self, id: SpaceId) -> bool {
+        self.frozen.keys().any(|own| own.0 == id)
+    }
+
     /// Import plaintext sections backed by an existing protected side store.
     pub fn from_sections(sections: Vec<(u16, Vec<u8>)>) -> Self {
         Self {
             sections,
             opened: BTreeMap::new(),
+            ended: BTreeMap::new(),
             frozen: BTreeMap::new(),
             index: Arc::default(),
         }
@@ -298,6 +305,7 @@ impl DeviceSnapshot {
         bound(freshness.len(), MAX_SNAPSHOT_BYTES)?;
         let mut result = Self {
             opened: BTreeMap::new(),
+            ended: BTreeMap::new(),
             frozen: BTreeMap::new(),
             index: Arc::default(),
             sections: vec![(MLS_STORAGE, std::mem::take(&mut *mls))],
@@ -396,7 +404,9 @@ impl Sections<'_> {
         if (!group.is_active()
             && (record.id == self.freshness.account.id
                 || self.lineage.successor(record.id).is_some()
-                || !self.evidence.suspended_group(record.id, group)))
+                || !self
+                    .evidence
+                    .suspended_group((record.id, record.membership), group)))
             || group.group_id().as_slice() != record.id.0
             || group.epoch().as_u64() != record.epoch
         {
@@ -412,7 +422,7 @@ impl Sections<'_> {
             return Err(CoreError::NotInRoster);
         }
         self.lineage.check_group(group)?;
-        self.evidence.check_group(group)?;
+        self.evidence.check_group(record.membership, group)?;
         self.activity
             .get(&record.id)
             .ok_or(CoreError::Codec)?
@@ -489,6 +499,7 @@ fn restore<'a>(
     let mut local = section(LINEAGE_TABLE)?;
     let mut lineage = LineageTable::decode(&mut local, &inventory)?;
     let evidence = evidence::Evidence::decode(&mut local, &freshness, device, &mut lineage)?;
+    lineage.check_inventory(&freshness.spaces, freshness.account.id)?;
     let mut ids = vector(&mut requests, MAX_DEVICES_PER_ACCOUNT * 32)?;
     if !body.is_empty() || !requests.is_empty() || !ids.len().is_multiple_of(32) {
         return Err(CoreError::Codec);
@@ -549,11 +560,9 @@ pub fn fuzz_snapshot_sections_roundtrip(
     snapshot.sections[5].1 =
         crate::authored_index::encode_checkpoints(&sections.index, &sections.peers)?;
     snapshot.sections[7].1 = sections.lineage.encode()?;
-    sections.evidence.append(
-        &sections.lineage,
-        &sections.evidence.scoped,
-        &mut snapshot.sections[7].1,
-    )?;
+    sections
+        .evidence
+        .append(&sections.lineage, &mut snapshot.sections[7].1)?;
     Ok(snapshot.encode()?.to_vec())
 }
 
@@ -597,14 +606,11 @@ pub(crate) fn seal_state(
     let was_frozen = previous.as_ref().is_some_and(|(_, e)| e.has_frozen());
     if let Some((previous, evidence)) = previous {
         sections.lineage.continues(&previous)?;
-        sections.evidence.continues(
-            &evidence,
-            &previous,
-            &sections.freshness,
-            &sections.lineage,
-        )?;
+        sections
+            .evidence
+            .continues(&evidence, &sections.freshness, &sections.lineage)?;
     }
-    if sections.lineage.opened != snapshot.opened {
+    if sections.lineage.opened != snapshot.opened || sections.lineage.ended != snapshot.ended {
         return Err(CoreError::MigrationRejected);
     }
     sections.evidence.check_capture(&snapshot.frozen)?;
@@ -725,7 +731,7 @@ fn open_validated(
     }
     let state = restore(&pt, expected_device, crypto)?;
     validate(&state)?;
-    let mut index = AuthoredIndex::restore(
+    let index = AuthoredIndex::restore(
         keystore.authored_pages(),
         expected_device,
         &state.index,
@@ -743,7 +749,6 @@ fn open_validated(
     let frozen = state
         .evidence
         .restore_seals(keystore.authored_pages(), crypto)?;
-    index.scoped = state.evidence.scoped;
     if found != expected {
         commit_sealed(keystore, found)?;
     }
