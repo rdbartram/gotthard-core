@@ -659,6 +659,12 @@ fn restored_veto_retried_and_applied_by_missed_peer() {
 
     // After restore, A retries its persisted vetoes onto a fresh transport, and B receives it.
     let mut fresh = HonestServer::default();
+    // The lists go first: once the veto is there, the honest server refuses `retry` itself.
+    for list in chain.iter().chain([&retry]) {
+        fresh
+            .publish_roster(account, list.tls_serialize_detached().unwrap())
+            .unwrap();
+    }
     a.retry_pending_vetoes(&mut fresh).unwrap();
     let mut b_sink = VecSink::default();
     b.sync_pending_vetoes(&mut fresh, sample(t1 + 20), &mut b_sink)
@@ -671,11 +677,6 @@ fn restored_veto_retried_and_applied_by_missed_peer() {
     assert!(b.account.roster().pending().is_none());
     assert_eq!(b.account.roster().pending_vetoes().count(), 1);
 
-    for list in chain.iter().chain([&retry]) {
-        fresh
-            .publish_roster(account, list.tls_serialize_detached().unwrap())
-            .unwrap();
-    }
     assert_eq!(
         b.sync_with_events(&mut fresh, sample(t1 + 21), &mut b_sink),
         Err(CoreError::RecoveryRateLimited)

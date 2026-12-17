@@ -1398,8 +1398,12 @@ fn deeper_lists_and_further_attempts_are_refused_too() {
         f.publish(&mut s, &instead, T0 + 4).unwrap();
         assert_eq!(f.publish(&mut s, &t.grandchild, T0 + 5), LOST);
         assert!(!stored(&f, &mut s, &t.grandchild));
-        f.publish(&mut s, &again, T0 + 6).unwrap();
-        assert_eq!(f.publish(&mut s, &on_again, T0 + 7), LOST);
+        // The server now refuses the next attempt under the stopped list itself, and so the list
+        // built on it has no parent there.
+        let stopped = Err(PublishRefusal::RecoveryStopped);
+        assert_eq!(f.publish(&mut s, &again, T0 + 6), stopped);
+        let missing = Err(PublishRefusal::ParentMissing);
+        assert_eq!(f.publish(&mut s, &on_again, T0 + 7), missing);
     }
 }
 

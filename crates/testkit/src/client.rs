@@ -229,6 +229,8 @@ fn roster_refused(refusal: PublishRefusal) -> CoreError {
         PublishRefusal::UnknownFormat => CoreError::UnsupportedVersion(PROTOCOL_VERSION),
         PublishRefusal::ParentMissing => CoreError::RosterChainMissing,
         PublishRefusal::DoesNotVerify => CoreError::RosterFork,
+        // As a device would answer the same recovery.
+        PublishRefusal::RecoveryStopped => CoreError::RecoveryRateLimited,
     }
 }
 
@@ -792,7 +794,8 @@ impl TestClient {
                 PublishRefusal::UnknownFormat
                 | PublishRefusal::BuiltOnLostChange
                 | PublishRefusal::ParentMissing
-                | PublishRefusal::DoesNotVerify,
+                | PublishRefusal::DoesNotVerify
+                | PublishRefusal::RecoveryStopped,
             ) => {}
         }
     }
@@ -2369,8 +2372,11 @@ impl TestClient {
         check_server_format(s)?;
         let p = provider()?;
         let device = Device::generate(&p, account)?;
-        let initial_chain =
-            RosterView::settled_chain(&published_rosters(s, account), account, p.crypto())?;
+        let initial_chain = {
+            let lists = published_rosters(s, account);
+            let vetoes = published_vetoes(s, account, device.id);
+            RosterView::settled_chain_for_code(&lists, &vetoes, code, account, p.crypto())?
+        };
 
         let (proposal, new_code) = start_recovery(&p, code, &initial_chain, &device, start)?;
         // R1 immediate tier: the printed code alone recovers the account GroupInfo (no history key).
@@ -2390,14 +2396,7 @@ impl TestClient {
         let mut sink = VecSink::default();
         let mut view = observe_recovery(&initial_chain, proposal, start, p.crypto(), &mut sink)?;
 
-        let veto_prefix = format!("pending-veto/{}/", hex(&account.0));
-        for key in s.list_blobs_for(veto_prefix.as_bytes(), device.id) {
-            let Some(wire) = s.get_blob_for(&key, device.id) else {
-                continue;
-            };
-            let Ok(msg) = decode_exact(&wire) else {
-                continue;
-            };
+        for msg in published_vetoes(s, account, device.id) {
             match view.apply_pending_veto(&msg, complete, p.crypto(), &mut sink) {
                 Ok(()) => {}
                 Err(err) if is_invalid_pending_veto_input(&err) => {}
@@ -2729,6 +2728,19 @@ fn group_info_accounts(
 fn published_rosters(s: &mut dyn DeliveryServer, account: AccountId) -> Vec<SignedRoster> {
     let log = s.rosters(account);
     log.iter().filter_map(|r| decode_exact(r).ok()).collect()
+}
+
+/// The veto channel without the entries that don't decode.
+fn published_vetoes(
+    s: &mut dyn DeliveryServer,
+    account: AccountId,
+    recipient: DeviceId,
+) -> Vec<PendingVetoMessage> {
+    let prefix = format!("pending-veto/{}/", hex(&account.0));
+    let keys = s.list_blobs_for(prefix.as_bytes(), recipient);
+    keys.iter()
+        .filter_map(|key| decode_exact(&s.get_blob_for(key, recipient)?).ok())
+        .collect()
 }
 
 /// Reconstruct the hash-linked chain ending at the latest entry when an append-only

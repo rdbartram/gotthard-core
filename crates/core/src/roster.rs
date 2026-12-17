@@ -334,6 +334,13 @@ impl DeviceRoster {
             .and_then(|r| r.tenant_policy)
     }
 
+    fn fits_code(&self, code: &crate::RecoveryCode, crypto: &impl OpenMlsCrypto) -> bool {
+        self.recovery_signers.iter().any(|r| {
+            r.kind == RecoverySignerKind::UserRecovery
+                && code.bind(&r.signature_key, crypto).is_ok()
+        })
+    }
+
     // Shape validation permits one signer per role and rejects duplicate keys.
     fn same_recovery_signers(&self, other: &Self) -> bool {
         self.recovery_signers.len() == other.recovery_signers.len()
@@ -438,6 +445,15 @@ impl SignedRoster {
     /// Signed by a key that `authority` lists, whatever the content.
     fn signed_under(&self, authority: &DeviceRoster, crypto: &impl OpenMlsCrypto) -> bool {
         self.verify_signer(authority, crypto).is_ok()
+    }
+
+    /// `recovery` names this list's recovery code as its signer, not the tenant's key or a
+    /// device. This checks no signature.
+    fn code_signed(&self, recovery: &Self) -> bool {
+        recovery.signer_kind == SignerKind::Recovery
+            && self.roster.recovery_signers.iter().any(|r| {
+                r.kind == RecoverySignerKind::UserRecovery && r.signature_key == recovery.signer_key
+            })
     }
 
     /// The signer key is one that `authority` lists. This checks no signature.
@@ -665,6 +681,32 @@ impl SignedRoster {
                     .any(|n| n.device == d.device && n.signature_key == d.signature_key)
         })
     }
+}
+
+/// `code` fits a recovery attempt with the code under `parent`, or a list built on one. Only lists
+/// signed by a key on the list before them count, so others can't cause this.
+fn code_reused(
+    parent: &SignedRoster,
+    children: &BTreeMap<[u8; 32], Vec<&SignedRoster>>,
+    code: &crate::RecoveryCode,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<bool, CoreError> {
+    let under = |hash| children.get(&hash).into_iter().flatten().copied();
+    let mut todo: Vec<_> = under(parent.hash(crypto)?)
+        .filter(|list| parent.code_signed(list) && list.signed_under(&parent.roster, crypto))
+        .collect();
+    let mut seen = BTreeSet::new();
+    while let Some(list) = todo.pop() {
+        let hash = list.hash(crypto)?;
+        if !seen.insert(hash) {
+            continue;
+        }
+        if list.roster.fits_code(code, crypto) {
+            return Ok(true);
+        }
+        todo.extend(under(hash).filter(|next| next.signed_under(&list.roster, crypto)));
+    }
+    Ok(false)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -981,6 +1023,46 @@ impl RosterView {
         account: AccountId,
         crypto: &impl OpenMlsCrypto,
     ) -> Result<Vec<SignedRoster>, CoreError> {
+        Self::settle(published, None, account, crypto)
+    }
+
+    /// [`Self::settled_chain`] for a recovery with the printed `code` (spec/02, "A stopped
+    /// attempt"). It also skips an earlier attempt with the code that a device stopped, if a device
+    /// then changed the list instead. `vetoes` are the messages from the account's veto channel.
+    /// Hand over all of them: invalid ones are skipped, and there is no limit.
+    ///
+    /// The veto alone doesn't prove that the attempt was stopped in time: a device that a recovery
+    /// replaced can still sign one later, next to a rival list. So `code` must also show that it
+    /// isn't the result of such a recovery. Either it still fits the list that the attempt was
+    /// made under, or it fits neither the attempt nor any list built on it. Otherwise this gives
+    /// [`CoreError::RosterFork`].
+    ///
+    /// **Ask the person for the latest code.** An outdated one can hide a recovery that took
+    /// effect. An admin recovery keeps the code, so it has no such proof and must use
+    /// [`Self::settled_chain`].
+    pub fn settled_chain_for_code(
+        published: &[SignedRoster],
+        vetoes: &[PendingVetoMessage],
+        code: &crate::RecoveryCode,
+        account: AccountId,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<Vec<SignedRoster>, CoreError> {
+        Self::settle(published, Some((vetoes, code)), account, crypto)
+    }
+
+    fn settle(
+        published: &[SignedRoster],
+        with_code: Option<(&[PendingVetoMessage], &crate::RecoveryCode)>,
+        account: AccountId,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<Vec<SignedRoster>, CoreError> {
+        // The vetoes by the list they are made under. Each is looked at only under that list.
+        let mut vetoes = BTreeMap::<_, Vec<_>>::new();
+        for message in with_code.map_or(&[][..], |(vetoes, _)| vetoes) {
+            let under = vetoes.entry(message.proposal.roster.prev).or_default();
+            under.push(message);
+        }
+        let under = |tip| vetoes.get(&tip).map_or(&[][..], Vec::as_slice);
         let own = || published.iter().filter(|r| r.roster.account == account);
         let mut failed = CoreError::RosterChainMissing;
         let mut start = None;
@@ -998,15 +1080,26 @@ impl RosterView {
         let (at, mut view) = start.ok_or(failed)?;
         let mut tip = view.current.hash(crypto)?;
         let mut index = BTreeMap::from([(tip, 0)]);
+        // Parents under which a device stopped a recovery with the code and changed the list.
+        let mut stopped = BTreeSet::new();
+        let mut vetoed = view.code_recovery_vetoed(under(tip), crypto)?;
         // Go round the log until one whole round brings no next version. A log in order takes
-        // two rounds. Each entry names one parent, so its signature is checked here only once.
+        // two rounds. Under a stopped recovery, the first round looks only for a device's
+        // change. Each entry names one parent, so its signature is checked here at most twice.
         let mut unseen = total;
         for entry in own().cycle().skip(at + 1) {
             if unseen == 0 {
-                break;
+                if !vetoed {
+                    break;
+                }
+                vetoed = false;
+                unseen = total;
             }
             unseen -= 1;
-            if entry.roster.prev != tip || !entry.signed_under(&view.current.roster, crypto) {
+            if entry.roster.prev != tip
+                || (vetoed && entry.signer_kind != SignerKind::Device)
+                || !entry.signed_under(&view.current.roster, crypto)
+            {
                 continue;
             }
             match entry.verify_child(&view.current, view.history.iter(), crypto) {
@@ -1015,19 +1108,89 @@ impl RosterView {
                 Err(err) => return Err(err),
             }
             limits::history_walk(index.len())?;
+            if vetoed {
+                stopped.insert(tip);
+            }
             tip = entry.hash(crypto)?;
             index.insert(tip, index.len());
             view.history
                 .push(std::mem::replace(&mut view.current, entry.clone()));
+            vetoed = view.code_recovery_vetoed(under(tip), crypto)?;
             unseen = total;
         }
+        let mut skipped = BTreeSet::new();
         for entry in own() {
+            let prev = entry.roster.prev;
+            let parent = index.get(&prev).and_then(|i| view.history.get(*i));
+            if stopped.contains(&prev) && parent.is_some_and(|p| p.code_signed(entry)) {
+                skipped.insert(prev);
+                continue;
+            }
             if let Some(err) = view.off_chain(entry, &index, crypto)? {
                 return Err(err);
             }
         }
+        if let Some((_, code)) = with_code.filter(|_| !skipped.is_empty()) {
+            let mut proven = view.current.roster.fits_code(code, crypto);
+            let mut children = None;
+            for parent in skipped
+                .iter()
+                .filter_map(|tip| view.history.get(*index.get(tip)?))
+                .filter(|parent| !parent.roster.fits_code(code, crypto))
+            {
+                // Only needed if the person replaced the code after the veto.
+                let children = children.get_or_insert_with(|| {
+                    let mut map = BTreeMap::<_, Vec<_>>::new();
+                    for entry in own().filter(|entry| entry.check_sizes().is_ok()) {
+                        map.entry(entry.roster.prev).or_default().push(entry);
+                    }
+                    map
+                });
+                proven &= !code_reused(parent, children, code, crypto)?;
+            }
+            if !proven {
+                return Err(CoreError::RosterFork);
+            }
+        }
         view.history.push(view.current);
         Ok(view.history)
+    }
+
+    /// A device on the current list vetoed a recovery with the code under it. After that, no
+    /// recovery under this list may take effect (spec/02), so one veto covers every attempt.
+    fn code_recovery_vetoed(
+        &self,
+        vetoes: &[&PendingVetoMessage],
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<bool, CoreError> {
+        // Anyone can post a veto. So first the cheap checks and the veto's own signature, which
+        // only a listed device can make. Then each list at most once.
+        let mut checked = BTreeSet::new();
+        for message in vetoes {
+            let (list, veto) = (&message.proposal, &message.veto);
+            let devices = &self.current.roster.devices;
+            let Some(signer) = devices.iter().find(|d| d.device == veto.signer_device) else {
+                continue;
+            };
+            if !self.current.code_signed(list)
+                || list.check_sizes().is_err()
+                || !veto.signed_by(&signer.signature_key, crypto)?
+            {
+                continue;
+            }
+            // A copy with another list under the same signed hash marks nothing as checked.
+            let hash = list.hash(crypto)?;
+            if hash != veto.proposal_hash || !checked.insert(hash) {
+                continue;
+            }
+            match message.verify(&self.current, self.history.iter(), crypto) {
+                Ok(_) => return Ok(true),
+                Err(CoreError::PendingVetoInvalid) => {}
+                Err(err) if is_invalid(&err) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(false)
     }
 
     /// What an entry that this view did not take says about the log. `None`: it is invalid, or

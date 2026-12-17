@@ -25,6 +25,17 @@ impl PendingVeto {
         Ok(bytes)
     }
 
+    /// The signature fits `key`. It says nothing about the proposal yet.
+    pub(super) fn signed_by(
+        &self,
+        key: &[u8],
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<bool, CoreError> {
+        let input = Self::input(&self.proposal_hash, self.signer_device)?;
+        let sig = crypto.verify_signature(SignatureScheme::ED25519, &input, key, &self.sig);
+        Ok(sig.is_ok())
+    }
+
     pub fn sign(proposal_hash: [u8; 32], device: &Device) -> Result<Self, CoreError> {
         Self::with_key(proposal_hash, device.id, device.signer())
     }

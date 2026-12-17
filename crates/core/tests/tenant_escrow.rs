@@ -1426,8 +1426,16 @@ fn a_recovery_on_a_stopped_version_gets_no_old_messages() {
         for restarts in [false, true] {
             let mut s = server_with_shares(&f);
             publish(&f, &mut s, named, INSTALL).unwrap();
+            // After the Stop, the honest server refuses a second recovery with the code under the
+            // same version. So that one comes first here, and the devices' check still runs.
+            let sibling = parent != named;
+            if sibling {
+                publish(&f, &mut s, parent, INSTALL).unwrap();
+            }
             s.post_veto(&stop(&f, named, &f.a)).unwrap();
-            publish(&f, &mut s, parent, INSTALL + 1).unwrap();
+            if !sibling {
+                publish(&f, &mut s, parent, INSTALL + 1).unwrap();
+            }
             let mut theft = recoveries_on(&f, parent);
             theft[0] = theft[0]
                 .roster

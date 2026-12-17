@@ -3,14 +3,19 @@
 
 use gotthard_core::{
     account::Account,
+    decode_exact,
     device::Device,
-    recovery::{complete_recovery, observe_recovery, open_immediate_seal, start_recovery},
-    roster::{
-        escrow_release_allowed, DeviceRoster, PendingVeto, PendingVetoMessage, ReleaseDecision,
-        RosterEntry, RosterView, ServerTime, SignedRoster, SignerKind, NEW_DEVICE_COOL_OFF_SECS,
-        RECOVERY_DELAY_SECS,
+    recovery::{
+        complete_recovery, observe_recovery, open_immediate_seal, start_recovery,
+        start_tenant_recovery,
     },
-    AccountId, CoreError, RecoveryCode, TimeSample, VecSink,
+    roster::{
+        escrow_release_allowed, DeviceRoster, PendingVeto, PendingVetoMessage, RecoverySigner,
+        RecoverySignerKind, ReleaseDecision, RosterEntry, RosterView, ServerTime, SignedRoster,
+        SignerKind, TenantAccountAccess, TenantHistoryRelease, TenantRecoveryPolicy,
+        NEW_DEVICE_COOL_OFF_SECS, RECOVERY_DELAY_SECS,
+    },
+    AccountId, CoreError, DeviceId, RecoveryCode, TimeSample, VecSink,
 };
 use gotthard_testkit::{
     recovery_seal_blob_key, sample, Attack, DeliveryServer, HonestServer, MaliciousServer,
@@ -115,6 +120,35 @@ impl Fixture {
             .map(|(client, _)| client)
     }
 
+    /// A thief with the printed code starts a recovery under the current list.
+    fn attempt(&self) -> (SignedRoster, Device) {
+        let p = &self.laptop.p;
+        let thief = Device::generate(p, self.account).unwrap();
+        let (list, _) = start_recovery(p, &self.code, &self.chain, &thief, self.now).unwrap();
+        (list, thief)
+    }
+
+    fn veto(&self, of: &SignedRoster, by: &Device) -> PendingVetoMessage {
+        let hash = of.hash(self.laptop.p.crypto()).unwrap();
+        PendingVetoMessage {
+            proposal: of.clone(),
+            veto: PendingVeto::sign(hash, by).unwrap(),
+        }
+    }
+
+    /// Store these as a dishonest server would, in any order and however late.
+    fn publish(&mut self, lists: &[&SignedRoster]) {
+        let raw: Vec<_> = lists.iter().map(|list| wire(*list)).collect();
+        self.put(&raw);
+    }
+
+    fn post_veto(&mut self, of: &SignedRoster, by_phone: bool) {
+        let by = if by_phone { &self.phone } else { &self.laptop };
+        let message = self.veto(of, &by.device);
+        self.put(&[]);
+        self.server.post_veto(&message).unwrap();
+    }
+
     /// Start on the good log. `before` and `after` are then in the log around the proposal, and
     /// `vetoes` in the veto channel.
     fn recover_with_updates(
@@ -130,7 +164,7 @@ impl Fixture {
             .server
             .get_blob(&recovery_seal_blob_key(self.account))
             .unwrap();
-        let seal = gotthard_core::decode_exact(&raw).unwrap();
+        let seal = decode_exact(&raw).unwrap();
         let open = open_immediate_seal(&self.code, &seal, self.account, p.crypto()).unwrap();
         let mut view = observe_recovery(
             &self.chain,
@@ -892,4 +926,504 @@ fn a_device_does_not_send_lists_forever() {
     let got = laptop.revoke_device(&mut s, phone.device.id, sample(30));
     assert_eq!(got.err(), Some(CoreError::RosterChainMissing));
     assert_eq!(s.rosters(account), before);
+}
+
+#[test]
+fn a_stopped_recovery_attempt_does_not_block_a_later_one() {
+    for case in 0..4 {
+        let mut f = fixture();
+        let (attempt, thief) = f.attempt();
+        let change = f.ordinary();
+        // The thief tries again, and signs a next version of the stopped list.
+        let (again, _) = f.attempt();
+        let mut child = f.child(&attempt);
+        child.recovery_seal_key = attempt.roster.recovery_seal_key.clone();
+        let child = sign(child, &thief);
+        match case {
+            0 => f.publish(&[&attempt, &change]),
+            1 => f.publish(&[&change, &attempt]),
+            2 => f.publish(&[&attempt, &again, &change]),
+            _ => f.publish(&[&attempt, &child, &change, &again]),
+        }
+        f.post_veto(&attempt, false);
+
+        // The new recovery still waits the full 72 hours.
+        let early = sample(f.now.wall_secs + RECOVERY_DELAY_SECS - 1);
+        let mut server = std::mem::take(&mut f.server);
+        let got = TestClient::recover(&mut server, &f.code, f.account, f.now, early).map(|_| ());
+        assert!(
+            matches!(got, Err(CoreError::RecoveryNotYetEffective { .. })),
+            "{case}: {got:?}"
+        );
+    }
+    for case in 0..2 {
+        let mut f = fixture();
+        let (attempt, thief) = f.attempt();
+        let change = f.ordinary();
+        if case == 0 {
+            f.publish(&[&attempt, &change]);
+        } else {
+            f.publish(&[&change, &attempt]);
+        }
+        f.post_veto(&attempt, false);
+        let mut client = f.recover().unwrap();
+        let done = f.done();
+        let view = client.account.roster();
+        assert_eq!(view.effective(done).version, change.roster.version + 1);
+        assert!(view.history().any(|list| list == &change));
+        assert!(!view.history().any(|list| lists(list, &thief)));
+    }
+}
+
+#[test]
+fn only_a_valid_veto_settles_which_list_counts() {
+    for case in 0..6 {
+        let mut f = fixture();
+        let (attempt, _) = f.attempt();
+        let change = f.ordinary();
+        f.publish(&[&attempt, &change]);
+        match case {
+            0 => {}
+            // The phone was removed before.
+            1 => f.post_veto(&attempt, true),
+            2 => f.post_veto(&change, false),
+            // Vetoing a device's change says nothing about the recovery attempt.
+            3 => {
+                let waiting = sign(f.child(f.tip()), &f.watch.device);
+                f.post_veto(&waiting, false);
+            }
+            // Someone forges the laptop's veto.
+            4 => {
+                let mut forged = f.veto(&attempt, &f.laptop.device);
+                forged.veto.sig[0] ^= 1;
+                f.server.post_veto(&forged).unwrap();
+            }
+            // A veto under another list.
+            _ => {
+                let old = f.chain[3].clone();
+                f.post_veto(&old, false);
+            }
+        }
+        let got = kind(f.recover().map(|_| ()));
+        assert_eq!(got, kind(Err(CoreError::RosterFork)), "{case}");
+    }
+}
+
+#[test]
+fn a_stopped_attempt_without_a_later_change_still_blocks_recovery() {
+    // Spec/02: after a veto, no recovery under the same list may take effect. Only another
+    // change allows the next one, so leaving the attempt out here wouldn't help.
+    let mut f = fixture();
+    let (attempt, _) = f.attempt();
+    f.publish(&[&attempt]);
+    f.post_veto(&attempt, false);
+    let got = kind(f.recover().map(|_| ()));
+    assert_eq!(got, kind(Err(CoreError::RecoveryKeyMismatch)));
+}
+
+#[test]
+fn a_late_veto_does_not_undo_a_recovery_that_took_effect() {
+    let mut f = fixture();
+    let done = f.done();
+    let change = f.ordinary();
+    let (mut client, code) =
+        TestClient::recover(&mut f.server, &f.code, f.account, f.now, done).unwrap();
+    let recovered = client.account.roster().history().last().unwrap().clone();
+    // The stolen laptop was listed before, so its veto and its rival list are both valid.
+    f.post_veto(&recovered, false);
+    let log = f.server.rosters(f.account);
+    let later = sample(done.wall_secs + RECOVERY_DELAY_SECS);
+    // In the second rival, the laptop copies the public keys of the owner's new code.
+    let mut copied = change.roster.clone();
+    copied.recovery_signers = recovered.roster.recovery_signers.clone();
+    copied.recovery_seal_key = recovered.roster.recovery_seal_key.clone();
+    let copied = sign(copied, &f.laptop.device);
+    let mut errors = Vec::new();
+    for rival in [change, copied] {
+        f.server.replace_rosters(f.account, log.clone());
+        f.publish(&[&rival]);
+        let got = TestClient::recover(&mut f.server, &code, f.account, done, later);
+        errors.push(got.map(|_| ()).unwrap_err());
+    }
+    assert_eq!(errors, [CoreError::RosterFork, CoreError::RosterFork]);
+}
+
+#[test]
+fn a_stopped_attempt_is_skipped_only_for_the_code_that_still_fits() {
+    let f = fixture();
+    let p = &f.laptop.p;
+    let crypto = p.crypto();
+    let veto = |proposal: &SignedRoster| PendingVetoMessage {
+        proposal: proposal.clone(),
+        veto: PendingVeto::sign(proposal.hash(crypto).unwrap(), &f.laptop.device).unwrap(),
+    };
+    let read = |log: &[SignedRoster], vetoes: &[PendingVetoMessage], code: &RecoveryCode| {
+        RosterView::settled_chain_for_code(log, vetoes, code, f.account, crypto)
+    };
+    let fork = Err(CoreError::RosterFork);
+    let thief = Device::generate(p, f.account).unwrap();
+    let (attempt, new_code) = start_recovery(p, &f.code, &f.chain, &thief, f.now).unwrap();
+    let vetoes = [veto(&attempt)];
+    let change = f.ordinary();
+    let good = [&f.chain[..], std::slice::from_ref(&change)].concat();
+    let log = [&good[..], std::slice::from_ref(&attempt)].concat();
+    assert_eq!(read(&log, &vetoes, &f.code).as_ref(), Ok(&good));
+    // Had that recovery taken effect, its owner would hold the new code.
+    assert_eq!(read(&log, &vetoes, &new_code), fork);
+    // Without the code nothing settles it.
+    assert_eq!(RosterView::settled_chain(&log, f.account, crypto), fork);
+    // The owner replaces the code after the veto.
+    let (with_code, next_code) = start_recovery(p, &f.code, &good, &thief, f.now).unwrap();
+    let mut replaced = f.child(&change);
+    replaced.recovery_signers = with_code.roster.recovery_signers;
+    replaced.recovery_seal_key = with_code.roster.recovery_seal_key;
+    let replaced = sign(replaced, &f.laptop.device);
+    let newer = [&log[..], std::slice::from_ref(&replaced)].concat();
+    let settled = [&good[..], std::slice::from_ref(&replaced)].concat();
+    assert_eq!(read(&newer, &vetoes, &next_code).as_ref(), Ok(&settled));
+    assert_eq!(read(&newer, &vetoes, &f.code), fork);
+    // The same key in a list built on the attempt: nobody can tell which came first.
+    let mut copy = f.child(&attempt);
+    copy.recovery_signers = replaced.roster.recovery_signers.clone();
+    let valid = sign(copy.clone(), &thief);
+    assert_eq!(
+        read(&[&newer[..], &[valid]].concat(), &vetoes, &next_code),
+        fork
+    );
+    // Only a key on the list before it can cause that.
+    let invalid = sign(copy, &f.phone.device);
+    // Nor can an attempt that names the code's key without its signature.
+    let mut forged = attempt.clone();
+    forged.roster.recovery_signers = replaced.roster.recovery_signers.clone();
+    for junk in [invalid, forged] {
+        let got = read(&[&newer[..], &[junk]].concat(), &vetoes, &next_code);
+        assert_eq!(got.as_ref(), Ok(&settled));
+    }
+    // Two changes by devices are still a conflict.
+    let other = sign(f.child(f.tip()), &f.watch.device);
+    let two = [&log[..], &[other]].concat();
+    assert_eq!(read(&two, &vetoes, &f.code), fork);
+    // A late veto alone never hides a recovery, whichever code is asked for.
+    let alone = [&f.chain[..], std::slice::from_ref(&attempt)].concat();
+    for code in [&f.code, &new_code] {
+        assert_eq!(read(&alone, &vetoes, code).as_ref(), Ok(&alone));
+    }
+    // Junk vetoes don't hide a good one, however many there are.
+    let mut forged = veto(&attempt);
+    forged.veto.sig[0] ^= 1;
+    let mut newer = veto(&attempt);
+    newer.proposal.roster.version_tag += 1;
+    let junk = [vec![f.junk_veto(); FLOOD], vec![forged, newer]].concat();
+    let many = [junk, vetoes.to_vec()].concat();
+    assert_eq!(read(&log, &many, &f.code).as_ref(), Ok(&good));
+}
+
+#[test]
+fn an_outdated_code_does_not_show_that_a_recovery_took_effect() {
+    // The limit that remains (spec/02): the owner recovered, the stolen laptop then added a late
+    // veto and a rival list, and the owner types the old code.
+    let mut f = fixture();
+    let done = f.done();
+    let change = f.ordinary();
+    let (mut client, code) =
+        TestClient::recover(&mut f.server, &f.code, f.account, f.now, done).unwrap();
+    let recovered = client.account.roster().history().last().unwrap().clone();
+    f.post_veto(&recovered, false);
+    f.publish(&[&change]);
+    let hash = recovered.hash(f.laptop.p.crypto()).unwrap();
+    let vetoes = [PendingVetoMessage {
+        proposal: recovered.clone(),
+        veto: PendingVeto::sign(hash, &f.laptop.device).unwrap(),
+    }];
+    let rival = [&f.chain[..], std::slice::from_ref(&change)].concat();
+    let log = [&rival[..], std::slice::from_ref(&recovered)].concat();
+    let read = |code| {
+        let crypto = f.laptop.p.crypto();
+        RosterView::settled_chain_for_code(&log, &vetoes, code, f.account, crypto)
+    };
+    assert_eq!(read(&code), Err(CoreError::RosterFork));
+    assert_eq!(read(&f.code).as_ref(), Ok(&rival));
+    // An honest server holds only the seal for the new code, so recovery stops there.
+    let later = sample(done.wall_secs + RECOVERY_DELAY_SECS);
+    let got = TestClient::recover(&mut f.server, &f.code, f.account, done, later).map(|_| ());
+    assert_eq!(got, Err(CoreError::RecoveryKeyMismatch));
+}
+
+#[test]
+fn a_veto_never_settles_a_conflict_with_an_admin_recovery() {
+    // An admin recovery keeps the code, so the code can't show whether it took effect.
+    let f = fixture();
+    let p = &f.laptop.p;
+    let crypto = p.crypto();
+    let tenant = Device::generate(p, f.account).unwrap();
+    let fresh = Device::generate(p, f.account).unwrap();
+    let mut with_tenant = f.ordinary().roster;
+    with_tenant.recovery_signers.push(RecoverySigner {
+        kind: RecoverySignerKind::TenantRecovery,
+        signature_key: tenant.public_key().to_vec(),
+        threshold: 1,
+        tenant_policy: Some(TenantRecoveryPolicy {
+            admin_set_version: 0,
+            admin_set_hash: [0; 32],
+            account_access: TenantAccountAccess::Delayed,
+            history: TenantHistoryRelease::AfterDelay,
+        }),
+    });
+    with_tenant.tenant_seal_key = Some(vec![2; 1216]);
+    let parent = sign(with_tenant, &f.laptop.device);
+    let chain = [&f.chain[..], std::slice::from_ref(&parent)].concat();
+    let admin = start_tenant_recovery(p, tenant.signer(), &chain, &fresh, f.now).unwrap();
+    let (attempt, _) = start_recovery(p, &f.code, &chain, &fresh, f.now).unwrap();
+    let veto = |proposal: &SignedRoster| PendingVetoMessage {
+        proposal: proposal.clone(),
+        veto: PendingVeto::sign(proposal.hash(crypto).unwrap(), &f.laptop.device).unwrap(),
+    };
+    let mut change = f.child(&parent);
+    change.recovery_seal_key = parent.roster.recovery_seal_key.clone();
+    let change = sign(change, &f.laptop.device);
+    let read = |added: &[&SignedRoster], vetoes: &[PendingVetoMessage]| {
+        let added = added.iter().map(|list| (*list).clone());
+        let log: Vec<_> = chain.iter().cloned().chain(added).collect();
+        RosterView::settled_chain_for_code(&log, vetoes, &f.code, f.account, crypto).map(|_| ())
+    };
+    let fork = Err(CoreError::RosterFork);
+    assert_eq!(read(&[&change], &[]), Ok(()));
+    assert_eq!(read(&[&admin, &change], &[veto(&admin)]), fork);
+    // Even next to a stopped attempt with the code.
+    let vetoes = [veto(&attempt), veto(&admin)];
+    assert_eq!(read(&[&attempt, &change], &vetoes), Ok(()));
+    assert_eq!(read(&[&attempt, &admin, &change], &vetoes), fork);
+    // An admin recovery is no change by a device either.
+    assert_eq!(read(&[&attempt, &admin], &vetoes), fork);
+}
+
+/// The same with an honest server, which refuses what comes too late.
+#[test]
+fn the_latest_code_works_after_a_stopped_attempt_and_the_old_one_does_not() {
+    let mut f = fixture();
+    let (attempt, _) = f.attempt();
+    let (again, _) = f.attempt();
+    let change = f.ordinary();
+    let late = Err(PublishRefusal::AlreadyTookEffect);
+    assert_eq!(f.server.publish_roster(f.account, wire(&attempt)), Ok(()));
+    let stop = f.veto(&attempt, &f.laptop.device);
+    assert_eq!(f.server.post_veto(&stop), Ok(()));
+    assert_eq!(f.server.publish_roster(f.account, wire(&change)), Ok(()));
+    // A recovery under the stopped list is refused as such, before it would be late.
+    let stopped = Err(PublishRefusal::RecoveryStopped);
+    assert_eq!(f.server.publish_roster(f.account, wire(&again)), stopped);
+
+    let (start, done) = (f.now, f.done());
+    let (mut anna, latest) =
+        TestClient::recover(&mut f.server, &f.code, f.account, start, done).unwrap();
+    let recovered = anna.account.roster().history().last().unwrap().clone();
+    assert_eq!(recovered.roster.version, change.roster.version + 1);
+
+    // The stolen laptop can't take that back, and the code from before no longer gets anyone in.
+    let mut rival = f.child(&change);
+    rival.recovery_seal_key = change.roster.recovery_seal_key.clone();
+    let rival = wire(&sign(rival, &f.laptop.device));
+    assert_eq!(f.server.publish_roster(f.account, rival), late);
+    let veto = f.veto(&recovered, &f.laptop.device);
+    assert_eq!(f.server.post_veto(&veto), late);
+    let start = sample(done.wall_secs + RECOVERY_DELAY_SECS + 1);
+    let end = sample(start.wall_secs + RECOVERY_DELAY_SECS);
+    let old = TestClient::recover(&mut f.server, &f.code, f.account, start, end).map(|_| ());
+    // The log alone can't tell an outdated code from a recovery that someone hides.
+    assert_eq!(old, Err(CoreError::RosterFork));
+    let (mut next, _) = TestClient::recover(&mut f.server, &latest, f.account, start, end).unwrap();
+    let list = next.account.roster().effective(end).clone();
+    assert_eq!(list.devices.len(), 1);
+    assert_eq!(list.devices[0].device, next.device.id);
+}
+
+/// Anna stops the attempt and replaces her code. The thief then copies the new code's public key
+/// into a list built on the attempt. An honest server refuses it, so Anna's new code works.
+#[test]
+fn an_honest_server_keeps_a_copied_key_away_from_the_latest_code() {
+    let mut f = fixture();
+    let (attempt, thief) = f.attempt();
+    let stop = f.veto(&attempt, &f.laptop.device);
+    let p = &f.laptop.p;
+    let (codes, latest) = start_recovery(p, &f.code, &f.chain, &thief, f.now).unwrap();
+    let mut change = f.child(f.tip());
+    change.recovery_signers = codes.roster.recovery_signers;
+    change.recovery_seal_key = codes.roster.recovery_seal_key;
+    let change = sign(change, &f.laptop.device);
+    let mut copy = f.child(&attempt);
+    copy.recovery_signers = change.roster.recovery_signers.clone();
+    let copy = wire(&sign(copy, &thief));
+    for (list, expected) in [
+        (wire(&attempt), Ok(())),
+        (wire(&change), Ok(())),
+        (copy, Err(PublishRefusal::BuiltOnLostChange)),
+    ] {
+        assert_eq!(f.server.publish_roster(f.account, list), expected);
+        assert_eq!(f.server.post_veto(&stop), Ok(()));
+    }
+    let log = f.server.rosters(f.account);
+    let log: Vec<SignedRoster> = log.iter().map(|r| decode_exact(r).unwrap()).collect();
+    let read = |code| {
+        let crypto = f.laptop.p.crypto();
+        let stops = std::slice::from_ref(&stop);
+        RosterView::settled_chain_for_code(&log, stops, code, f.account, crypto)
+    };
+    assert_eq!(read(&latest).unwrap().last(), Some(&change));
+    assert_eq!(read(&f.code), Err(CoreError::RosterFork));
+}
+
+/// Junk vetoes cost one signature check each, however many there are. Each copies the real
+/// attempt with a forged veto signature, which is the dearest junk: before, every one of them
+/// cost a full check of the attempt as well.
+#[test]
+fn junk_vetoes_cost_one_signature_check_each() {
+    let f = fixture();
+    let crypto = CountingCrypto::new(f.laptop.p.crypto());
+    let (attempt, _) = f.attempt();
+    let change = f.ordinary();
+    let log = [&f.chain[..], &[attempt.clone(), change.clone()]].concat();
+    let real = f.veto(&attempt, &f.laptop.device);
+    let mut forged = real.clone();
+    forged.veto.sig[0] ^= 1;
+    let read = |vetoes: &[PendingVetoMessage]| {
+        crypto.reset();
+        let got = RosterView::settled_chain_for_code(&log, vetoes, &f.code, f.account, &crypto);
+        assert_eq!(got.unwrap().last(), Some(&change));
+        crypto.verify_sigs()
+    };
+    let alone = read(std::slice::from_ref(&real));
+    let many = [vec![forged; FLOOD], vec![real]].concat();
+    let with_junk = read(&many);
+    assert!(with_junk <= alone + FLOOD, "{alone} {with_junk}");
+}
+
+/// Probe S1 of the review. The thief's attempt is stopped, and Anna replaces the code. During the
+/// 72 hours of that change, the thief makes a second attempt under the same list with the old
+/// code and copies the new code's key into it. The honest server refuses it, so Anna's new code
+/// works.
+#[test]
+fn a_second_attempt_under_a_stopped_list_is_refused() {
+    let mut f = fixture();
+    let (attempt, thief) = f.attempt();
+    let p = &f.laptop.p;
+    let (codes, latest) = start_recovery(p, &f.code, &f.chain, &thief, f.now).unwrap();
+    let mut change = f.child(f.tip());
+    change.recovery_signers = codes.roster.recovery_signers.clone();
+    change.recovery_seal_key = codes.roster.recovery_seal_key.clone();
+    let change = sign(change, &f.laptop.device);
+    let (mut second, _) = f.attempt();
+    second.roster.recovery_signers = codes.roster.recovery_signers;
+    second.roster.recovery_seal_key = codes.roster.recovery_seal_key;
+    let user = |r: &SignedRoster| {
+        let signers = r.roster.recovery_signers.iter();
+        let key = signers.filter(|s| s.kind == RecoverySignerKind::UserRecovery);
+        key.map(|s| s.signature_key.clone()).next().unwrap()
+    };
+    let old = f.code.bind(&user(f.tip()), p.crypto()).unwrap();
+    let second = second.roster.sign(&old, SignerKind::Recovery).unwrap();
+    assert_eq!(f.server.publish_roster(f.account, wire(&attempt)), Ok(()));
+    let stop = f.veto(&attempt, &f.laptop.device);
+    assert_eq!(f.server.post_veto(&stop), Ok(()));
+    assert_eq!(f.server.publish_roster(f.account, wire(&change)), Ok(()));
+    let refused = f.server.publish_roster(f.account, wire(&second));
+    assert_eq!(refused, Err(PublishRefusal::RecoveryStopped));
+    // So the new code still fits what the server hands out, also after the 72 hours.
+    f.server
+        .set_server_time(ServerTime(f.now.wall_secs + RECOVERY_DELAY_SECS + 1));
+    let log = f.server.rosters(f.account);
+    let log: Vec<SignedRoster> = log.iter().map(|r| decode_exact(r).unwrap()).collect();
+    let crypto = f.laptop.p.crypto();
+    let stops = std::slice::from_ref(&stop);
+    let read = |code| RosterView::settled_chain_for_code(&log, stops, code, f.account, crypto);
+    assert_eq!(read(&latest).unwrap().last(), Some(&change));
+    assert_eq!(read(&f.code), Err(CoreError::RosterFork));
+}
+
+/// Two attempts with the code, stopped under different lists, each followed by Anna's change.
+#[test]
+fn two_stopped_attempts_under_different_lists() {
+    for case in 0..4 {
+        let f = fixture();
+        let p = &f.laptop.p;
+        let (first, thief) = f.attempt();
+        let middle = f.ordinary();
+        let chain = [&f.chain[..], std::slice::from_ref(&middle)].concat();
+        let (second, _) = start_recovery(p, &f.code, &chain, &thief, f.now).unwrap();
+        // The last change keeps the code, or replaces it with `latest`.
+        let mut last = f.child(&middle);
+        let (codes, latest) = start_recovery(p, &f.code, &chain, &thief, f.now).unwrap();
+        if case > 0 {
+            last.recovery_signers = codes.roster.recovery_signers.clone();
+            last.recovery_seal_key = codes.roster.recovery_seal_key.clone();
+        }
+        let last = sign(last, &f.laptop.device);
+        let mut log = [&chain[..], &[first.clone(), second.clone(), last.clone()]].concat();
+        if case == 3 {
+            // The thief copies the latest code's key into a list built on the first attempt.
+            let mut copy = f.child(&first);
+            copy.recovery_signers = codes.roster.recovery_signers.clone();
+            log.push(sign(copy, &thief));
+        }
+        let vetoes = [
+            f.veto(&first, &f.laptop.device),
+            f.veto(&second, &f.laptop.device),
+        ];
+        let read =
+            |code| RosterView::settled_chain_for_code(&log, &vetoes, code, f.account, p.crypto());
+        let end = Ok(Some(&last));
+        let fork = Err(CoreError::RosterFork);
+        match case {
+            0 => assert_eq!(read(&f.code).as_ref().map(|c| c.last()), end),
+            1 | 2 => {
+                assert_eq!(read(&latest).as_ref().map(|c| c.last()), end);
+                assert_eq!(read(&f.code).map(|_| ()), fork);
+            }
+            _ => assert_eq!(read(&latest).map(|_| ()), fork),
+        }
+    }
+}
+
+/// The test client hands over every veto, not just the first one in the channel.
+#[test]
+fn the_client_reads_every_veto() {
+    let mut f = fixture();
+    let (attempt, _) = f.attempt();
+    let change = f.ordinary();
+    assert_eq!(f.server.publish_roster(f.account, wire(&attempt)), Ok(()));
+    // This one comes first in the channel, and its signature is forged.
+    let mut junk = f.veto(&attempt, &f.laptop.device);
+    junk.veto.signer_device = DeviceId([0; 16]);
+    assert_eq!(f.server.post_veto(&junk), Ok(()));
+    let real = f.veto(&attempt, &f.laptop.device);
+    assert_eq!(f.server.post_veto(&real), Ok(()));
+    assert_eq!(f.server.publish_roster(f.account, wire(&change)), Ok(()));
+    let mut anna = f.recover().unwrap();
+    let list = anna.account.roster().effective(f.done()).clone();
+    assert_eq!(list.version, change.roster.version + 1);
+}
+
+/// Only a valid veto of a recovery with the code makes the server refuse the next one.
+#[test]
+fn the_server_refuses_a_recovery_only_after_a_real_stop() {
+    for case in 0..3 {
+        let mut f = fixture();
+        let (attempt, _) = f.attempt();
+        let (again, _) = f.attempt();
+        assert_eq!(f.server.publish_roster(f.account, wire(&attempt)), Ok(()));
+        let mut veto = f.veto(&attempt, &f.laptop.device);
+        match case {
+            0 => veto.veto.sig[0] ^= 1,
+            // The phone was removed before.
+            1 => veto = f.veto(&attempt, &f.phone.device),
+            _ => {}
+        }
+        assert_eq!(f.server.post_veto(&veto), Ok(()));
+        let got = f.server.publish_roster(f.account, wire(&again));
+        let expected = if case == 2 {
+            Err(PublishRefusal::RecoveryStopped)
+        } else {
+            Ok(())
+        };
+        assert_eq!(got, expected, "{case}");
+    }
 }

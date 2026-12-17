@@ -3,8 +3,8 @@ use gotthard_core::{
     decode_exact,
     roster::{
         escrow_release_allowed, tenant_escrow_release_allowed, AdminApproval, EscrowApprovals,
-        PendingVetoMessage, ReleaseDecision, RosterChange, RosterView, ServerTime, SignedRoster,
-        SignedTenantAdminSet, SignerKind,
+        PendingVetoMessage, RecoverySignerKind, ReleaseDecision, RosterChange, RosterView,
+        ServerTime, SignedRoster, SignedTenantAdminSet, SignerKind,
     },
     AccountId, CoreError, DeviceId, TimeSample, VecSink, PROTOCOL_VERSION,
 };
@@ -29,6 +29,10 @@ pub enum PublishRefusal {
     ParentMissing,
     /// The list isn't a valid next version of the one that it names.
     DoesNotVerify,
+    /// "recovery stopped": a device stopped a recovery with the code under the same list, so no
+    /// recovery under that list may take effect (spec/02). Like `AlreadyTookEffect`, this proves
+    /// nothing to the sender.
+    RecoveryStopped,
 }
 
 pub trait DeliveryServer {
@@ -214,6 +218,41 @@ impl InEffect {
                     &mut VecSink::default(),
                 )
                 .is_ok()
+    }
+
+    /// A device stopped a recovery with the code under the list that this recovery builds on.
+    /// No recovery under that list may take effect any more (spec/02). Otherwise a thief with an
+    /// outdated code could add a rival under that list while the person's code replacement still
+    /// waits, and block the new code.
+    fn recovery_stopped(&self, recovery: &SignedRoster, crypto: &impl OpenMlsCrypto) -> bool {
+        let prev = recovery.roster.prev;
+        let Some(parent) = self.stored(prev).filter(|p| self.is_in_effect(p)) else {
+            return false;
+        };
+        let code_signed = |list: &SignedRoster| {
+            list.signer_kind == SignerKind::Recovery
+                && parent.roster.recovery_signers.iter().any(|r| {
+                    r.kind == RecoverySignerKind::UserRecovery && r.signature_key == list.signer_key
+                })
+        };
+        let now = server_sample(self.clock);
+        let chain: Vec<_> = self
+            .view
+            .history()
+            .take_while(|r| r.roster.version <= parent.roster.version)
+            .cloned()
+            .collect();
+        recovery.signer_kind == SignerKind::Recovery
+            && self.vetoes.iter().any(|v| {
+                v.proposal.roster.prev == prev
+                    // The stopped recovery itself may still arrive after its veto.
+                    && v.proposal != *recovery
+                    && code_signed(&v.proposal)
+                    && RosterView::from_history(&chain, now, crypto).is_ok_and(|mut view| {
+                        let sink = &mut VecSink::default();
+                        view.apply_pending_veto(v, now, crypto, sink).is_ok()
+                    })
+            })
     }
 
     fn is_in_effect(&self, signed: &SignedRoster) -> bool {
@@ -711,6 +750,9 @@ impl HonestServer {
             self.verify_roster(account, &signed, p.crypto())?;
         }
         if let Some(state) = self.in_effect.get_mut(&account) {
+            if state.recovery_stopped(&signed, p.crypto()) {
+                return Err(PublishRefusal::RecoveryStopped);
+            }
             if state.late_roster(&signed, p.crypto()) {
                 return Err(PublishRefusal::AlreadyTookEffect);
             }
