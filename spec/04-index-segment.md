@@ -42,6 +42,16 @@ struct {
 - The plaintext format of the index entries is not part of this stub (Q4.6).
 - **Segment size stays open until the D-013 measurement spike.** Single-shot item sealing and its A4 bucket padding live in [01-history-keys.md](01-history-keys.md#item-keys).
 
+### Writer rule across `Deny` breaks (Draft for Ryan)
+
+**Draft for Ryan (GOT-53).** A segment sealed at epoch `e` may index only item revisions that every reader holding `H(e)` is allowed to read. Distinguish a revision's **source epoch `i`** (from its authenticated header or trusted item reference, [01](01-history-keys.md#item-keys)) from the **segment's epoch `e`** (`SegmentEntry.epoch`, which identifies the history key `H(e)` used to derive `K_seg`). Each revision keeps its own source epoch `i`, including when the same item has revisions on both sides of a break.
+
+- **Eligibility.** A revision at source epoch `i` may go into a segment sealed at epoch `e` in the same space only if `i ≤ e` and no `Deny` break occurs at any epoch `j` with `i < j ≤ e` ([01](01-history-keys.md#the-history-rule-allow-or-deny)), even after a later switch back to `Allow` ([01](01-history-keys.md#open-questions) Q1.4). If the writer cannot establish this from authenticated history, leave existing segments unchanged and omit the uncertain revision from new shared segments.
+- **After a break and during compaction (Q4.5, Q4.7).** Keep pre-break segments unchanged and append new segments at the current epoch `e` for the same period. Signing a compaction manifest at the current epoch does not re-encrypt pre-break ciphertext: carry old segments forward unchanged with their existing `epoch`, `seq` and `ct_hash` (subject to the manifest acceptance and confirmation rules), and never move a revision into a segment sealed across a `Deny` break. If a pre-break revision first reaches the indexer after the break, publish no shared segment for it (index it locally only). Never backdate a new segment to an earlier epoch, which would also expose it to removed holders of the old key.
+- **Honest residual.** A dishonest member can still leak plaintext out of band, place restricted text directly into a readable post-break segment, or mislabel it. Manifest signatures and AEAD checks authenticate the submitted bytes without proving that the writer followed this rule; detection is not guaranteed.
+- **No format change.** This rule adds no new primitives, labels or wire fields (D-014).
+- If a future per-client space scope (GOT-55 Route B) is adopted, "every reader" above extends to scoped clients holding `H(e)` (clients excluded from the space do not constrain what its members may index).
+
 ### Segment manifest
 
 Each space has one signed, hash-chained **manifest** listing every segment:
