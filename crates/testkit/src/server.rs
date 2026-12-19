@@ -1319,14 +1319,47 @@ pub fn publish_removal_manifest(
     Ok(())
 }
 
-pub(crate) fn fetch_removal_proof(
+/// Fetch the removed author's manifest pages and answer one of three (spec/01 step 5):
+/// - `Proven`: the pages rebuild to the seal's root and count and hold the object;
+/// - `NoEvidence`: a page is missing, or the pages do not decode as this author's pages, or do
+///   not rebuild to the seal's root and count. Only the seal, which comes from the list the
+///   reader already checked, decides what matches; the server can hide a manifest but not
+///   forge one;
+/// - `NotCovered`: the pages rebuild to the seal's root and count and leave the object out.
+pub(crate) fn removal_evidence(
     server: &mut dyn DeliveryServer,
     recipient: DeviceId,
     author: &gotthard_core::authorship::VerifiedAuthor,
     seal: &gotthard_core::authorship::RemovalSealRef,
     crypto: &impl openmls::prelude::OpenMlsCrypto,
-) -> Option<gotthard_core::frontier::AccumulatorProof> {
-    use gotthard_core::frontier::{self, RemovalManifestPage};
+) -> gotthard_core::authorship::RemovalEvidence {
+    use gotthard_core::authorship::RemovalEvidence;
+    use gotthard_core::frontier;
+    let Some(hashes) = removal_manifest_hashes(server, recipient, author, seal) else {
+        return RemovalEvidence::NoEvidence;
+    };
+    let Ok(manifest) = frontier::build(&hashes, crypto) else {
+        return RemovalEvidence::NoEvidence;
+    };
+    if manifest.root() != seal.authored_root || manifest.count() != seal.authored_count {
+        return RemovalEvidence::NoEvidence;
+    }
+    let Some(index) = hashes.iter().position(|hash| hash == &author.object_hash) else {
+        return RemovalEvidence::NotCovered;
+    };
+    frontier::prove(&manifest, index as u64, crypto)
+        .map_or(RemovalEvidence::NoEvidence, RemovalEvidence::Proven)
+}
+
+/// The hashes of every manifest page for this author and seal, in order, or `None` if a page
+/// is missing, does not decode, names another author or index, or runs past the seal's count.
+fn removal_manifest_hashes(
+    server: &mut dyn DeliveryServer,
+    recipient: DeviceId,
+    author: &gotthard_core::authorship::VerifiedAuthor,
+    seal: &gotthard_core::authorship::RemovalSealRef,
+) -> Option<Vec<[u8; 32]>> {
+    use gotthard_core::frontier::RemovalManifestPage;
     let mut hashes = Vec::new();
     let mut first = 0u64;
     while first < seal.authored_count {
@@ -1342,10 +1375,18 @@ pub(crate) fn fetch_removal_proof(
         }
         hashes.extend(page.hashes);
     }
-    let index = hashes.iter().position(|hash| hash == &author.object_hash)?;
-    let manifest = frontier::build(&hashes, crypto).ok()?;
-    if manifest.root() != seal.authored_root {
-        return None;
+    Some(hashes)
+}
+
+pub(crate) fn fetch_removal_proof(
+    server: &mut dyn DeliveryServer,
+    recipient: DeviceId,
+    author: &gotthard_core::authorship::VerifiedAuthor,
+    seal: &gotthard_core::authorship::RemovalSealRef,
+    crypto: &impl openmls::prelude::OpenMlsCrypto,
+) -> Option<gotthard_core::frontier::AccumulatorProof> {
+    match removal_evidence(server, recipient, author, seal, crypto) {
+        gotthard_core::authorship::RemovalEvidence::Proven(proof) => Some(proof),
+        _ => None,
     }
-    frontier::prove(&manifest, index as u64, crypto).ok()
 }

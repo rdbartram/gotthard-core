@@ -69,6 +69,11 @@ pub enum Attack {
     InjectAdminApproval {
         approval: AdminApproval,
     },
+    /// Answer `get_blob` with nothing for every key under `prefix`, while keeping honest storage
+    /// (models a server that hides removal manifest pages or other side objects).
+    WithholdBlobs {
+        prefix: Vec<u8>,
+    },
     /// Serve `with` instead of the honestly stored blob for `key` on `get_blob` (models swapped
     /// recovery / tenant seals while preserving honest storage).
     SwapBlob {
@@ -501,6 +506,13 @@ impl DeliveryServer for MaliciousServer {
     }
 
     fn get_blob(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        if self
+            .attacks
+            .iter()
+            .any(|a| matches!(a, Attack::WithholdBlobs { prefix } if key.starts_with(prefix)))
+        {
+            return None;
+        }
         if let Some(with) = self.attacks.iter().rev().find_map(|a| match a {
             Attack::SwapBlob { key: k, with } if k.as_slice() == key => Some(with.clone()),
             _ => None,
