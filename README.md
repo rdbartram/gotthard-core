@@ -34,7 +34,7 @@ The core does not choose a random source for `wasm32-unknown-unknown`. The appli
 
 ```toml
 gotthard-core = { path = "..." }
-openmls = { version = "=0.10.0-rc.2", features = ["js"] }
+openmls = { version = "=0.10.0", features = ["js"] }
 ```
 
 Random numbers then come from the browser's `crypto.getRandomValues`, and the current time from the browser's clock. The feature adds one package that this repository's `Cargo.lock` does not have: `web-time`.

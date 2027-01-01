@@ -9,5 +9,5 @@ publish = false
 
 [dependencies]
 gotthard-core = { path = "../core", features = ["testkit"] }
-openmls = { version = "=0.10.0-rc.2", features = ["draft-ietf-mls-pq-ciphersuites", "libcrux-provider"] }
-openmls_libcrux_crypto = { version = "=0.5.0-rc.2", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls = { version = "=0.10.0", features = ["draft-ietf-mls-pq-ciphersuites", "libcrux-provider"] }
+openmls_libcrux_crypto = { version = "=0.5.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
