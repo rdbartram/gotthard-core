@@ -2284,6 +2284,15 @@ impl StorageProvider<CURRENT_VERSION> for FailingKeyPackageStorage<'_> {
             .map_err(|_| FailingStorageError)
     }
 
+    fn delete_all_encryption_epoch_key_pairs<GroupId: storage_traits::GroupId<CURRENT_VERSION>>(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<(), Self::Error> {
+        self.inner
+            .delete_all_encryption_epoch_key_pairs(group_id)
+            .map_err(|_| FailingStorageError)
+    }
+
     fn delete_key_package<KeyPackageRef: storage_traits::HashReference<CURRENT_VERSION>>(
         &self,
         hash_ref: &KeyPackageRef,
