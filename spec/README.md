@@ -8,7 +8,7 @@ Changes to `spec/` need the maintainer's review (`CODEOWNERS`). After G0, any ch
 
 | Document | Construction | Model | Status |
 |---|---|---|---|
-| [00-overview.md](00-overview.md) | Threat model, suite, encoding, label registry | n/a | Protocol v2 proposed for maintainer review |
+| [00-overview.md](00-overview.md) | Threat model, suite, encoding, label registry | n/a | Protocol v3 Draft for Ryan (D-025) |
 | [01-history-keys.md](01-history-keys.md) | 1. History keys for new members | `history_keys.pv` (Task 3), `item_authorship.pv` (GOT-42) | Draft v0.1, G0 approved 2026-12-12 |
 | [02-device-group.md](02-device-group.md) | 2. Per-person device group and recovery code | `device_group.pv` (Task 3), `item_authorship.pv` and `recovery_escrow.pv` (GOT-42) | Draft v0.1, G0 approved 2026-12-12 |
 | [03-admin-assisted-recovery.md](03-admin-assisted-recovery.md) | 3. Admin-assisted recovery | `admin_recovery.pv` (Task 3), `recovery_escrow.pv` (GOT-42) | Draft v0.1, G0 approved 2026-12-12 |
@@ -25,6 +25,7 @@ Every stub has the same sections: Purpose, Components used, Construction, Securi
 |---|---|---|---|
 | 2026-12-12 | all | Draft v0.1 stubs and label registry written (AI-drafted) | Pending G0 |
 | 2026-12-12 | all | **G0 review.** Reviewer: maintainer (Ryan). Outcome: approved with the decisions below. Spec text is brought in line with them in the tasks that implement each construction. | G0 recorded |
+| 2027-01-02 | [00-overview.md](00-overview.md) | **Protocol v3 Draft for Ryan (GOT-59 T2a, D-025).** `PROTOCOL_VERSION = 3` and single suite `0x0022` (`MLS_192_MLKEM1024_AES256GCM_SHA384_MLDSA87`) with honest PQ claim limits; clean developer reset of v2 with exact refusal errors and mandatory pre-G1 cross-scheme ReInit rehearsal; SHA-384 48-byte PRK minimum and `hkdf_extract` across `spec/01`–`06` (KT RFC 6962 pinned to SHA-256); L1 encoded-byte limits (`MAX_GROUP_LEAVES = 64`, `MAX_SPACE_ACCOUNTS = 64`, `MAX_COMMIT_ADD_BYTES = 786,432`, `MAX_RECOVERY_PAYLOAD_BYTES = 1,044,480`) from T1 arithmetic; recommendation to retain `gotthard/v1/` label strings. | Pending G0-v3 (Ryan) |
 
 ### G0 decisions (2026-12-12)
 
