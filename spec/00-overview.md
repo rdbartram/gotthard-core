@@ -1,10 +1,10 @@
 # 00 Overview: threat model, suite, encoding and labels
 
-Status: **protocol v2, proposed for maintainer review.** G0 approved the v1 baseline on 2026-12-12.
+Status: **protocol v3, Draft for Ryan** (D-025, 2027-01-02; supersedes v2). G0 approved the v1 baseline on 2026-12-12.
 
 This file fixes the rules that every construction in `spec/01`-`06` shares.
 
-> **Any change to this file is a new protocol version.** That covers the threat model, the suite, the version rules, the wire encoding, the constants and the label table. A change bumps `PROTOCOL_VERSION`. Protocol v2 retains the registered `gotthard/v1/` label bytes and changes the encoded version in versioned transcripts. There is no in-place edit after G0. Before G0, edits are drafts and go through the review log in [README.md](README.md).
+> **Any change to this file is a new protocol version.** That covers the threat model, the suite, the version rules, the wire encoding, the constants and the label table. A change bumps `PROTOCOL_VERSION`. Protocol v2 and (**Draft for Ryan**) protocol v3 retain the registered `gotthard/v1/` label bytes and change the encoded version in versioned transcripts. There is no in-place edit after G0. Before G0, edits are drafts and go through the review log in [README.md](README.md).
 
 ## 1. Scope: six constructions
 
@@ -54,6 +54,7 @@ Other actors that the stubs consider:
 - **Plain browsers.** In the web client's reduced-verification mode, the server can serve modified client code that reads everything the user sees, including a URL fragment. The constructions protect native clients, and the web client once its code can be verified. The models assume honest client code.
 - **Availability is not protected.** The server can always refuse service or delete ciphertext.
 - **The recovery code reads history after 72 hours, or at once with the operator.** Under R1 (GOT-42 G2/G3) the recovery code alone opens only the account's GroupInfo at once. Archived history needs a per-seal escrow share that the server releases only after a recovery-signed roster has been pending for `RECOVERY_DELAY_SECS` with no cancel and no veto ([02](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3)). A code thief who is not the operator therefore waits 72 hours, announced and vetoable. **A code thief colluding with the operator reads history at once.** With no device left to veto, the thief gets everything after 72 hours. Business admin recovery has its own release rule ([03](03-admin-assisted-recovery.md#business-recovery-policy-got-42-g4)).
+- **Post-quantum scope limits (Draft for Ryan, v3, D-025).** Protocol v3 provides post-quantum confidentiality and authentication for MLS groups and Gotthard core objects, using pure lattice primitives (`ML-KEM-1024` and `ML-DSA-87`) with **no classical hybrid fallback** (if ML-KEM or ML-DSA is broken, there is no classical backstop; a non-lattice control-plane hedge such as SLH-DSA stays deferred under D-025 item 7). Outside `gotthard-core`'s MLS and core objects: **passkey login stays classical** (separate from the E2EE key hierarchy); **key-transparency (`akd`/VRF and C2SP) limits stay as they are** (`akd` VRF label privacy remains classical `ECVRF-EDWARDS25519-SHA512-TAI`, RFC 6962 Merkle hashing remains SHA-256, and C2SP directory-log `0x01` / witness `0x04` signatures remain Ed25519 until a separate KT transition is approved in [08](08-key-transparency.md)); and inbound-mail OpenPGP key upgrades (RFC 9980) are tracked separately (D-025 item 7).
 
 Under `Allow`, compromise of a successor history key that reaches epoch 1 also exposes reachable pre-migration history. Predecessor keys do not yield successor keys. A migrator can omit old objects, and a server can withhold bridges, author evidence or proofs. Members in separate partitions can discover conflicting successors only after receiving authenticated evidence. See [01](01-history-keys.md#reinit-and-cross-group-history-q16).
 
@@ -65,6 +66,7 @@ Only these are used, all through OpenMLS and its crypto provider:
 |---|---|---|
 | MLS RFC 9420 | `openmls` | Groups: spaces, account groups |
 | MLS exporter | `MlsGroup::export_secret` (RFC 9420 §8.5, `MLS-Exporter`) | History keys `H(e)` |
+| HKDF-Extract | `OpenMlsCrypto::hkdf_extract` | **Draft for Ryan (v3):** normalising secrets shorter than SHA-384's 48-byte PRK minimum before `HKDF-Expand` |
 | HKDF-Expand | `OpenMlsCrypto::hkdf_expand` | Every derived key |
 | AEAD | `OpenMlsCrypto::aead_encrypt` / `aead_decrypt` | Every wrap and seal |
 | Signatures | `Signer`, `OpenMlsCrypto::verify_signature` | Rosters, manifests |
@@ -77,17 +79,67 @@ The construction briefs list four components: the exporter, HKDF-Expand, AEAD an
 
 ## 4. Suite and version rules
 
-- **One suite:** `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`, draft-08 code point `0x0010`, served by the OpenMLS **libcrux provider** (D-023). The former draft code point was `0x004F`. Existing MLS groups at that code point require recreation for this developer-phase switch. It is hybrid ML-KEM-768 plus X25519 for confidentiality, with Ed25519 signatures. The claim is **post-quantum confidentiality only**, never post-quantum authentication.
-- **Suite parameters used in the stubs:**
-  - `Nh = 32` (SHA-256 output, and the exporter length for history keys);
-  - `Nk = 16`, `Nn = 12` (AES-128-GCM key and nonce);
-  - signatures: Ed25519.
-- **No negotiation, no fallback.** Any other suite is rejected for live traffic. Agility comes only from a new protocol version plus a migration (MLS ReInit), never from runtime negotiation.
-- **`PROTOCOL_VERSION: u16 = 2`.** It is bound into every signature, every AEAD associated data and every wrap. Any other value is rejected for live traffic. A client never lowers its active version floor; the server cannot lower it.
+- **One suite (Draft for Ryan, v3, D-025 item 1):** `MLS_192_MLKEM1024_AES256GCM_SHA384_MLDSA87`, `draft-ietf-mls-pq-ciphersuites-09` code point `0x0022`, served by the OpenMLS **libcrux provider** (`openmls 0.10.0`, `openmls_libcrux_crypto 0.5.0`, `openmls_traits 0.7.0`, `openmls_memory_storage 0.7.0`; D-025 item 1, reopening D-023). Note that `openmls_traits` 0.7.0 names code point `0x0022` `Ciphersuite::MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87` in Rust, whereas `draft-ietf-mls-pq-ciphersuites-09` spells the suite `MLS_192_…` for SHA-384's 192-bit collision strength; the wire code point is `0x0022` in both. This replaces v2's `0x0010` (`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`) and v1's former draft `0x004F`. It uses pure `ML-KEM-1024` for confidentiality and `ML-DSA-87` for authentication, with **no classical hybrid fallback**. The honest claim is **post-quantum confidentiality and authentication for MLS groups and Gotthard core objects** (history keys/wraps/bridges, single-shot and chunked items, search index segments/manifests, share-link wraps, device rosters, removal seals, pending vetoes, recovery seals/approvals, and local sealed snapshots); **passkey login stays classical** and **the `akd`/VRF and C2SP key-transparency limits stay as they are** (§2, [08](08-key-transparency.md)).
+- **Suite parameters used in the stubs (Draft for Ryan, v3):**
+  - `Nh = 48` (SHA-384 output, MLS exporter length for v3 history keys, and minimum `HKDF-Expand` PRK length);
+  - `Nk = 32`, `Nn = 12`, authentication tag = `16` (AES-256-GCM key, nonce and tag);
+  - KEM: `ML-KEM-1024` (FIPS 203, HPKE KEM `0x0042`), public key `1,568` B, encapsulation `1,568` B, `DeriveKeyPair` IKM `(d, z)` seed `64` B;
+  - signatures: `ML-DSA-87` (FIPS 204, `SignatureScheme::MLDSA87 = 0x0906`), public key `2,592` B, signature `4,627` B, provider private seed `32` B (expanded per sign call with fresh signing randomness).
+- **No negotiation, no fallback.** Any other suite is rejected for live traffic (`UnsupportedSuite`). Agility comes only from a new protocol version plus a migration (MLS ReInit), never from runtime negotiation.
+- **`PROTOCOL_VERSION: u16 = 3` (Draft for Ryan, v3).** It is bound into every signature, every AEAD associated data and every wrap. Any other value is rejected for live traffic (`UnsupportedVersion`). A client never lowers its active version floor; the server cannot lower it.
 
-#### Version 2
+#### Version 3 (Draft for Ryan)
 
-Every GOT-42 wire and snapshot change exists **only at `PROTOCOL_VERSION = 2`**. Version 2 is the current version: it came with the openmls 0.10 switch (GOT-41 D1 and GOT-49) as one bump. Version 2 is the version-1 format plus exactly these changes:
+**Draft for Ryan (GOT-59, D-025, 2027-01-02).** Protocol v3 is the next live baseline, combining the post-quantum suite upgrade (GOT-59) with the single-client-model changes approved for specification in D-025 item 6 (GOT-58, drafted in `spec/01`–`08`). Relative to v2, `spec/00` changes:
+
+1. `PROTOCOL_VERSION = 3` and single live suite `0x0022` (`MLS_192_MLKEM1024_AES256GCM_SHA384_MLDSA87`) on stable `openmls 0.10.0` / `openmls_libcrux_crypto 0.5.0`;
+2. SHA-384 key derivation (`Nh = 48` PRK minimum, `hkdf_extract` for inputs `< 48` B, `Nk = 32` AES-256-GCM keys, 48-byte MLS `epoch_authenticator()`) with KT RFC 6962 hashing pinned to SHA-256;
+3. L1 encoded-byte limits (`MAX_GROUP_LEAVES = 64`, `MAX_SPACE_ACCOUNTS = 64`, `MAX_COMMIT_ADD_BYTES = 786,432`, `MAX_RECOVERY_PAYLOAD_BYTES = 1,044,480`) and historical roster-chain side-store persistence;
+4. v3 key/signature validation (`1,568`-byte `ML-KEM-1024` and `2,592`-byte `ML-DSA-87` checks on live paths) and `GR2-` printed recovery codes (specified in `spec/02`).
+
+**Clean developer reset of v2 (Draft for Ryan, D-025 item 2).** There are no real users before gate G1, so v2 takes a clean developer reset: **there is no live v2 → v3 migration**, no dual-version reader, and the historical lineage registry adds no v2 (`(2, 0x0010)`) predecessor entry. All development and test groups, rosters, snapshots, sealed side stores, pairing offers, recovery codes and local KT state are created afresh at version 3. A v3 client refuses v2 inputs with exact errors:
+
+| v2 input | Exact error | Notes |
+|---|---|---|
+| Version-bearing Gotthard objects with `version = 2` (local `SealedState` snapshots, single-shot items, chunked descriptors, history wraps, archive entries, history bridges, `SignedRoster`, `PendingVeto`, `AdminApproval`, `TenantPolicy`, `TenantAdminSet`, `RecoverySeal`, `Lineage`, etc.) | `CoreError::UnsupportedVersion(2)` | `check_version` runs before suite, key, or signature decoding. A v3-tagged header naming suite `0x0010` returns `CoreError::UnsupportedSuite`. |
+| Raw MLS frames carrying suite `0x0010` (`KeyPackage`, `Welcome`, `GroupInfo`, `PublicMessage`, `PrivateMessage`, `ReInitProposal`) | `CoreError::UnsupportedSuite` | MLS `ProtocolVersion` stays `Mls10`; the MLS ciphersuite field (`0x0010`) fails `check_suite`. |
+| v2 printed recovery codes (`GR1-`) | `CoreError::RecoveryCodeFormat` | Rejected on prefix mismatch by the v3 `GR2-` parser (format-byte mismatch after checksum also returns `RecoveryCodeFormat`; mistyped `GR2-` codes return `CoreError::RecoveryCodeChecksum`). |
+| v2 printable pairing offers (`GP1-`, format version 1) and v2 sealed pairing payloads | `CoreError::UnsupportedVersion(1)` (or `CoreError::Codec` if prefix changes in `spec/02`); `CoreError::PairingCodeMismatch` on AEAD open | `PairingInfo` and `PairingAad` bind `PROTOCOL_VERSION = 3` and the v3 KDF/AEAD. |
+| v2 KT entries (`KT_ENTRY_VERSION = 1` once v3 bumps `KT_ENTRY_VERSION` for ML-DSA-87 / ML-KEM-1024 entries in [08](08-key-transparency.md)) | `CoreError::UnsupportedVersion(1)` | C2SP `0x01`/`0x04` checkpoints and RFC 6962 proofs remain on their own version-independent Ed25519/SHA-256 profile. |
+
+**Mandatory pre-G1 cross-scheme ReInit rehearsal (Draft for Ryan, D-025 items 2 & 4).** Skipping a live v2 → v3 migration does **not** waive cryptographic-agility verification. A **real cross-scheme ReInit rehearsal** — exercising roster-authorised successor signing keys, account and space ReInit, history bridge creation/verification, and retired-context historical reads across differing signature and KEM schemes (using an isolated test-only suite that is never admitted for live traffic) — **is required before gate G1**. Per D-025 item 4, the eight cross-scheme continuity trust questions (`docs/research/pq-suite-upgrade.md` §5.3) must be drafted as "Draft for Ryan" spec text and approved by Ryan before any cross-scheme ReInit code is written.
+
+#### SHA-384 key derivation and hash scope (Draft for Ryan)
+
+**Draft for Ryan (v3, D-025 item 5).** Under suite `0x0022`, `HashType::Sha2_384` has `Nh = 48` bytes. RFC 5869 §2.3 and `openmls_libcrux_crypto` (`libcrux-hkdf`) require every `OpenMlsCrypto::hkdf_expand` PRK to be **at least `Nh = 48` bytes** (shorter inputs fail with `InvalidLength` / `PrkTooShort`). Protocol v3 applies two uniform rules:
+
+1. **Exporter outputs and internal HKDF roots widen to `Nh = 48` bytes** (`H(e)`, `H_acct(a)`, `chunk_root`) and pass directly as PRKs to `OpenMlsCrypto::hkdf_expand`.
+2. **Inputs shorter than 48 bytes** (32-byte signing seeds, pairing secrets, escrow shares, and share-link secrets) MUST first be normalised with `prk = OpenMlsCrypto::hkdf_extract(Sha2_384, &[], ikm)` (RFC 5869 §2.2 empty salt, equivalent to 48 zero bytes, yielding a 48-byte PRK), followed by `OpenMlsCrypto::hkdf_expand(Sha2_384, prk, info, out_len)` where `info` carries §5 domain separation and `PROTOCOL_VERSION = 3`.
+
+Every affected key derivation across `spec/01`–`07` is listed below (all AEAD outputs also widen from `Nk = 16` to `Nk = 32` for AES-256-GCM):
+
+| Spec section | Derivation | v2 input → output | v3 (`0x0022`) rule |
+|---|---|---|---|
+| [01 History key](01-history-keys.md#history-key) | `H(e) = MLS-Exporter(...)` | `32 B` (`Nh = 32`) | Export **`48 B`** (`Nh = 48`). Feeds direct `hkdf_expand` with no extra extract. |
+| [01 Wrap of one epoch's history key](01-history-keys.md#wrap-of-one-epochs-history-key-under-the-next) | `K_wrap(e→e+1)` | `32 B` `H(e+1)` → `16 B` | Direct `hkdf_expand` from `48 B` `H(e+1)` → **`32 B`** `K_wrap`; wraps `48 B` `H(e)` (`64 B` ciphertext w/ tag). |
+| [01 Item keys](01-history-keys.md#item-keys) | `K_item` | `32 B` `H(epoch)` → `16 B` | Direct `hkdf_expand` from `48 B` `H(epoch)` → **`32 B`** `K_item`. |
+| [01 History bridge](01-history-keys.md#encoding-and-opening) | `old_key_commitment`, `K_bridge` | `32 B` → `32 B` / `16 B` | Direct `hkdf_expand` from `H_old(e_r)` (`Nh_old = 48 B` for v3) → **`Nh_old`** commitment; direct `hkdf_expand` from `48 B` `H_new(1)` → **`32 B`** `K_bridge` wrapping `H_old(e_r)`. |
+| [02 Ordinary device addition](02-device-group.md#ordinary-device-addition-q212) | `K_pair` | `32 B` `secret` → `16 B` | **`hkdf_extract(Sha2_384, &[], secret)`** → `48 B` PRK → `hkdf_expand` → **`32 B`** `K_pair` (keeps 32-byte secret / compact QR). |
+| [02 Recovery code](02-device-group.md#recovery-code) | `GR2-` HPKE seal keypair IKM | `32 B` `sk` → `32 B` OKM | **`hkdf_extract(Sha2_384, &[], sk)`** → `48 B` PRK → `hkdf_expand` → **`64 B`** OKM (`ML-KEM-1024` `DeriveKeyPair` `(d, z)` seed length, widened from `32 B`). |
+| [02 R1 history tier](02-device-group.md#r1-immediate-and-history-tiers-got-42-g2g3) | `K_esc` (escrow share) | `32 B` `escrow_share` → `16 B` | **`hkdf_extract(Sha2_384, &[], escrow_share)`** → `48 B` PRK → `hkdf_expand` → **`32 B`** `K_esc` (keeps 32-byte share). |
+| [02 Account archive entries](02-device-group.md#account-archive-entries) | `K_arch` | `32 B` `H_acct(a)` → `16 B` | Direct `hkdf_expand` from `48 B` `H_acct(a)` → **`32 B`** `K_arch`; archived `H(e)` widens to `48 B`. |
+| [03 Admin-assisted recovery](03-admin-assisted-recovery.md#construction) | `K_pair` | `32 B` `p` → `16 B` | **`hkdf_extract(Sha2_384, &[], p)`** → `48 B` PRK → `hkdf_expand` → **`32 B`** `K_pair`. |
+| [04 Segment encryption](04-index-segment.md#segment-encryption) | `K_seg` | `32 B` `H(e)` → `16 B` | Direct `hkdf_expand` from `48 B` `H(e)` → **`32 B`** `K_seg`. |
+| [05 Share links](05-share-links.md#construction) (and Q5.1) | `K_link` | `≥ 16 B` (rec. `32 B`) `link_secret` → `16 B` | **`hkdf_extract(Sha2_384, &[], link_secret)`** → `48 B` PRK → `hkdf_expand` → **`32 B`** `K_link`; `ShareRecord.item_key` widens from `[16]` to **`[32]`**. |
+| [06 Chunked sealing](06-chunked-sealing.md#seal-an-immutable-object) | `chunk_root`, `chunk_key` | `32 B` `H(e)` → `32 B` root → `16 B` key | Direct `hkdf_expand` from `48 B` `H(epoch)` → **`48 B`** `chunk_root` (`Nh = 48`), then direct `hkdf_expand` from `48 B` `chunk_root` → **`32 B`** `chunk_key`. |
+
+- **Local snapshot DEK ([07](07-state-store.md)):** Generated directly from `OpenMlsRand` (no HKDF); widens from `16 B` to **`32 B`** (`Nk = 32`) for AES-256-GCM.
+- **MLS epoch authenticators:** Under SHA-384, `MlsGroup::epoch_authenticator()` widens from `32 B` to **`48 B`**, which affects `Lineage` and snapshot section 8 evidence (detailed in `spec/01` and `spec/07` in T2b).
+- **Key transparency RFC 6962 hashing stays on SHA-256 (Draft for Ryan, v3):** In [08 Checkpoints](08-key-transparency.md#checkpoints), the directory-log `EpochRoot` leaf hash (`SHA-256(0x00 || leaf)`), RFC 6962 internal Merkle nodes (`SHA-256(0x01 || left || right)`), empty-tree root (`SHA-256("")`), inclusion and consistency proofs, and C2SP 4-byte `key_id` (`SHA-256(name || 0x0A || key_type || public_key)[..4]`) are fixed by RFC 6962 / C2SP and **MUST remain explicitly pinned to `HashType::Sha2_256`** through `OpenMlsCrypto::hash(HashType::Sha2_256, ...)`. Implementations MUST NOT inherit `GOTTHARD_SUITE`'s SHA-384 hash for KT log or C2SP computations.
+
+#### Version 2 (Draft for Ryan: superseded by Version 3)
+
+Every GOT-42 wire and snapshot change was introduced at `PROTOCOL_VERSION = 2` (suite `0x0010`, `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`, `Nh = 32`, `Nk = 16`, Ed25519 signatures; **Draft for Ryan:** superseded by Version 3 above). Version 2 came with the openmls 0.10 switch (GOT-41 D1 and GOT-49) as one bump, adding:
 
 1. `AuthorSig` on items, chunked objects, history wraps and archive entries ([01](01-history-keys.md#authorship-signatures-q17-resolved), [06](06-chunked-sealing.md#authorship-commitment-got-42));
 2. `RosterTBS.removals`, `RosterTBS.recovery_mode` (only `escrowed(1)` is valid) and the `RemovalManifest` ([02](02-device-group.md#removal-seals-got-42-g5));
@@ -109,7 +161,7 @@ Historical dispatch requires an explicitly supported predecessor (space ID, suit
 
 | Constant | Value | Meaning |
 |---|---|---|
-| `PROTOCOL_VERSION` | `2` (`u16`) | Bound into every signature, AAD and wrap |
+| `PROTOCOL_VERSION` | `3` (`u16`) | **Draft for Ryan (v3):** bound into every signature, AAD and wrap (supersedes v2 = `2`) |
 | `RECOVERY_DELAY_SECS` | `259_200` (72 h) | A recovery-signed roster update becomes effective this long after **this device first saw** it (constructions 2 and 3) |
 | `FRESHNESS_WARN_SECS` | `604_800` (7 days) | Elapsed credit without authenticated inbound progress before a [freshness warning](01-history-keys.md#freshness) |
 | `NEW_DEVICE_COOL_OFF_SECS` | `86_400` (24 h) | For this long after a device is added, the person's other devices are notified and bulk export *from* the new device needs a passkey step-up (design §5.3; a client and service limit, not a cryptographic guarantee) |
@@ -128,8 +180,10 @@ Limits are inclusive. Reject excess input with `LimitExceeded` before allocating
 | `MAX_DEVICES_PER_ACCOUNT` | 32 | Devices per roster or account, and outstanding approvals on an approving account. Approval or cancellation releases a slot. |
 | `MAX_PENDING_VETOES` | 1,032 | Fail-closed resource bound on distinct vetoed proposal hashes retained per effective roster parent (not a protocol maximum; one signer may author multiple distinct proposals). Reserve one slot for an active pending proposal and never evict a guard. When saturated, new delayed proposals fail closed with `LimitExceeded` until an ordinary successor signed by any current device (or a promoted pending proposal) installs version `n+1` and clears the set. |
 | `MAX_RECOVERY_SIGNERS` | 8 | Encoded signer entries. The stricter signer roles and thresholds in spec/02 still apply. |
-| `MAX_SPACE_ACCOUNTS` | 1,024 | Distinct accounts in a space roster or rule set. |
-| `MAX_GROUP_LEAVES` | 4,096 | MLS leaves in a Welcome, commit or external join, including the joining leaf. Also caps `SpacePolicy.assignments.len()` (space permissions). |
+| `MAX_SPACE_ACCOUNTS` | 64 | **Draft for Ryan (v3, L1):** distinct accounts in a space roster or rule set (lowered from 1,024 to match `MAX_GROUP_LEAVES`; every active account occupies at least one MLS leaf). |
+| `MAX_GROUP_LEAVES` | 64 | **Draft for Ryan (v3, L1):** MLS leaves in a Welcome, commit or external join, including the joining leaf (lowered from 4,096; bounds ratchet-tree slots to `2 × 64 − 1 = 127` and caps `SpacePolicy.assignments.len()`). |
+| `MAX_COMMIT_ADD_BYTES` | 786,432 | **Draft for Ryan (v3, L1):** 768 KiB. Maximum combined TLS-encoded bytes of inline `Add` proposals in one ordinary MLS Commit, reserving `262,144` B (256 KiB) of `MAX_WIRE_MESSAGE_BYTES` for worst-case sparse UpdatePath, extensions, signature and framing (see L1 arithmetic below). |
+| `MAX_RECOVERY_PAYLOAD_BYTES` | 1,044,480 | **Draft for Ryan (v3, L1):** 1,020 KiB. Maximum TLS-encoded bytes of `RecoveryImmediatePayload` (account `GroupInfo` plus up to `MAX_RECOVERY_SPACE_GROUP_INFOS = 64` single-person-space `GroupInfo`s), leaving `4,096` B inside `MAX_WIRE_MESSAGE_BYTES` for `RecoverySeal`'s `1,665` B outer framing, `ML-KEM-1024` encapsulation and AEAD tag (see L1 arithmetic below). |
 | `MAX_ROLES` | 32 | Space permissions: maximum `RoleDef` entries in one `SpacePolicy` (`0xF0A2`). |
 | `MAX_CONTENT_RULES_PER_ROLE` | 32 | Space permissions: maximum `ContentRule` entries in one `RoleDef`. |
 | `MAX_ROLE_NAME_BYTES` | 64 | Space permissions: maximum UTF-8 bytes in `RoleDef.name`. |
@@ -144,7 +198,7 @@ Limits are inclusive. Reject excess input with `LimitExceeded` before allocating
 | `MAX_SINGLE_ITEM_BYTES` | 983,039 | Plaintext bytes in one single-shot sealed item (960 KiB − 1 B, spec/01). Larger payloads use chunked sealing (A10). |
 | `MAX_ITEM_BYTES` | 4,294,967,296 | 4 GiB, or 65,536 chunks (Task 11 and A10). |
 | `MAX_WIRE_MESSAGE_BYTES` | 1,048,576 | Bytes in one network message, transferred blob or printable input, including separators. |
-| `MAX_SNAPSHOT_BYTES` | 67,108,864 | Bytes in one complete [local sealed snapshot](07-state-store.md), including framing, wrapped key, nonce and tag. Section count limits still apply. |
+| `MAX_SNAPSHOT_BYTES` | 67,108,864 | Bytes in one complete [local sealed snapshot](07-state-store.md), including framing, wrapped key, nonce and tag. Section count limits still apply. **Draft for Ryan (v3):** 4,097 saved `ML-DSA-87` rosters exceed 64 MiB (`67.86 MB` conditional lower bound even at 2 devices/roster), so v3 moves historical roster chains to the authenticated sealed side store in [07](07-state-store.md) rather than raising this cap. |
 | `MAX_FORK_EVENTS_RETAINED` | 64 | Distinct conflicting or cancelled hashes retained per roster view. Evict the oldest first. |
 | `MAX_SEEN_BOOTS` | 64 | Recent boot IDs including the current boot (spec/02). Evict the oldest first. |
 | `KT_MAX_NOTE_BYTES` | 131,072 | **Draft for Ryan (S0b T6a):** maximum bytes in one C2SP signed checkpoint note, checked before decoding ([08](08-key-transparency.md#checkpoints)). Excess gives `Codec`. |
@@ -160,11 +214,58 @@ Limits are inclusive. Reject excess input with `LimitExceeded` before allocating
 | `MAX_KT_LABEL_EPOCH` | 16 | **Draft for Ryan (S0b T5):** how often a key log label can be renewed ([08](08-key-transparency.md#labels)). One more gives `KtRollback`. |
 | `KT_PENDING_EXPIRY_SECS` | 2,592,000 | **Draft for Ryan (S0b T6b):** 30 days. Two-clock maturity after which an unreferenced pending anchor entry is pruned ([08](08-key-transparency.md#freshness)). |
 
+#### L1 limits and encoded-byte arithmetic (Draft for Ryan)
+
+**Draft for Ryan (v3, D-025 item 3).** Option L1 keeps `MAX_WIRE_MESSAGE_BYTES = 1,048,576` (1 MiB) and inline `RatchetTree` delivery with zero new `D-014` transport construction by lowering the group, Commit Add and recovery budgets so every supported wire message fits inside 1 MiB with a verified safety margin. All four limits stay reversible: they can be raised later by adopting Option L2 (encrypted external `RatchetTree` and multi-recipient Welcome transport) under its own `D-014` approval.
+
+**Baseline measurements (GOT-59 T1, `openmls 0.10.0` + `openmls_libcrux_crypto 0.5.0`, suite `0x0022`):**
+
+- T1 measured `0x0022` encodings with a synthetic 24-byte `BasicCredential`, 16-byte `GroupId`, empty extensions and an inline `RatchetTree`:
+  - `KeyPackage` = `15,053 B`; `LeafNode` = `8,849 B`; marginal inline `Add` proposal = `15,056 B` (`Commit(69) − Commit(68) = 1,063,508 − 1,048,452`); marginal Welcome recipient (`LeafNode` + `EncryptedGroupSecrets`) = `10,589 B` (`Welcome(69) − Welcome(68) = 755,678 − 745,089`), giving `1,740 B` per recipient `EncryptedGroupSecrets` (`1,568 B` `ML-KEM-1024` encapsulation + `172 B` reference hash, encrypted secrets and framing).
+  - First 1 MiB failure in T1: `Add Commit` at **69 synthetic additions** (`1,063,508 B`; 68 left only `124 B` at `1,048,452 B`). Welcome crossed between **96** (`1,041,581 B`) and **97** (`1,052,170 B`) additions. At **100 leaves** (99 additions), Commit (`1,515,188 B`), Welcome (`1,073,348 B`), Successor Commit (`1,495,386 B`) and Successor Welcome (`1,064,788 B`) all exceeded 1 MiB.
+- Adjusting to real Gotthard credentials (`AccountId(32) || DeviceId(16)` = **48 bytes**, `+24 B` per leaf vs. T1's 24-byte fixture):
+  - Real `KeyPackage` = `15,053 + 24 =` **`15,077 B`**; real inline `Add` proposal = **`15,080 B`**; real `LeafNode` = `8,849 + 24 =` **`8,873 B`**.
+  - At 68 real additions, the `+1,632 B` credential delta alone (`68 × 24`) pushes the Commit to **`~1,050,084 B > 1,048,576 B`** even before `SpaceId(32)` and GroupContext extensions — making **67 additions** the unpopulated-tree upper bound, and **68–69 additions** the real/synthetic failure cliff.
+  - Each populated `RatchetTree` parent node adds **`~1,623 B`** (`1,568 B` `ML-KEM-1024` key + `2 B` prefix + `48 B` SHA-384 `parent_hash` + `1 B` prefix + `~4 B` framing).
+  - `GroupInfo` non-tree overhead (signature `4,627 B` + `ExternalPub` `1,568 B` + max `Lineage` `4,096 B` + generous `SpacePolicy` `~16,384 B` + framing `~1,500 B`) ≈ **`~28,175 B`**.
+
+**1. `MAX_GROUP_LEAVES = 64` and `MAX_SPACE_ACCOUNTS = 64`:**
+
+- `64` is a full power-of-two binary tree (`depth = 6`, `127` total tree slots) below the 68-addition cliff, and matches `MAX_SPACE_ACCOUNTS = 64` (every active space account occupies at least one leaf; multi-device accounts draw multiple leaves from the same 64-leaf ceiling).
+- **Full-successor ReInit Welcome** (64 leaves, 63 recipients, blank parents, inline tree):
+  `64 × 8,873 + 63 × 1,740 + ~28,175 = 567,872 + 109,620 + 28,175 ≈` **`705,667 B`** (`689.1 KiB`; **`~343 KB` margin** below 1 MiB).
+- **Mature dense single-join Welcome** (64 leaves, 63 populated parents, 1 recipient):
+  `64 × 8,873 + 63 × 1,623 + 1,740 + ~28,175 = 567,872 + 102,249 + 1,740 + 28,175 ≈` **`700,036 B`** (`683.6 KiB`; **`~348 KB` margin**).
+- **Mature dense Welcome + 32-device bulk add** (64 leaves, `≤ 63` populated parents, 32 recipients):
+  `64 × 8,873 + 63 × 1,623 + 32 × 1,740 + ~28,175 ≈` **`753,976 B`** (`736.3 KiB`; **`~295 KB` margin**).
+- **Single-space `ArchiveEntry`** (64-leaf space `GroupInfo` `~698 KB` + `48 B` `H(e)` + `4,685 B` `AuthorSig` + AEAD framing) ≈ **`~703 KB`** (`~345 KB` margin).
+- By contrast, 80 leaves in a mature multi-recipient Welcome already reach `80 × 8,873 + 79 × 1,623 + 79 × 1,740 = 975,517 B` before `GroupInfo`, `SpacePolicy`, `Lineage` or framing.
+
+**2. `MAX_COMMIT_ADD_BYTES = 786,432` (768 KiB) for ordinary Commits:**
+
+- In a maximally sparse 64-leaf tree (blanked parents where copath resolutions span all `L − 1 = 63` other leaves), the worst-case `UpdatePath` is:
+  `1 × 8,873` (`LeafNode`) `+ 6 × 1,570` (6 direct-path parent `ML-KEM-1024` keys) `+ 63 × 1,640` (63 `HpkeCiphertext` path secrets: `1,568 B` encap + `48 B` secret + `16 B` tag + `8 B` framing) = **`121,613 B`** (`118.8 KiB`).
+- Adding `PrivateMessage` framing & `ML-DSA-87` signature (`~6,000 B`) plus an optional `GroupContextExtensions` proposal (`SpaceRule` + `SpacePolicy` + `Lineage` + `SpaceCommitAad`, `≤ ~20,000 B`) yields **`~147,613 B`** worst-case non-Add Commit overhead.
+- Reserving **`262,144 B` (256 KiB)** of `MAX_WIRE_MESSAGE_BYTES` for non-Add Commit payload (leaving `> 114 KB` spare above worst-case sparse overhead) yields **`MAX_COMMIT_ADD_BYTES = 1,048,576 − 262,144 = 786,432 B` (768 KiB)**.
+- At `15,080 B` per real `0x0022` inline `Add` proposal, `786,432 B` admits up to **`⌊786,432 / 15,080⌋ = 52` inline Adds per ordinary Commit** (`52 × 15,080 = 784,160 B`), which comfortably adds an entire maximum-size account (`MAX_DEVICES_PER_ACCOUNT = 32` devices = `482,560 B` / `471.25 KiB`) in one Commit. Adding 53–63 leaves to an ordinary space splits cleanly across two Commits.
+- ReInit successor creation (`build_reinit`) transmits only the `Welcome` on the wire (`~706 KB ≤ 1 MiB`), not the initial epoch-0→1 Commit; even if serialised locally, a 63-Add ReInit Successor Commit is `1,028,650 − 5 × 15,056 + 63 × 24 ≈ 954,882 B < 1 MiB` (`~93.7 KB` margin).
+
+**3. `MAX_RECOVERY_PAYLOAD_BYTES = 1,044,480` (1,020 KiB) for immediate-tier recovery seals:**
+
+- `RecoverySeal` (Immediate tier) adds exact outer overhead around `tls(RecoveryImmediatePayload)`:
+  `2 B` (`version_tag`) `+ 1 B` (`kind`) `+ 32 B` (`account`) `+ 32 B` (`account_group`) `+ 8 B` (`account_epoch`) `+ (2 + 1,568) B` (`ML-KEM-1024` `kem_output`) `+ 4 B` (`ciphertext` length prefix) `+ 16 B` (AES-256-GCM tag) = **`1,665 B`**.
+- Bounding `tls(RecoveryImmediatePayload)` at **`MAX_RECOVERY_PAYLOAD_BYTES = 1,044,480 B`** (reserving `4,096 B` inside `MAX_WIRE_MESSAGE_BYTES`) guarantees that the complete encoded `RecoverySeal` is at most `1,044,480 + 1,665 =` **`1,046,145 B ≤ 1,048,576 B`** (`2,431 B` spare), closing v2's gap where a near-1 MiB plaintext payload could exceed 1 MiB after adding `kem_output` and seal framing.
+- `MAX_RECOVERY_SPACE_GROUP_INFOS = 64` remains as the secondary count cap. Because `space_group_infos` carries only single-person spaces (at most `D ≤ MAX_DEVICES_PER_ACCOUNT = 32` leaves each), a dense `D`-device `GroupInfo` costs `D × 8,873 + (D − 1) × 1,623 + ~6,900` (`~11,000` with `Lineage`):
+  - `D = 1` device (`~15.8 KB`/group): account + all **64** single-person spaces fit (`~1,027 KB ≤ 1,044,480 B`);
+  - `D = 4` devices (`~47.3 KB`/group): account + **21** single-person spaces fit (`~1,040 KB`);
+  - `D = 32` devices (`~345.2 KB`/group, maximum account): account + **2** single-person spaces fit (`~1,036 KB`).
+- Excess single-person spaces beyond `MAX_RECOVERY_PAYLOAD_BYTES` fail closed with `LimitExceeded` when sealing; callers prioritize critical single-person spaces in the immediate tier and recover any remainder through the account archive (history tier). The history-tier `RecoverySeal` carries only `H_acct(48 B)`, `epoch`, and `≤ 32` index commitments (`~4 KiB` total) and is well under the cap.
+
 ### Compensating control for RUSTSEC-2026-0331
 
 `libcrux-kem` 0.0.9 panicked when it decoded a short hybrid public key (D-023 review log). Key packages and leaf nodes come from other members through the server, so a malicious server could crash clients with them. `Cargo.lock` now has 0.0.12, which checks the length and returns `InvalidPublicKey`. Our own check stays as the first defence:
 
-- before any key package or leaf node reaches OpenMLS, gotthard-core checks the HPKE init and encryption key lengths against the suite and **rejects** short keys;
+- before any key package or leaf node reaches OpenMLS, gotthard-core checks the HPKE init and encryption key lengths against the suite and **rejects** short keys; **Draft for Ryan (v3):** under suite `0x0022`, this pre-use length guard checks exact `1,568`-byte `ML-KEM-1024` public keys (replacing v2's `1,216`-byte hybrid keys) across KeyPackages, LeafNodes, GroupInfo `ExternalPub`, ratchet-tree parent nodes, UpdatePaths, and roster/tenant seal keys, while live signature-key validation checks exact `2,592`-byte `ML-DSA-87` verification keys (`check_ed25519_key` remains only for C2SP `0x01`/`0x04` key-transparency checkpoints);
 - the library's own check is the second defence;
 - there is no panic boundary around OpenMLS, so any other panic in OpenMLS or libcrux would still crash the client.
 
@@ -225,7 +326,9 @@ Every implemented label is a constant in `crates/core/src/labels.rs`. This regis
 | `gotthard/v1/kt-tenant-publish` | **Draft for Ryan (S0b T5):** a tenant's key log entry ([08](08-key-transparency.md#tenant-entry)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
 | `gotthard/v1/kt-retire` | **Draft for Ryan (S0b T5):** retires a key log label and names the next one ([08](08-key-transparency.md#labels)); version 2 only. It needs Ryan's approval, because the registry was frozen at G0. |
 
-G0 (2026-12-12, see spec/README.md, G0 decisions 4) adopted two labels, `gotthard/v1/index-manifest` (manifest signatures, 04 Q4.2) and `gotthard/v1/item-sig` (author signatures on items, 01 Q1.7), bringing the G0 registry to 12 labels. The local state store adds `gotthard/v1/state`. D-024 adds the two chunked-sealing labels (`gotthard/v1/item-chunk` for the chunk root and `gotthard/v1/item-chunk-key` for the per-object chunk key). They were added while `PROTOCOL_VERSION` was 1 ([06](06-chunked-sealing.md) Q6.3). Like every label, they are now used with `PROTOCOL_VERSION = 2`.
+G0 (2026-12-12, see spec/README.md, G0 decisions 4) adopted two labels, `gotthard/v1/index-manifest` (manifest signatures, 04 Q4.2) and `gotthard/v1/item-sig` (author signatures on items, 01 Q1.7), bringing the G0 registry to 12 labels. The local state store adds `gotthard/v1/state`. D-024 adds the two chunked-sealing labels (`gotthard/v1/item-chunk` for the chunk root and `gotthard/v1/item-chunk-key` for the per-object chunk key). They were added while `PROTOCOL_VERSION` was 1 ([06](06-chunked-sealing.md) Q6.3). **Draft for Ryan (v3):** like every label in the registry, they are used with `PROTOCOL_VERSION = 3` in v3 (except `gotthard/v1/kt-epoch-root`, which is a fixed version-independent 25-byte ASCII prefix shared with the Go Tessera log in [08](08-key-transparency.md#checkpoints)).
+
+**Label prefix choice for v3 — retain `gotthard/v1/` (Draft for Ryan, D-025 item 5).** Protocol v3 keeps the registered `gotthard/v1/` label strings rather than renaming them to `gotthard/v3/`. Every §5 HKDF info struct, signature transcript and AEAD associated data already binds `uint16 version = PROTOCOL_VERSION` (`3`), `MLS-Exporter` mixes the MLS `GroupContext` (including ciphersuite `0x0022`), `GR2-` binds format byte `0x02`, and v3 runs on distinct SHA-384 / AES-256-GCM / ML-KEM-1024 / ML-DSA-87 primitives, so changing the ASCII label prefix adds no cryptographic domain separation. Retaining `gotthard/v1/` follows the v2 precedent (§0), avoids a mixed-prefix split with the Go Tessera directory log's fixed 25-byte `gotthard/v1/kt-epoch-root` leaf prefix, and keeps one stable label registry across future cross-scheme ReInit upgrades (`v3 → v4 → …`) instead of multiplying parallel label tables in historical readers; the trade-off is that `/v1/` acts permanently as a namespace identifier rather than a wire version indicator, so verifiers must always enforce the encoded `PROTOCOL_VERSION` field.
 
 The recovery seal of 02 Q2.1(A) reuses `recovery-bind`.
 
